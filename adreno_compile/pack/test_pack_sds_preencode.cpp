@@ -160,9 +160,9 @@ A840GraphicsProgramDesc make_graphics_desc(const StageFixture &vs_fix,
     d.sample_mask_output = A840_REGID_UNUSED;
     d.stencil_output = A840_REGID_UNUSED;
     for (uint32_t i = 0; i < A840_MAX_COLOR_TARGETS; ++i)
-        d.colors[i] = {A840_REGID_UNUSED, 0u, false};
-    d.colors[0] = {0u, 0xfu, false};
-    d.colors[1] = {4u, 0xfu, true};
+        d.colors[i] = {A840_REGID_UNUSED, 0u, false, 0u};
+    d.colors[0] = {0u, 0xfu, false, 0u};
+    d.colors[1] = {4u, 0xfu, true, 0u};
     d.pixel_lod = true;
     d.full_quad = false;
     d.fs_thread128 = true;

@@ -11,6 +11,8 @@
 enum {
     A840_GFX_LOAD_VS_SHADER = 8u,
     A840_GFX_LOAD_FS_SHADER = 12u,
+    A840_GFX_LOAD_UBO = 2u, /* Mesa adreno_pm4.xml:822 ST6_UBO = 2 */
+    A840_GFX_UBO_SIZE_MAX = 0x7fffu,
     A840_GFX_MAX_DIRECT_VEC4 = 64u,
     A840_GFX_MAX_CONST_VEC4 = 512u
 };
@@ -84,6 +86,45 @@ A840EmitStatus a840_gfx_sds_emit_consts(A840CmdStream *cs,
     payload[2] = 0u;
     memcpy(payload + 3u, upload->words, (size_t)upload->count_vec4 * 16u);
     return a840_cs_emit_pkt7(cs, opcode, payload, 3u + 4u * upload->count_vec4);
+}
+
+A840EmitStatus a840_gfx_sds_emit_ubo(A840CmdStream *cs,
+                                     uint32_t stage,
+                                     uint32_t dst_off,
+                                     uint64_t gpu_va,
+                                     uint32_t size_vec4s)
+{
+    uint32_t payload[5];
+    uint32_t block;
+    uint32_t opcode;
+
+    if (!cs)
+        return A840_EMIT_INVALID_ARG;
+    if (stage == A840_STAGE_VERTEX) {
+        block = A840_GFX_LOAD_VS_SHADER;
+        opcode = A840_CP_LOAD_STATE6_GEOM;
+    } else if (stage == A840_STAGE_FRAGMENT) {
+        block = A840_GFX_LOAD_FS_SHADER;
+        opcode = A840_CP_LOAD_STATE6_FRAG;
+    } else {
+        return A840_EMIT_INVALID_ARG;
+    }
+    if (dst_off > A840_LOAD_DST_MAX || size_vec4s == 0u || size_vec4s > A840_GFX_UBO_SIZE_MAX)
+        return A840_EMIT_RANGE_ERROR;
+    if (gpu_va == 0u || (gpu_va & UINT64_C(0xf)) != 0u || gpu_va >= (UINT64_C(1) << 48))
+        return A840_EMIT_ALIGNMENT;
+
+    payload[0] = (dst_off << A840_LOAD_DST_SHIFT) |
+                 (A840_GFX_LOAD_UBO << A840_LOAD_TYPE_SHIFT) |
+                 (A840_LOAD_DIRECT << A840_LOAD_SOURCE_SHIFT) |
+                 (block << A840_LOAD_BLOCK_SHIFT) |
+                 (1u << A840_LOAD_UNITS_SHIFT);
+    payload[1] = 0u;
+    payload[2] = 0u;
+    payload[3] = (uint32_t)(gpu_va & UINT32_C(0xffffffff));
+    payload[4] = (uint32_t)((gpu_va >> 32) & UINT32_C(0x1ffff)) |
+                 ((size_vec4s & A840_GFX_UBO_SIZE_MAX) << 17u);
+    return a840_cs_emit_pkt7(cs, opcode, payload, 5u);
 }
 
 /* Exact Mesa a6xx.xml:3592-3602 VFD_FETCH_INSTR_INSTR & VFD_VERTEX_BUFFER_STRIDE. */

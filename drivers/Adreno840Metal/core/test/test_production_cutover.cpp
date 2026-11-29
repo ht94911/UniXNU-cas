@@ -901,7 +901,7 @@ void run_silicon_and_pm4_cases()
         for (uint32_t ci = 0u; ci < A840_MAX_COLOR_TARGETS; ++ci) {
             prog.emit_desc.colors[ci].regid = A840_REGID_UNUSED;
         }
-        prog.emit_desc.colors[0] = {0u, 15u, false};
+        prog.emit_desc.colors[0] = {0u, 15u, false, 0u};
         prog.vs_code_buffer = vs_bo;
         prog.fs_code_buffer = fs_bo;
         CHECK(a840_rt_render_set_program(re, &prog) == A840_RT_OK);

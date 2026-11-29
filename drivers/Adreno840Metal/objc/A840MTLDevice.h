@@ -46,6 +46,15 @@
             threadgroupLengthCount:(uint32_t)threadgroupLengthCount
                          forDevice:(A840MTLDevice *)device
                         descriptor:(A840RtComputePipelineDesc *)descriptor;
+- (id)prepareComputeVariantForPlan:(id)plan
+                         localSize:(MTLSize)localSize
+                   imageblockWidth:(uint32_t)imageblockWidth
+                  imageblockHeight:(uint32_t)imageblockHeight
+                threadgroupLengths:(const uint32_t *)threadgroupLengths
+            threadgroupLengthCount:(uint32_t)threadgroupLengthCount
+                       multiRegion:(BOOL)multiRegion
+                         forDevice:(A840MTLDevice *)device
+                        descriptor:(A840RtComputePipelineDesc *)descriptor;
 - (A840RtStatus)bindRender:(A840RtRenderEncoder *)encoder plan:(id)plan
             vertexBindings:(A840MTLBindings *)vertex fragmentBindings:(A840MTLBindings *)fragment
               colorTargets:(id<MTLTexture> const __unsafe_unretained *)colorTargets
@@ -102,5 +111,6 @@ id<MTLDevice> a840_metal_create_device(mach_port_t connection, BOOL ownsConnecti
 
 NSError *a840_metal_error(A840RtStatus status, NSString *operation);
 uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format);
+void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom, uint32_t outSwiz[4]);
 
 #endif /* A840_MTL_DEVICE_H */

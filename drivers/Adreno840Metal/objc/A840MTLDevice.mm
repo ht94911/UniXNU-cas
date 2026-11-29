@@ -119,6 +119,35 @@ uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format)
     }
 }
 
+static uint32_t a840MapMtlSwizzle(MTLTextureSwizzle ch, uint32_t fallback)
+{
+    switch (ch) {
+    case MTLTextureSwizzleZero:  return A840_SWIZZLE_ZERO;
+    case MTLTextureSwizzleOne:   return A840_SWIZZLE_ONE;
+    case MTLTextureSwizzleRed:   return A840_SWIZZLE_R;
+    case MTLTextureSwizzleGreen: return A840_SWIZZLE_G;
+    case MTLTextureSwizzleBlue:  return A840_SWIZZLE_B;
+    case MTLTextureSwizzleAlpha: return A840_SWIZZLE_A;
+    default: return fallback;
+    }
+}
+
+void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom, uint32_t outSwiz[4])
+{
+    const uint32_t mapped[4] = {
+        a840MapMtlSwizzle(sw.red, A840_SWIZZLE_R),
+        a840MapMtlSwizzle(sw.green, A840_SWIZZLE_G),
+        a840MapMtlSwizzle(sw.blue, A840_SWIZZLE_B),
+        a840MapMtlSwizzle(sw.alpha, A840_SWIZZLE_A),
+    };
+    const bool isDefault = (mapped[0] == A840_SWIZZLE_R && mapped[1] == A840_SWIZZLE_G &&
+                            mapped[2] == A840_SWIZZLE_B && mapped[3] == A840_SWIZZLE_A);
+    if (outSwiz) {
+        for (uint32_t i = 0u; i < 4u; ++i) outSwiz[i] = mapped[i];
+    }
+    if (outCustom) *outCustom = !isDefault;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
@@ -371,6 +400,7 @@ uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format)
         rdesc.samples = mdesc.samples;
         rdesc.tile_mode = (isDepthStencil || rdesc.samples > 1u) ? A840_TILE_TILED : A840_TILE_LINEAR;
         rdesc.usage_flags = A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ;
+        a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &rdesc.custom_swizzle, rdesc.swizzle);
         @synchronized (self) {
             if (a840_ubwc_texture_create(_runtime, &mdesc, &memTex) != A840_RT_OK) return nil;
             if (a840_rt_texture_create(_runtime, &rdesc, &sysmemBacking) != A840_RT_OK) {
@@ -404,6 +434,7 @@ uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format)
         desc.usage_flags |= A840_TEX_USAGE_SHADER_READ;
     if (descriptor.usage & MTLTextureUsageShaderWrite) desc.usage_flags |= A840_TEX_USAGE_SHADER_WRITE;
     if (descriptor.usage & MTLTextureUsageRenderTarget) desc.usage_flags |= A840_TEX_USAGE_RENDER_TARGET;
+    a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &desc.custom_swizzle, desc.swizzle);
 
     A840RtTexture *texture = nullptr;
     A840RtStatus status;

@@ -23,7 +23,7 @@ use metal2vulkan::metal::sampler::SamplerWord;
 use metal2vulkan::metal::{
     self, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, PixelFormat,
     PrimitiveTopologyClass, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
-    SamplerMipFilter, TextureSwizzleChannels, VertexFormat, VertexStepFunction,
+    SamplerMipFilter, TextureSwizzle, TextureSwizzleChannels, VertexFormat, VertexStepFunction,
 };
 use metal2vulkan::pipeline::{
     threadgroup_constants, Axis, BindingSource, ColorAttachmentDescriptor,
@@ -1778,15 +1778,46 @@ pub extern "C" fn nmb_encode_sampler_word(
     })
 }
 
+fn decode_mtl_swizzle(raw: u32, fallback: TextureSwizzle) -> TextureSwizzle {
+    match raw {
+        0 => TextureSwizzle::Zero,
+        1 => TextureSwizzle::One,
+        2 => TextureSwizzle::Red,
+        3 => TextureSwizzle::Green,
+        4 => TextureSwizzle::Blue,
+        5 => TextureSwizzle::Alpha,
+        _ => fallback,
+    }
+}
+
+fn decode_mtl_swizzle_channels(r: u32, g: u32, b: u32, a: u32) -> TextureSwizzleChannels {
+    TextureSwizzleChannels {
+        red: decode_mtl_swizzle(r, TextureSwizzle::Red),
+        green: decode_mtl_swizzle(g, TextureSwizzle::Green),
+        blue: decode_mtl_swizzle(b, TextureSwizzle::Blue),
+        alpha: decode_mtl_swizzle(a, TextureSwizzle::Alpha),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn nmb_encode_texture_word(mtl_pixel_format: u32) -> u32 {
+    nmb_encode_texture_word_swizzled(mtl_pixel_format, 2, 3, 4, 5)
+}
+
+#[no_mangle]
+pub extern "C" fn nmb_encode_texture_word_swizzled(
+    mtl_pixel_format: u32,
+    swiz_r: u32,
+    swiz_g: u32,
+    swiz_b: u32,
+    swiz_a: u32,
+) -> u32 {
     catch_ffi(0, || {
         let Ok(pf) = PixelFormat::try_from(canonical_xr10_format(mtl_pixel_format)) else {
             return 0;
         };
-        TextureWord::of(pf, TextureSwizzleChannels::DEFAULT)
-            .map(|w| w.0)
-            .unwrap_or(0)
+        let sw = decode_mtl_swizzle_channels(swiz_r, swiz_g, swiz_b, swiz_a);
+        TextureWord::of(pf, sw).map(|w| w.0).unwrap_or(0)
     })
 }
 
@@ -1802,11 +1833,23 @@ pub extern "C" fn nmb_encode_integer_channels_word(mtl_pixel_format: u32) -> u32
 
 #[no_mangle]
 pub extern "C" fn nmb_encode_bicubic_texels_word(mtl_pixel_format: u32) -> u32 {
+    nmb_encode_bicubic_texels_word_swizzled(mtl_pixel_format, 2, 3, 4, 5)
+}
+
+#[no_mangle]
+pub extern "C" fn nmb_encode_bicubic_texels_word_swizzled(
+    mtl_pixel_format: u32,
+    swiz_r: u32,
+    swiz_g: u32,
+    swiz_b: u32,
+    swiz_a: u32,
+) -> u32 {
     catch_ffi(metal::format::BICUBIC_TEXELS_UNBOUND, || {
         let Ok(pf) = PixelFormat::try_from(canonical_xr10_format(mtl_pixel_format)) else {
             return metal::format::BICUBIC_TEXELS_UNBOUND;
         };
-        metal::format::bicubic_texels_word(pf, TextureSwizzleChannels::DEFAULT)
+        let sw = decode_mtl_swizzle_channels(swiz_r, swiz_g, swiz_b, swiz_a);
+        metal::format::bicubic_texels_word(pf, sw)
             .unwrap_or(metal::format::BICUBIC_TEXELS_UNBOUND)
     })
 }
@@ -1874,6 +1917,35 @@ pub unsafe extern "C" fn nmb_patch_compute_spec_words(
     tg_lengths: *const u32,
     tg_length_count: usize,
 ) -> bool {
+    unsafe {
+        nmb_patch_compute_spec_words_v2(
+            words,
+            word_count,
+            specs,
+            spec_count,
+            local_size,
+            imageblock_size,
+            tg_lengths,
+            tg_length_count,
+            0,
+        )
+    }
+}
+
+/// # Safety
+/// Pointers and slices must stay valid for this call.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_patch_compute_spec_words_v2(
+    words: *mut u32,
+    word_count: usize,
+    specs: *const NmbSpirvSpecConstant,
+    spec_count: usize,
+    local_size: *const u32,
+    imageblock_size: *const u32,
+    tg_lengths: *const u32,
+    tg_length_count: usize,
+    multi_region: u32,
+) -> bool {
     ffi(false, || {
         if words.is_null() || word_count < 5 {
             return Err(c"valid SPIR-V buffer is required".into());
@@ -1920,6 +1992,7 @@ pub unsafe extern "C" fn nmb_patch_compute_spec_words(
                 NMB_SPEC_IMAGEBLOCK_WIDTH => Some(ib[0]),
                 NMB_SPEC_IMAGEBLOCK_HEIGHT => Some(ib[1]),
                 NMB_SPEC_TG_LENGTH => Some(tgl.get(sc.index as usize).copied().unwrap_or(0)),
+                NMB_SPEC_MULTI_REGION => Some(if multi_region != 0 { 1 } else { 0 }),
                 _ => None,
             };
             if let Some(v) = val {

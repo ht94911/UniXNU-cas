@@ -31,6 +31,8 @@ typedef struct A840Ir3OutputSlot {
     uint8_t regid;
     uint8_t compmask;
     uint8_t half_precision;
+    uint8_t aliased_components;
+    uint8_t reserved[3];
 } A840Ir3OutputSlot;
 
 typedef struct A840Ir3StageIoInfo {
@@ -95,6 +97,15 @@ typedef struct A840Ir3StageIoInfo {
     A840Ir3InputSlot inputs[A840_IR3_MAX_IO_SLOTS];
     uint32_t output_count;
     A840Ir3OutputSlot outputs[A840_IR3_MAX_IO_SLOTS];
+
+    /* A8XX preamble UBO bindings (Mesa tu_shader.cc:2084-2122, tu_cmd_buffer.cc:9174-9254).
+     * idx < 0 means unused; driver_params_ubo_size is in dwords; constant_data_size is in bytes. */
+    int32_t consts_ubo_idx;
+    uint32_t constant_data_offset;
+    uint32_t constant_data_size;
+    int32_t driver_params_ubo_idx;
+    uint32_t driver_params_ubo_size;
+    uint32_t subgroup_size;
 } A840Ir3StageIoInfo;
 
 /* Query exact ir3 hardware IO/register assignments for a stage compiled by

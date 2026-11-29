@@ -45,6 +45,7 @@ typedef struct A840FragmentInputs {
 typedef struct A840FragmentOutput {
     uint8_t regid, component_mask;
     bool half_precision;
+    uint8_t aliased_components;
 } A840FragmentOutput;
 
 typedef struct A840GraphicsProgramDesc {

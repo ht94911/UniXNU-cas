@@ -222,8 +222,14 @@ uint32_t nmb_encode_sampler_word(bool normalized_coordinates,
                                  uint32_t r_address_mode,
                                  uint32_t border_color, uint32_t compare_function);
 uint32_t nmb_encode_texture_word(uint32_t mtl_pixel_format);
+uint32_t nmb_encode_texture_word_swizzled(uint32_t mtl_pixel_format,
+                                          uint32_t swiz_r, uint32_t swiz_g,
+                                          uint32_t swiz_b, uint32_t swiz_a);
 uint32_t nmb_encode_integer_channels_word(uint32_t mtl_pixel_format);
 uint32_t nmb_encode_bicubic_texels_word(uint32_t mtl_pixel_format);
+uint32_t nmb_encode_bicubic_texels_word_swizzled(uint32_t mtl_pixel_format,
+                                                 uint32_t swiz_r, uint32_t swiz_g,
+                                                 uint32_t swiz_b, uint32_t swiz_a);
 
 size_t nmb_spirv_spec_constant_count(const NmbSpirvResult *res, uint32_t stage_index);
 bool nmb_spirv_spec_constant(const NmbSpirvResult *res, uint32_t stage_index,
@@ -234,6 +240,12 @@ bool nmb_patch_compute_spec_words(uint32_t *words, size_t word_count,
                                   const uint32_t local_size[3],
                                   const uint32_t imageblock_size[2],
                                   const uint32_t *tg_lengths, size_t tg_length_count);
+bool nmb_patch_compute_spec_words_v2(uint32_t *words, size_t word_count,
+                                     const NmbSpirvSpecConstant *specs, size_t spec_count,
+                                     const uint32_t local_size[3],
+                                     const uint32_t imageblock_size[2],
+                                     const uint32_t *tg_lengths, size_t tg_length_count,
+                                     uint32_t multi_region);
 
 /* Additive reflected fixed-function vertex input & constexpr sampler metadata.
  * Maps metal2vulkan's compacted SPIR-V Location directly to Metal buffer/offset/VkFormat. */

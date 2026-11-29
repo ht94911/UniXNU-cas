@@ -431,8 +431,8 @@ static A840GraphicsProgramDesc graphics_program(const A840CompiledStage &vs, con
     desc.fs_inputs = {unused, unused, unused, unused,
         0, unused, unused, unused, unused, unused, 8, unused, 15};
     desc.depth_output = desc.stencil_output = desc.sample_mask_output = unused;
-    desc.colors[0] = {0, 15, true};
-    desc.colors[7] = {12, 3, false};
+    desc.colors[0] = {0, 15, true, 0u};
+    desc.colors[7] = {12, 3, false, 0u};
     desc.pixel_lod = desc.full_quad = true;
     return desc;
 }

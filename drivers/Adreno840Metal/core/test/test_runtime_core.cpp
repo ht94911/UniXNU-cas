@@ -120,9 +120,9 @@ static A840RtGraphicsProgramDesc make_graphics_prog(const A840CompiledStage &vs,
     prog.emit_desc.depth_output = A840_REGID_UNUSED;
     prog.emit_desc.sample_mask_output = A840_REGID_UNUSED;
     prog.emit_desc.stencil_output = A840_REGID_UNUSED;
-    prog.emit_desc.colors[0] = {0, 0x0f, false};
+    prog.emit_desc.colors[0] = {0, 0x0f, false, 0u};
     for (uint32_t i = 1u; i < A840_MAX_COLOR_TARGETS; ++i) {
-        prog.emit_desc.colors[i] = {A840_REGID_UNUSED, 0, false};
+        prog.emit_desc.colors[i] = {A840_REGID_UNUSED, 0, false, 0u};
     }
     prog.emit_desc.pixel_lod = true;
     prog.emit_desc.full_quad = true;
@@ -2341,7 +2341,7 @@ static void test_group_e_e2e_and_dump(const char *dump_path)
             auto vs = make_stage(A840_STAGE_VERTEX, 5u, 0u);
             auto fs = make_stage(A840_STAGE_FRAGMENT, 5u, 0u);
             auto prog = make_graphics_prog(vs, fs, vs_code, fs_code);
-            prog.emit_desc.colors[1] = {4u, 0x0fu, true};
+            prog.emit_desc.colors[1] = {4u, 0x0fu, true, 0u};
             CHECK(a840_rt_render_set_program(re, &prog) == A840_RT_OK);
             auto st = make_render_state(128u, 64u, true, true);
             CHECK(a840_rt_render_set_state(re, &st) == A840_RT_OK);

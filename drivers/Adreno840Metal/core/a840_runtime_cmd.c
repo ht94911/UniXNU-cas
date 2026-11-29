@@ -1889,6 +1889,84 @@ A840RtStatus a840_rt_compute_set_consts_indirect(A840RtComputeEncoder *enc,
     return A840_RT_OK;
 }
 
+A840RtStatus a840_rt_compute_set_ubo(A840RtComputeEncoder *enc,
+                                     uint32_t dst_off,
+                                     A840RtBuffer *ubo_buffer,
+                                     uint64_t ubo_offset,
+                                     uint32_t size_vec4s)
+{
+    A840RtCmdBuffer *cb;
+    A840RtStatus st;
+    A840EmitStatus est;
+    uint64_t gpu_va;
+    uint32_t payload[5];
+    size_t saved_words;
+    size_t saved_relocs;
+
+    st = check_compute_active(enc);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    if (dst_off > A840_LOAD_DST_MAX || size_vec4s == 0u || size_vec4s > UINT32_C(0x7fff)) {
+        return A840_RT_RANGE_ERROR;
+    }
+    cb = enc->cb;
+    if (!ubo_buffer || !a840_rt_device_owns_buffer(cb->device, ubo_buffer)) {
+        return A840_RT_INVALID_ARG;
+    }
+    if (ubo_offset > ubo_buffer->alloc_bytes ||
+        (uint64_t)size_vec4s * 16u > ubo_buffer->alloc_bytes - ubo_offset) {
+        return A840_RT_RANGE_ERROR;
+    }
+    gpu_va = ubo_buffer->gpu_va + ubo_offset;
+    if (gpu_va == 0u || (gpu_va & UINT64_C(0xf)) != 0u || gpu_va >= (UINT64_C(1) << 48)) {
+        return A840_RT_ALIGNMENT;
+    }
+    st = pre_reserve_buffers(cb, 1u);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    st = ensure_cb_headroom(cb, 6u, 1u);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    saved_words = cb->cs.used_dwords;
+    saved_relocs = cb->cs.reloc_count;
+    /* Mesa adreno_pm4.xml:822 ST6_UBO = 2, SS6_DIRECT = 0, SB6_CS_SHADER = 13. */
+    payload[0] = (dst_off << A840_LOAD_DST_SHIFT) |
+                 (UINT32_C(2) << A840_LOAD_TYPE_SHIFT) |
+                 (A840_LOAD_DIRECT << A840_LOAD_SOURCE_SHIFT) |
+                 (A840_LOAD_CS_SHADER << A840_LOAD_BLOCK_SHIFT) |
+                 (UINT32_C(1) << A840_LOAD_UNITS_SHIFT);
+    payload[1] = 0u;
+    payload[2] = 0u;
+    payload[3] = (uint32_t)(gpu_va & UINT32_C(0xffffffff));
+    payload[4] = (uint32_t)((gpu_va >> 32) & UINT32_C(0x1ffff)) |
+                 ((size_vec4s & UINT32_C(0x7fff)) << 17u);
+    est = a840_cs_emit_pkt7(&cb->cs, A840_CP_LOAD_STATE6_FRAG, payload, 5u);
+    if (est != A840_EMIT_OK) {
+        cb->cs.used_dwords = saved_words;
+        cb->cs.reloc_count = saved_relocs;
+        return a840_rt_status_from_emit(est);
+    }
+    if (cb->cs.relocs) {
+        if (cb->cs.reloc_count >= cb->cs.reloc_capacity) {
+            cb->cs.used_dwords = saved_words;
+            cb->cs.reloc_count = saved_relocs;
+            return A840_RT_CAPACITY;
+        }
+        {
+            A840Reloc *rel = &cb->cs.relocs[cb->cs.reloc_count++];
+            rel->dword_offset = (uint32_t)(saved_words + 4u);
+            rel->flags = A840_RELOC_READ | A840_RELOC_SHADER;
+            rel->bo_handle = ubo_buffer->bo_handle;
+            rel->gpu_va = gpu_va;
+        }
+    }
+    retain_buffer_reserved(cb, ubo_buffer);
+    return A840_RT_OK;
+}
+
 static A840RtStatus compute_dispatch_common(A840RtComputeEncoder *enc,
                                             A840DispatchMode mode,
                                             uint32_t x,

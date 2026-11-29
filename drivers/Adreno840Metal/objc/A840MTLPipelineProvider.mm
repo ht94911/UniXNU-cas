@@ -18,6 +18,7 @@
 
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -247,6 +248,71 @@ static A840RtBuffer *uploadIsaBuffer(A840RtDevice *rt, const uint32_t *words, ui
         std::memcpy(bo->cpu_ptr, words, rawBytes);
     }
     return bo;
+}
+
+static A840RtBuffer *uploadConstDataBuffer(A840RtDevice *rt, const uint32_t *words,
+                                           uint32_t dwords, uint32_t constantDataSizeBytes)
+{
+    if (!rt || !words || dwords == 0u) return nullptr;
+    const size_t rawBytes = static_cast<size_t>(dwords) * sizeof(uint32_t);
+    const size_t needBytes = (constantDataSizeBytes > rawBytes) ? static_cast<size_t>(constantDataSizeBytes) : rawBytes;
+    const size_t allocBytes = alignUp(needBytes < 64u ? 64u : needBytes, 64u);
+    A840RtBufferDesc desc{};
+    desc.size_bytes = allocBytes;
+    desc.alignment = 4096u;
+    desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_SHADER | A840_BUF_USAGE_CPU_VISIBLE;
+    A840RtBuffer *bo = nullptr;
+    if (a840_rt_buffer_create(rt, &desc, &bo) != A840_RT_OK || !bo) return nullptr;
+    if (bo->cpu_ptr) {
+        std::memset(bo->cpu_ptr, 0, allocBytes);
+        std::memcpy(bo->cpu_ptr, words, rawBytes);
+    }
+    return bo;
+}
+
+static uint32_t log2Pow2U32(uint32_t v)
+{
+    uint32_t r = 0u;
+    while (v > 1u) { v >>= 1u; ++r; }
+    return r;
+}
+
+/* Live pre-submit VA & descriptor guard (sys018 A840VAGUARD): catches any out-of-range
+ * or 49-bit GPU VA before it can reach the A840 SMMU, logs exact shader+slot+VA, and clamps. */
+static std::atomic<uint32_t> gVaGuardLogs{0u};
+
+static uint64_t a840GuardGpuVa(A840RtDevice *rt, const char *label, const char *what,
+                               uint32_t slot, uint64_t va, uint64_t fallbackVa)
+{
+    if (!rt || a840_rt_device_va_in_range(rt, va)) return va;
+    const uint32_t n = gVaGuardLogs.fetch_add(1u, std::memory_order_relaxed);
+    if (n < 32u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840VAGUARD %.18s %.10s s=%u va=%llx",
+                 (label && label[0]) ? label : "?", what ? what : "?",
+                 slot, static_cast<unsigned long long>(va));
+        a840diag::reportText(msg);
+    }
+    return fallbackVa;
+}
+
+static bool a840GuardTexDescriptor(A840RtDevice *rt, const char *label, uint32_t slot,
+                                   uint32_t words[A840_TEX_CONST_DWORDS])
+{
+    if (!rt) return true;
+    const uint64_t va = (static_cast<uint64_t>(words[1] & UINT32_C(0x1ffff)) << 32u) |
+                        static_cast<uint64_t>(words[0] & ~UINT32_C(0x3f));
+    if (va == 0u || a840_rt_device_va_in_range(rt, va)) return true;
+    const uint32_t n = gVaGuardLogs.fetch_add(1u, std::memory_order_relaxed);
+    if (n < 32u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840VAGUARD %.18s tex s=%u va=%llx",
+                 (label && label[0]) ? label : "?", slot,
+                 static_cast<unsigned long long>(va));
+        a840diag::reportText(msg);
+    }
+    std::memset(words, 0, A840_TEX_CONST_DWORDS * sizeof(uint32_t));
+    return false;
 }
 
 static A840RtBuffer *allocPrivateScratch(A840RtDevice *rt, uint32_t privateMemBytes)
@@ -711,11 +777,14 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 @interface A840MTLCompiledPlan : NSObject {
 @public
     BOOL isCompute;
+    __weak A840MTLDevice *ownerDevice;
     A840RtDevice *rtDevice;
+    std::string debugLabel;
     A840CompiledStage stages[2];
     A840Ir3StageIoInfo ioInfo[2];
     uint32_t stageCount;
     A840RtBuffer *codeBuffers[2];
+    A840RtBuffer *constDataBuffers[2];
     A840RtBuffer *privateBuffers[2];
     A840BindingPlan bindingPlan;
     std::vector<NmbSpirvPushField> pushFields[2];
@@ -739,6 +808,8 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     std::vector<NmbSpirvSpecConstant> specConstants;
     uint32_t imageblockCellBytes;
     BOOL usesImageblock;
+    BOOL usesMultiRegion;
+    BOOL activeMultiRegion;
     uint32_t usedTgMask;
     uint32_t activeImageblock[2];
     uint32_t activeTgLengths[32];
@@ -771,6 +842,8 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
         computeVariants = [NSMutableDictionary new];
         imageblockCellBytes = 0u;
         usesImageblock = NO;
+        usesMultiRegion = NO;
+        activeMultiRegion = NO;
         usedTgMask = 0u;
         activeImageblock[0] = 1u;
         activeImageblock[1] = 1u;
@@ -787,15 +860,24 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 }
 - (void)dealloc
 {
-    if (zeroPageBo) a840_rt_buffer_release(zeroPageBo);
-    for (NSValue *val in transientBuffers) {
-        auto *bo = static_cast<A840RtBuffer *>(val.pointerValue);
-        if (bo) a840_rt_buffer_release(bo);
-    }
-    for (uint32_t i = 0u; i < 2u; ++i) {
-        if (codeBuffers[i]) a840_rt_buffer_release(codeBuffers[i]);
-        if (privateBuffers[i]) a840_rt_buffer_release(privateBuffers[i]);
-        a840_compile_stage_free(&stages[i]);
+    auto releaseAll = ^{
+        if (zeroPageBo) a840_rt_buffer_release(zeroPageBo);
+        for (NSValue *val in transientBuffers) {
+            auto *bo = static_cast<A840RtBuffer *>(val.pointerValue);
+            if (bo) a840_rt_buffer_release(bo);
+        }
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (codeBuffers[i]) a840_rt_buffer_release(codeBuffers[i]);
+            if (constDataBuffers[i]) a840_rt_buffer_release(constDataBuffers[i]);
+            if (privateBuffers[i]) a840_rt_buffer_release(privateBuffers[i]);
+            a840_compile_stage_free(&stages[i]);
+        }
+    };
+    A840MTLDevice *dev = ownerDevice;
+    if (dev) {
+        @synchronized (dev) { releaseAll(); }
+    } else {
+        releaseAll();
     }
 }
 @end
@@ -1134,21 +1216,25 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
         if (plan->sampledImageSet >= 0) {
             const size_t setIdx = static_cast<size_t>(plan->sampledImageSet);
             if (outRes->setActive[setIdx]) {
+                uint32_t sampWords[A840_TEX_CONST_DWORDS] = {};
+                std::memcpy(sampWords, rtTex->tex_const, sizeof(sampWords));
+                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(),
+                                             static_cast<uint32_t>(i + 1u), sampWords);
                 std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff,
-                            rtTex->tex_const, sizeof(rtTex->tex_const));
+                            sampWords, sizeof(sampWords));
             }
         }
         if (plan->storageImageSet >= 0) {
             const size_t setIdx = static_cast<size_t>(plan->storageImageSet);
             if (outRes->setActive[setIdx]) {
                 uint32_t storWords[A840_TEX_CONST_DWORDS] = {};
-                if (a840_rt_texture_encode_storage_level(rtTex, 0u, storWords) == A840_RT_OK) {
-                    std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff,
-                                storWords, sizeof(storWords));
-                } else {
-                    std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff,
-                                rtTex->tex_const, sizeof(rtTex->tex_const));
+                if (a840_rt_texture_encode_storage_level(rtTex, 0u, storWords) != A840_RT_OK) {
+                    std::memcpy(storWords, rtTex->tex_const, sizeof(storWords));
                 }
+                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(),
+                                             static_cast<uint32_t>(i + 1u), storWords);
+                std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff,
+                            storWords, sizeof(storWords));
             }
         }
     }
@@ -1258,6 +1344,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
                         if (vaNum) va = vaNum.unsignedLongLongValue;
                     }
                 }
+                va = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "buf_va", pf.metal_slot, va, zeroVa);
                 const uint64_t biased = va - kIdentityAddressBias;
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &biased, sizeof(biased));
                 break;
@@ -1296,7 +1383,11 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
                 if (slotNum && slotNum.unsignedIntValue > 0u) {
                     const uint32_t slotIdx = slotNum.unsignedIntValue;
                     A840MTLTexture *tex = uniqueTextures[slotIdx - 1u];
-                    const uint32_t word = nmb_encode_texture_word(static_cast<uint32_t>(tex.pixelFormat));
+                    const MTLTextureSwizzleChannels sw = tex.swizzle;
+                    const uint32_t word = nmb_encode_texture_word_swizzled(
+                        static_cast<uint32_t>(tex.pixelFormat),
+                        static_cast<uint32_t>(sw.red), static_cast<uint32_t>(sw.green),
+                        static_cast<uint32_t>(sw.blue), static_cast<uint32_t>(sw.alpha));
                     handle = static_cast<uint64_t>(slotIdx) | (static_cast<uint64_t>(word) << 32u);
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &handle, sizeof(handle));
@@ -1374,13 +1465,18 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
                 NSNumber *slotNum = texSlotMap[tag];
                 if (slotNum && slotNum.unsignedIntValue > 0u) {
                     A840MTLTexture *tex = uniqueTextures[slotNum.unsignedIntValue - 1u];
-                    word = nmb_encode_bicubic_texels_word(static_cast<uint32_t>(tex.pixelFormat));
+                    const MTLTextureSwizzleChannels sw = tex.swizzle;
+                    word = nmb_encode_bicubic_texels_word_swizzled(
+                        static_cast<uint32_t>(tex.pixelFormat),
+                        static_cast<uint32_t>(sw.red), static_cast<uint32_t>(sw.green),
+                        static_cast<uint32_t>(sw.blue), static_cast<uint32_t>(sw.alpha));
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &word, sizeof(word));
                 break;
             }
             case NMB_PUSH_ARGUMENT_TABLE_ADDRESS: {
-                const uint64_t argVa = plan->argTableBytes[s] > 0u ? (baseVa + argTableOff[s]) : zeroVa;
+                uint64_t argVa = plan->argTableBytes[s] > 0u ? (baseVa + argTableOff[s]) : zeroVa;
+                argVa = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "arg_va", s, argVa, zeroVa);
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &argVa, sizeof(argVa));
                 break;
             }
@@ -1400,7 +1496,11 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
                 if (pf.metal_slot < A840_MAX_COLOR_TARGETS && fetchedColorSlots[pf.metal_slot] > 0u) {
                     const uint32_t slotIdx = fetchedColorSlots[pf.metal_slot];
                     A840MTLTexture *tex = uniqueTextures[slotIdx - 1u];
-                    const uint32_t word = nmb_encode_texture_word(static_cast<uint32_t>(tex.pixelFormat));
+                    const MTLTextureSwizzleChannels sw = tex.swizzle;
+                    const uint32_t word = nmb_encode_texture_word_swizzled(
+                        static_cast<uint32_t>(tex.pixelFormat),
+                        static_cast<uint32_t>(sw.red), static_cast<uint32_t>(sw.green),
+                        static_cast<uint32_t>(sw.blue), static_cast<uint32_t>(sw.alpha));
                     handle = static_cast<uint64_t>(slotIdx) | (static_cast<uint64_t>(word) << 32u);
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &handle, sizeof(handle));
@@ -1544,7 +1644,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
 
     A840MTLCompiledPlan *plan = [A840MTLCompiledPlan new];
     plan->isCompute = YES;
+    plan->ownerDevice = device;
     plan->rtDevice = device.runtime;
+    plan->debugLabel = entry;
     plan->stageCount = 1u;
     plan->computeFunction = fn;
     plan->computeLinkedFunctions = [linkedFunctions copy];
@@ -1600,6 +1702,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                 plan->usesImageblock = YES;
             } else if (sc.kind == NMB_SPEC_TG_LENGTH && sc.index < 32u) {
                 plan->usedTgMask |= (1u << sc.index);
+            } else if (sc.kind == NMB_SPEC_MULTI_REGION) {
+                plan->usesMultiRegion = YES;
             }
         }
     }
@@ -1622,6 +1726,18 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         snprintf(msg, sizeof(msg), "A840PIPE cs-isa %.40s", entry);
         a840diag::reportText(msg);
         return nil;
+    }
+    if (plan->ioInfo[0].consts_ubo_idx >= 0 && plan->stages[0].const_data_words &&
+        plan->stages[0].const_data_dwords > 0u) {
+        plan->constDataBuffers[0] = uploadConstDataBuffer(
+            device.runtime, plan->stages[0].const_data_words,
+            plan->stages[0].const_data_dwords, plan->ioInfo[0].constant_data_size);
+        if (!plan->constDataBuffers[0]) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840PIPE cs-ubo %.40s", entry);
+            a840diag::reportText(msg);
+            return nil;
+        }
     }
     if (plan->stages[0].private_mem_bytes > 0u) {
         plan->privateBuffers[0] = allocPrivateScratch(device.runtime, plan->stages[0].private_mem_bytes);
@@ -1696,6 +1812,27 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                          forDevice:(A840MTLDevice *)device
                         descriptor:(A840RtComputePipelineDesc *)descriptor
 {
+    return [self prepareComputeVariantForPlan:planObj
+                                    localSize:localSize
+                              imageblockWidth:imageblockWidth
+                             imageblockHeight:imageblockHeight
+                           threadgroupLengths:threadgroupLengths
+                       threadgroupLengthCount:threadgroupLengthCount
+                                  multiRegion:NO
+                                    forDevice:device
+                                   descriptor:descriptor];
+}
+
+- (id)prepareComputeVariantForPlan:(id)planObj
+                         localSize:(MTLSize)localSize
+                   imageblockWidth:(uint32_t)imageblockWidth
+                  imageblockHeight:(uint32_t)imageblockHeight
+                threadgroupLengths:(const uint32_t *)threadgroupLengths
+            threadgroupLengthCount:(uint32_t)threadgroupLengthCount
+                       multiRegion:(BOOL)multiRegion
+                         forDevice:(A840MTLDevice *)device
+                        descriptor:(A840RtComputePipelineDesc *)descriptor
+{
     if (![planObj isKindOfClass:[A840MTLCompiledPlan class]] || !device || !descriptor) return nil;
     auto *base = static_cast<A840MTLCompiledPlan *>(planObj);
     if (!base->isCompute || !base->computeFunction) return nil;
@@ -1705,6 +1842,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     }
     const uint32_t effIbW = base->usesImageblock ? (imageblockWidth ? imageblockWidth : 1u) : 1u;
     const uint32_t effIbH = base->usesImageblock ? (imageblockHeight ? imageblockHeight : 1u) : 1u;
+    const BOOL effMr = (base->usesMultiRegion && multiRegion) ? YES : NO;
     uint32_t effTg[32] = {};
     if (base->usedTgMask != 0u && threadgroupLengths && threadgroupLengthCount > 0u) {
         const uint32_t lim = threadgroupLengthCount < 32u ? threadgroupLengthCount : 32u;
@@ -1716,7 +1854,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         base->stages[0].local_size[0] == localSize.width &&
         base->stages[0].local_size[1] == localSize.height &&
         base->stages[0].local_size[2] == localSize.depth &&
-        (!base->usesImageblock || (base->activeImageblock[0] == effIbW && base->activeImageblock[1] == effIbH));
+        (!base->usesImageblock || (base->activeImageblock[0] == effIbW && base->activeImageblock[1] == effIbH)) &&
+        (!base->usesMultiRegion || base->activeMultiRegion == effMr);
     if (matchesBase && base->usedTgMask != 0u) {
         for (uint32_t i = 0u; i < 32u; ++i) {
             if ((base->usedTgMask & (1u << i)) != 0u && base->activeTgLengths[i] != effTg[i]) {
@@ -1735,6 +1874,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                             static_cast<unsigned long>(localSize.height),
                             static_cast<unsigned long>(localSize.depth),
                             effIbW, effIbH];
+    if (base->usesMultiRegion) {
+        [key appendFormat:@"|mr=%u", effMr ? 1u : 0u];
+    }
     if (base->usedTgMask != 0u) {
         for (uint32_t i = 0u; i < 32u; ++i) {
             if ((base->usedTgMask & (1u << i)) != 0u) {
@@ -1757,13 +1899,15 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             static_cast<uint32_t>(localSize.depth),
         };
         const uint32_t ibSize[2] = {effIbW, effIbH};
-        if (nmb_patch_compute_spec_words(patched.data(), patched.size(),
-                                         base->specConstants.empty() ? nullptr : base->specConstants.data(),
-                                         base->specConstants.size(),
-                                         lsize, ibSize, effTg, 32u)) {
+        if (nmb_patch_compute_spec_words_v2(patched.data(), patched.size(),
+                                            base->specConstants.empty() ? nullptr : base->specConstants.data(),
+                                            base->specConstants.size(),
+                                            lsize, ibSize, effTg, 32u, effMr ? 1u : 0u)) {
             A840MTLCompiledPlan *variant = [A840MTLCompiledPlan new];
             variant->isCompute = YES;
+            variant->ownerDevice = device;
             variant->rtDevice = device.runtime;
+            variant->debugLabel = base->debugLabel;
             variant->stageCount = 1u;
             variant->computeFunction = base->computeFunction;
             variant->computeLinkedFunctions = base->computeLinkedFunctions;
@@ -1776,6 +1920,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             variant->constexprSamplers = base->constexprSamplers;
             variant->imageblockCellBytes = base->imageblockCellBytes;
             variant->usesImageblock = base->usesImageblock;
+            variant->usesMultiRegion = base->usesMultiRegion;
+            variant->activeMultiRegion = effMr;
             variant->usedTgMask = base->usedTgMask;
             variant->activeImageblock[0] = effIbW;
             variant->activeImageblock[1] = effIbH;
@@ -1806,7 +1952,17 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                 if (bpst == A840_BINDING_PLAN_OK) {
                     variant->codeBuffers[0] = uploadIsaBuffer(device.runtime, variant->stages[0].isa_words,
                                                               variant->stages[0].isa_dwords);
-                    if (variant->codeBuffers[0] &&
+                    bool constOk = true;
+                    if (variant->ioInfo[0].consts_ubo_idx >= 0 &&
+                        variant->stages[0].const_data_words &&
+                        variant->stages[0].const_data_dwords > 0u) {
+                        variant->constDataBuffers[0] = uploadConstDataBuffer(
+                            device.runtime, variant->stages[0].const_data_words,
+                            variant->stages[0].const_data_dwords,
+                            variant->ioInfo[0].constant_data_size);
+                        constOk = (variant->constDataBuffers[0] != nullptr);
+                    }
+                    if (variant->codeBuffers[0] && constOk &&
                         (variant->stages[0].private_mem_bytes == 0u ||
                          (variant->privateBuffers[0] = allocPrivateScratch(device.runtime,
                              variant->stages[0].private_mem_bytes)) != nullptr)) {
@@ -1978,7 +2134,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
 
     A840MTLCompiledPlan *plan = [A840MTLCompiledPlan new];
     plan->isCompute = NO;
+    plan->ownerDevice = device;
     plan->rtDevice = device.runtime;
+    plan->debugLabel = std::string(vsName) + "/" + std::string(fsLabel);
     plan->stageCount = 2u;
 
     const A840CompileTarget target = makeKaanapaliTarget();
@@ -2062,6 +2220,18 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             snprintf(msg, sizeof(msg), "A840PIPE rp-isa s=%u %.22s/%.22s", s, vsName, fsLabel);
             a840diag::reportText(msg);
             return nil;
+        }
+        if (plan->ioInfo[s].consts_ubo_idx >= 0 &&
+            plan->stages[s].const_data_words && plan->stages[s].const_data_dwords > 0u) {
+            plan->constDataBuffers[s] = uploadConstDataBuffer(
+                device.runtime, plan->stages[s].const_data_words,
+                plan->stages[s].const_data_dwords, plan->ioInfo[s].constant_data_size);
+            if (!plan->constDataBuffers[s]) {
+                char msg[128] = {};
+                snprintf(msg, sizeof(msg), "A840PIPE rp-ubo s=%u %.22s/%.22s", s, vsName, fsLabel);
+                a840diag::reportText(msg);
+                return nil;
+            }
         }
         if (plan->stages[s].private_mem_bytes > 0u) {
             plan->privateBuffers[s] = allocPrivateScratch(device.runtime, plan->stages[s].private_mem_bytes);
@@ -2187,8 +2357,13 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         const uint8_t reg = (fsIo.fs_colors[i].regid < A840_REGID_UNUSED)
                                 ? fsIo.fs_colors[i].regid
                                 : A840_REGID_UNUSED;
+        const uint8_t aliased = fsIo.fs_colors[i].aliased_components & 0xfu;
         ed.colors[i].regid = reg;
-        ed.colors[i].component_mask = (reg < A840_REGID_UNUSED) ? (fsIo.fs_colors[i].compmask & 0xfu) : 0u;
+        ed.colors[i].aliased_components = aliased;
+        ed.colors[i].component_mask =
+            (reg < A840_REGID_UNUSED || aliased != 0u)
+                ? (fsIo.fs_colors[i].compmask ? (fsIo.fs_colors[i].compmask & 0xfu) : 0xfu)
+                : 0u;
         ed.colors[i].half_precision = fsIo.fs_colors[i].half_precision != 0u;
     }
 
@@ -2447,6 +2622,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             }
             uint32_t stride = resolvedStride;
             if (stride > 4095u) stride = 4095u;
+            va = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "vfd_va", vbSlot, va, zeroVa);
             vbs[vbSlot].gpu_va = va;
             vbs[vbSlot].size_bytes = sizeBytes;
             vbs[vbSlot].stride_bytes = stride;
@@ -2471,6 +2647,107 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
 
     const auto est = a840_gfx_sds_emit_vfd(sdsCs, vbCount, vbs, plan->vfdInputCount, attrs);
     return a840_rt_status_from_emit(est);
+}
+
+- (A840RtStatus)emitComputePreambleUbos:(A840RtComputeEncoder *)encoder
+                                   plan:(A840MTLCompiledPlan *)plan
+                               gridSize:(MTLSize)grid
+                        threadgroupSize:(MTLSize)local
+                             nonuniform:(BOOL)nonuniform
+{
+    const A840CompiledStage &stage = plan->stages[0];
+    const A840Ir3StageIoInfo &io = plan->ioInfo[0];
+    if (io.consts_ubo_idx >= 0 && plan->constDataBuffers[0]) {
+        const uint32_t rawBytes = stage.const_data_dwords * 4u;
+        const uint32_t effBytes = (io.constant_data_size > rawBytes) ? io.constant_data_size : rawBytes;
+        const uint32_t sizeVec4 = (effBytes + 15u) / 16u;
+        if (sizeVec4 > 0u) {
+            const auto st = a840_rt_compute_set_ubo(encoder, static_cast<uint32_t>(io.consts_ubo_idx),
+                                                    plan->constDataBuffers[0], 0u, sizeVec4);
+            if (st != A840_RT_OK) return st;
+        }
+    }
+    if (io.driver_params_ubo_idx >= 0 && io.driver_params_ubo_size > 0u) {
+        const uint32_t lx = local.width ? static_cast<uint32_t>(local.width) : 1u;
+        const uint32_t ly = local.height ? static_cast<uint32_t>(local.height) : 1u;
+        const uint32_t lz = local.depth ? static_cast<uint32_t>(local.depth) : 1u;
+        const uint32_t gx = nonuniform ? static_cast<uint32_t>((static_cast<uint64_t>(grid.width) + lx - 1u) / lx)
+                                       : static_cast<uint32_t>(grid.width);
+        const uint32_t gy = nonuniform ? static_cast<uint32_t>((static_cast<uint64_t>(grid.height) + ly - 1u) / ly)
+                                       : static_cast<uint32_t>(grid.height);
+        const uint32_t gz = nonuniform ? static_cast<uint32_t>((static_cast<uint64_t>(grid.depth) + lz - 1u) / lz)
+                                       : static_cast<uint32_t>(grid.depth);
+        const uint32_t sg = io.subgroup_size ? io.subgroup_size : 64u;
+        const uint32_t sgShift = log2Pow2U32(sg);
+        const uint32_t dp[16] = {
+            gx, gy, gz, 3u,
+            0u, 0u, 0u, sg,
+            lx, ly, lz, sgShift,
+            0u, 0u, 0u, 0u,
+        };
+        const uint32_t sizeVec4 = (io.driver_params_ubo_size + 3u) / 4u;
+        const size_t allocBytes = alignUp(static_cast<size_t>(sizeVec4) * 16u, 64u);
+        A840RtBuffer *dpBo = nullptr;
+        uint64_t dpOff = 0u, dpVa = 0u;
+        void *dpCpu = nullptr;
+        const auto ast = a840_rt_compute_alloc_transient(encoder, allocBytes, 64u, &dpBo, &dpOff, &dpCpu, &dpVa);
+        if (ast != A840_RT_OK || !dpBo || !dpCpu) return A840_RT_OOM;
+        std::memset(dpCpu, 0, allocBytes);
+        const size_t copyBytes = (static_cast<size_t>(io.driver_params_ubo_size) * 4u < sizeof(dp))
+                                     ? (static_cast<size_t>(io.driver_params_ubo_size) * 4u)
+                                     : sizeof(dp);
+        std::memcpy(dpCpu, dp, copyBytes);
+        const auto st = a840_rt_compute_set_ubo(encoder, static_cast<uint32_t>(io.driver_params_ubo_idx),
+                                                dpBo, dpOff, sizeVec4);
+        if (st != A840_RT_OK) return st;
+    }
+    return A840_RT_OK;
+}
+
+- (A840RtStatus)emitRenderStagePreambleUbos:(A840RtRenderEncoder *)encoder
+                                       plan:(A840MTLCompiledPlan *)plan
+                                 stageIndex:(uint32_t)s
+                                  stageKind:(uint32_t)stageKind
+                                     intoCs:(A840CmdStream *)sdsCs
+{
+    const A840CompiledStage &stage = plan->stages[s];
+    const A840Ir3StageIoInfo &io = plan->ioInfo[s];
+    const uint64_t zeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u) ? plan->rtDevice->zero_page_va : 0u;
+    if (io.consts_ubo_idx >= 0 && plan->constDataBuffers[s]) {
+        const uint32_t rawBytes = stage.const_data_dwords * 4u;
+        const uint32_t effBytes = (io.constant_data_size > rawBytes) ? io.constant_data_size : rawBytes;
+        const uint32_t sizeVec4 = (effBytes + 15u) / 16u;
+        if (sizeVec4 > 0u) {
+            const auto rst = a840_rt_render_retain_buffer(encoder, plan->constDataBuffers[s]);
+            if (rst != A840_RT_OK) return rst;
+            const uint64_t uboVa = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "c_ubo",
+                                                  static_cast<uint32_t>(io.consts_ubo_idx),
+                                                  plan->constDataBuffers[s]->gpu_va, zeroVa);
+            const auto est = a840_gfx_sds_emit_ubo(sdsCs, stageKind, static_cast<uint32_t>(io.consts_ubo_idx),
+                                                   uboVa, sizeVec4);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+        }
+    }
+    if (io.driver_params_ubo_idx >= 0 && io.driver_params_ubo_size > 0u) {
+        const uint32_t sizeVec4 = (io.driver_params_ubo_size + 3u) / 4u;
+        const size_t allocBytes = alignUp(static_cast<size_t>(sizeVec4) * 16u, 64u);
+        A840RtBuffer *dpBo = nullptr;
+        uint64_t dpOff = 0u, dpVa = 0u;
+        void *dpCpu = nullptr;
+        const auto ast = a840_rt_render_alloc_transient(encoder, allocBytes, 64u, &dpBo, &dpOff, &dpCpu, &dpVa);
+        if (ast != A840_RT_OK || !dpBo || !dpCpu) return A840_RT_OOM;
+        std::memset(dpCpu, 0, allocBytes);
+        if (stageKind == A840_STAGE_FRAGMENT) {
+            const uint32_t sg = io.subgroup_size ? io.subgroup_size : 64u;
+            std::memcpy(dpCpu, &sg, sizeof(sg));
+        }
+        dpVa = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "dp_ubo",
+                              static_cast<uint32_t>(io.driver_params_ubo_idx), dpVa, zeroVa);
+        const auto est = a840_gfx_sds_emit_ubo(sdsCs, stageKind, static_cast<uint32_t>(io.driver_params_ubo_idx),
+                                               dpVa, sizeVec4);
+        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+    }
+    return A840_RT_OK;
 }
 
 - (A840RtStatus)bindCompute:(A840RtComputeEncoder *)encoder plan:(id)planObj
@@ -2525,7 +2802,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                 if (st != A840_RT_OK) return st;
             }
         }
-        return A840_RT_OK;
+        return [self emitComputePreambleUbos:encoder plan:plan gridSize:grid
+                             threadgroupSize:local nonuniform:nonuniform];
     }
 
     const uint32_t stageKind = A840_STAGE_COMPUTE;
@@ -2585,7 +2863,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                                                           stage.constlen_vec4, padded.data());
         if (st != A840_RT_OK) return st;
     }
-    return A840_RT_OK;
+    return [self emitComputePreambleUbos:encoder plan:plan gridSize:grid
+                         threadgroupSize:local nonuniform:nonuniform];
 }
 
 - (A840RtStatus)bindRender:(A840RtRenderEncoder *)encoder plan:(id)planObj
@@ -2634,8 +2913,12 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         }
         if (idRes.activeSetCount > 0u) {
             uint64_t setVas[ADRENO_COMPILE_MAX_BIND_SETS] = {};
+            const uint64_t zeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u) ? plan->rtDevice->zero_page_va : 0u;
             for (uint32_t s = 0u; s < idRes.activeSetCount; ++s) {
-                if (idRes.setActive[s]) setVas[s] = idRes.descBo->gpu_va + idRes.setOffsets[s];
+                if (idRes.setActive[s]) {
+                    setVas[s] = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "set_va", s,
+                                               idRes.descBo->gpu_va + idRes.setOffsets[s], zeroVa);
+                }
             }
             const auto est = a840_gfx_sds_emit_bindless(&sdsCs, idRes.activeSetCount, setVas);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
@@ -2677,6 +2960,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                     if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
                 }
             }
+            const auto uboSt = [self emitRenderStagePreambleUbos:encoder plan:plan
+                                                      stageIndex:s stageKind:stageKinds[s] intoCs:&sdsCs];
+            if (uboSt != A840_RT_OK) return uboSt;
         }
         if (sdsCs.used_dwords == 0u) return A840_RT_OK;
         const size_t sdsBytes = alignUp(sdsCs.used_dwords * sizeof(uint32_t), 64u);
@@ -2766,6 +3052,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             const auto est = a840_gfx_sds_emit_consts(&sdsCs, &up);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
         }
+        const auto uboSt = [self emitRenderStagePreambleUbos:encoder plan:plan
+                                                  stageIndex:s stageKind:stageKinds[s] intoCs:&sdsCs];
+        if (uboSt != A840_RT_OK) return uboSt;
     }
 
     if (sdsCs.used_dwords == 0u) return A840_RT_OK;

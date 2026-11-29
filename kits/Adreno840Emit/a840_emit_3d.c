@@ -228,17 +228,22 @@ static A840EmitStatus emit_fragment_outputs(A840CmdStream *batch, const A840Grap
         desc->stencil_output > A840_REGID_UNUSED) return A840_EMIT_RANGE_ERROR;
 
     uint32_t outputs[A840_MAX_COLOR_TARGETS];
-    uint32_t mask = 0, mrt_count = 0;
+    uint32_t mask = 0, mrt_count = 0, const_mask = 0;
     for (uint32_t i = 0; i < A840_MAX_COLOR_TARGETS; ++i) {
         const A840FragmentOutput *color = &desc->colors[i];
         if (color->regid > A840_REGID_UNUSED || color->component_mask > A840_VS_OUT_MASK_MAX ||
-            (!assigned(color->regid) && color->component_mask))
+            color->aliased_components > A840_VS_OUT_MASK_MAX ||
+            (!assigned(color->regid) && color->component_mask && !color->aliased_components))
             return A840_EMIT_RANGE_ERROR;
         outputs[i] = A840_REGID_UNUSED;
-        if (color->component_mask) {
-            mask |= (uint32_t)color->component_mask << (4u * i);
+        if (color->component_mask || color->aliased_components) {
+            const uint32_t eff_mask = color->component_mask ? (uint32_t)color->component_mask : 0xfu;
+            mask |= eff_mask << (4u * i);
             mrt_count = i + 1u;
-            outputs[i] = color->regid | (color->half_precision ? A840_PS_OUTPUT_HALF : 0u);
+            if (assigned(color->regid)) {
+                outputs[i] = color->regid | (color->half_precision ? A840_PS_OUTPUT_HALF : 0u);
+            }
+            const_mask |= (uint32_t)color->aliased_components << (4u * i);
         }
     }
 
@@ -255,7 +260,7 @@ static A840EmitStatus emit_fragment_outputs(A840CmdStream *batch, const A840Grap
         (assigned(desc->stencil_output) ? A840_RB_OUTPUT_STENCIL : 0u),
         mrt_count,
     };
-    const uint32_t const_output[] = {0, 0};
+    const uint32_t const_output[] = {const_mask ? 1u : 0u, const_mask};
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_SP_PS_OUTPUT_MASK, sp, 3));
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_SP_PS_OUTPUT_0_REG, outputs, A840_MAX_COLOR_TARGETS));
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_SP_PS_OUTPUT_CONST_CNTL, const_output, 2));

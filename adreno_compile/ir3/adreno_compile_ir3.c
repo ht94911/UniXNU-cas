@@ -90,6 +90,12 @@ populate_stage_io_info(const struct ir3_shader_variant *v,
    io->push_const_base_bytes = 0u;
    io->push_const_dst_vec4 = UINT32_MAX;
    io->push_const_size_vec4 = 0u;
+   io->consts_ubo_idx = -1;
+   io->constant_data_offset = v->info.constant_data_offset;
+   io->constant_data_size = v->constant_data_size;
+   io->driver_params_ubo_idx = -1;
+   io->driver_params_ubo_size = 0u;
+   io->subgroup_size = v->info.subgroup_size ? (uint32_t)v->info.subgroup_size : 64u;
 
    const struct ir3_const_state *cs = ir3_const_state(v);
    if (cs != NULL) {
@@ -97,6 +103,12 @@ populate_stage_io_info(const struct ir3_shader_variant *v,
          io->driver_params_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
       if (cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].size_vec4 > 0u)
          io->ubo_ptrs_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].offset_vec4;
+      if (cs->consts_ubo.idx >= 0 && v->constant_data_size > 0u)
+         io->consts_ubo_idx = cs->consts_ubo.idx;
+      if (cs->driver_params_ubo.idx >= 0 && cs->driver_params_ubo.size > 0u) {
+         io->driver_params_ubo_idx = cs->driver_params_ubo.idx;
+         io->driver_params_ubo_size = cs->driver_params_ubo.size;
+      }
       if (shader_opts != NULL &&
           shader_opts->push_consts_type == IR3_PUSH_CONSTS_PER_STAGE &&
           cs->allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].size_vec4 > 0u) {
@@ -174,6 +186,7 @@ populate_stage_io_info(const struct ir3_shader_variant *v,
             io->fs_colors[rt].regid = clamp_regid(v->outputs[i].regid);
             io->fs_colors[rt].compmask = 0xfu;
             io->fs_colors[rt].half_precision = v->outputs[i].half ? 1u : 0u;
+            io->fs_colors[rt].aliased_components = v->outputs[i].aliased_components & 0xfu;
          }
       }
    }
@@ -196,6 +209,7 @@ populate_stage_io_info(const struct ir3_shader_variant *v,
       dst->regid = clamp_regid(v->outputs[i].regid);
       dst->compmask = 0xfu;
       dst->half_precision = v->outputs[i].half ? 1u : 0u;
+      dst->aliased_components = v->outputs[i].aliased_components & 0xfu;
    }
 }
 

@@ -374,6 +374,7 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     rtdesc.tile_mode = A840_TILE_LINEAR;
     rtdesc.pitch_bytes = sdesc.bytes_per_row;
     rtdesc.usage_flags = sdesc.usage_flags;
+    a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &rtdesc.custom_swizzle, rtdesc.swizzle);
 
     A840RtTexture *rtTex = nullptr;
     A840MTLSurfaceBoBox *surfBoBox = nil;

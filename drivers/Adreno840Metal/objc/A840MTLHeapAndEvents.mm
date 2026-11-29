@@ -209,6 +209,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
     rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_RENDER_TARGET;
     if (desc.usage & MTLTextureUsageShaderWrite) rtdesc.usage_flags |= A840_TEX_USAGE_SHADER_WRITE;
     if (desc.storageMode == MTLStorageModeShared) rtdesc.usage_flags |= A840_TEX_USAGE_CPU_VISIBLE;
+    a840_fill_rt_swizzle_from_mtl(desc.swizzle, &rtdesc.custom_swizzle, rtdesc.swizzle);
     A840HeapSubAlloc *sub = nullptr;
     A840RtTexture *rtTex = nullptr;
     @synchronized (_owner) {

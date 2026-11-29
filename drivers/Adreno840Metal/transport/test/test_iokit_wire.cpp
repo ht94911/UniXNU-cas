@@ -887,7 +887,7 @@ static void test_full_frame(const char *path)
     program.emit_desc.fs_inputs.frag_coord_mask = 0;
     program.emit_desc.depth_output = program.emit_desc.stencil_output =
         program.emit_desc.sample_mask_output = A840_REGID_UNUSED;
-    program.emit_desc.colors[0] = {0, 15, false};
+    program.emit_desc.colors[0] = {0, 15, false, 0u};
     CHECK(a840_rt_render_set_program(render, &program) == A840_RT_OK);
 
     A840RtRenderStateDesc state{};

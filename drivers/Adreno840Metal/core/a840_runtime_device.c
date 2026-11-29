@@ -1,10 +1,127 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_XOPEN_SOURCE) && !defined(__APPLE__)
+#define _XOPEN_SOURCE 700
+#endif
 #include "a840_runtime_device.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 static uint64_t g_next_device_id = 0u;
+
+static void rt_dev_lock(A840RtDevice *dev)
+{
+    if (dev && dev->lock_init) {
+        (void)pthread_mutex_lock(&dev->lock);
+    }
+}
+
+static void rt_dev_unlock(A840RtDevice *dev)
+{
+    if (dev && dev->lock_init) {
+        (void)pthread_mutex_unlock(&dev->lock);
+    }
+}
+
+/* Exact Mesa fdl6_format_swiz() + util_format_compose_swizzles() (fd6_view.cc:98-135):
+ * Formats without an alpha channel force A -> ONE (while A8Unorm keeps {R,G,B,A} because
+ * hardware FMT6_A8_UNORM already delivers (0,0,0,A)). Custom view swizzles compose over this. */
+static bool mtl_format_lacks_alpha(uint32_t mtl_pixel_format)
+{
+    switch (mtl_pixel_format) {
+    case 10u:  /* R8Unorm */
+    case 11u:  /* R8Unorm_sRGB */
+    case 12u:  /* R8Snorm */
+    case 13u:  /* R8Uint */
+    case 14u:  /* R8Sint */
+    case 20u:  /* R16Unorm */
+    case 22u:  /* R16Snorm */
+    case 23u:  /* R16Uint */
+    case 24u:  /* R16Sint */
+    case 25u:  /* R16Float */
+    case 30u:  /* RG8Unorm */
+    case 31u:  /* RG8Unorm_sRGB */
+    case 32u:  /* RG8Snorm */
+    case 33u:  /* RG8Uint */
+    case 34u:  /* RG8Sint */
+    case 40u:  /* B5G6R5Unorm */
+    case 53u:  /* R32Uint */
+    case 54u:  /* R32Sint */
+    case 55u:  /* R32Float */
+    case 60u:  /* RG16Unorm */
+    case 62u:  /* RG16Snorm */
+    case 63u:  /* RG16Uint */
+    case 64u:  /* RG16Sint */
+    case 65u:  /* RG16Float */
+    case 92u:  /* RG11B10Float */
+    case 93u:  /* RGB9E5Float */
+    case 103u: /* RG32Uint */
+    case 104u: /* RG32Sint */
+    case 105u: /* RG32Float */
+    case 140u: /* BC4_RUnorm */
+    case 141u: /* BC4_RSnorm */
+    case 142u: /* BC5_RGUnorm */
+    case 143u: /* BC5_RGSnorm */
+    case 150u: /* BC6H_RGBFloat */
+    case 151u: /* BC6H_RGBUfloat */
+    case 170u: /* EAC_R11Unorm */
+    case 172u: /* EAC_R11Snorm */
+    case 174u: /* EAC_RG11Unorm */
+    case 176u: /* EAC_RG11Snorm */
+    case 180u: /* ETC2_RGB8 */
+    case 181u: /* ETC2_RGB8_sRGB */
+    case 250u: /* Depth16Unorm */
+    case 252u: /* Depth32Float */
+    case 253u: /* Stencil8 */
+    case 255u: /* Depth24Unorm_Stencil8 */
+    case 260u: /* Depth32Float_Stencil8 */
+    case 261u: /* X32_Stencil8 */
+    case 262u: /* X24_Stencil8 */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void compose_swizzle_pair(const uint32_t base_swiz[4],
+                                 const uint32_t top_swiz[4],
+                                 uint32_t out_swiz[4])
+{
+    uint32_t tmp[4];
+    uint32_t i;
+    for (i = 0u; i < 4u; ++i) {
+        tmp[i] = (top_swiz[i] <= A840_SWIZZLE_A) ? base_swiz[top_swiz[i]] : top_swiz[i];
+    }
+    for (i = 0u; i < 4u; ++i) {
+        out_swiz[i] = tmp[i];
+    }
+}
+
+static void resolve_composed_tex_swizzle(uint32_t mtl_pixel_format,
+                                         bool custom_swizzle,
+                                         const uint32_t api_swiz[4],
+                                         uint32_t out_view_swiz[4],
+                                         uint32_t out_hw_swiz[4])
+{
+    uint32_t fmt_swiz[4] = {A840_SWIZZLE_R, A840_SWIZZLE_G, A840_SWIZZLE_B, A840_SWIZZLE_A};
+    uint32_t view_swiz[4] = {A840_SWIZZLE_R, A840_SWIZZLE_G, A840_SWIZZLE_B, A840_SWIZZLE_A};
+    uint32_t i;
+
+    if (mtl_format_lacks_alpha(mtl_pixel_format)) {
+        fmt_swiz[3] = A840_SWIZZLE_ONE;
+    }
+    if (custom_swizzle && api_swiz != NULL) {
+        for (i = 0u; i < 4u; ++i) {
+            view_swiz[i] = api_swiz[i];
+        }
+    }
+    if (out_view_swiz != NULL) {
+        for (i = 0u; i < 4u; ++i) {
+            out_view_swiz[i] = view_swiz[i];
+        }
+    }
+    compose_swizzle_pair(fmt_swiz, view_swiz, out_hw_swiz);
+}
 
 static uint64_t va_limit_48(void)
 {
@@ -362,6 +479,16 @@ A840RtStatus a840_rt_device_create(const A840BackendTransport *transport,
     if (!dev) {
         return A840_RT_OOM;
     }
+    {
+        pthread_mutexattr_t mattr;
+        if (pthread_mutexattr_init(&mattr) == 0) {
+            (void)pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
+            if (pthread_mutex_init(&dev->lock, &mattr) == 0) {
+                dev->lock_init = true;
+            }
+            (void)pthread_mutexattr_destroy(&mattr);
+        }
+    }
     dev->transport = *transport;
 
     tst = dev->transport.ops->query_caps(dev->transport.ctx, &dev->transport_caps);
@@ -549,7 +676,7 @@ A840RtStatus a840_rt_device_create(const A840BackendTransport *transport,
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
 
-    dev->device_id = ++g_next_device_id;
+    dev->device_id = __atomic_add_fetch(&g_next_device_id, 1u, __ATOMIC_SEQ_CST);
     *out_device = dev;
     return A840_RT_OK;
 }
@@ -577,10 +704,12 @@ void a840_rt_device_set_bo_pool_enabled(A840RtDevice *device, bool enabled)
     if (!device) {
         return;
     }
+    rt_dev_lock(device);
     device->bo_pool_enabled = enabled;
     if (!enabled) {
         drain_bo_pools(device);
     }
+    rt_dev_unlock(device);
 }
 
 bool a840_rt_device_bo_pool_enabled(const A840RtDevice *device)
@@ -594,19 +723,23 @@ A840RtStatus a840_rt_device_acquire_pooled_bo(A840RtDevice *device,
                                               A840RtBuffer **out_buffer)
 {
     A840RtBufferDesc desc;
+    A840RtStatus st;
     if (!device || !out_buffer || size_bytes == 0u) {
         return A840_RT_INVALID_ARG;
     }
     *out_buffer = NULL;
+    rt_dev_lock(device);
     if (device->bo_pool_enabled) {
         if (is_slab && size_bytes == A840_RT_SLAB_BYTES && device->slab_pool_count > 0u) {
             *out_buffer = device->slab_pool[--device->slab_pool_count];
             device->slab_pool[device->slab_pool_count] = NULL;
+            rt_dev_unlock(device);
             return A840_RT_OK;
         }
         if (!is_slab && size_bytes == A840_RT_POOLED_IB_BYTES && device->ib_pool_count > 0u) {
             *out_buffer = device->ib_pool[--device->ib_pool_count];
             device->ib_pool[device->ib_pool_count] = NULL;
+            rt_dev_unlock(device);
             return A840_RT_OK;
         }
     }
@@ -614,7 +747,9 @@ A840RtStatus a840_rt_device_acquire_pooled_bo(A840RtDevice *device,
     desc.size_bytes = size_bytes;
     desc.alignment = A840_RT_PAGE_BYTES;
     desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
-    return a840_rt_buffer_create(device, &desc, out_buffer);
+    st = a840_rt_buffer_create(device, &desc, out_buffer);
+    rt_dev_unlock(device);
+    return st;
 }
 
 void a840_rt_device_recycle_pooled_bo(A840RtDevice *device,
@@ -624,19 +759,27 @@ void a840_rt_device_recycle_pooled_bo(A840RtDevice *device,
     if (!buffer) {
         return;
     }
+    if (device) {
+        rt_dev_lock(device);
+    }
     if (device && device->bo_pool_enabled &&
         buffer->device == device && buffer->device_id == device->device_id &&
         buffer->refcount == 1u && !buffer->imported && !buffer->parent_buffer) {
         if (is_slab && buffer->size_bytes == A840_RT_SLAB_BYTES &&
             device->slab_pool_count < A840_RT_SLAB_POOL_MAX) {
             device->slab_pool[device->slab_pool_count++] = buffer;
+            rt_dev_unlock(device);
             return;
         }
         if (!is_slab && buffer->size_bytes == A840_RT_POOLED_IB_BYTES &&
             device->ib_pool_count < A840_RT_IB_POOL_MAX) {
             device->ib_pool[device->ib_pool_count++] = buffer;
+            rt_dev_unlock(device);
             return;
         }
+    }
+    if (device) {
+        rt_dev_unlock(device);
     }
     a840_rt_buffer_release(buffer);
 }
@@ -674,6 +817,10 @@ void a840_rt_device_destroy(A840RtDevice *device)
         }
     }
     a840_va_allocator_destroy(&device->va_alloc);
+    if (device->lock_init) {
+        (void)pthread_mutex_destroy(&device->lock);
+        device->lock_init = false;
+    }
     free(device);
 }
 
@@ -717,6 +864,19 @@ bool a840_rt_device_owns_texture(const A840RtDevice *device, const A840RtTexture
 {
     return device != NULL && texture != NULL &&
            texture->device == device && texture->device_id == device->device_id;
+}
+
+bool a840_rt_device_va_in_range(const A840RtDevice *device, uint64_t gpu_va)
+{
+    if (!device || gpu_va == 0u || gpu_va >= va_limit_48()) {
+        return false;
+    }
+    if (device->zero_page_va != 0u && gpu_va >= device->zero_page_va &&
+        gpu_va < device->zero_page_va + (device->zero_page_bytes ? device->zero_page_bytes : A840_RT_LARGE_ALIGN_BYTES)) {
+        return true;
+    }
+    return gpu_va >= device->va_alloc.base &&
+           (gpu_va - device->va_alloc.base) < device->va_alloc.total_size;
 }
 
 /* ---------- Runtime Buffer ---------- */
@@ -765,8 +925,10 @@ A840RtStatus a840_rt_buffer_create(A840RtDevice *device,
         }
     }
 
+    rt_dev_lock(device);
     st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes, align, &gpu_va);
     if (st != A840_RT_OK) {
+        rt_dev_unlock(device);
         return st;
     }
 
@@ -784,6 +946,7 @@ A840RtStatus a840_rt_buffer_create(A840RtDevice *device,
     }
     if (tst != A840_TRANSPORT_OK) {
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return (tst == A840_TRANSPORT_UNSUPPORTED) ? A840_RT_UNSUPPORTED : A840_RT_TRANSPORT_ERROR;
     }
 
@@ -804,6 +967,7 @@ A840RtStatus a840_rt_buffer_create(A840RtDevice *device,
     if (tst != A840_TRANSPORT_OK) {
         device->transport.ops->bo_free(device->transport.ctx, bo_handle);
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return A840_RT_TRANSPORT_ERROR;
     }
 
@@ -818,6 +982,7 @@ A840RtStatus a840_rt_buffer_create(A840RtDevice *device,
         device->transport.ops->bo_unmap(device->transport.ctx, &unmap);
         device->transport.ops->bo_free(device->transport.ctx, bo_handle);
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return A840_RT_OOM;
     }
 
@@ -841,15 +1006,23 @@ A840RtStatus a840_rt_buffer_create(A840RtDevice *device,
     }
 
     device->live_buffers++;
+    rt_dev_unlock(device);
     *out_buffer = buf;
     return A840_RT_OK;
 }
 
 void a840_rt_buffer_retain(A840RtBuffer *buffer)
 {
-    if (buffer && buffer->refcount > 0u) {
+    A840RtDevice *dev;
+    if (!buffer) {
+        return;
+    }
+    dev = buffer->device;
+    rt_dev_lock(dev);
+    if (buffer->refcount > 0u) {
         buffer->refcount++;
     }
+    rt_dev_unlock(dev);
 }
 
 A840RtStatus a840_rt_buffer_create_subview(A840RtDevice *device,
@@ -874,6 +1047,7 @@ A840RtStatus a840_rt_buffer_create_subview(A840RtDevice *device,
     if (!sub) {
         return A840_RT_OOM;
     }
+    rt_dev_lock(device);
     a840_rt_buffer_retain(parent);
     sub->device = device;
     sub->device_id = device->device_id;
@@ -891,6 +1065,7 @@ A840RtStatus a840_rt_buffer_create_subview(A840RtDevice *device,
     sub->parent_buffer = parent;
     sub->parent_offset = offset;
     device->live_buffers++;
+    rt_dev_unlock(device);
     *out_buffer = sub;
     return A840_RT_OK;
 }
@@ -900,15 +1075,21 @@ void a840_rt_buffer_release(A840RtBuffer *buffer)
     A840RtDevice *dev;
     A840BoUnmapDesc unmap;
 
-    if (!buffer || buffer->refcount == 0u) {
+    if (!buffer) {
+        return;
+    }
+    dev = buffer->device;
+    rt_dev_lock(dev);
+    if (buffer->refcount == 0u) {
+        rt_dev_unlock(dev);
         return;
     }
     buffer->refcount--;
     if (buffer->refcount > 0u) {
+        rt_dev_unlock(dev);
         return;
     }
 
-    dev = buffer->device;
     if (buffer->parent_buffer != NULL) {
         a840_rt_buffer_release(buffer->parent_buffer);
     } else {
@@ -924,6 +1105,7 @@ void a840_rt_buffer_release(A840RtBuffer *buffer)
         dev->live_buffers--;
     }
     free(buffer);
+    rt_dev_unlock(dev);
 }
 
 A840RtStatus a840_rt_buffer_write(A840RtBuffer *buffer,
@@ -1265,9 +1447,12 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
         return A840_RT_RANGE_ERROR;
     }
 
+    uint32_t view_swiz[4];
+    rt_dev_lock(device);
     st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes,
                                  A840_RT_PAGE_BYTES, &gpu_va);
     if (st != A840_RT_OK) {
+        rt_dev_unlock(device);
         return st;
     }
 
@@ -1277,6 +1462,7 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
     tst = device->transport.ops->bo_alloc(device->transport.ctx, &alloc_desc, &bo_handle);
     if (tst != A840_TRANSPORT_OK) {
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return A840_RT_TRANSPORT_ERROR;
     }
 
@@ -1294,6 +1480,7 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
     if (tst != A840_TRANSPORT_OK) {
         device->transport.ops->bo_free(device->transport.ctx, bo_handle);
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return A840_RT_TRANSPORT_ERROR;
     }
 
@@ -1311,22 +1498,15 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
     tex_in.slice_stride = slice_stride;
     tex_in.gpu_va = gpu_va;
     tex_in.tile_mode = desc->tile_mode;
+    tex_in.tile_all = (desc->tile_mode != A840_TILE_LINEAR) ? 1u : 0u;
     tex_in.highest_bank_bit = device->chip_facts.highest_bank_bit;
     tex_in.srgb = (caps->flags & A840_FORMAT_SRGB) ? 1u : 0u;
     tex_in.pitch_align_log2 = pitch_align_log2;
     if (desc->tex_type == A840_TEX_3D) {
         tex_in.min_slice_stride = (mips == 1u) ? slice_stride : A840_RT_PAGE_BYTES;
     }
-    if (desc->custom_swizzle) {
-        for (i = 0; i < 4u; ++i) {
-            tex_in.swizzle[i] = desc->swizzle[i];
-        }
-    } else {
-        tex_in.swizzle[0] = A840_SWIZZLE_R;
-        tex_in.swizzle[1] = A840_SWIZZLE_G;
-        tex_in.swizzle[2] = A840_SWIZZLE_B;
-        tex_in.swizzle[3] = A840_SWIZZLE_A;
-    }
+    resolve_composed_tex_swizzle(desc->mtl_pixel_format, desc->custom_swizzle,
+                                 desc->swizzle, view_swiz, tex_in.swizzle);
 
     est = a840_encode_tex_const(&tex_in, tex_const);
     if (est != A840_EMIT_OK) {
@@ -1339,6 +1519,7 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
         device->transport.ops->bo_unmap(device->transport.ctx, &unmap);
         device->transport.ops->bo_free(device->transport.ctx, bo_handle);
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return a840_rt_status_from_emit(est);
     }
 
@@ -1353,6 +1534,7 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
         device->transport.ops->bo_unmap(device->transport.ctx, &unmap);
         device->transport.ops->bo_free(device->transport.ctx, bo_handle);
         a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+        rt_dev_unlock(device);
         return A840_RT_OOM;
     }
 
@@ -1392,7 +1574,11 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
     }
     memcpy(tex->tex_const, tex_const, sizeof(tex_const));
 
+    for (i = 0u; i < 4u; ++i) {
+        tex->view_swizzle[i] = view_swiz[i];
+    }
     device->live_textures++;
+    rt_dev_unlock(device);
     *out_texture = tex;
     return A840_RT_OK;
 }
@@ -1555,23 +1741,17 @@ A840RtStatus a840_rt_texture_create_on_buffer(A840RtDevice *device,
     tex_in.pitch = (uint32_t)pitch_bytes;
     tex_in.slice_stride = slice_stride;
     tex_in.gpu_va = backing_buffer->gpu_va + backing_offset;
+    uint32_t view_swiz[4];
     tex_in.tile_mode = desc->tile_mode;
+    tex_in.tile_all = (desc->tile_mode != A840_TILE_LINEAR) ? 1u : 0u;
     tex_in.highest_bank_bit = device->chip_facts.highest_bank_bit;
     tex_in.srgb = (caps->flags & A840_FORMAT_SRGB) ? 1u : 0u;
     tex_in.pitch_align_log2 = pitch_align_log2;
     if (desc->tex_type == A840_TEX_3D) {
         tex_in.min_slice_stride = (mips == 1u) ? slice_stride : A840_RT_PAGE_BYTES;
     }
-    if (desc->custom_swizzle) {
-        for (i = 0; i < 4u; ++i) {
-            tex_in.swizzle[i] = desc->swizzle[i];
-        }
-    } else {
-        tex_in.swizzle[0] = A840_SWIZZLE_R;
-        tex_in.swizzle[1] = A840_SWIZZLE_G;
-        tex_in.swizzle[2] = A840_SWIZZLE_B;
-        tex_in.swizzle[3] = A840_SWIZZLE_A;
-    }
+    resolve_composed_tex_swizzle(desc->mtl_pixel_format, desc->custom_swizzle,
+                                 desc->swizzle, view_swiz, tex_in.swizzle);
     est = a840_encode_tex_const(&tex_in, tex_const);
     if (est != A840_EMIT_OK) {
         return a840_rt_status_from_emit(est);
@@ -1581,6 +1761,7 @@ A840RtStatus a840_rt_texture_create_on_buffer(A840RtDevice *device,
     if (!tex) {
         return A840_RT_OOM;
     }
+    rt_dev_lock(device);
     a840_rt_buffer_retain(backing_buffer);
     tex->device = device;
     tex->device_id = device->device_id;
@@ -1622,7 +1803,11 @@ A840RtStatus a840_rt_texture_create_on_buffer(A840RtDevice *device,
     }
     memcpy(tex->tex_const, tex_const, sizeof(tex_const));
 
+    for (i = 0u; i < 4u; ++i) {
+        tex->view_swizzle[i] = view_swiz[i];
+    }
     device->live_textures++;
+    rt_dev_unlock(device);
     *out_texture = tex;
     return A840_RT_OK;
 }
@@ -1732,7 +1917,10 @@ A840RtStatus a840_rt_texture_create_view(A840RtDevice *device,
     tex_in.pitch = level_pitch;
     tex_in.slice_stride = view_slice_stride;
     tex_in.gpu_va = parent->gpu_va + slice_offset;
+    uint32_t combined_view_swiz[4];
+    uint32_t view_swiz[4];
     tex_in.tile_mode = parent->tile_mode;
+    tex_in.tile_all = (parent->tile_mode != A840_TILE_LINEAR) ? 1u : 0u;
     tex_in.highest_bank_bit = device->chip_facts.highest_bank_bit;
     tex_in.srgb = (caps->flags & A840_FORMAT_SRGB) ? 1u : 0u;
     tex_in.pitch_align_log2 = parent->pitch_align_log2;
@@ -1740,14 +1928,14 @@ A840RtStatus a840_rt_texture_create_view(A840RtDevice *device,
         tex_in.min_slice_stride = (level_count == 1u) ? parent->slice_stride_bytes : A840_RT_PAGE_BYTES;
     }
     if (custom_swizzle && swizzle != NULL) {
-        for (i = 0u; i < 4u; ++i) {
-            tex_in.swizzle[i] = swizzle[i];
-        }
+        compose_swizzle_pair(parent->view_swizzle, swizzle, combined_view_swiz);
     } else {
         for (i = 0u; i < 4u; ++i) {
-            tex_in.swizzle[i] = parent->swizzle[i];
+            combined_view_swiz[i] = parent->view_swizzle[i];
         }
     }
+    resolve_composed_tex_swizzle(mtl_pixel_format, true, combined_view_swiz,
+                                 view_swiz, tex_in.swizzle);
 
     est = a840_encode_tex_const(&tex_in, tex_const);
     if (est != A840_EMIT_OK) {
@@ -1758,6 +1946,7 @@ A840RtStatus a840_rt_texture_create_view(A840RtDevice *device,
     if (!view) {
         return A840_RT_OOM;
     }
+    rt_dev_lock(device);
     a840_rt_texture_retain(parent);
     view->device = device;
     view->device_id = device->device_id;
@@ -1828,18 +2017,27 @@ A840RtStatus a840_rt_texture_create_view(A840RtDevice *device,
     view->srgb = tex_in.srgb != 0u;
     for (i = 0u; i < 4u; ++i) {
         view->swizzle[i] = tex_in.swizzle[i];
+        view->view_swizzle[i] = view_swiz[i];
     }
     memcpy(view->tex_const, tex_const, sizeof(tex_const));
     device->live_textures++;
+    rt_dev_unlock(device);
     *out_texture = view;
     return A840_RT_OK;
 }
 
 void a840_rt_texture_retain(A840RtTexture *texture)
 {
-    if (texture && texture->refcount > 0u) {
+    A840RtDevice *dev;
+    if (!texture) {
+        return;
+    }
+    dev = texture->device;
+    rt_dev_lock(dev);
+    if (texture->refcount > 0u) {
         texture->refcount++;
     }
+    rt_dev_unlock(dev);
 }
 
 void a840_rt_texture_release(A840RtTexture *texture)
@@ -1847,15 +2045,21 @@ void a840_rt_texture_release(A840RtTexture *texture)
     A840RtDevice *dev;
     A840BoUnmapDesc unmap;
 
-    if (!texture || texture->refcount == 0u) {
+    if (!texture) {
+        return;
+    }
+    dev = texture->device;
+    rt_dev_lock(dev);
+    if (texture->refcount == 0u) {
+        rt_dev_unlock(dev);
         return;
     }
     texture->refcount--;
     if (texture->refcount > 0u) {
+        rt_dev_unlock(dev);
         return;
     }
 
-    dev = texture->device;
     if (texture->parent_texture != NULL) {
         a840_rt_texture_release(texture->parent_texture);
     } else if (texture->backing_buffer != NULL) {
@@ -1873,6 +2077,7 @@ void a840_rt_texture_release(A840RtTexture *texture)
         dev->live_textures--;
     }
     free(texture);
+    rt_dev_unlock(dev);
 }
 
 A840RtStatus a840_rt_texture_as_surface2d(const A840RtTexture *texture,
@@ -2014,6 +2219,7 @@ A840RtStatus a840_rt_texture_encode_storage_level(const A840RtTexture *texture,
     tex_in.slice_stride = view_slice_stride;
     tex_in.gpu_va = texture->gpu_va + level_offset;
     tex_in.tile_mode = texture->tile_mode;
+    tex_in.tile_all = (texture->tile_mode != A840_TILE_LINEAR) ? 1u : 0u;
     tex_in.highest_bank_bit = texture->device->chip_facts.highest_bank_bit;
     tex_in.srgb = 0u;
     tex_in.pitch_align_log2 = texture->pitch_align_log2;

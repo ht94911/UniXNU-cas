@@ -274,6 +274,7 @@ static const uint8_t *a840B3a8Xr10Lut()
     rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_CPU_VISIBLE;
     if (descriptor.usage & MTLTextureUsageShaderWrite) rtdesc.usage_flags |= A840_TEX_USAGE_SHADER_WRITE;
     if (descriptor.usage & MTLTextureUsageRenderTarget) rtdesc.usage_flags |= A840_TEX_USAGE_RENDER_TARGET;
+    a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &rtdesc.custom_swizzle, rtdesc.swizzle);
 
     A840RtTexture *rtTex = nullptr;
     @synchronized (self.owner) {
@@ -486,13 +487,26 @@ static uint32_t a840MapTextureType(MTLTextureType t)
     _iosurface = parent.iosurface ? (IOSurfaceRef)CFRetain(parent.iosurface) : nullptr;
     _iosurfacePlane = parent.iosurfacePlane;
     _surfaceHandle = A840_SYS_INVALID_HANDLE;
+    auto composeMtlSwizCh = [](MTLTextureSwizzleChannels base, MTLTextureSwizzle ch) -> MTLTextureSwizzle {
+        switch (ch) {
+        case MTLTextureSwizzleRed:   return base.red;
+        case MTLTextureSwizzleGreen: return base.green;
+        case MTLTextureSwizzleBlue:  return base.blue;
+        case MTLTextureSwizzleAlpha: return base.alpha;
+        default: return ch;
+        }
+    };
     _viewPixelFormat = pixelFormat;
     _viewTextureType = textureType;
-    _viewLevelRange = levelRange;
-    _viewSliceRange = sliceRange;
+    _viewLevelRange = NSMakeRange(parent->_viewLevelRange.location + levelRange.location, levelRange.length);
+    _viewSliceRange = NSMakeRange(parent->_viewSliceRange.location + sliceRange.location, sliceRange.length);
     _parentRelativeLevel = levelRange.location;
     _parentRelativeSlice = sliceRange.location;
-    _swizzle = swizzle;
+    _swizzle = MTLTextureSwizzleChannelsMake(
+        composeMtlSwizCh(parent->_swizzle, swizzle.red),
+        composeMtlSwizCh(parent->_swizzle, swizzle.green),
+        composeMtlSwizCh(parent->_swizzle, swizzle.blue),
+        composeMtlSwizCh(parent->_swizzle, swizzle.alpha));
     return self;
 }
 
@@ -659,9 +673,14 @@ static uint32_t a840MapTextureType(MTLTextureType t)
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 - (MTLResourceID)gpuResourceID
 {
-    /* Encode metal2vulkan-v2 TextureWord in high 32 bits with safe null bindless index 0
-     * in low 32 bits — never return a raw GPU VA that would index past descriptor tables. */
-    const uint32_t word = nmb_encode_texture_word(static_cast<uint32_t>(_viewPixelFormat));
+    /* Encode metal2vulkan-v2 TextureWord (including effective swizzle) in high 32 bits with
+     * safe null bindless index 0 in low 32 bits. */
+    const uint32_t word = nmb_encode_texture_word_swizzled(
+        static_cast<uint32_t>(_viewPixelFormat),
+        static_cast<uint32_t>(_swizzle.red),
+        static_cast<uint32_t>(_swizzle.green),
+        static_cast<uint32_t>(_swizzle.blue),
+        static_cast<uint32_t>(_swizzle.alpha));
     return MTLResourceID{static_cast<uint64_t>(word) << 32u};
 }
 - (id<MTLTexture>)parentTexture { return _parentTexture; }
@@ -705,13 +724,12 @@ static uint32_t a840MapTextureType(MTLTextureType t)
         levelRange.length == 0u || sliceRange.length == 0u) {
         return nil;
     }
-    const NSRange absLevels = NSMakeRange(_viewLevelRange.location + levelRange.location, levelRange.length);
-    const NSRange absSlices = NSMakeRange(_viewSliceRange.location + sliceRange.location, sliceRange.length);
+    /* Pass ranges relative to self (self.native already points at _viewLevelRange/_viewSliceRange). */
     return [[A840MTLTexture alloc] initViewOfParent:self
                                         pixelFormat:pixelFormat
                                         textureType:textureType
-                                             levels:absLevels
-                                             slices:absSlices
+                                             levels:levelRange
+                                             slices:sliceRange
                                             swizzle:swizzle];
 }
 
@@ -937,7 +955,8 @@ static uint32_t clampAnisoPow2(NSUInteger raw)
 - (id<MTLDevice>)device { return _owner; }
 - (NSString *)label { return _function.name; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return A840_LIMIT_THREADSIZE_BASE * A840_LIMIT_MAX_WAVES; }
-- (NSUInteger)threadExecutionWidth { return A840_LIMIT_THREADSIZE_BASE; }
+/* metal2vulkan-v2 always lowers Metal simdgroups to width 32 (lin & 31, lin >> 5). */
+- (NSUInteger)threadExecutionWidth { return 32u; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _descriptor.stage ? _descriptor.stage->shared_mem_bytes : 0; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions
 {

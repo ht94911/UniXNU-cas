@@ -272,6 +272,11 @@ A840RtStatus a840_rt_compute_set_consts_indirect(A840RtComputeEncoder *enc,
                                                  uint32_t constlen_vec4,
                                                  A840RtBuffer *src_buffer,
                                                  uint64_t src_offset);
+A840RtStatus a840_rt_compute_set_ubo(A840RtComputeEncoder *enc,
+                                     uint32_t dst_off,
+                                     A840RtBuffer *ubo_buffer,
+                                     uint64_t ubo_offset,
+                                     uint32_t size_vec4s);
 A840RtStatus a840_rt_compute_dispatch_threadgroups(A840RtComputeEncoder *enc,
                                                    uint32_t groups_x,
                                                    uint32_t groups_y,

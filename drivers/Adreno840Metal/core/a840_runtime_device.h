@@ -2,6 +2,7 @@
 #ifndef A840_RUNTIME_DEVICE_H
 #define A840_RUNTIME_DEVICE_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -111,6 +112,10 @@ typedef struct A840RtDevice {
     size_t ib_pool_count;
     struct A840RtBuffer *slab_pool[A840_RT_SLAB_POOL_MAX];
     size_t slab_pool_count;
+
+    /* Recursive mutex guarding VA allocator, BO pools, refcounts, and KMD BO calls (sys018). */
+    pthread_mutex_t lock;
+    bool lock_init;
 } A840RtDevice;
 
 typedef struct A840RtBufferDesc {
@@ -197,6 +202,7 @@ typedef struct A840RtTexture {
     uint32_t color_swap;
     bool srgb;
     uint32_t swizzle[4];
+    uint32_t view_swizzle[4]; /* Pre-format-composition API swizzle for nested views (sys018). */
 
     /* Auto-encoded 64-byte A8XX hardware texture descriptor. */
     uint32_t tex_const[A840_TEX_CONST_DWORDS];
@@ -238,6 +244,7 @@ void a840_rt_device_recycle_pooled_bo(A840RtDevice *device,
 
 bool a840_rt_device_owns_buffer(const A840RtDevice *device, const A840RtBuffer *buffer);
 bool a840_rt_device_owns_texture(const A840RtDevice *device, const A840RtTexture *texture);
+bool a840_rt_device_va_in_range(const A840RtDevice *device, uint64_t gpu_va);
 
 /* Runtime Buffer API (refcounted). */
 A840RtStatus a840_rt_buffer_create(A840RtDevice *device,

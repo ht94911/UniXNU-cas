@@ -904,8 +904,29 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const A840RtComputePipelineDesc *desc = state.nativeDescriptor;
     A840RtComputePipelineDesc variantDesc{};
     id activePlan = state.plan;
+    const NSUInteger lxw = local.width ? local.width : 1u;
+    const NSUInteger lyh = local.height ? local.height : 1u;
+    const NSUInteger lzd = local.depth ? local.depth : 1u;
+    const BOOL isRaggedGrid = nonuniform &&
+        ((grid.width % lxw) != 0u || (grid.height % lyh) != 0u || (grid.depth % lzd) != 0u);
     if (desc && state.device == cb.owner) {
-        if ([cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:imageblockWidth:imageblockHeight:threadgroupLengths:threadgroupLengthCount:forDevice:descriptor:)]) {
+        if ([cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:imageblockWidth:imageblockHeight:threadgroupLengths:threadgroupLengthCount:multiRegion:forDevice:descriptor:)]) {
+            @synchronized (cb.owner) {
+                id variantPlan = [cb.owner.pipelineProvider prepareComputeVariantForPlan:state.plan
+                                                                               localSize:local
+                                                                         imageblockWidth:_imageblockWidth
+                                                                        imageblockHeight:_imageblockHeight
+                                                                      threadgroupLengths:_tgLengths
+                                                                  threadgroupLengthCount:32u
+                                                                             multiRegion:isRaggedGrid
+                                                                               forDevice:cb.owner
+                                                                              descriptor:&variantDesc];
+                if (variantPlan && variantDesc.stage) {
+                    activePlan = variantPlan;
+                    desc = &variantDesc;
+                }
+            }
+        } else if ([cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:imageblockWidth:imageblockHeight:threadgroupLengths:threadgroupLengthCount:forDevice:descriptor:)]) {
             @synchronized (cb.owner) {
                 id variantPlan = [cb.owner.pipelineProvider prepareComputeVariantForPlan:state.plan
                                                                                localSize:local

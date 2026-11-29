@@ -30,6 +30,14 @@ A840EmitStatus a840_gfx_sds_emit_bindless(A840CmdStream *cs,
 A840EmitStatus a840_gfx_sds_emit_consts(A840CmdStream *cs,
                                         const A840GfxConstUpload *upload);
 
+/* Encode A8XX CP_LOAD_STATE6_{GEOM,FRAG}(ST6_UBO=2, SS6_DIRECT=0) UBO state
+ * (consts_ubo / driver_params_ubo; Mesa tu_shader.cc:2084-2122). */
+A840EmitStatus a840_gfx_sds_emit_ubo(A840CmdStream *cs,
+                                     uint32_t stage,
+                                     uint32_t dst_off,
+                                     uint64_t gpu_va,
+                                     uint32_t size_vec4s);
+
 typedef struct A840GfxVfdBuffer {
     uint64_t gpu_va;
     uint32_t size_bytes;

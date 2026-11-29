@@ -5,12 +5,20 @@
  *   NativeAdrenoMetalDevice : _MTLDevice -initWithAcceleratorPort:
  * Gated strictly on sibling NativeAdrenoMetal.publish marker; zero fallback. */
 #import <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #import "A840MTLDevice.h"
 #import "A840MTLDiagnostics.h"
 #import "A840MTLPipelineProvider.h"
 #import "A840MTLScanoutBridge.h"
 #import "A840MTLSystemSPI.h"
+#include "AdrenoCompileABI.h"
+#include "a840_emit_ops.h"
+#include "a840_gfx_bind_sds.h"
+#include "a840_ir3_io_info.h"
+#include "gen/a840_bitfields.h"
 #include "../core/a840_production_router.h"
+#include "../core/a840_runtime_cmd.h"
+#include "../core/a840_runtime_device.h"
 #include "../core/a840_system_frontend_core.h"
 
 #include <dlfcn.h>
@@ -106,6 +114,784 @@ static BOOL resolvePublishPolicy(A840SysPublishPolicy *outPolicy)
     return a840_sys_resolve_publish_marker(info.dli_fname, getprogname(), markerReadable, outPolicy) == A840_SYS_OK;
 }
 
+
+/* ============================================================================
+ * Wave 12.17 (sys018) One-Shot Silicon Self-Test Probe (A840PROBE)
+ * Runs ONCE at backboardd init (< 15 ms, 2 s hard timeout per CB, zero leaks)
+ * to verify 2D blit/clear, 3D alias.rt, 3D R8Unorm swizzle + consts_ubo, and
+ * Compute SLM + driver_params_ubo + consts_ubo directly on Adreno 840 silicon.
+ * ============================================================================ */
+/* Auto-generated SPIR-V 1.0 binaries for sys018 A840PROBE silicon self-test. */
+
+static const uint32_t kProbeTriVsSpv[134] = {
+    0x07230203u, 0x00010000u, 0x00000000u, 0x0000001au, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0007000fu, 0x00000000u, 0x0000000eu, 0x6e69616du, 0x00000000u, 0x00000008u,
+    0x00000009u, 0x00040047u, 0x00000008u, 0x0000000bu, 0x0000002au, 0x00040047u, 0x00000009u, 0x0000000bu,
+    0x00000000u, 0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u, 0x00000001u, 0x00040015u, 0x00000003u,
+    0x00000020u, 0x00000000u, 0x00030016u, 0x00000004u, 0x00000020u, 0x00040017u, 0x00000005u, 0x00000004u,
+    0x00000004u, 0x00040020u, 0x00000006u, 0x00000001u, 0x00000003u, 0x00040020u, 0x00000007u, 0x00000003u,
+    0x00000005u, 0x0004003bu, 0x00000006u, 0x00000008u, 0x00000001u, 0x0004003bu, 0x00000007u, 0x00000009u,
+    0x00000003u, 0x0004002bu, 0x00000003u, 0x0000000au, 0x00000001u, 0x0004002bu, 0x00000003u, 0x0000000bu,
+    0x00000002u, 0x0004002bu, 0x00000004u, 0x0000000cu, 0x00000000u, 0x0004002bu, 0x00000004u, 0x0000000du,
+    0x3f800000u, 0x00050036u, 0x00000001u, 0x0000000eu, 0x00000000u, 0x00000002u, 0x000200f8u, 0x0000000fu,
+    0x0004003du, 0x00000003u, 0x00000010u, 0x00000008u, 0x000500c7u, 0x00000003u, 0x00000011u, 0x00000010u,
+    0x0000000au, 0x000500c4u, 0x00000003u, 0x00000012u, 0x00000011u, 0x0000000bu, 0x00040070u, 0x00000004u,
+    0x00000013u, 0x00000012u, 0x00050083u, 0x00000004u, 0x00000014u, 0x00000013u, 0x0000000du, 0x000500c7u,
+    0x00000003u, 0x00000015u, 0x00000010u, 0x0000000bu, 0x000500c4u, 0x00000003u, 0x00000016u, 0x00000015u,
+    0x0000000au, 0x00040070u, 0x00000004u, 0x00000017u, 0x00000016u, 0x00050083u, 0x00000004u, 0x00000018u,
+    0x00000017u, 0x0000000du, 0x00070050u, 0x00000005u, 0x00000019u, 0x00000014u, 0x00000018u, 0x0000000cu,
+    0x0000000du, 0x0003003eu, 0x00000009u, 0x00000019u, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t kProbeAliasFsSpv[78] = {
+    0x07230203u, 0x00010000u, 0x00000000u, 0x0000000eu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0006000fu, 0x00000004u, 0x0000000cu, 0x6e69616du, 0x00000000u, 0x00000006u,
+    0x00030010u, 0x0000000cu, 0x00000007u, 0x00040047u, 0x00000006u, 0x0000001eu, 0x00000000u, 0x00020013u,
+    0x00000001u, 0x00030021u, 0x00000002u, 0x00000001u, 0x00030016u, 0x00000003u, 0x00000020u, 0x00040017u,
+    0x00000004u, 0x00000003u, 0x00000004u, 0x00040020u, 0x00000005u, 0x00000003u, 0x00000004u, 0x0004003bu,
+    0x00000005u, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000003u, 0x00000007u, 0x3e800000u, 0x0004002bu,
+    0x00000003u, 0x00000008u, 0x3f000000u, 0x0004002bu, 0x00000003u, 0x00000009u, 0x3f400000u, 0x0004002bu,
+    0x00000003u, 0x0000000au, 0x3f800000u, 0x0007002cu, 0x00000004u, 0x0000000bu, 0x00000007u, 0x00000008u,
+    0x00000009u, 0x0000000au, 0x00050036u, 0x00000001u, 0x0000000cu, 0x00000000u, 0x00000002u, 0x000200f8u,
+    0x0000000du, 0x0003003eu, 0x00000006u, 0x0000000bu, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t kProbeSwizConstsFsSpv[641] = {
+    0x07230203u, 0x00010000u, 0x00000000u, 0x00000081u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u, 0x0000006cu, 0x6e69616du, 0x00000000u, 0x00000010u,
+    0x00000011u, 0x00030010u, 0x0000006cu, 0x00000007u, 0x00040047u, 0x0000000eu, 0x00000022u, 0x00000000u,
+    0x00040047u, 0x0000000eu, 0x00000021u, 0x00000000u, 0x00040047u, 0x0000000fu, 0x00000022u, 0x00000001u,
+    0x00040047u, 0x0000000fu, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000010u, 0x0000000bu, 0x0000000fu,
+    0x00040047u, 0x00000011u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u,
+    0x00000001u, 0x00040015u, 0x00000003u, 0x00000020u, 0x00000000u, 0x00030016u, 0x00000004u, 0x00000020u,
+    0x00040017u, 0x00000005u, 0x00000004u, 0x00000002u, 0x00040017u, 0x00000006u, 0x00000004u, 0x00000004u,
+    0x00090019u, 0x00000007u, 0x00000004u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u,
+    0x00000000u, 0x0002001au, 0x00000008u, 0x0003001bu, 0x00000009u, 0x00000007u, 0x00040020u, 0x0000000au,
+    0x00000000u, 0x00000007u, 0x00040020u, 0x0000000bu, 0x00000000u, 0x00000008u, 0x00040020u, 0x0000000cu,
+    0x00000001u, 0x00000006u, 0x00040020u, 0x0000000du, 0x00000003u, 0x00000006u, 0x0004003bu, 0x0000000au,
+    0x0000000eu, 0x00000000u, 0x0004003bu, 0x0000000bu, 0x0000000fu, 0x00000000u, 0x0004003bu, 0x0000000cu,
+    0x00000010u, 0x00000001u, 0x0004003bu, 0x0000000du, 0x00000011u, 0x00000003u, 0x0004002bu, 0x00000003u,
+    0x00000012u, 0x00000010u, 0x0004001cu, 0x00000013u, 0x00000006u, 0x00000012u, 0x0004002bu, 0x00000004u,
+    0x00000014u, 0x3f000000u, 0x0004002bu, 0x00000004u, 0x00000015u, 0x3e800000u, 0x0004002bu, 0x00000004u,
+    0x00000016u, 0x3f400000u, 0x0004002bu, 0x00000004u, 0x00000017u, 0x3f800000u, 0x0007002cu, 0x00000006u,
+    0x00000018u, 0x00000014u, 0x00000015u, 0x00000016u, 0x00000017u, 0x0004002bu, 0x00000004u, 0x00000019u,
+    0x3f080000u, 0x0004002bu, 0x00000004u, 0x0000001au, 0x3e900000u, 0x0004002bu, 0x00000004u, 0x0000001bu,
+    0x3f380000u, 0x0004002bu, 0x00000004u, 0x0000001cu, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x0000001du,
+    0x00000019u, 0x0000001au, 0x0000001bu, 0x0000001cu, 0x0004002bu, 0x00000004u, 0x0000001eu, 0x3f100000u,
+    0x0004002bu, 0x00000004u, 0x0000001fu, 0x3ea00000u, 0x0004002bu, 0x00000004u, 0x00000020u, 0x3f300000u,
+    0x0004002bu, 0x00000004u, 0x00000021u, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x00000022u, 0x0000001eu,
+    0x0000001fu, 0x00000020u, 0x00000021u, 0x0004002bu, 0x00000004u, 0x00000023u, 0x3f180000u, 0x0004002bu,
+    0x00000004u, 0x00000024u, 0x3eb00000u, 0x0004002bu, 0x00000004u, 0x00000025u, 0x3f280000u, 0x0004002bu,
+    0x00000004u, 0x00000026u, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x00000027u, 0x00000023u, 0x00000024u,
+    0x00000025u, 0x00000026u, 0x0004002bu, 0x00000004u, 0x00000028u, 0x3f200000u, 0x0004002bu, 0x00000004u,
+    0x00000029u, 0x3ec00000u, 0x0004002bu, 0x00000004u, 0x0000002au, 0x3f200000u, 0x0004002bu, 0x00000004u,
+    0x0000002bu, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x0000002cu, 0x00000028u, 0x00000029u, 0x0000002au,
+    0x0000002bu, 0x0004002bu, 0x00000004u, 0x0000002du, 0x3f280000u, 0x0004002bu, 0x00000004u, 0x0000002eu,
+    0x3ed00000u, 0x0004002bu, 0x00000004u, 0x0000002fu, 0x3f180000u, 0x0004002bu, 0x00000004u, 0x00000030u,
+    0x3f800000u, 0x0007002cu, 0x00000006u, 0x00000031u, 0x0000002du, 0x0000002eu, 0x0000002fu, 0x00000030u,
+    0x0004002bu, 0x00000004u, 0x00000032u, 0x3f300000u, 0x0004002bu, 0x00000004u, 0x00000033u, 0x3ee00000u,
+    0x0004002bu, 0x00000004u, 0x00000034u, 0x3f100000u, 0x0004002bu, 0x00000004u, 0x00000035u, 0x3f800000u,
+    0x0007002cu, 0x00000006u, 0x00000036u, 0x00000032u, 0x00000033u, 0x00000034u, 0x00000035u, 0x0004002bu,
+    0x00000004u, 0x00000037u, 0x3f380000u, 0x0004002bu, 0x00000004u, 0x00000038u, 0x3ef00000u, 0x0004002bu,
+    0x00000004u, 0x00000039u, 0x3f080000u, 0x0004002bu, 0x00000004u, 0x0000003au, 0x3f800000u, 0x0007002cu,
+    0x00000006u, 0x0000003bu, 0x00000037u, 0x00000038u, 0x00000039u, 0x0000003au, 0x0004002bu, 0x00000004u,
+    0x0000003cu, 0x3f000000u, 0x0004002bu, 0x00000004u, 0x0000003du, 0x3f000000u, 0x0004002bu, 0x00000004u,
+    0x0000003eu, 0x3f000000u, 0x0004002bu, 0x00000004u, 0x0000003fu, 0x3f800000u, 0x0007002cu, 0x00000006u,
+    0x00000040u, 0x0000003cu, 0x0000003du, 0x0000003eu, 0x0000003fu, 0x0004002bu, 0x00000004u, 0x00000041u,
+    0x3f080000u, 0x0004002bu, 0x00000004u, 0x00000042u, 0x3f080000u, 0x0004002bu, 0x00000004u, 0x00000043u,
+    0x3ef00000u, 0x0004002bu, 0x00000004u, 0x00000044u, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x00000045u,
+    0x00000041u, 0x00000042u, 0x00000043u, 0x00000044u, 0x0004002bu, 0x00000004u, 0x00000046u, 0x3f100000u,
+    0x0004002bu, 0x00000004u, 0x00000047u, 0x3f100000u, 0x0004002bu, 0x00000004u, 0x00000048u, 0x3ee00000u,
+    0x0004002bu, 0x00000004u, 0x00000049u, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x0000004au, 0x00000046u,
+    0x00000047u, 0x00000048u, 0x00000049u, 0x0004002bu, 0x00000004u, 0x0000004bu, 0x3f180000u, 0x0004002bu,
+    0x00000004u, 0x0000004cu, 0x3f180000u, 0x0004002bu, 0x00000004u, 0x0000004du, 0x3ed00000u, 0x0004002bu,
+    0x00000004u, 0x0000004eu, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x0000004fu, 0x0000004bu, 0x0000004cu,
+    0x0000004du, 0x0000004eu, 0x0004002bu, 0x00000004u, 0x00000050u, 0x3f200000u, 0x0004002bu, 0x00000004u,
+    0x00000051u, 0x3f200000u, 0x0004002bu, 0x00000004u, 0x00000052u, 0x3ec00000u, 0x0004002bu, 0x00000004u,
+    0x00000053u, 0x3f800000u, 0x0007002cu, 0x00000006u, 0x00000054u, 0x00000050u, 0x00000051u, 0x00000052u,
+    0x00000053u, 0x0004002bu, 0x00000004u, 0x00000055u, 0x3f280000u, 0x0004002bu, 0x00000004u, 0x00000056u,
+    0x3f280000u, 0x0004002bu, 0x00000004u, 0x00000057u, 0x3eb00000u, 0x0004002bu, 0x00000004u, 0x00000058u,
+    0x3f800000u, 0x0007002cu, 0x00000006u, 0x00000059u, 0x00000055u, 0x00000056u, 0x00000057u, 0x00000058u,
+    0x0004002bu, 0x00000004u, 0x0000005au, 0x3f300000u, 0x0004002bu, 0x00000004u, 0x0000005bu, 0x3f300000u,
+    0x0004002bu, 0x00000004u, 0x0000005cu, 0x3ea00000u, 0x0004002bu, 0x00000004u, 0x0000005du, 0x3f800000u,
+    0x0007002cu, 0x00000006u, 0x0000005eu, 0x0000005au, 0x0000005bu, 0x0000005cu, 0x0000005du, 0x0004002bu,
+    0x00000004u, 0x0000005fu, 0x3f380000u, 0x0004002bu, 0x00000004u, 0x00000060u, 0x3f380000u, 0x0004002bu,
+    0x00000004u, 0x00000061u, 0x3e900000u, 0x0004002bu, 0x00000004u, 0x00000062u, 0x3f800000u, 0x0007002cu,
+    0x00000006u, 0x00000063u, 0x0000005fu, 0x00000060u, 0x00000061u, 0x00000062u, 0x0013002cu, 0x00000013u,
+    0x00000064u, 0x00000018u, 0x0000001du, 0x00000022u, 0x00000027u, 0x0000002cu, 0x00000031u, 0x00000036u,
+    0x0000003bu, 0x00000040u, 0x00000045u, 0x0000004au, 0x0000004fu, 0x00000054u, 0x00000059u, 0x0000005eu,
+    0x00000063u, 0x00040020u, 0x00000065u, 0x00000006u, 0x00000013u, 0x00040020u, 0x00000066u, 0x00000006u,
+    0x00000006u, 0x0005003bu, 0x00000065u, 0x00000067u, 0x00000006u, 0x00000064u, 0x0004002bu, 0x00000003u,
+    0x00000068u, 0x0000000fu, 0x0004002bu, 0x00000004u, 0x00000069u, 0x00000000u, 0x0004002bu, 0x00000004u,
+    0x0000006au, 0x3f000000u, 0x0005002cu, 0x00000005u, 0x0000006bu, 0x0000006au, 0x0000006au, 0x00050036u,
+    0x00000001u, 0x0000006cu, 0x00000000u, 0x00000002u, 0x000200f8u, 0x0000006du, 0x0004003du, 0x00000006u,
+    0x0000006eu, 0x00000010u, 0x00050051u, 0x00000004u, 0x0000006fu, 0x0000006eu, 0x00000000u, 0x0004006eu,
+    0x00000003u, 0x00000070u, 0x0000006fu, 0x000500c7u, 0x00000003u, 0x00000071u, 0x00000070u, 0x00000068u,
+    0x00050041u, 0x00000066u, 0x00000072u, 0x00000067u, 0x00000071u, 0x0004003du, 0x00000006u, 0x00000073u,
+    0x00000072u, 0x0004003du, 0x00000007u, 0x00000074u, 0x0000000eu, 0x0004003du, 0x00000008u, 0x00000075u,
+    0x0000000fu, 0x00050056u, 0x00000009u, 0x00000076u, 0x00000074u, 0x00000075u, 0x00070058u, 0x00000006u,
+    0x00000077u, 0x00000076u, 0x0000006bu, 0x00000002u, 0x00000069u, 0x00050051u, 0x00000004u, 0x00000078u,
+    0x00000077u, 0x00000000u, 0x00050051u, 0x00000004u, 0x00000079u, 0x00000077u, 0x00000003u, 0x00050051u,
+    0x00000004u, 0x0000007au, 0x00000073u, 0x00000000u, 0x00050051u, 0x00000004u, 0x0000007bu, 0x00000073u,
+    0x00000001u, 0x00050051u, 0x00000004u, 0x0000007cu, 0x00000073u, 0x00000002u, 0x00050051u, 0x00000004u,
+    0x0000007du, 0x00000073u, 0x00000003u, 0x00050085u, 0x00000004u, 0x0000007eu, 0x00000078u, 0x0000007au,
+    0x00050085u, 0x00000004u, 0x0000007fu, 0x00000079u, 0x0000007du, 0x00070050u, 0x00000006u, 0x00000080u,
+    0x0000007eu, 0x0000007bu, 0x0000007cu, 0x0000007fu, 0x0003003eu, 0x00000011u, 0x00000080u, 0x000100fdu,
+    0x00010038u,
+};
+
+static const uint32_t kProbeCsSlmUboSpv[695] = {
+    0x07230203u, 0x00010000u, 0x00000000u, 0x0000008cu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0008000fu, 0x00000005u, 0x00000072u, 0x6e69616du, 0x00000000u, 0x00000013u,
+    0x00000014u, 0x00000015u, 0x00060010u, 0x00000072u, 0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u,
+    0x00040047u, 0x00000012u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000012u, 0x00000021u, 0x00000000u,
+    0x00040047u, 0x00000013u, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x00000014u, 0x0000000bu, 0x0000001du,
+    0x00040047u, 0x00000015u, 0x0000000bu, 0x00000018u, 0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u,
+    0x00000001u, 0x00040015u, 0x00000003u, 0x00000020u, 0x00000000u, 0x00040015u, 0x00000004u, 0x00000020u,
+    0x00000001u, 0x00030016u, 0x00000005u, 0x00000020u, 0x00040017u, 0x00000006u, 0x00000003u, 0x00000002u,
+    0x00040017u, 0x00000007u, 0x00000003u, 0x00000003u, 0x00040017u, 0x00000008u, 0x00000005u, 0x00000004u,
+    0x00090019u, 0x00000009u, 0x00000005u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u,
+    0x00000004u, 0x0004002bu, 0x00000003u, 0x0000000au, 0x00000040u, 0x0004001cu, 0x0000000bu, 0x00000003u,
+    0x0000000au, 0x00040020u, 0x0000000cu, 0x00000004u, 0x0000000bu, 0x00040020u, 0x0000000du, 0x00000004u,
+    0x00000003u, 0x00040020u, 0x0000000eu, 0x00000000u, 0x00000009u, 0x00040020u, 0x0000000fu, 0x00000001u,
+    0x00000007u, 0x00040020u, 0x00000010u, 0x00000001u, 0x00000003u, 0x0004003bu, 0x0000000cu, 0x00000011u,
+    0x00000004u, 0x0004003bu, 0x0000000eu, 0x00000012u, 0x00000000u, 0x0004003bu, 0x0000000fu, 0x00000013u,
+    0x00000001u, 0x0004003bu, 0x00000010u, 0x00000014u, 0x00000001u, 0x0004003bu, 0x0000000fu, 0x00000015u,
+    0x00000001u, 0x0004002bu, 0x00000003u, 0x00000016u, 0x00000010u, 0x0004001cu, 0x00000017u, 0x00000008u,
+    0x00000016u, 0x0004002bu, 0x00000005u, 0x00000018u, 0x3f000000u, 0x0004002bu, 0x00000005u, 0x00000019u,
+    0x3e800000u, 0x0004002bu, 0x00000005u, 0x0000001au, 0x3f400000u, 0x0004002bu, 0x00000005u, 0x0000001bu,
+    0x3f800000u, 0x0007002cu, 0x00000008u, 0x0000001cu, 0x00000018u, 0x00000019u, 0x0000001au, 0x0000001bu,
+    0x0004002bu, 0x00000005u, 0x0000001du, 0x3f080000u, 0x0004002bu, 0x00000005u, 0x0000001eu, 0x3e900000u,
+    0x0004002bu, 0x00000005u, 0x0000001fu, 0x3f380000u, 0x0004002bu, 0x00000005u, 0x00000020u, 0x3f800000u,
+    0x0007002cu, 0x00000008u, 0x00000021u, 0x0000001du, 0x0000001eu, 0x0000001fu, 0x00000020u, 0x0004002bu,
+    0x00000005u, 0x00000022u, 0x3f100000u, 0x0004002bu, 0x00000005u, 0x00000023u, 0x3ea00000u, 0x0004002bu,
+    0x00000005u, 0x00000024u, 0x3f300000u, 0x0004002bu, 0x00000005u, 0x00000025u, 0x3f800000u, 0x0007002cu,
+    0x00000008u, 0x00000026u, 0x00000022u, 0x00000023u, 0x00000024u, 0x00000025u, 0x0004002bu, 0x00000005u,
+    0x00000027u, 0x3f180000u, 0x0004002bu, 0x00000005u, 0x00000028u, 0x3eb00000u, 0x0004002bu, 0x00000005u,
+    0x00000029u, 0x3f280000u, 0x0004002bu, 0x00000005u, 0x0000002au, 0x3f800000u, 0x0007002cu, 0x00000008u,
+    0x0000002bu, 0x00000027u, 0x00000028u, 0x00000029u, 0x0000002au, 0x0004002bu, 0x00000005u, 0x0000002cu,
+    0x3f200000u, 0x0004002bu, 0x00000005u, 0x0000002du, 0x3ec00000u, 0x0004002bu, 0x00000005u, 0x0000002eu,
+    0x3f200000u, 0x0004002bu, 0x00000005u, 0x0000002fu, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x00000030u,
+    0x0000002cu, 0x0000002du, 0x0000002eu, 0x0000002fu, 0x0004002bu, 0x00000005u, 0x00000031u, 0x3f280000u,
+    0x0004002bu, 0x00000005u, 0x00000032u, 0x3ed00000u, 0x0004002bu, 0x00000005u, 0x00000033u, 0x3f180000u,
+    0x0004002bu, 0x00000005u, 0x00000034u, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x00000035u, 0x00000031u,
+    0x00000032u, 0x00000033u, 0x00000034u, 0x0004002bu, 0x00000005u, 0x00000036u, 0x3f300000u, 0x0004002bu,
+    0x00000005u, 0x00000037u, 0x3ee00000u, 0x0004002bu, 0x00000005u, 0x00000038u, 0x3f100000u, 0x0004002bu,
+    0x00000005u, 0x00000039u, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x0000003au, 0x00000036u, 0x00000037u,
+    0x00000038u, 0x00000039u, 0x0004002bu, 0x00000005u, 0x0000003bu, 0x3f380000u, 0x0004002bu, 0x00000005u,
+    0x0000003cu, 0x3ef00000u, 0x0004002bu, 0x00000005u, 0x0000003du, 0x3f080000u, 0x0004002bu, 0x00000005u,
+    0x0000003eu, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x0000003fu, 0x0000003bu, 0x0000003cu, 0x0000003du,
+    0x0000003eu, 0x0004002bu, 0x00000005u, 0x00000040u, 0x3f000000u, 0x0004002bu, 0x00000005u, 0x00000041u,
+    0x3f000000u, 0x0004002bu, 0x00000005u, 0x00000042u, 0x3f000000u, 0x0004002bu, 0x00000005u, 0x00000043u,
+    0x3f800000u, 0x0007002cu, 0x00000008u, 0x00000044u, 0x00000040u, 0x00000041u, 0x00000042u, 0x00000043u,
+    0x0004002bu, 0x00000005u, 0x00000045u, 0x3f080000u, 0x0004002bu, 0x00000005u, 0x00000046u, 0x3f080000u,
+    0x0004002bu, 0x00000005u, 0x00000047u, 0x3ef00000u, 0x0004002bu, 0x00000005u, 0x00000048u, 0x3f800000u,
+    0x0007002cu, 0x00000008u, 0x00000049u, 0x00000045u, 0x00000046u, 0x00000047u, 0x00000048u, 0x0004002bu,
+    0x00000005u, 0x0000004au, 0x3f100000u, 0x0004002bu, 0x00000005u, 0x0000004bu, 0x3f100000u, 0x0004002bu,
+    0x00000005u, 0x0000004cu, 0x3ee00000u, 0x0004002bu, 0x00000005u, 0x0000004du, 0x3f800000u, 0x0007002cu,
+    0x00000008u, 0x0000004eu, 0x0000004au, 0x0000004bu, 0x0000004cu, 0x0000004du, 0x0004002bu, 0x00000005u,
+    0x0000004fu, 0x3f180000u, 0x0004002bu, 0x00000005u, 0x00000050u, 0x3f180000u, 0x0004002bu, 0x00000005u,
+    0x00000051u, 0x3ed00000u, 0x0004002bu, 0x00000005u, 0x00000052u, 0x3f800000u, 0x0007002cu, 0x00000008u,
+    0x00000053u, 0x0000004fu, 0x00000050u, 0x00000051u, 0x00000052u, 0x0004002bu, 0x00000005u, 0x00000054u,
+    0x3f200000u, 0x0004002bu, 0x00000005u, 0x00000055u, 0x3f200000u, 0x0004002bu, 0x00000005u, 0x00000056u,
+    0x3ec00000u, 0x0004002bu, 0x00000005u, 0x00000057u, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x00000058u,
+    0x00000054u, 0x00000055u, 0x00000056u, 0x00000057u, 0x0004002bu, 0x00000005u, 0x00000059u, 0x3f280000u,
+    0x0004002bu, 0x00000005u, 0x0000005au, 0x3f280000u, 0x0004002bu, 0x00000005u, 0x0000005bu, 0x3eb00000u,
+    0x0004002bu, 0x00000005u, 0x0000005cu, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x0000005du, 0x00000059u,
+    0x0000005au, 0x0000005bu, 0x0000005cu, 0x0004002bu, 0x00000005u, 0x0000005eu, 0x3f300000u, 0x0004002bu,
+    0x00000005u, 0x0000005fu, 0x3f300000u, 0x0004002bu, 0x00000005u, 0x00000060u, 0x3ea00000u, 0x0004002bu,
+    0x00000005u, 0x00000061u, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x00000062u, 0x0000005eu, 0x0000005fu,
+    0x00000060u, 0x00000061u, 0x0004002bu, 0x00000005u, 0x00000063u, 0x3f380000u, 0x0004002bu, 0x00000005u,
+    0x00000064u, 0x3f380000u, 0x0004002bu, 0x00000005u, 0x00000065u, 0x3e900000u, 0x0004002bu, 0x00000005u,
+    0x00000066u, 0x3f800000u, 0x0007002cu, 0x00000008u, 0x00000067u, 0x00000063u, 0x00000064u, 0x00000065u,
+    0x00000066u, 0x0013002cu, 0x00000017u, 0x00000068u, 0x0000001cu, 0x00000021u, 0x00000026u, 0x0000002bu,
+    0x00000030u, 0x00000035u, 0x0000003au, 0x0000003fu, 0x00000044u, 0x00000049u, 0x0000004eu, 0x00000053u,
+    0x00000058u, 0x0000005du, 0x00000062u, 0x00000067u, 0x00040020u, 0x00000069u, 0x00000006u, 0x00000017u,
+    0x00040020u, 0x0000006au, 0x00000006u, 0x00000008u, 0x0005003bu, 0x00000069u, 0x0000006bu, 0x00000006u,
+    0x00000068u, 0x0004002bu, 0x00000003u, 0x0000006cu, 0x0000000fu, 0x0004002bu, 0x00000003u, 0x0000006du,
+    0x0000003fu, 0x0004002bu, 0x00000003u, 0x0000006eu, 0x00000002u, 0x0004002bu, 0x00000003u, 0x0000006fu,
+    0x00000108u, 0x0004002bu, 0x00000005u, 0x00000070u, 0x42800000u, 0x0004002bu, 0x00000005u, 0x00000071u,
+    0x41800000u, 0x00050036u, 0x00000001u, 0x00000072u, 0x00000000u, 0x00000002u, 0x000200f8u, 0x00000073u,
+    0x0004003du, 0x00000007u, 0x00000074u, 0x00000013u, 0x00050051u, 0x00000003u, 0x00000075u, 0x00000074u,
+    0x00000000u, 0x00050051u, 0x00000003u, 0x00000076u, 0x00000074u, 0x00000001u, 0x0004003du, 0x00000003u,
+    0x00000077u, 0x00000014u, 0x0004003du, 0x00000007u, 0x00000078u, 0x00000015u, 0x00050051u, 0x00000003u,
+    0x00000079u, 0x00000078u, 0x00000000u, 0x000500c6u, 0x00000003u, 0x0000007au, 0x00000077u, 0x0000006du,
+    0x00050080u, 0x00000003u, 0x0000007bu, 0x0000007au, 0x00000079u, 0x00050041u, 0x0000000du, 0x0000007cu,
+    0x00000011u, 0x00000077u, 0x0003003eu, 0x0000007cu, 0x0000007bu, 0x000400e0u, 0x0000006eu, 0x0000006eu,
+    0x0000006fu, 0x00050041u, 0x0000000du, 0x0000007du, 0x00000011u, 0x0000007au, 0x0004003du, 0x00000003u,
+    0x0000007eu, 0x0000007du, 0x000500c7u, 0x00000003u, 0x0000007fu, 0x0000007eu, 0x0000006du, 0x00040070u,
+    0x00000005u, 0x00000080u, 0x0000007fu, 0x00050088u, 0x00000005u, 0x00000081u, 0x00000080u, 0x00000070u,
+    0x000500c7u, 0x00000003u, 0x00000082u, 0x00000075u, 0x0000006cu, 0x00050041u, 0x0000006au, 0x00000083u,
+    0x0000006bu, 0x00000082u, 0x0004003du, 0x00000008u, 0x00000084u, 0x00000083u, 0x00050051u, 0x00000005u,
+    0x00000085u, 0x00000084u, 0x00000001u, 0x00050051u, 0x00000005u, 0x00000086u, 0x00000084u, 0x00000003u,
+    0x00040070u, 0x00000005u, 0x00000087u, 0x00000079u, 0x00050088u, 0x00000005u, 0x00000088u, 0x00000087u,
+    0x00000071u, 0x00070050u, 0x00000008u, 0x00000089u, 0x00000081u, 0x00000085u, 0x00000088u, 0x00000086u,
+    0x00050050u, 0x00000006u, 0x0000008au, 0x00000075u, 0x00000076u, 0x0004003du, 0x00000009u, 0x0000008bu,
+    0x00000012u, 0x00040063u, 0x0000008bu, 0x0000008au, 0x00000089u, 0x000100fdu, 0x00010038u,
+};
+
+
+static A840CompileTarget a840ProbeTarget(void)
+{
+    A840CompileTarget t{};
+    t.abi_version = ADRENO_COMPILE_ABI_VERSION;
+    t.chip_id = A840_KAANAPALI_CHIP_ID;
+    t.num_slices = 3u;
+    t.num_ccu = 6u;
+    t.highest_bank_bit = 16u;
+    t.ubwc_swizzle = 6u;
+    t.macrotile_mode = 1u;
+    return t;
+}
+
+static A840RtBuffer *a840ProbeUploadBuf(A840RtDevice *rt, const void *src, size_t bytes)
+{
+    if (!rt || !src || bytes == 0u) return nullptr;
+    const size_t allocBytes = (bytes < 64u ? 64u : ((bytes + 63u) & ~size_t(63u)));
+    A840RtBufferDesc desc{};
+    desc.size_bytes = allocBytes;
+    desc.alignment = 4096u;
+    desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_SHADER | A840_BUF_USAGE_CPU_VISIBLE;
+    A840RtBuffer *bo = nullptr;
+    if (a840_rt_buffer_create(rt, &desc, &bo) != A840_RT_OK || !bo) return nullptr;
+    if (bo->cpu_ptr) {
+        memset(bo->cpu_ptr, 0, allocBytes);
+        memcpy(bo->cpu_ptr, src, bytes);
+    }
+    return bo;
+}
+
+static bool a840ProbeCompile(A840RtDevice *rt, uint32_t stage, const uint32_t *spv, size_t nwords,
+                             A840CompiledStage *outStage, A840Ir3StageIoInfo *outIo,
+                             A840RtBuffer **outCode, A840RtBuffer **outConst)
+{
+    *outCode = nullptr;
+    *outConst = nullptr;
+    memset(outStage, 0, sizeof(*outStage));
+    memset(outIo, 0, sizeof(*outIo));
+    A840CompileTarget tgt = a840ProbeTarget();
+    A840StageInput in{};
+    in.abi_version = ADRENO_COMPILE_ABI_VERSION;
+    in.stage = stage;
+    in.spirv_words = spv;
+    in.spirv_bytes = nwords * sizeof(uint32_t);
+    in.entry_point = "main";
+    if (stage == A840_STAGE_COMPUTE) {
+        in.local_size[0] = 8u;
+        in.local_size[1] = 8u;
+        in.local_size[2] = 1u;
+    }
+    in.sample_count = 1u;
+    char err[128] = {};
+    if (a840_compile_stage(&tgt, &in, outStage, err, sizeof(err)) != A840_COMPILE_OK) return false;
+    (void)a840_ir3_get_stage_io_info(outStage, outIo);
+    *outCode = a840ProbeUploadBuf(rt, outStage->isa_words,
+                                  static_cast<size_t>(outStage->isa_dwords) * sizeof(uint32_t));
+    if (!*outCode) {
+        a840_compile_stage_free(outStage);
+        return false;
+    }
+    if (outIo->consts_ubo_idx >= 0 && outStage->const_data_words && outStage->const_data_dwords > 0u) {
+        const size_t rawB = static_cast<size_t>(outStage->const_data_dwords) * sizeof(uint32_t);
+        const size_t needB = outIo->constant_data_size > rawB ? outIo->constant_data_size : rawB;
+        *outConst = a840ProbeUploadBuf(rt, outStage->const_data_words, needB);
+        if (!*outConst) {
+            a840_rt_buffer_release(*outCode);
+            *outCode = nullptr;
+            a840_compile_stage_free(outStage);
+            return false;
+        }
+    }
+    return true;
+}
+
+static A840RtTexture *a840ProbeCreateLinearTex(A840RtDevice *rt, uint32_t mtlFmt, uint32_t w, uint32_t h,
+                                               uint32_t usage, uint8_t fillByte)
+{
+    A840RtTextureDesc td{};
+    td.mtl_pixel_format = mtlFmt;
+    td.tex_type = A840_TEX_2D;
+    td.width = w;
+    td.height = h;
+    td.depth = 1u;
+    td.array_layers = 1u;
+    td.mip_levels = 1u;
+    td.samples = 1u;
+    td.tile_mode = A840_TILE_LINEAR;
+    td.usage_flags = usage | A840_TEX_USAGE_CPU_VISIBLE;
+    A840RtTexture *tex = nullptr;
+    if (a840_rt_texture_create(rt, &td, &tex) != A840_RT_OK || !tex) return nullptr;
+    if (tex->cpu_ptr && tex->alloc_bytes > 0u) {
+        memset(tex->cpu_ptr, fillByte, static_cast<size_t>(tex->alloc_bytes));
+    }
+    return tex;
+}
+
+static void a840ProbeFillGraphicsDesc(const A840CompiledStage *vs, const A840Ir3StageIoInfo *vsIo, A840RtBuffer *vsBo,
+                                      const A840CompiledStage *fs, const A840Ir3StageIoInfo *fsIo, A840RtBuffer *fsBo,
+                                      A840RtGraphicsProgramDesc *out)
+{
+    memset(out, 0, sizeof(*out));
+    A840GraphicsProgramDesc &ed = out->emit_desc;
+    ed.vs.stage = vs;
+    ed.vs.bindless_tex = vsIo->bindless_tex != 0u;
+    ed.vs.bindless_samp = vsIo->bindless_samp != 0u;
+    ed.vs.bindless_uav = vsIo->bindless_uav != 0u;
+    ed.vs.bindless_ubo = vsIo->bindless_ubo != 0u;
+    ed.fs.stage = fs;
+    ed.fs.bindless_tex = fsIo->bindless_tex != 0u;
+    ed.fs.bindless_samp = fsIo->bindless_samp != 0u;
+    ed.fs.bindless_uav = fsIo->bindless_uav != 0u;
+    ed.fs.bindless_ubo = fsIo->bindless_ubo != 0u;
+    ed.vertex_id = vsIo->vs_vertex_id_regid < A840_REGID_UNUSED ? vsIo->vs_vertex_id_regid : A840_REGID_UNUSED;
+    ed.instance_id = A840_REGID_UNUSED;
+    ed.primitive_id = A840_REGID_UNUSED;
+    ed.view_id = A840_REGID_UNUSED;
+    ed.position = vsIo->vs_pos_regid < A840_REGID_UNUSED ? vsIo->vs_pos_regid : A840_REGID_UNUSED;
+    ed.point_size = A840_REGID_UNUSED;
+    ed.fs_inputs.face = A840_REGID_UNUSED;
+    ed.fs_inputs.sample_id = A840_REGID_UNUSED;
+    ed.fs_inputs.sample_mask = A840_REGID_UNUSED;
+    ed.fs_inputs.center_rhw = A840_REGID_UNUSED;
+    ed.fs_inputs.persp_pixel = A840_REGID_UNUSED;
+    ed.fs_inputs.linear_pixel = A840_REGID_UNUSED;
+    ed.fs_inputs.persp_centroid = A840_REGID_UNUSED;
+    ed.fs_inputs.linear_centroid = A840_REGID_UNUSED;
+    ed.fs_inputs.persp_sample = A840_REGID_UNUSED;
+    ed.fs_inputs.linear_sample = A840_REGID_UNUSED;
+    ed.fs_inputs.frag_coord = fsIo->fs_frag_coord_regid < A840_REGID_UNUSED ? fsIo->fs_frag_coord_regid : A840_REGID_UNUSED;
+    ed.fs_inputs.frag_coord_mask = fsIo->fs_frag_coord_mask;
+    ed.fs_inputs.shading_rate = A840_REGID_UNUSED;
+    ed.depth_output = A840_REGID_UNUSED;
+    ed.sample_mask_output = A840_REGID_UNUSED;
+    ed.stencil_output = A840_REGID_UNUSED;
+    for (uint32_t i = 0u; i < A840_MAX_COLOR_TARGETS; ++i) {
+        ed.colors[i].regid = A840_REGID_UNUSED;
+    }
+    const uint8_t reg0 = fsIo->fs_colors[0].regid < A840_REGID_UNUSED ? fsIo->fs_colors[0].regid : A840_REGID_UNUSED;
+    const uint8_t ac0 = fsIo->fs_colors[0].aliased_components & 0xfu;
+    ed.colors[0].regid = reg0;
+    ed.colors[0].aliased_components = ac0;
+    ed.colors[0].component_mask = (reg0 < A840_REGID_UNUSED || ac0 != 0u) ? 0xfu : 0u;
+    ed.colors[0].half_precision = fsIo->fs_colors[0].half_precision != 0u;
+    ed.fs_thread128 = false;
+    out->vs_code_buffer = vsBo;
+    out->fs_code_buffer = fsBo;
+}
+
+static bool a840ProbeCloseU8(uint8_t got, int exp, int tol)
+{
+    const int d = static_cast<int>(got) - exp;
+    return (d >= -tol && d <= tol);
+}
+
+static uint8_t a840ProbeF2U8(float v)
+{
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    return static_cast<uint8_t>(v * 255.0f + 0.5f);
+}
+
+static void a840RunSiliconProbe(A840MTLDevice *device)
+{
+    if (!device || !device.runtime) return;
+    A840RtDevice *rt = device.runtime;
+    constexpr uint32_t kDim = 32u;
+    constexpr uint64_t kTimeoutNs = UINT64_C(2000000000);
+    A840RtQueue *q = nullptr;
+    if (a840_rt_queue_create(rt, A840_QUEUE_PRIORITY_NORMAL, &q) != A840_RT_OK || !q) {
+        a840diag::reportText("A840PROBE INIT_FAIL queue");
+        return;
+    }
+
+    /* Shared fullscreen triangle VS */
+    A840CompiledStage vsSt{};
+    A840Ir3StageIoInfo vsIo{};
+    A840RtBuffer *vsBo = nullptr, *vsConst = nullptr;
+    const bool vsOk = a840ProbeCompile(rt, A840_STAGE_VERTEX, kProbeTriVsSpv,
+                                       sizeof(kProbeTriVsSpv) / sizeof(uint32_t),
+                                       &vsSt, &vsIo, &vsBo, &vsConst);
+
+    /* ---- T1_2D: RenderPass 2D clear (0.25,0.50,0.75,1.0) + 2D Blit src -> dst ---- */
+    {
+        A840RtTexture *src = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim,
+                                                      A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ, 0x11u);
+        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim,
+                                                      A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ, 0x22u);
+        A840RtCmdBuffer *cb = nullptr;
+        A840RtStatus st = (src && dst) ? a840_rt_cb_create(q, nullptr, &cb) : A840_RT_OOM;
+        if (st == A840_RT_OK) {
+            A840RtRenderPassDesc rp{};
+            rp.color_count = 1u;
+            rp.color_targets[0] = src;
+            rp.color_clear[0] = true;
+            rp.color_clear_is_f32[0] = true;
+            rp.color_clear_rgba_f32[0][0] = 0.25f;
+            rp.color_clear_rgba_f32[0][1] = 0.50f;
+            rp.color_clear_rgba_f32[0][2] = 0.75f;
+            rp.color_clear_rgba_f32[0][3] = 1.00f;
+            rp.sample_count = 1u;
+            A840RtRenderEncoder *re = nullptr;
+            st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+            if (st == A840_RT_OK) {
+                st = a840_rt_render_end_pass(re);
+                a840_rt_render_destroy(re);
+            }
+            if (st == A840_RT_OK) {
+                A840RtBlitEncoder *be = nullptr;
+                st = a840_rt_cb_begin_blit(cb, &be);
+                if (st == A840_RT_OK) {
+                    const A840Rect2D r{0u, 0u, kDim, kDim};
+                    st = a840_rt_blit_2d(be, src, &r, dst, &r, A840_FILTER_NEAREST);
+                    if (st == A840_RT_OK) st = a840_rt_blit_end(be);
+                    a840_rt_blit_destroy(be);
+                }
+            }
+            if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+            if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+        }
+        uint32_t matched = 0u, px0 = 0u, pxm = 0u;
+        if (st == A840_RT_OK && dst && dst->cpu_ptr) {
+            const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+            for (uint32_t y = 0u; y < kDim; ++y) {
+                const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
+                for (uint32_t x = 0u; x < kDim; ++x) {
+                    const uint32_t px = row[x];
+                    if (x == 0u && y == 0u) px0 = px;
+                    if (x == 16u && y == 16u) pxm = px;
+                    if (a840ProbeCloseU8(px & 0xffu, 0xbf, 2) &&
+                        a840ProbeCloseU8((px >> 8) & 0xffu, 0x80, 2) &&
+                        a840ProbeCloseU8((px >> 16) & 0xffu, 0x40, 2) &&
+                        a840ProbeCloseU8((px >> 24) & 0xffu, 0xff, 2)) {
+                        ++matched;
+                    }
+                }
+            }
+        }
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840PROBE T1_2D ok=%d m=%u/%u px=%08x/%08x st=%d",
+                 (st == A840_RT_OK && matched == kDim * kDim) ? 1 : 0,
+                 matched, kDim * kDim, px0, pxm, static_cast<int>(st));
+        a840diag::reportText(msg);
+        if (cb) a840_rt_cb_release(cb);
+        if (dst) a840_rt_texture_release(dst);
+        if (src) a840_rt_texture_release(src);
+    }
+
+    /* ---- T2_ALIAS: 3D Fullscreen Triangle + alias.rt Constant FS ---- */
+    {
+        A840CompiledStage fsSt{};
+        A840Ir3StageIoInfo fsIo{};
+        A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
+        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x33u);
+        A840RtCmdBuffer *cb = nullptr;
+        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeAliasFsSpv,
+                                                   sizeof(kProbeAliasFsSpv) / sizeof(uint32_t),
+                                                   &fsSt, &fsIo, &fsBo, &fsConst);
+        A840RtStatus st = (fsOk && dst) ? a840_rt_cb_create(q, nullptr, &cb) : A840_RT_STATE_ERROR;
+        if (st == A840_RT_OK) {
+            A840RtRenderPassDesc rp{};
+            rp.color_count = 1u;
+            rp.color_targets[0] = dst;
+            rp.color_clear[0] = true;
+            rp.color_clear_is_f32[0] = true;
+            rp.sample_count = 1u;
+            A840RtRenderEncoder *re = nullptr;
+            st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+            if (st == A840_RT_OK) {
+                A840RtGraphicsProgramDesc gp{};
+                a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp);
+                A840RtRenderStateDesc rs{};
+                rs.viewport_count = 1u;
+                rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                rs.scissor_count = 1u;
+                rs.scissors[0] = {0u, 0u, kDim, kDim};
+                rs.line_width = 1.0f;
+                rs.sample_mask = 0xffffu;
+                rs.color_blends[0].write_mask = 0xfu;
+                A840RtDrawDesc dd{};
+                dd.primitive = A840_PRIM_TRIANGLES;
+                dd.index_type = A840_INDEX_NONE;
+                dd.count = 3u;
+                dd.instance_count = 1u;
+                st = a840_rt_render_set_program(re, &gp);
+                if (st == A840_RT_OK) st = a840_rt_render_set_state(re, &rs);
+                if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                if (st == A840_RT_OK) st = a840_rt_render_end_pass(re);
+                a840_rt_render_destroy(re);
+            }
+            if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+            if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+        }
+        uint32_t matched = 0u, px0 = 0u, pxm = 0u;
+        if (st == A840_RT_OK && dst && dst->cpu_ptr) {
+            const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+            for (uint32_t y = 0u; y < kDim; ++y) {
+                const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
+                for (uint32_t x = 0u; x < kDim; ++x) {
+                    const uint32_t px = row[x];
+                    if (x == 0u && y == 0u) px0 = px;
+                    if (x == 16u && y == 16u) pxm = px;
+                    if (a840ProbeCloseU8(px & 0xffu, 0xbf, 2) &&
+                        a840ProbeCloseU8((px >> 8) & 0xffu, 0x80, 2) &&
+                        a840ProbeCloseU8((px >> 16) & 0xffu, 0x40, 2) &&
+                        a840ProbeCloseU8((px >> 24) & 0xffu, 0xff, 2)) {
+                        ++matched;
+                    }
+                }
+            }
+        }
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840PROBE T2_ALIAS ok=%d m=%u/%u ac=0x%x px=%08x/%08x st=%d",
+                 (st == A840_RT_OK && matched == kDim * kDim) ? 1 : 0,
+                 matched, kDim * kDim, static_cast<unsigned>(fsIo.fs_colors[0].aliased_components),
+                 px0, pxm, static_cast<int>(st));
+        a840diag::reportText(msg);
+        if (cb) a840_rt_cb_release(cb);
+        if (dst) a840_rt_texture_release(dst);
+        if (fsConst) a840_rt_buffer_release(fsConst);
+        if (fsBo) a840_rt_buffer_release(fsBo);
+        if (fsOk) a840_compile_stage_free(&fsSt);
+    }
+
+    /* ---- T3_SWIZ: 3D Bindless R8Unorm (A=1 fdl6_format_swiz) + consts_ubo (ST6_UBO=2) ---- */
+    {
+        A840CompiledStage fsSt{};
+        A840Ir3StageIoInfo fsIo{};
+        A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
+        A840RtTexture *r8Tex = a840ProbeCreateLinearTex(rt, 10u, kDim, kDim, A840_TEX_USAGE_SHADER_READ, 0x80u);
+        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x44u);
+        A840RtBuffer *descBo = nullptr;
+        A840RtBuffer *sdsBo = nullptr;
+        A840RtCmdBuffer *cb = nullptr;
+        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeSwizConstsFsSpv,
+                                                   sizeof(kProbeSwizConstsFsSpv) / sizeof(uint32_t),
+                                                   &fsSt, &fsIo, &fsBo, &fsConst);
+        A840RtStatus st = (fsOk && r8Tex && dst && fsConst && fsIo.consts_ubo_idx >= 0)
+                              ? a840_rt_cb_create(q, nullptr, &cb)
+                              : A840_RT_STATE_ERROR;
+        if (st == A840_RT_OK) {
+            uint8_t descMem[128] = {};
+            memcpy(descMem, r8Tex->tex_const, sizeof(r8Tex->tex_const));
+            A840SampDescInput si{};
+            si.min_filter = A840_FILTER_NEAREST;
+            si.mag_filter = A840_FILTER_NEAREST;
+            si.mip_filter = A840_MIP_NONE;
+            si.address_s = A840_ADDRESS_CLAMP_TO_EDGE;
+            si.address_t = A840_ADDRESS_CLAMP_TO_EDGE;
+            si.address_r = A840_ADDRESS_CLAMP_TO_EDGE;
+            si.max_aniso = 1u;
+            si.compare_func = A840_COMPARE_DISABLED;
+            uint32_t sampW[A840_SAMP_CONST_DWORDS] = {};
+            if (a840_encode_samp_const(&si, sampW) == A840_EMIT_OK) {
+                memcpy(descMem + 64u, sampW, sizeof(sampW));
+            }
+            descBo = a840ProbeUploadBuf(rt, descMem, sizeof(descMem));
+            uint32_t sdsWords[64] = {};
+            A840CmdStream sdsCs{};
+            if (descBo && a840_cs_init(&sdsCs, sdsWords, 64u, nullptr, 0u) == A840_EMIT_OK) {
+                const uint64_t setVas[2] = {descBo->gpu_va, descBo->gpu_va + 64u};
+                const uint32_t uboBytes = fsIo.constant_data_size ? fsIo.constant_data_size : fsSt.const_data_dwords * 4u;
+                const uint32_t uboVec4 = (uboBytes + 15u) / 16u;
+                if (a840_gfx_sds_emit_bindless(&sdsCs, 2u, setVas) == A840_EMIT_OK &&
+                    a840_gfx_sds_emit_ubo(&sdsCs, A840_STAGE_FRAGMENT,
+                                          static_cast<uint32_t>(fsIo.consts_ubo_idx),
+                                          fsConst->gpu_va, uboVec4) == A840_EMIT_OK) {
+                    sdsBo = a840ProbeUploadBuf(rt, sdsWords, sdsCs.used_dwords * sizeof(uint32_t));
+                }
+            }
+            if (!descBo || !sdsBo) st = A840_RT_OOM;
+            if (st == A840_RT_OK) {
+                A840RtRenderPassDesc rp{};
+                rp.color_count = 1u;
+                rp.color_targets[0] = dst;
+                rp.color_clear[0] = true;
+                rp.color_clear_is_f32[0] = true;
+                rp.sample_count = 1u;
+                A840RtRenderEncoder *re = nullptr;
+                st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+                if (st == A840_RT_OK) {
+                    A840RtGraphicsProgramDesc gp{};
+                    a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp);
+                    A840RtRenderStateDesc rs{};
+                    rs.viewport_count = 1u;
+                    rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                    rs.scissor_count = 1u;
+                    rs.scissors[0] = {0u, 0u, kDim, kDim};
+                    rs.line_width = 1.0f;
+                    rs.sample_mask = 0xffffu;
+                    rs.color_blends[0].write_mask = 0xfu;
+                    A840RtSdsGroupDesc grp{};
+                    grp.group_id = 0u;
+                    grp.enable_mask = A840_SDS_SYSMEM;
+                    grp.state_dwords = static_cast<uint32_t>(sdsCs.used_dwords);
+                    grp.state_buffer = sdsBo;
+                    A840RtDrawDesc dd{};
+                    dd.primitive = A840_PRIM_TRIANGLES;
+                    dd.index_type = A840_INDEX_NONE;
+                    dd.count = 3u;
+                    dd.instance_count = 1u;
+                    st = a840_rt_render_set_program(re, &gp);
+                    if (st == A840_RT_OK) st = a840_rt_render_set_state(re, &rs);
+                    if (st == A840_RT_OK) st = a840_rt_render_retain_texture(re, r8Tex);
+                    if (st == A840_RT_OK) st = a840_rt_render_retain_buffer(re, descBo);
+                    if (st == A840_RT_OK) st = a840_rt_render_retain_buffer(re, fsConst);
+                    if (st == A840_RT_OK) st = a840_rt_render_set_sds(re, &grp, 1u);
+                    if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                    if (st == A840_RT_OK) st = a840_rt_render_end_pass(re);
+                    a840_rt_render_destroy(re);
+                }
+                if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+                if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+            }
+        }
+        uint32_t matched = 0u, px0 = 0u, px1 = 0u;
+        if (st == A840_RT_OK && dst && dst->cpu_ptr) {
+            const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+            for (uint32_t y = 0u; y < kDim; ++y) {
+                const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
+                for (uint32_t x = 0u; x < kDim; ++x) {
+                    const uint32_t px = row[x];
+                    if (x == 0u && y == 0u) px0 = px;
+                    if (x == 1u && y == 0u) px1 = px;
+                    const uint32_t k = x & 15u;
+                    const int expR = a840ProbeF2U8((128.0f / 255.0f) * (0.50f + 0.03125f * static_cast<float>(k & 7u)));
+                    const int expG = a840ProbeF2U8(0.25f + 0.03125f * static_cast<float>(k));
+                    const int expB = a840ProbeF2U8(0.75f - 0.03125f * static_cast<float>(k));
+                    if (a840ProbeCloseU8(px & 0xffu, expB, 2) &&
+                        a840ProbeCloseU8((px >> 8) & 0xffu, expG, 2) &&
+                        a840ProbeCloseU8((px >> 16) & 0xffu, expR, 2) &&
+                        a840ProbeCloseU8((px >> 24) & 0xffu, 255, 2)) {
+                        ++matched;
+                    }
+                }
+            }
+        }
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840PROBE T3_SWIZ ok=%d m=%u/%u cu=%d px=%08x/%08x st=%d",
+                 (st == A840_RT_OK && matched == kDim * kDim) ? 1 : 0,
+                 matched, kDim * kDim, fsIo.consts_ubo_idx, px0, px1, static_cast<int>(st));
+        a840diag::reportText(msg);
+        if (cb) a840_rt_cb_release(cb);
+        if (sdsBo) a840_rt_buffer_release(sdsBo);
+        if (descBo) a840_rt_buffer_release(descBo);
+        if (dst) a840_rt_texture_release(dst);
+        if (r8Tex) a840_rt_texture_release(r8Tex);
+        if (fsConst) a840_rt_buffer_release(fsConst);
+        if (fsBo) a840_rt_buffer_release(fsBo);
+        if (fsOk) a840_compile_stage_free(&fsSt);
+    }
+
+    /* ---- T4_CS: Compute (8,8,1) SLM + Barrier + driver_params_ubo + consts_ubo + stib ---- */
+    {
+        A840CompiledStage csSt{};
+        A840Ir3StageIoInfo csIo{};
+        A840RtBuffer *csBo = nullptr, *csConst = nullptr;
+        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 70u, kDim, kDim, A840_TEX_USAGE_SHADER_WRITE, 0x55u);
+        A840RtBuffer *descBo = nullptr;
+        A840RtCmdBuffer *cb = nullptr;
+        const bool csOk = a840ProbeCompile(rt, A840_STAGE_COMPUTE, kProbeCsSlmUboSpv,
+                                           sizeof(kProbeCsSlmUboSpv) / sizeof(uint32_t),
+                                           &csSt, &csIo, &csBo, &csConst);
+        A840RtStatus st = (csOk && dst && csConst && csIo.consts_ubo_idx >= 0 && csIo.driver_params_ubo_idx >= 0)
+                              ? a840_rt_cb_create(q, nullptr, &cb)
+                              : A840_RT_STATE_ERROR;
+        if (st == A840_RT_OK) {
+            uint32_t storW[A840_TEX_CONST_DWORDS] = {};
+            if (a840_rt_texture_encode_storage_level(dst, 0u, storW) == A840_RT_OK) {
+                descBo = a840ProbeUploadBuf(rt, storW, sizeof(storW));
+            }
+            if (!descBo) st = A840_RT_OOM;
+        }
+        if (st == A840_RT_OK) {
+            A840RtComputeEncoder *ce = nullptr;
+            st = a840_rt_cb_begin_compute(cb, &ce);
+            if (st == A840_RT_OK) {
+                A840RtComputePipelineDesc cp{};
+                cp.stage = &csSt;
+                cp.code_buffer = csBo;
+                cp.bindless_tex = csIo.bindless_tex != 0u;
+                cp.bindless_samp = csIo.bindless_samp != 0u;
+                cp.bindless_uav = csIo.bindless_uav != 0u;
+                cp.bindless_ubo = csIo.bindless_ubo != 0u;
+                cp.local_id_regid = csIo.cs_local_id_regid < A840_REGID_UNUSED ? csIo.cs_local_id_regid : A840_REGID_UNUSED;
+                cp.wg_id_regid = csIo.cs_wg_id_regid < A840_REGID_UNUSED ? csIo.cs_wg_id_regid : A840_REGID_UNUSED;
+                A840RtBuffer *tables[1] = {descBo};
+                const uint64_t offs[1] = {0u};
+                const uint32_t cuBytes = csIo.constant_data_size ? csIo.constant_data_size : csSt.const_data_dwords * 4u;
+                const uint32_t cuVec4 = (cuBytes + 15u) / 16u;
+                const uint32_t dpVec4 = (csIo.driver_params_ubo_size + 3u) / 4u;
+                const uint32_t dpWords[16] = {4u, 4u, 1u, 3u, 0u, 0u, 0u, 64u, 8u, 8u, 1u, 6u, 0u, 0u, 0u, 0u};
+                A840RtBuffer *dpBo = nullptr;
+                uint64_t dpOff = 0u, dpVa = 0u;
+                void *dpCpu = nullptr;
+                st = a840_rt_compute_set_pipeline(ce, &cp);
+                if (st == A840_RT_OK) st = a840_rt_compute_retain_texture(ce, dst);
+                if (st == A840_RT_OK) st = a840_rt_compute_set_bindless(ce, 1u, tables, offs);
+                if (st == A840_RT_OK) {
+                    st = a840_rt_compute_set_ubo(ce, static_cast<uint32_t>(csIo.consts_ubo_idx), csConst, 0u, cuVec4);
+                }
+                if (st == A840_RT_OK) {
+                    const size_t dpAlloc = static_cast<size_t>(dpVec4) * 16u < 64u ? 64u : static_cast<size_t>(dpVec4) * 16u;
+                    st = a840_rt_compute_alloc_transient(ce, dpAlloc, 64u, &dpBo, &dpOff, &dpCpu, &dpVa);
+                    (void)dpVa;
+                    if (st == A840_RT_OK && dpBo && dpCpu) {
+                        memset(dpCpu, 0, dpAlloc);
+                        memcpy(dpCpu, dpWords, sizeof(dpWords) < dpAlloc ? sizeof(dpWords) : dpAlloc);
+                        st = a840_rt_compute_set_ubo(ce, static_cast<uint32_t>(csIo.driver_params_ubo_idx),
+                                                     dpBo, dpOff, dpVec4);
+                    }
+                }
+                if (st == A840_RT_OK) st = a840_rt_compute_dispatch_threadgroups(ce, kDim / 8u, kDim / 8u, 1u);
+                if (st == A840_RT_OK) st = a840_rt_compute_end(ce);
+                a840_rt_compute_destroy(ce);
+            }
+            if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+            if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+        }
+        uint32_t matched = 0u, px0 = 0u, px1 = 0u;
+        if (st == A840_RT_OK && dst && dst->cpu_ptr) {
+            const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+            for (uint32_t y = 0u; y < kDim; ++y) {
+                const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
+                for (uint32_t x = 0u; x < kDim; ++x) {
+                    const uint32_t px = row[x];
+                    if (x == 0u && y == 0u) px0 = px;
+                    if (x == 1u && y == 0u) px1 = px;
+                    const uint32_t lid = (y & 7u) * 8u + (x & 7u);
+                    const uint32_t k = x & 15u;
+                    const int expR = a840ProbeF2U8(static_cast<float>((lid + 4u) & 63u) / 64.0f);
+                    const int expG = a840ProbeF2U8(0.25f + 0.03125f * static_cast<float>(k));
+                    const int expB = a840ProbeF2U8(4.0f / 16.0f);
+                    if (a840ProbeCloseU8(px & 0xffu, expR, 2) &&
+                        a840ProbeCloseU8((px >> 8) & 0xffu, expG, 2) &&
+                        a840ProbeCloseU8((px >> 16) & 0xffu, expB, 2) &&
+                        a840ProbeCloseU8((px >> 24) & 0xffu, 255, 2)) {
+                        ++matched;
+                    }
+                }
+            }
+        }
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840PROBE T4_CS ok=%d m=%u/%u cu=%d dp=%d px=%08x/%08x st=%d",
+                 (st == A840_RT_OK && matched == kDim * kDim) ? 1 : 0,
+                 matched, kDim * kDim, csIo.consts_ubo_idx, csIo.driver_params_ubo_idx,
+                 px0, px1, static_cast<int>(st));
+        a840diag::reportText(msg);
+        if (cb) a840_rt_cb_release(cb);
+        if (descBo) a840_rt_buffer_release(descBo);
+        if (dst) a840_rt_texture_release(dst);
+        if (csConst) a840_rt_buffer_release(csConst);
+        if (csBo) a840_rt_buffer_release(csBo);
+        if (csOk) a840_compile_stage_free(&csSt);
+    }
+
+    if (vsConst) a840_rt_buffer_release(vsConst);
+    if (vsBo) a840_rt_buffer_release(vsBo);
+    if (vsOk) a840_compile_stage_free(&vsSt);
+    a840_rt_queue_destroy(q);
+}
+
 static id<MTLDevice> createSystemDeviceForPort(unsigned port, const A840SysPublishPolicy *policy)
 {
     if (!port || !policy || !policy->allow_device_creation) return nil;
@@ -178,6 +964,10 @@ static id<MTLDevice> createSystemDeviceForPort(unsigned port, const A840SysPubli
     if (isRenderServer || isHwTest) a840diag::markPort(port, 0x6802u);
 
     if (isRenderServer) {
+        static dispatch_once_t sProbeOnce;
+        dispatch_once(&sProbeOnce, ^{
+            a840RunSiliconProbe(device);
+        });
         [device.scanoutBridge startGopScanoutLoopWithAcceleratorPort:port];
     }
     if (isRenderServer || isHwTest) a840diag::markPort(port, 0x6803u);
