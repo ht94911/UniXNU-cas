@@ -525,7 +525,10 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
             rp.color_count = 1u;
             rp.color_targets[0] = src;
             rp.color_clear[0] = true;
-            rp.color_clear_values[0] = 0xff4080bfu;
+            rp.color_clear_values[0][0] = 0x40u;
+            rp.color_clear_values[0][1] = 0x80u;
+            rp.color_clear_values[0][2] = 0xbfu;
+            rp.color_clear_values[0][3] = 0xffu;
             rp.color_clear_is_f32[0] = true;
             rp.color_clear_rgba_f32[0][0] = 0.25f;
             rp.color_clear_rgba_f32[0][1] = 0.50f;
