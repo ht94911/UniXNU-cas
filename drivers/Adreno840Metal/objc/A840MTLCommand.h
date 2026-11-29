@@ -37,6 +37,7 @@
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)commitAndWaitSync;
 - (void)notePhase3RenderPass:(BOOL)gmem
              memorylessDepth:(BOOL)memorylessDepth
                 fbfetchDraws:(uint32_t)fbfetchDraws

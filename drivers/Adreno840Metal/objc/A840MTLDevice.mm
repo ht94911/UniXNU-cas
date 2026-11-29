@@ -217,8 +217,10 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
         if (error) *error = a840_metal_error(A840_RT_OOM, @"Could not initialize native system frontend core");
         return nil;
     }
-    _workQueue = dispatch_queue_create("org.unixnu.adreno840.submit", DISPATCH_QUEUE_SERIAL);
-    _callbackQueue = dispatch_queue_create("org.unixnu.adreno840.callbacks", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t uiAttr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    _workQueue = dispatch_queue_create("org.unixnu.adreno840.submit", uiAttr);
+    _callbackQueue = dispatch_queue_create("org.unixnu.adreno840.callbacks", uiAttr);
     dispatch_queue_set_specific(_callbackQueue, &callbackKey, (__bridge void *)self, nullptr);
     _surfaceBoCache = [NSMapTable strongToWeakObjectsMapTable];
     _scanoutBridge = [[A840MTLScanoutBridge alloc] initWithDevice:self];
@@ -240,6 +242,12 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
 
 - (void)dealloc
 {
+    if ([_pipelineProvider respondsToSelector:@selector(invalidateCachesForDevice:)]) {
+        [(id)_pipelineProvider performSelector:@selector(invalidateCachesForDevice:) withObject:self];
+    }
+    _pipelineProvider = nil;
+    _scanoutBridge = nil;
+    _surfaceBoCache = nil;
     if (_systemFrontend) {
         a840_sys_frontend_destroy(_systemFrontend);
         _systemFrontend = nullptr;
@@ -473,7 +481,7 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     }
     A840RtComputePipelineDesc desc{};
     id plan;
-    @synchronized (self) { plan = [_pipelineProvider prepareCompute:function forDevice:self descriptor:&desc]; }
+    plan = [_pipelineProvider prepareCompute:function forDevice:self descriptor:&desc];
     A840MTLComputePipelineState *pipeline = [[A840MTLComputePipelineState alloc]
         initWithOwner:self function:function descriptor:&desc plan:plan];
     if (pipeline.nativeDescriptor) return pipeline;
@@ -500,9 +508,7 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     if ([_pipelineProvider respondsToSelector:@selector(prepareComputeWithDescriptor:forDevice:descriptor:)]) {
         A840RtComputePipelineDesc desc{};
         id plan;
-        @synchronized (self) {
-            plan = [_pipelineProvider prepareComputeWithDescriptor:descriptor forDevice:self descriptor:&desc];
-        }
+        plan = [_pipelineProvider prepareComputeWithDescriptor:descriptor forDevice:self descriptor:&desc];
         A840MTLComputePipelineState *pipeline = [[A840MTLComputePipelineState alloc]
             initWithOwner:self function:descriptor.computeFunction descriptor:&desc plan:plan];
         if (pipeline.nativeDescriptor) return pipeline;
@@ -559,7 +565,7 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     }
     A840RtGraphicsProgramDesc desc{};
     id plan;
-    @synchronized (self) { plan = [_pipelineProvider prepareRender:configuration forDevice:self descriptor:&desc]; }
+    plan = [_pipelineProvider prepareRender:configuration forDevice:self descriptor:&desc];
     A840MTLRenderPipelineState *pipeline = [[A840MTLRenderPipelineState alloc]
         initWithOwner:self configuration:configuration descriptor:&desc plan:plan];
     if (pipeline.nativeDescriptor) return pipeline;

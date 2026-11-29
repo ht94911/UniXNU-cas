@@ -26,7 +26,10 @@ enum {
     A840_RT_IB_POOL_MAX = 16u,
     A840_RT_SLAB_POOL_MAX = 16u,
     A840_RT_SLAB_BYTES = 262144u,
-    A840_RT_POOLED_IB_BYTES = 65536u
+    A840_RT_POOLED_IB_BYTES = 65536u,
+    A840_RT_BO_CACHE_MAX = 48u,
+    A840_RT_BO_CACHE_MAX_BYTES = (160u * 1024u * 1024u),
+    A840_RT_BO_CACHE_MAX_ENTRY_BYTES = (32u * 1024u * 1024u)
 };
 
 struct A840RtBuffer;
@@ -51,7 +54,8 @@ enum {
     A840_BUF_USAGE_READ = 1u << 0,
     A840_BUF_USAGE_WRITE = 1u << 1,
     A840_BUF_USAGE_SHADER = 1u << 2,
-    A840_BUF_USAGE_CPU_VISIBLE = 1u << 3
+    A840_BUF_USAGE_CPU_VISIBLE = 1u << 3,
+    A840_BUF_USAGE_NO_ZERO = 1u << 4
 };
 
 enum {
@@ -106,12 +110,30 @@ typedef struct A840RtDevice {
     uint64_t live_textures;
     uint64_t live_queues;
 
-    /* Opt-in BO pools for IB and 256 KiB transient descriptor/SDS slabs (sys012). */
+    /* Opt-in BO pools for IB, 256 KiB slabs (sys012), and general texture/buffer BO cache (sys019). */
     bool bo_pool_enabled;
     struct A840RtBuffer *ib_pool[A840_RT_IB_POOL_MAX];
     size_t ib_pool_count;
     struct A840RtBuffer *slab_pool[A840_RT_SLAB_POOL_MAX];
     size_t slab_pool_count;
+
+    struct {
+        uint64_t bo_handle;
+        uint64_t gpu_va;
+        uint64_t alloc_bytes;
+        uint64_t alignment;
+        void *cpu_ptr;
+        uint32_t cpu_token;
+        bool cpu_mapped;
+        bool writable;
+        uint64_t last_used_seq;
+    } bo_cache[A840_RT_BO_CACHE_MAX];
+    size_t bo_cache_count;
+    uint64_t bo_cache_bytes;
+    uint64_t bo_cache_seq;
+    uint64_t bo_cache_hits;
+    uint64_t bo_cache_misses;
+    uint64_t bo_cache_evictions;
 
     /* Recursive mutex guarding VA allocator, BO pools, refcounts, and KMD BO calls (sys018). */
     pthread_mutex_t lock;
@@ -234,6 +256,13 @@ uint64_t a840_rt_device_border_color_va(const A840RtDevice *device);
 uint64_t a840_rt_device_border_color_bo(const A840RtDevice *device);
 void a840_rt_device_set_bo_pool_enabled(A840RtDevice *device, bool enabled);
 bool a840_rt_device_bo_pool_enabled(const A840RtDevice *device);
+void a840_rt_device_lock(A840RtDevice *device);
+void a840_rt_device_unlock(A840RtDevice *device);
+void a840_rt_device_bo_cache_stats(const A840RtDevice *device,
+                                   uint64_t *hits,
+                                   uint64_t *misses,
+                                   uint64_t *evictions,
+                                   uint64_t *cached_bytes);
 A840RtStatus a840_rt_device_acquire_pooled_bo(A840RtDevice *device,
                                               uint64_t size_bytes,
                                               bool is_slab,

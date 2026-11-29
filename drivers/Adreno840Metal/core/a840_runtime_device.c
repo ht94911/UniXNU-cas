@@ -23,6 +23,28 @@ static void rt_dev_unlock(A840RtDevice *dev)
     }
 }
 
+void a840_rt_device_lock(A840RtDevice *device)
+{
+    rt_dev_lock(device);
+}
+
+void a840_rt_device_unlock(A840RtDevice *device)
+{
+    rt_dev_unlock(device);
+}
+
+void a840_rt_device_bo_cache_stats(const A840RtDevice *device,
+                                   uint64_t *hits,
+                                   uint64_t *misses,
+                                   uint64_t *evictions,
+                                   uint64_t *cached_bytes)
+{
+    if (hits) *hits = device ? device->bo_cache_hits : 0u;
+    if (misses) *misses = device ? device->bo_cache_misses : 0u;
+    if (evictions) *evictions = device ? device->bo_cache_evictions : 0u;
+    if (cached_bytes) *cached_bytes = device ? device->bo_cache_bytes : 0u;
+}
+
 /* Exact Mesa fdl6_format_swiz() + util_format_compose_swizzles() (fd6_view.cc:98-135):
  * Formats without an alpha channel force A -> ONE (while A8Unorm keeps {R,G,B,A} because
  * hardware FMT6_A8_UNORM already delivers (0,0,0,A)). Custom view swizzles compose over this. */
@@ -681,12 +703,158 @@ A840RtStatus a840_rt_device_create(const A840BackendTransport *transport,
     return A840_RT_OK;
 }
 
+static void bo_cache_free_entry_locked(A840RtDevice *device, size_t idx)
+{
+    A840BoUnmapDesc unmap;
+    if (!device || idx >= device->bo_cache_count) {
+        return;
+    }
+    memset(&unmap, 0, sizeof(unmap));
+    unmap.handle = device->bo_cache[idx].bo_handle;
+    unmap.flags = A840_BO_UNMAP_GPU | (device->bo_cache[idx].cpu_mapped ? A840_BO_UNMAP_CPU : 0u);
+    unmap.cpu_token = device->bo_cache[idx].cpu_token;
+    device->transport.ops->bo_unmap(device->transport.ctx, &unmap);
+    device->transport.ops->bo_free(device->transport.ctx, device->bo_cache[idx].bo_handle);
+    a840_va_allocator_free(&device->va_alloc, device->bo_cache[idx].gpu_va, device->bo_cache[idx].alloc_bytes);
+    if (device->bo_cache_bytes >= device->bo_cache[idx].alloc_bytes) {
+        device->bo_cache_bytes -= device->bo_cache[idx].alloc_bytes;
+    } else {
+        device->bo_cache_bytes = 0u;
+    }
+    device->bo_cache_count--;
+    if (idx < device->bo_cache_count) {
+        device->bo_cache[idx] = device->bo_cache[device->bo_cache_count];
+    }
+    memset(&device->bo_cache[device->bo_cache_count], 0, sizeof(device->bo_cache[0]));
+}
+
+static bool bo_cache_acquire_locked(A840RtDevice *device,
+                                    uint64_t alloc_bytes,
+                                    uint64_t align,
+                                    bool want_cpu_map,
+                                    bool want_writable,
+                                    uint64_t *out_handle,
+                                    uint64_t *out_va,
+                                    uint64_t *out_alloc_bytes,
+                                    void **out_cpu_ptr,
+                                    uint32_t *out_cpu_token)
+{
+    size_t best = (size_t)-1;
+    uint64_t best_bytes = UINT64_MAX;
+    uint64_t max_bytes;
+    size_t i;
+
+    if (!device || !device->bo_pool_enabled || device->bo_cache_count == 0u ||
+        alloc_bytes == 0u || alloc_bytes > A840_RT_BO_CACHE_MAX_ENTRY_BYTES) {
+        if (device && device->bo_pool_enabled && alloc_bytes > 0u &&
+            alloc_bytes <= A840_RT_BO_CACHE_MAX_ENTRY_BYTES) {
+            device->bo_cache_misses++;
+        }
+        return false;
+    }
+    max_bytes = alloc_bytes + (alloc_bytes >> 3u);
+    if (max_bytes < alloc_bytes) {
+        max_bytes = UINT64_MAX;
+    }
+    for (i = 0u; i < device->bo_cache_count; ++i) {
+        const uint64_t eb = device->bo_cache[i].alloc_bytes;
+        if (device->bo_cache[i].cpu_mapped != want_cpu_map ||
+            device->bo_cache[i].writable != want_writable) {
+            continue;
+        }
+        if (eb < alloc_bytes || eb > max_bytes) {
+            continue;
+        }
+        if (align > A840_RT_PAGE_BYTES && (device->bo_cache[i].gpu_va % align) != 0u) {
+            continue;
+        }
+        if (eb < best_bytes) {
+            best = i;
+            best_bytes = eb;
+            if (eb == alloc_bytes) {
+                break;
+            }
+        }
+    }
+    if (best == (size_t)-1) {
+        device->bo_cache_misses++;
+        return false;
+    }
+    *out_handle = device->bo_cache[best].bo_handle;
+    *out_va = device->bo_cache[best].gpu_va;
+    *out_alloc_bytes = device->bo_cache[best].alloc_bytes;
+    *out_cpu_ptr = device->bo_cache[best].cpu_ptr;
+    *out_cpu_token = device->bo_cache[best].cpu_token;
+    if (device->bo_cache_bytes >= device->bo_cache[best].alloc_bytes) {
+        device->bo_cache_bytes -= device->bo_cache[best].alloc_bytes;
+    } else {
+        device->bo_cache_bytes = 0u;
+    }
+    device->bo_cache_count--;
+    if (best < device->bo_cache_count) {
+        device->bo_cache[best] = device->bo_cache[device->bo_cache_count];
+    }
+    memset(&device->bo_cache[device->bo_cache_count], 0, sizeof(device->bo_cache[0]));
+    device->bo_cache_hits++;
+    return true;
+}
+
+static bool bo_cache_recycle_locked(A840RtDevice *device,
+                                    uint64_t bo_handle,
+                                    uint64_t gpu_va,
+                                    uint64_t alloc_bytes,
+                                    uint64_t alignment,
+                                    void *cpu_ptr,
+                                    uint32_t cpu_token,
+                                    bool cpu_mapped,
+                                    bool writable)
+{
+    size_t idx;
+    if (!device || !device->bo_pool_enabled || bo_handle == 0u || gpu_va == 0u ||
+        alloc_bytes < A840_RT_PAGE_BYTES || alloc_bytes > A840_RT_BO_CACHE_MAX_ENTRY_BYTES) {
+        return false;
+    }
+    while (device->bo_cache_count >= A840_RT_BO_CACHE_MAX ||
+           (device->bo_cache_count > 0u &&
+            device->bo_cache_bytes + alloc_bytes > A840_RT_BO_CACHE_MAX_BYTES)) {
+        size_t victim = 0u;
+        uint64_t oldest = device->bo_cache[0].last_used_seq;
+        size_t i;
+        for (i = 1u; i < device->bo_cache_count; ++i) {
+            if (device->bo_cache[i].last_used_seq < oldest) {
+                oldest = device->bo_cache[i].last_used_seq;
+                victim = i;
+            }
+        }
+        bo_cache_free_entry_locked(device, victim);
+        device->bo_cache_evictions++;
+    }
+    if (device->bo_cache_bytes + alloc_bytes > A840_RT_BO_CACHE_MAX_BYTES) {
+        return false;
+    }
+    idx = device->bo_cache_count++;
+    device->bo_cache[idx].bo_handle = bo_handle;
+    device->bo_cache[idx].gpu_va = gpu_va;
+    device->bo_cache[idx].alloc_bytes = alloc_bytes;
+    device->bo_cache[idx].alignment = alignment ? alignment : A840_RT_PAGE_BYTES;
+    device->bo_cache[idx].cpu_ptr = cpu_ptr;
+    device->bo_cache[idx].cpu_token = cpu_token;
+    device->bo_cache[idx].cpu_mapped = cpu_mapped;
+    device->bo_cache[idx].writable = writable;
+    device->bo_cache[idx].last_used_seq = ++device->bo_cache_seq;
+    device->bo_cache_bytes += alloc_bytes;
+    return true;
+}
+
 static void drain_bo_pools(A840RtDevice *device)
 {
     size_t i;
+    bool prev_enabled;
     if (!device) {
         return;
     }
+    prev_enabled = device->bo_pool_enabled;
+    device->bo_pool_enabled = false;
     for (i = 0u; i < device->ib_pool_count; ++i) {
         a840_rt_buffer_release(device->ib_pool[i]);
         device->ib_pool[i] = NULL;
@@ -697,6 +865,11 @@ static void drain_bo_pools(A840RtDevice *device)
         device->slab_pool[i] = NULL;
     }
     device->slab_pool_count = 0u;
+    while (device->bo_cache_count > 0u) {
+        bo_cache_free_entry_locked(device, device->bo_cache_count - 1u);
+    }
+    device->bo_cache_bytes = 0u;
+    device->bo_pool_enabled = prev_enabled;
 }
 
 void a840_rt_device_set_bo_pool_enabled(A840RtDevice *device, bool enabled)
@@ -746,7 +919,7 @@ A840RtStatus a840_rt_device_acquire_pooled_bo(A840RtDevice *device,
     memset(&desc, 0, sizeof(desc));
     desc.size_bytes = size_bytes;
     desc.alignment = A840_RT_PAGE_BYTES;
-    desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+    desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE | A840_BUF_USAGE_NO_ZERO;
     st = a840_rt_buffer_create(device, &desc, out_buffer);
     rt_dev_unlock(device);
     return st;
@@ -926,49 +1099,62 @@ A840RtStatus a840_rt_buffer_create(A840RtDevice *device,
     }
 
     rt_dev_lock(device);
-    st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes, align, &gpu_va);
-    if (st != A840_RT_OK) {
-        rt_dev_unlock(device);
-        return st;
-    }
-
-    if (desc->host_import) {
-        A840BoImportDesc imp;
-        imp.host_ptr = desc->host_ptr;
-        imp.bytes = alloc_bytes;
-        tst = device->transport.ops->bo_import(device->transport.ctx, &imp, &bo_handle);
-    } else {
-        A840BoAllocDesc alloc_desc;
-        alloc_desc.bytes = alloc_bytes;
-        alloc_desc.align_log2 = align_log2;
-        alloc_desc.contiguous = 0u;
-        tst = device->transport.ops->bo_alloc(device->transport.ctx, &alloc_desc, &bo_handle);
-    }
-    if (tst != A840_TRANSPORT_OK) {
-        a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
-        rt_dev_unlock(device);
-        return (tst == A840_TRANSPORT_UNSUPPORTED) ? A840_RT_UNSUPPORTED : A840_RT_TRANSPORT_ERROR;
-    }
-
     memset(&map_desc, 0, sizeof(map_desc));
     memset(&map_reply, 0, sizeof(map_reply));
-    map_desc.handle = bo_handle;
-    map_desc.gpu_va = gpu_va;
-    map_desc.flags = A840_BO_MAP_GPU;
-    if (!desc->host_import && (desc->usage_flags & A840_BUF_USAGE_CPU_VISIBLE) != 0u) {
-        map_desc.flags |= A840_BO_MAP_CPU;
-    }
-    map_desc.permissions = A840_BO_PERM_READ |
-                           ((desc->usage_flags & A840_BUF_USAGE_WRITE) != 0u ? A840_BO_PERM_WRITE : 0u);
-    map_desc.writeback = (device->transport_caps.abi_flags & NativeAdrenoParamsV2OwnedCoherent) ? 1u : 0u;
-    map_desc.shareability = A840_BO_SHARE_INNER;
+    {
+        const bool want_cpu_map = !desc->host_import && ((desc->usage_flags & A840_BUF_USAGE_CPU_VISIBLE) != 0u);
+        const bool want_writable = (desc->usage_flags & A840_BUF_USAGE_WRITE) != 0u;
+        uint64_t cached_alloc_bytes = alloc_bytes;
+        bool from_cache = false;
+        map_desc.flags = A840_BO_MAP_GPU | (want_cpu_map ? A840_BO_MAP_CPU : 0u);
+        if (!desc->host_import &&
+            bo_cache_acquire_locked(device, alloc_bytes, align, want_cpu_map, want_writable,
+                                    &bo_handle, &gpu_va, &cached_alloc_bytes,
+                                    &map_reply.cpu_ptr, &map_reply.cpu_token)) {
+            alloc_bytes = cached_alloc_bytes;
+            from_cache = true;
+            if (want_cpu_map && map_reply.cpu_ptr &&
+                (desc->usage_flags & A840_BUF_USAGE_NO_ZERO) == 0u) {
+                memset(map_reply.cpu_ptr, 0, (size_t)desc->size_bytes);
+            }
+        }
+        if (!from_cache) {
+            st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes, align, &gpu_va);
+            if (st != A840_RT_OK) {
+                rt_dev_unlock(device);
+                return st;
+            }
+            if (desc->host_import) {
+                A840BoImportDesc imp;
+                imp.host_ptr = desc->host_ptr;
+                imp.bytes = alloc_bytes;
+                tst = device->transport.ops->bo_import(device->transport.ctx, &imp, &bo_handle);
+            } else {
+                A840BoAllocDesc alloc;
+                memset(&alloc, 0, sizeof(alloc));
+                alloc.bytes = alloc_bytes;
+                alloc.align_log2 = align_log2;
+                tst = device->transport.ops->bo_alloc(device->transport.ctx, &alloc, &bo_handle);
+            }
+            if (tst != A840_TRANSPORT_OK) {
+                a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+                rt_dev_unlock(device);
+                return (tst == A840_TRANSPORT_UNSUPPORTED) ? A840_RT_UNSUPPORTED : A840_RT_TRANSPORT_ERROR;
+            }
+            map_desc.handle = bo_handle;
+            map_desc.gpu_va = gpu_va;
+            map_desc.permissions = A840_BO_PERM_READ | (want_writable ? A840_BO_PERM_WRITE : 0u);
+            map_desc.writeback = (device->transport_caps.abi_flags & NativeAdrenoParamsV2OwnedCoherent) ? 1u : 0u;
+            map_desc.shareability = A840_BO_SHARE_INNER;
 
-    tst = device->transport.ops->bo_map(device->transport.ctx, &map_desc, &map_reply);
-    if (tst != A840_TRANSPORT_OK) {
-        device->transport.ops->bo_free(device->transport.ctx, bo_handle);
-        a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
-        rt_dev_unlock(device);
-        return A840_RT_TRANSPORT_ERROR;
+            tst = device->transport.ops->bo_map(device->transport.ctx, &map_desc, &map_reply);
+            if (tst != A840_TRANSPORT_OK) {
+                device->transport.ops->bo_free(device->transport.ctx, bo_handle);
+                a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+                rt_dev_unlock(device);
+                return A840_RT_TRANSPORT_ERROR;
+            }
+        }
     }
 
     buf = (A840RtBuffer *)calloc(1u, sizeof(*buf));
@@ -1092,7 +1278,12 @@ void a840_rt_buffer_release(A840RtBuffer *buffer)
 
     if (buffer->parent_buffer != NULL) {
         a840_rt_buffer_release(buffer->parent_buffer);
-    } else {
+    } else if (buffer->imported ||
+               !bo_cache_recycle_locked(dev, buffer->bo_handle, buffer->gpu_va,
+                                        buffer->alloc_bytes, buffer->alignment,
+                                        buffer->cpu_ptr, buffer->cpu_token,
+                                        buffer->cpu_mapped,
+                                        (buffer->usage_flags & A840_BUF_USAGE_WRITE) != 0u)) {
         memset(&unmap, 0, sizeof(unmap));
         unmap.handle = buffer->bo_handle;
         unmap.flags = A840_BO_UNMAP_GPU | (buffer->cpu_mapped ? A840_BO_UNMAP_CPU : 0u);
@@ -1449,39 +1640,47 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
 
     uint32_t view_swiz[4];
     rt_dev_lock(device);
-    st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes,
-                                 A840_RT_PAGE_BYTES, &gpu_va);
-    if (st != A840_RT_OK) {
-        rt_dev_unlock(device);
-        return st;
-    }
-
-    memset(&alloc_desc, 0, sizeof(alloc_desc));
-    alloc_desc.bytes = alloc_bytes;
-    alloc_desc.align_log2 = 12u;
-    tst = device->transport.ops->bo_alloc(device->transport.ctx, &alloc_desc, &bo_handle);
-    if (tst != A840_TRANSPORT_OK) {
-        a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
-        rt_dev_unlock(device);
-        return A840_RT_TRANSPORT_ERROR;
-    }
-
     memset(&map_desc, 0, sizeof(map_desc));
     memset(&map_reply, 0, sizeof(map_reply));
-    map_desc.handle = bo_handle;
-    map_desc.gpu_va = gpu_va;
-    map_desc.flags = A840_BO_MAP_GPU |
-                     ((desc->usage_flags & A840_TEX_USAGE_CPU_VISIBLE) ? A840_BO_MAP_CPU : 0u);
-    map_desc.permissions = A840_BO_PERM_READ | A840_BO_PERM_WRITE;
-    map_desc.writeback = (device->transport_caps.abi_flags & NativeAdrenoParamsV2OwnedCoherent) ? 1u : 0u;
-    map_desc.shareability = A840_BO_SHARE_INNER;
+    {
+        const bool want_cpu_map = (desc->usage_flags & A840_TEX_USAGE_CPU_VISIBLE) != 0u;
+        uint64_t cached_alloc_bytes = alloc_bytes;
+        map_desc.flags = A840_BO_MAP_GPU | (want_cpu_map ? A840_BO_MAP_CPU : 0u);
+        if (bo_cache_acquire_locked(device, alloc_bytes, A840_RT_PAGE_BYTES,
+                                    want_cpu_map, true,
+                                    &bo_handle, &gpu_va, &cached_alloc_bytes,
+                                    &map_reply.cpu_ptr, &map_reply.cpu_token)) {
+            alloc_bytes = cached_alloc_bytes;
+        } else {
+            st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes,
+                                         A840_RT_PAGE_BYTES, &gpu_va);
+            if (st != A840_RT_OK) {
+                rt_dev_unlock(device);
+                return st;
+            }
+            memset(&alloc_desc, 0, sizeof(alloc_desc));
+            alloc_desc.bytes = alloc_bytes;
+            alloc_desc.align_log2 = 12u;
+            tst = device->transport.ops->bo_alloc(device->transport.ctx, &alloc_desc, &bo_handle);
+            if (tst != A840_TRANSPORT_OK) {
+                a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+                rt_dev_unlock(device);
+                return A840_RT_TRANSPORT_ERROR;
+            }
+            map_desc.handle = bo_handle;
+            map_desc.gpu_va = gpu_va;
+            map_desc.permissions = A840_BO_PERM_READ | A840_BO_PERM_WRITE;
+            map_desc.writeback = (device->transport_caps.abi_flags & NativeAdrenoParamsV2OwnedCoherent) ? 1u : 0u;
+            map_desc.shareability = A840_BO_SHARE_INNER;
 
-    tst = device->transport.ops->bo_map(device->transport.ctx, &map_desc, &map_reply);
-    if (tst != A840_TRANSPORT_OK) {
-        device->transport.ops->bo_free(device->transport.ctx, bo_handle);
-        a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
-        rt_dev_unlock(device);
-        return A840_RT_TRANSPORT_ERROR;
+            tst = device->transport.ops->bo_map(device->transport.ctx, &map_desc, &map_reply);
+            if (tst != A840_TRANSPORT_OK) {
+                device->transport.ops->bo_free(device->transport.ctx, bo_handle);
+                a840_va_allocator_free(&device->va_alloc, gpu_va, alloc_bytes);
+                rt_dev_unlock(device);
+                return A840_RT_TRANSPORT_ERROR;
+            }
+        }
     }
 
     /* Encode 64-byte A8XX hardware texture descriptor via kits/Adreno840Emit. */
@@ -2064,7 +2263,10 @@ void a840_rt_texture_release(A840RtTexture *texture)
         a840_rt_texture_release(texture->parent_texture);
     } else if (texture->backing_buffer != NULL) {
         a840_rt_buffer_release(texture->backing_buffer);
-    } else {
+    } else if (!bo_cache_recycle_locked(dev, texture->bo_handle, texture->gpu_va,
+                                        texture->alloc_bytes, A840_RT_PAGE_BYTES,
+                                        texture->cpu_ptr, texture->cpu_token,
+                                        texture->cpu_mapped, true)) {
         memset(&unmap, 0, sizeof(unmap));
         unmap.handle = texture->bo_handle;
         unmap.flags = A840_BO_UNMAP_GPU | (texture->cpu_mapped ? A840_BO_UNMAP_CPU : 0u);

@@ -19,6 +19,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <atomic>
+#include <pthread.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -799,6 +800,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     A840MTLFunction *computeFunction;
     MTLLinkedFunctions *computeLinkedFunctions;
     A840RtComputePipelineDesc computeDesc;
+    A840RtGraphicsProgramDesc graphicsDesc;
     NSMutableDictionary<NSString *, A840MTLCompiledPlan *> *computeVariants;
     /* Base compute SPIR-V + specialization metadata for fast in-memory variant compilation
      * on (localSize, imageblockWidth/Height, threadgroupMemoryLengths). */
@@ -884,6 +886,10 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 
 @implementation A840MTLNativePipelineProvider {
     NmbDevice *_translator;
+    pthread_mutex_t _compileLock;
+    BOOL _compileLockInit;
+    NSMutableDictionary<NSData *, A840MTLCompiledPlan *> *_renderCache;
+    NSMutableDictionary<NSData *, A840MTLCompiledPlan *> *_computeCache;
 }
 
 - (instancetype)init
@@ -891,12 +897,77 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     if (!(self = [super init])) return nil;
     _translator = nmb_device_create_a840(0u);
     if (!_translator) return nil;
+    pthread_mutexattr_t mattr;
+    if (pthread_mutexattr_init(&mattr) == 0) {
+        (void)pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
+        if (pthread_mutex_init(&_compileLock, &mattr) == 0) _compileLockInit = YES;
+        (void)pthread_mutexattr_destroy(&mattr);
+    }
+    _renderCache = [NSMutableDictionary new];
+    _computeCache = [NSMutableDictionary new];
     return self;
+}
+
+- (void)invalidateCachesForDevice:(A840MTLDevice *)device
+{
+    A840RtDevice *rtDev = device ? device.runtime : nullptr;
+    if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
+    if (!rtDev) {
+        [_renderCache removeAllObjects];
+        [_computeCache removeAllObjects];
+    } else {
+        NSMutableArray<NSData *> *dropR = [NSMutableArray new];
+        for (NSData *k in _renderCache) {
+            A840MTLCompiledPlan *p = _renderCache[k];
+            if (!p || p->rtDevice == rtDev) [dropR addObject:k];
+        }
+        [_renderCache removeObjectsForKeys:dropR];
+        NSMutableArray<NSData *> *dropC = [NSMutableArray new];
+        for (NSData *k in _computeCache) {
+            A840MTLCompiledPlan *p = _computeCache[k];
+            if (!p || p->rtDevice == rtDev) [dropC addObject:k];
+        }
+        [_computeCache removeObjectsForKeys:dropC];
+    }
+    if (_compileLockInit) (void)pthread_mutex_unlock(&_compileLock);
 }
 
 - (void)dealloc
 {
+    [_renderCache removeAllObjects];
+    [_computeCache removeAllObjects];
+    if (_compileLockInit) {
+        (void)pthread_mutex_destroy(&_compileLock);
+        _compileLockInit = NO;
+    }
     if (_translator) nmb_device_destroy(_translator);
+}
+
+static void a840AppendCacheBytes(std::vector<uint8_t> &buf, const void *ptr, size_t len)
+{
+    const auto *p = static_cast<const uint8_t *>(ptr);
+    buf.insert(buf.end(), p, p + len);
+}
+
+static void a840AppendCacheStr(std::vector<uint8_t> &buf, const char *str)
+{
+    const uint32_t len = str ? static_cast<uint32_t>(std::strlen(str)) : 0u;
+    a840AppendCacheBytes(buf, &len, sizeof(len));
+    if (len) a840AppendCacheBytes(buf, str, len);
+}
+
+static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<NmbFunctionConstant> &consts)
+{
+    const uint32_t n = static_cast<uint32_t>(consts.size());
+    a840AppendCacheBytes(buf, &n, sizeof(n));
+    for (const auto &c : consts) {
+        const uint32_t len32 = static_cast<uint32_t>(c.length);
+        a840AppendCacheBytes(buf, &c.index, sizeof(c.index));
+        a840AppendCacheBytes(buf, &c.mtl_data_type, sizeof(c.mtl_data_type));
+        a840AppendCacheStr(buf, c.name);
+        a840AppendCacheBytes(buf, &len32, sizeof(len32));
+        if (c.bytes && len32) a840AppendCacheBytes(buf, c.bytes, len32);
+    }
 }
 
 - (id<MTLLibrary>)defaultLibraryForDevice:(A840MTLDevice *)device
@@ -1017,60 +1088,81 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     if (!plan || !outRes || stageCount == 0u || stageCount > 2u) return NO;
     *outRes = A840IdentityBindState{};
 
-    /* 1. Assign 1-based global bindless slots (slot 0 is reserved null/zeroed). */
-    NSMutableArray<A840MTLTexture *> *uniqueTextures = [NSMutableArray new];
-    std::vector<A840RtTexture *> uniqueTexNatives;
-    NSMutableArray<A840MTLSamplerState *> *uniqueSamplers = [NSMutableArray new];
-    NSMutableDictionary<NSString *, NSNumber *> *texSlotMap = [NSMutableDictionary new];
-    NSMutableDictionary<NSString *, NSNumber *> *sampSlotMap = [NSMutableDictionary new];
+    /* 1. Assign 1-based global bindless slots (slot 0 is reserved null/zeroed) using zero-alloc stack arrays. */
+    constexpr uint32_t kMaxUniqueTex = 144u;
+    constexpr uint32_t kMaxUniqueSamp = 32u;
+    constexpr uint32_t kMaxLevelRuns = 32u;
+    __unsafe_unretained A840MTLTexture *uniqueTextures[kMaxUniqueTex];
+    A840RtTexture *uniqueTexNatives[kMaxUniqueTex];
+    uint32_t uniqueTexCount = 0u;
+    __unsafe_unretained A840MTLSamplerState *uniqueSamplers[kMaxUniqueSamp];
+    uint32_t uniqueSampCount = 0u;
+    uint16_t texSlotMap[2][A840_BIND_MAX_TEXTURES] = {};
+    uint16_t sampSlotMap[2][A840_BIND_MAX_SAMPLERS] = {};
+    uint16_t levelRunBaseMap[2][A840_BIND_MAX_TEXTURES] = {};
     uint32_t fetchedColorSlots[A840_MAX_COLOR_TARGETS] = {};
     const uint32_t constexprSamplerSlots = plan->constexprSamplers.empty()
                                                ? 1u
                                                : static_cast<uint32_t>(plan->constexprSamplers.size());
 
+    auto addTexSlot = [&](uint32_t s, uint32_t metalIdx, id<MTLTexture> rawTex) {
+        if (![rawTex isKindOfClass:[A840MTLTexture class]]) return;
+        auto *tex = static_cast<A840MTLTexture *>(rawTex);
+        A840RtTexture *rt = tex.native;
+        if (!rt) return;
+        uint32_t slotIdx = 0u;
+        for (uint32_t i = 0u; i < uniqueTexCount; ++i) {
+            if (uniqueTextures[i] == tex && uniqueTexNatives[i] == rt) {
+                slotIdx = i + 1u;
+                break;
+            }
+        }
+        if (slotIdx == 0u) {
+            if (uniqueTexCount >= kMaxUniqueTex) return;
+            uniqueTextures[uniqueTexCount] = tex;
+            uniqueTexNatives[uniqueTexCount] = rt;
+            slotIdx = ++uniqueTexCount;
+        }
+        texSlotMap[s][metalIdx] = static_cast<uint16_t>(slotIdx);
+    };
+
     for (uint32_t s = 0u; s < stageCount; ++s) {
         A840MTLBindings *b = stageBindings[s];
         if (!b) continue;
-        NSArray<NSNumber *> *texKeys = [b.textures.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        for (NSNumber *key in texKeys) {
-            id<MTLTexture> rawTex = b.textures[key];
-            if (![rawTex isKindOfClass:[A840MTLTexture class]]) continue;
-            auto *tex = static_cast<A840MTLTexture *>(rawTex);
-            if (!tex.native) continue;
-            uint32_t slotIdx = 0u;
-            for (NSUInteger i = 0u; i < uniqueTextures.count; ++i) {
-                if (uniqueTextures[i] == tex) {
-                    slotIdx = static_cast<uint32_t>(i + 1u);
-                    break;
-                }
-            }
-            if (slotIdx == 0u) {
-                [uniqueTextures addObject:tex];
-                uniqueTexNatives.push_back(tex.native);
-                slotIdx = static_cast<uint32_t>(uniqueTextures.count);
-            }
-            NSString *tag = [NSString stringWithFormat:@"%u:%u", s, key.unsignedIntValue];
-            texSlotMap[tag] = @(slotIdx);
+        uint64_t lo = b->_texMaskLo;
+        while (lo) {
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(lo));
+            lo &= lo - 1u;
+            addTexSlot(s, idx, b->_texs[idx]);
         }
-        NSArray<NSNumber *> *sampKeys = [b.samplers.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        for (NSNumber *key in sampKeys) {
-            id<MTLSamplerState> rawSamp = b.samplers[key];
+        uint64_t hi = b->_texMaskHi;
+        while (hi) {
+            const uint32_t idx = 64u + static_cast<uint32_t>(__builtin_ctzll(hi));
+            hi &= hi - 1u;
+            addTexSlot(s, idx, b->_texs[idx]);
+        }
+        uint32_t sm = b->_sampMask;
+        while (sm) {
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(sm));
+            sm &= sm - 1u;
+            id<MTLSamplerState> rawSamp = b->_samps[idx];
             if (![rawSamp isKindOfClass:[A840MTLSamplerState class]]) continue;
             auto *samp = static_cast<A840MTLSamplerState *>(rawSamp);
             if (!samp.descriptorWords) continue;
             uint32_t slotIdx = 0u;
-            for (NSUInteger i = 0u; i < uniqueSamplers.count; ++i) {
+            for (uint32_t i = 0u; i < uniqueSampCount; ++i) {
                 if (uniqueSamplers[i] == samp) {
-                    slotIdx = constexprSamplerSlots + static_cast<uint32_t>(i);
+                    slotIdx = constexprSamplerSlots + i;
                     break;
                 }
             }
             if (slotIdx == 0u) {
-                [uniqueSamplers addObject:samp];
-                slotIdx = constexprSamplerSlots + static_cast<uint32_t>(uniqueSamplers.count - 1u);
+                if (uniqueSampCount >= kMaxUniqueSamp) continue;
+                uniqueSamplers[uniqueSampCount] = samp;
+                slotIdx = constexprSamplerSlots + uniqueSampCount;
+                uniqueSampCount++;
             }
-            NSString *tag = [NSString stringWithFormat:@"%u:%u", s, key.unsignedIntValue];
-            sampSlotMap[tag] = @(slotIdx);
+            sampSlotMap[s][idx] = static_cast<uint16_t>(slotIdx);
         }
     }
 
@@ -1083,63 +1175,58 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             A840RtTexture *targetRt = (colorTargetNatives && colorTargetNatives[c]) ? colorTargetNatives[c] : tex.native;
             if (!targetRt) continue;
             uint32_t slotIdx = 0u;
-            for (NSUInteger i = 0u; i < uniqueTextures.count; ++i) {
+            for (uint32_t i = 0u; i < uniqueTexCount; ++i) {
                 if (uniqueTextures[i] == tex && uniqueTexNatives[i] == targetRt) {
-                    slotIdx = static_cast<uint32_t>(i + 1u);
+                    slotIdx = i + 1u;
                     break;
                 }
             }
-            if (slotIdx == 0u) {
-                [uniqueTextures addObject:tex];
-                uniqueTexNatives.push_back(targetRt);
-                slotIdx = static_cast<uint32_t>(uniqueTextures.count);
+            if (slotIdx == 0u && uniqueTexCount < kMaxUniqueTex) {
+                uniqueTextures[uniqueTexCount] = tex;
+                uniqueTexNatives[uniqueTexCount] = targetRt;
+                slotIdx = ++uniqueTexCount;
             }
             fetchedColorSlots[c] = slotIdx;
         }
     }
 
-    /* Plan contiguous per-mip storage descriptor runs for NMB_PUSH_TEXTURE_LEVEL_BASE
-     * (e.g. QuartzCore variable_blur_downsample_compute writing mip levels > 0). */
     struct StorageLevelRun {
         A840RtTexture *rtTex;
         uint32_t baseSlot;
         uint32_t levelCount;
     };
-    std::vector<StorageLevelRun> levelRuns;
-    NSMutableDictionary<NSString *, NSNumber *> *levelRunBaseMap = [NSMutableDictionary new];
-    uint32_t storageSlotCount = static_cast<uint32_t>(1u + uniqueTextures.count);
+    StorageLevelRun levelRuns[kMaxLevelRuns];
+    uint32_t levelRunCount = 0u;
+    uint32_t storageSlotCount = 1u + uniqueTexCount;
     if (plan->storageImageSet >= 0) {
         for (uint32_t s = 0u; s < stageCount; ++s) {
             for (const NmbSpirvPushField &pf : plan->pushFields[s]) {
-                if (pf.kind != NMB_PUSH_TEXTURE_LEVEL_BASE) continue;
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                if (levelRunBaseMap[tag]) continue;
-                NSNumber *slotNum = texSlotMap[tag];
-                if (!slotNum || slotNum.unsignedIntValue == 0u) continue;
-                A840RtTexture *rtTex = uniqueTexNatives[slotNum.unsignedIntValue - 1u];
+                if (pf.kind != NMB_PUSH_TEXTURE_LEVEL_BASE || pf.metal_slot >= A840_BIND_MAX_TEXTURES) continue;
+                if (levelRunBaseMap[s][pf.metal_slot] != 0u) continue;
+                const uint32_t slotNum = texSlotMap[s][pf.metal_slot];
+                if (slotNum == 0u) continue;
+                A840RtTexture *rtTex = uniqueTexNatives[slotNum - 1u];
                 if (!rtTex || rtTex->mip_levels <= 1u) {
-                    levelRunBaseMap[tag] = slotNum;
+                    levelRunBaseMap[s][pf.metal_slot] = static_cast<uint16_t>(slotNum);
                     continue;
                 }
                 uint32_t existingBase = 0u;
-                for (const auto &run : levelRuns) {
-                    if (run.rtTex == rtTex) { existingBase = run.baseSlot; break; }
+                for (uint32_t r = 0u; r < levelRunCount; ++r) {
+                    if (levelRuns[r].rtTex == rtTex) { existingBase = levelRuns[r].baseSlot; break; }
                 }
                 if (existingBase != 0u) {
-                    levelRunBaseMap[tag] = @(existingBase);
-                } else {
+                    levelRunBaseMap[s][pf.metal_slot] = static_cast<uint16_t>(existingBase);
+                } else if (levelRunCount < kMaxLevelRuns) {
                     const uint32_t base = storageSlotCount;
                     storageSlotCount += rtTex->mip_levels;
-                    levelRuns.push_back(StorageLevelRun{rtTex, base, rtTex->mip_levels});
-                    levelRunBaseMap[tag] = @(base);
+                    levelRuns[levelRunCount++] = StorageLevelRun{rtTex, base, rtTex->mip_levels};
+                    levelRunBaseMap[s][pf.metal_slot] = static_cast<uint16_t>(base);
                 }
             }
         }
     }
 
-    /* 2. Lay out single 64B-aligned transient BO: bindless sets + inline setBytes + arg tables.
-     * Always bind slot-0 zeroed null descriptors whenever a sampled/storage image set exists
-     * so SP_GFX_BINDLESS_BASE_N is never left at 0x0 (prevents TPL1 SMMU fault on null slot). */
+    /* 2. Lay out single 64B-aligned transient BO: bindless sets + inline setBytes + arg tables. */
     size_t cursor = 0u;
     if (plan->sampledImageSet >= 0) {
         const size_t setIdx = static_cast<size_t>(plan->sampledImageSet);
@@ -1148,7 +1235,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
         if (static_cast<uint32_t>(setIdx + 1u) > outRes->activeSetCount) {
             outRes->activeSetCount = static_cast<uint32_t>(setIdx + 1u);
         }
-        cursor += (1u + uniqueTextures.count) * kIdentityBindlessSlotBytes;
+        cursor += static_cast<size_t>(1u + uniqueTexCount) * kIdentityBindlessSlotBytes;
     }
     if (plan->storageImageSet >= 0) {
         const size_t setIdx = static_cast<size_t>(plan->storageImageSet);
@@ -1159,7 +1246,6 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
         }
         cursor += static_cast<size_t>(storageSlotCount) * kIdentityBindlessSlotBytes;
     }
-    /* Always bind samplerSet when present and populate slot 0 for constexpr samplers. */
     if (plan->samplerSet >= 0) {
         const size_t setIdx = static_cast<size_t>(plan->samplerSet);
         outRes->setOffsets[setIdx] = cursor;
@@ -1167,7 +1253,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
         if (static_cast<uint32_t>(setIdx + 1u) > outRes->activeSetCount) {
             outRes->activeSetCount = static_cast<uint32_t>(setIdx + 1u);
         }
-        cursor += (static_cast<size_t>(constexprSamplerSlots) + uniqueSamplers.count) * kIdentityBindlessSlotBytes;
+        cursor += static_cast<size_t>(constexprSamplerSlots + uniqueSampCount) * kIdentityBindlessSlotBytes;
     }
 
     const size_t inlineStart = cursor;
@@ -1175,9 +1261,11 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     for (uint32_t s = 0u; s < stageCount; ++s) {
         A840MTLBindings *b = stageBindings[s];
         if (!b) continue;
-        for (NSNumber *key in b.inlineBytes) {
-            NSData *d = b.inlineBytes[key];
-            if (d.length > 0u) inlineSlabBytes += alignUp(d.length, 64u);
+        uint32_t im = b->_inlineMask;
+        while (im) {
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(im));
+            im &= im - 1u;
+            if (b->_inlineLens[idx] > 0u) inlineSlabBytes += alignUp(b->_inlineLens[idx], 64u);
         }
     }
     cursor += inlineSlabBytes;
@@ -1206,48 +1294,42 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     outRes->descBo = bo;
     outRes->descOffset = boOff;
 
-    /* 3. Write 64B A8XX hardware descriptors into bindless sets and retain each
-     * referenced texture on the active command buffer so its BO stays mapped until completion. */
-    for (NSUInteger i = 0u; i < uniqueTextures.count; ++i) {
-        const size_t slotOff = (i + 1u) * kIdentityBindlessSlotBytes;
+    /* 3. Write 64B A8XX hardware descriptors into bindless sets and retain referenced textures. */
+    for (uint32_t i = 0u; i < uniqueTexCount; ++i) {
+        const size_t slotOff = static_cast<size_t>(i + 1u) * kIdentityBindlessSlotBytes;
         A840RtTexture *rtTex = uniqueTexNatives[i];
         if (renderEnc) (void)a840_rt_render_retain_texture(renderEnc, rtTex);
         else if (computeEnc) (void)a840_rt_compute_retain_texture(computeEnc, rtTex);
         if (plan->sampledImageSet >= 0) {
             const size_t setIdx = static_cast<size_t>(plan->sampledImageSet);
             if (outRes->setActive[setIdx]) {
-                uint32_t sampWords[A840_TEX_CONST_DWORDS] = {};
+                uint32_t sampWords[A840_TEX_CONST_DWORDS];
                 std::memcpy(sampWords, rtTex->tex_const, sizeof(sampWords));
-                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(),
-                                             static_cast<uint32_t>(i + 1u), sampWords);
-                std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff,
-                            sampWords, sizeof(sampWords));
+                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), i + 1u, sampWords);
+                std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff, sampWords, sizeof(sampWords));
             }
         }
         if (plan->storageImageSet >= 0) {
             const size_t setIdx = static_cast<size_t>(plan->storageImageSet);
             if (outRes->setActive[setIdx]) {
-                uint32_t storWords[A840_TEX_CONST_DWORDS] = {};
+                uint32_t storWords[A840_TEX_CONST_DWORDS];
                 if (a840_rt_texture_encode_storage_level(rtTex, 0u, storWords) != A840_RT_OK) {
                     std::memcpy(storWords, rtTex->tex_const, sizeof(storWords));
                 }
-                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(),
-                                             static_cast<uint32_t>(i + 1u), storWords);
-                std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff,
-                            storWords, sizeof(storWords));
+                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), i + 1u, storWords);
+                std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff, storWords, sizeof(storWords));
             }
         }
     }
-    if (plan->storageImageSet >= 0 && !levelRuns.empty()) {
+    if (plan->storageImageSet >= 0 && levelRunCount > 0u) {
         const size_t setIdx = static_cast<size_t>(plan->storageImageSet);
         if (outRes->setActive[setIdx]) {
-            for (const auto &run : levelRuns) {
-                for (uint32_t lvl = 0u; lvl < run.levelCount; ++lvl) {
-                    uint32_t lvlWords[A840_TEX_CONST_DWORDS] = {};
-                    if (a840_rt_texture_encode_storage_level(run.rtTex, lvl, lvlWords) == A840_RT_OK) {
-                        const size_t lvlOff = static_cast<size_t>(run.baseSlot + lvl) * kIdentityBindlessSlotBytes;
-                        std::memcpy(baseCpu + outRes->setOffsets[setIdx] + lvlOff,
-                                    lvlWords, sizeof(lvlWords));
+            for (uint32_t r = 0u; r < levelRunCount; ++r) {
+                for (uint32_t lvl = 0u; lvl < levelRuns[r].levelCount; ++lvl) {
+                    uint32_t lvlWords[A840_TEX_CONST_DWORDS];
+                    if (a840_rt_texture_encode_storage_level(levelRuns[r].rtTex, lvl, lvlWords) == A840_RT_OK) {
+                        const size_t lvlOff = static_cast<size_t>(levelRuns[r].baseSlot + lvl) * kIdentityBindlessSlotBytes;
+                        std::memcpy(baseCpu + outRes->setOffsets[setIdx] + lvlOff, lvlWords, sizeof(lvlWords));
                     }
                 }
             }
@@ -1269,41 +1351,41 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
                                 csWords, A840_SAMP_CONST_DWORDS * sizeof(uint32_t));
                 }
             }
-            for (NSUInteger i = 0u; i < uniqueSamplers.count; ++i) {
-                const size_t slotOff = (static_cast<size_t>(constexprSamplerSlots) + i) * kIdentityBindlessSlotBytes;
+            for (uint32_t i = 0u; i < uniqueSampCount; ++i) {
+                const size_t slotOff = static_cast<size_t>(constexprSamplerSlots + i) * kIdentityBindlessSlotBytes;
                 const uint32_t *words = uniqueSamplers[i].descriptorWords;
-                std::memcpy(sampBase + slotOff,
-                            words, A840_SAMP_CONST_DWORDS * sizeof(uint32_t));
+                std::memcpy(sampBase + slotOff, words, A840_SAMP_CONST_DWORDS * sizeof(uint32_t));
             }
         }
     }
 
-    /* 4. Copy inline setBytes data into transient BO and record GPU VAs. */
-    NSMutableDictionary<NSString *, NSNumber *> *inlineVaMap = [NSMutableDictionary new];
-    NSMutableDictionary<NSString *, NSNumber *> *inlineLenMap = [NSMutableDictionary new];
+    /* 4. Copy inline setBytes data into transient BO and record GPU VAs in stack arrays. */
+    uint64_t inlineVaMap[2][A840_BIND_MAX_BUFFERS] = {};
+    uint32_t inlineLenMap[2][A840_BIND_MAX_BUFFERS] = {};
     size_t inlineCur = inlineStart;
     for (uint32_t s = 0u; s < stageCount; ++s) {
         A840MTLBindings *b = stageBindings[s];
         if (!b) continue;
-        for (NSNumber *key in b.inlineBytes) {
-            NSData *d = b.inlineBytes[key];
-            if (!d || d.length == 0u) continue;
-            std::memcpy(baseCpu + inlineCur, d.bytes, d.length);
-            const uint32_t slotKey = key.unsignedIntValue;
-            NSString *tag = [NSString stringWithFormat:@"%u:%u", s, slotKey];
-            inlineVaMap[tag] = @(baseVa + inlineCur);
-            inlineLenMap[tag] = @(d.length);
+        uint32_t im = b->_inlineMask;
+        while (im) {
+            const uint32_t slotKey = static_cast<uint32_t>(__builtin_ctz(im));
+            im &= im - 1u;
+            const uint32_t dlen = b->_inlineLens[slotKey];
+            if (dlen == 0u) continue;
+            const void *srcPtr = b->_inlineBig[slotKey] ? b->_inlineBig[slotKey].bytes : static_cast<const void *>(b->_inlineSmall[slotKey]);
+            if (!srcPtr) continue;
+            std::memcpy(baseCpu + inlineCur, srcPtr, dlen);
+            inlineVaMap[s][slotKey] = baseVa + inlineCur;
+            inlineLenMap[s][slotKey] = dlen;
             if (s == 0u && slotKey < 32u) {
                 outRes->vertexInlineVa[slotKey] = baseVa + inlineCur;
-                outRes->vertexInlineLen[slotKey] = static_cast<uint32_t>(d.length);
+                outRes->vertexInlineLen[slotKey] = dlen;
             }
-            inlineCur += alignUp(d.length, 64u);
+            inlineCur += alignUp(dlen, 64u);
         }
     }
 
-    /* 5. Pack metal2vulkan-v2 identity-domain push constants & optional argument table.
-     * Prefer the device's permanent 64 KiB zero_page_va (matching metal2vulkan Ring::nil = 64 KiB,
-     * device-lifetime mapped RO) so unbound buffers never fault past 4 KiB or across pipeline release. */
+    /* 5. Pack metal2vulkan-v2 identity-domain push constants & optional argument table (zero ObjC allocs). */
     const uint64_t zeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u)
                                 ? plan->rtDevice->zero_page_va
                                 : (plan->zeroPageBo ? plan->zeroPageBo->gpu_va : baseVa);
@@ -1328,20 +1410,18 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             switch (pf.kind) {
             case NMB_PUSH_BUFFER_ADDRESS: {
                 uint64_t va = zeroVa;
-                if (b) {
-                    id<MTLBuffer> rawBuf = b.buffers[@(pf.metal_slot)];
+                if (b && pf.metal_slot < A840_BIND_MAX_BUFFERS) {
+                    id<MTLBuffer> rawBuf = b->_bufs[pf.metal_slot];
                     if ([rawBuf isKindOfClass:[A840MTLBuffer class]]) {
                         auto *nativeBuf = static_cast<A840MTLBuffer *>(rawBuf).native;
-                        const uint64_t off = b.bufferOffsets[@(pf.metal_slot)].unsignedLongLongValue;
+                        const uint64_t off = b->_bufOffsets[pf.metal_slot];
                         if (nativeBuf && off < nativeBuf->size_bytes) {
                             va = nativeBuf->gpu_va + off;
                             if (renderEnc) (void)a840_rt_render_retain_buffer(renderEnc, nativeBuf);
                             else if (computeEnc) (void)a840_rt_compute_retain_buffer(computeEnc, nativeBuf);
                         }
-                    } else {
-                        NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                        NSNumber *vaNum = inlineVaMap[tag];
-                        if (vaNum) va = vaNum.unsignedLongLongValue;
+                    } else if (inlineVaMap[s][pf.metal_slot] != 0u) {
+                        va = inlineVaMap[s][pf.metal_slot];
                     }
                 }
                 va = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "buf_va", pf.metal_slot, va, zeroVa);
@@ -1351,22 +1431,18 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             }
             case NMB_PUSH_BUFFER_BOUNDS: {
                 uint32_t bounds[2] = {0u, 0u};
-                if (b) {
-                    id<MTLBuffer> rawBuf = b.buffers[@(pf.metal_slot)];
+                if (b && pf.metal_slot < A840_BIND_MAX_BUFFERS) {
+                    id<MTLBuffer> rawBuf = b->_bufs[pf.metal_slot];
                     if ([rawBuf isKindOfClass:[A840MTLBuffer class]]) {
                         auto *nativeBuf = static_cast<A840MTLBuffer *>(rawBuf).native;
-                        const uint64_t off = b.bufferOffsets[@(pf.metal_slot)].unsignedLongLongValue;
+                        const uint64_t off = b->_bufOffsets[pf.metal_slot];
                         if (nativeBuf && off < nativeBuf->size_bytes) {
                             bounds[0] = static_cast<uint32_t>(off);
                             bounds[1] = static_cast<uint32_t>(nativeBuf->size_bytes);
                         }
-                    } else {
-                        NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                        NSNumber *lenNum = inlineLenMap[tag];
-                        if (lenNum) {
-                            bounds[0] = 0u;
-                            bounds[1] = lenNum.unsignedIntValue;
-                        }
+                    } else if (inlineLenMap[s][pf.metal_slot] != 0u) {
+                        bounds[0] = 0u;
+                        bounds[1] = inlineLenMap[s][pf.metal_slot];
                     }
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, bounds, sizeof(bounds));
@@ -1378,10 +1454,8 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             }
             case NMB_PUSH_TEXTURE_ID: {
                 uint64_t handle = 0u;
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                NSNumber *slotNum = texSlotMap[tag];
-                if (slotNum && slotNum.unsignedIntValue > 0u) {
-                    const uint32_t slotIdx = slotNum.unsignedIntValue;
+                const uint32_t slotIdx = (pf.metal_slot < A840_BIND_MAX_TEXTURES) ? texSlotMap[s][pf.metal_slot] : 0u;
+                if (slotIdx > 0u) {
                     A840MTLTexture *tex = uniqueTextures[slotIdx - 1u];
                     const MTLTextureSwizzleChannels sw = tex.swizzle;
                     const uint32_t word = nmb_encode_texture_word_swizzled(
@@ -1395,10 +1469,8 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             }
             case NMB_PUSH_SAMPLER_ID: {
                 uint64_t handle = 0u;
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                NSNumber *slotNum = sampSlotMap[tag];
-                if (slotNum && slotNum.unsignedIntValue >= constexprSamplerSlots) {
-                    const uint32_t slotIdx = slotNum.unsignedIntValue;
+                const uint32_t slotIdx = (pf.metal_slot < A840_BIND_MAX_SAMPLERS) ? sampSlotMap[s][pf.metal_slot] : 0u;
+                if (slotIdx >= constexprSamplerSlots) {
                     A840MTLSamplerState *samp = uniqueSamplers[slotIdx - constexprSamplerSlots];
                     MTLSamplerDescriptor *d = samp.descriptor;
                     const uint32_t borderVal = d ? static_cast<uint32_t>(d.borderColor) : 0u;
@@ -1427,44 +1499,35 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             }
             case NMB_PUSH_TEXTURE_LEVELS: {
                 uint32_t lvls = 0u;
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                NSNumber *slotNum = texSlotMap[tag];
-                if (slotNum && slotNum.unsignedIntValue > 0u) {
-                    lvls = static_cast<uint32_t>(uniqueTextures[slotNum.unsignedIntValue - 1u].mipmapLevelCount);
+                const uint32_t slotIdx = (pf.metal_slot < A840_BIND_MAX_TEXTURES) ? texSlotMap[s][pf.metal_slot] : 0u;
+                if (slotIdx > 0u) {
+                    lvls = static_cast<uint32_t>(uniqueTextures[slotIdx - 1u].mipmapLevelCount);
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &lvls, sizeof(lvls));
                 break;
             }
             case NMB_PUSH_TEXTURE_LEVEL_BASE: {
                 uint32_t baseSlot = 0u;
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                NSNumber *runBase = levelRunBaseMap[tag];
-                if (runBase) {
-                    baseSlot = runBase.unsignedIntValue;
-                } else {
-                    NSNumber *slotNum = texSlotMap[tag];
-                    if (slotNum) baseSlot = slotNum.unsignedIntValue;
+                if (pf.metal_slot < A840_BIND_MAX_TEXTURES) {
+                    baseSlot = levelRunBaseMap[s][pf.metal_slot] ? levelRunBaseMap[s][pf.metal_slot] : texSlotMap[s][pf.metal_slot];
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &baseSlot, sizeof(baseSlot));
                 break;
             }
             case NMB_PUSH_INTEGER_CHANNELS: {
                 uint32_t word = 0u;
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                NSNumber *slotNum = texSlotMap[tag];
-                if (slotNum && slotNum.unsignedIntValue > 0u) {
-                    A840MTLTexture *tex = uniqueTextures[slotNum.unsignedIntValue - 1u];
-                    word = nmb_encode_integer_channels_word(static_cast<uint32_t>(tex.pixelFormat));
+                const uint32_t slotIdx = (pf.metal_slot < A840_BIND_MAX_TEXTURES) ? texSlotMap[s][pf.metal_slot] : 0u;
+                if (slotIdx > 0u) {
+                    word = nmb_encode_integer_channels_word(static_cast<uint32_t>(uniqueTextures[slotIdx - 1u].pixelFormat));
                 }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &word, sizeof(word));
                 break;
             }
             case NMB_PUSH_BICUBIC_TEXELS: {
                 uint32_t word = nmb_encode_bicubic_texels_word(0u);
-                NSString *tag = [NSString stringWithFormat:@"%u:%u", s, pf.metal_slot];
-                NSNumber *slotNum = texSlotMap[tag];
-                if (slotNum && slotNum.unsignedIntValue > 0u) {
-                    A840MTLTexture *tex = uniqueTextures[slotNum.unsignedIntValue - 1u];
+                const uint32_t slotIdx = (pf.metal_slot < A840_BIND_MAX_TEXTURES) ? texSlotMap[s][pf.metal_slot] : 0u;
+                if (slotIdx > 0u) {
+                    A840MTLTexture *tex = uniqueTextures[slotIdx - 1u];
                     const MTLTextureSwizzleChannels sw = tex.swizzle;
                     word = nmb_encode_bicubic_texels_word_swizzled(
                         static_cast<uint32_t>(tex.pixelFormat),
@@ -1516,11 +1579,9 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             case NMB_PUSH_ZERO_U32:
             case NMB_PUSH_ZERO_U64:
             default:
-                /* Buffer already zero-initialized. */
                 break;
             }
         }
-
         if (maxEndBytes > 0u && plan->stages[s].constlen_vec4 > 0u) {
             if (maxEndBytes > kIdentityMaxPushBytes) maxEndBytes = static_cast<uint32_t>(kIdentityMaxPushBytes);
             uint32_t vec4s = (maxEndBytes + 15u) / 16u;
@@ -1538,6 +1599,22 @@ struct A840MarshaledLinked {
     std::vector<NmbLinkedFunction> entries;
     std::vector<std::vector<NmbFunctionConstant>> constStorage;
 };
+
+static void a840AppendCacheLinked(std::vector<uint8_t> &buf, const A840MarshaledLinked &linked)
+{
+    const uint32_t n = static_cast<uint32_t>(linked.entries.size());
+    a840AppendCacheBytes(buf, &n, sizeof(n));
+    for (size_t i = 0u; i < linked.entries.size(); ++i) {
+        const auto &e = linked.entries[i];
+        const uintptr_t lp = reinterpret_cast<uintptr_t>(e.library);
+        a840AppendCacheBytes(buf, &lp, sizeof(lp));
+        a840AppendCacheStr(buf, e.name);
+        a840AppendCacheStr(buf, e.specialized_name);
+        a840AppendCacheBytes(buf, &e.is_private, sizeof(e.is_private));
+        a840AppendCacheBytes(buf, &e.specialized, sizeof(e.specialized));
+        if (i < linked.constStorage.size()) a840AppendCacheConsts(buf, linked.constStorage[i]);
+    }
+}
 
 static bool a840MarshalLinkedFunctions(MTLLinkedFunctions *linked, A840MarshaledLinked &out)
 {
@@ -1618,6 +1695,31 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     cdesc.local_size[1] = static_cast<uint32_t>(localSize.height);
     cdesc.local_size[2] = static_cast<uint32_t>(localSize.depth);
     cdesc.zeroed_threadgroup_memory = 1u;
+
+    std::vector<uint8_t> cacheKeyBytes;
+    cacheKeyBytes.reserve(128u);
+    const uintptr_t devPtr = reinterpret_cast<uintptr_t>(device.runtime);
+    const uintptr_t libPtr = reinterpret_cast<uintptr_t>(lib);
+    const uint8_t specFlag = fn.isSpecialized ? 1u : 0u;
+    a840AppendCacheBytes(cacheKeyBytes, &devPtr, sizeof(devPtr));
+    a840AppendCacheBytes(cacheKeyBytes, &libPtr, sizeof(libPtr));
+    a840AppendCacheStr(cacheKeyBytes, entry);
+    a840AppendCacheBytes(cacheKeyBytes, &specFlag, sizeof(specFlag));
+    a840AppendCacheBytes(cacheKeyBytes, &cdesc, sizeof(cdesc));
+    a840AppendCacheConsts(cacheKeyBytes, ffiConsts);
+    a840AppendCacheLinked(cacheKeyBytes, ffiLinked);
+    NSData *cacheKey = [NSData dataWithBytes:cacheKeyBytes.data() length:cacheKeyBytes.size()];
+
+    if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
+    struct CompileUnlockGuard {
+        pthread_mutex_t *m;
+        ~CompileUnlockGuard() { if (m) (void)pthread_mutex_unlock(m); }
+    } compileGuard{_compileLockInit ? &_compileLock : nullptr};
+
+    if (A840MTLCompiledPlan *hit = _computeCache[cacheKey]) {
+        *descriptor = hit->computeDesc;
+        return hit;
+    }
     NmbSpirvResult *spv = nmb_compile_compute_spirv_v3(
         _translator, lib, entry,
         ffiConsts.empty() ? nullptr : ffiConsts.data(), ffiConsts.size(),
@@ -1763,6 +1865,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     descriptor->wg_id_regid = plan->ioInfo[0].cs_wg_id_regid;
     descriptor->linear_dispatch = true;
     plan->computeDesc = *descriptor;
+    if (_computeCache.count < 512u) _computeCache[cacheKey] = plan;
     return plan;
 }
 
@@ -1834,6 +1937,11 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                         descriptor:(A840RtComputePipelineDesc *)descriptor
 {
     if (![planObj isKindOfClass:[A840MTLCompiledPlan class]] || !device || !descriptor) return nil;
+    if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
+    struct VarUnlockGuard {
+        pthread_mutex_t *m;
+        ~VarUnlockGuard() { if (m) (void)pthread_mutex_unlock(m); }
+    } varGuard{_compileLockInit ? &_compileLock : nullptr};
     auto *base = static_cast<A840MTLCompiledPlan *>(planObj);
     if (!base->isCompute || !base->computeFunction) return nil;
     if (localSize.width == 0u || localSize.height == 0u || localSize.depth == 0u ||
@@ -2116,6 +2224,42 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     rdescV3.vs_specialized = vsFn.isSpecialized ? 1u : 0u;
     rdescV3.fs_specialized = (hasFs && fsFn.isSpecialized) ? 1u : 0u;
 
+    std::vector<uint8_t> cacheKeyBytes;
+    cacheKeyBytes.reserve(256u);
+    const uintptr_t devPtr = reinterpret_cast<uintptr_t>(device.runtime);
+    const uintptr_t vsLibPtr = reinterpret_cast<uintptr_t>(vsLib);
+    const uintptr_t fsLibPtr = reinterpret_cast<uintptr_t>(fsLib);
+    a840AppendCacheBytes(cacheKeyBytes, &devPtr, sizeof(devPtr));
+    a840AppendCacheBytes(cacheKeyBytes, &vsLibPtr, sizeof(vsLibPtr));
+    a840AppendCacheStr(cacheKeyBytes, vsName);
+    a840AppendCacheBytes(cacheKeyBytes, &fsLibPtr, sizeof(fsLibPtr));
+    a840AppendCacheStr(cacheKeyBytes, fsName);
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.base, sizeof(rdescV3.base));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.has_color_states, sizeof(rdescV3.has_color_states));
+    a840AppendCacheBytes(cacheKeyBytes, rdescV3.color_states, sizeof(rdescV3.color_states));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.rasterization_enabled, sizeof(rdescV3.rasterization_enabled));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.alpha_to_coverage_enabled, sizeof(rdescV3.alpha_to_coverage_enabled));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.alpha_to_one_enabled, sizeof(rdescV3.alpha_to_one_enabled));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.input_primitive_topology, sizeof(rdescV3.input_primitive_topology));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.vs_specialized, sizeof(rdescV3.vs_specialized));
+    a840AppendCacheBytes(cacheKeyBytes, &rdescV3.fs_specialized, sizeof(rdescV3.fs_specialized));
+    a840AppendCacheConsts(cacheKeyBytes, vsConsts);
+    a840AppendCacheConsts(cacheKeyBytes, fsConsts);
+    a840AppendCacheLinked(cacheKeyBytes, vsLinked);
+    a840AppendCacheLinked(cacheKeyBytes, fsLinked);
+    NSData *cacheKey = [NSData dataWithBytes:cacheKeyBytes.data() length:cacheKeyBytes.size()];
+
+    if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
+    struct RpUnlockGuard {
+        pthread_mutex_t *m;
+        ~RpUnlockGuard() { if (m) (void)pthread_mutex_unlock(m); }
+    } rpGuard{_compileLockInit ? &_compileLock : nullptr};
+
+    if (A840MTLCompiledPlan *hit = _renderCache[cacheKey]) {
+        *descriptor = hit->graphicsDesc;
+        return hit;
+    }
+
     NmbSpirvResult *spv = nmb_compile_render_spirv_v3(
         _translator,
         vsLib, vsName, vsConsts.empty() ? nullptr : vsConsts.data(), vsConsts.size(),
@@ -2375,6 +2519,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     descriptor->fs_code_offset = 0u;
     descriptor->fs_private_buffer = plan->privateBuffers[1];
     descriptor->fs_private_offset = 0u;
+    plan->graphicsDesc = *descriptor;
+    if (_renderCache.count < 512u) _renderCache[cacheKey] = plan;
     return plan;
 }
 
@@ -2603,11 +2749,11 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             vbMetalIdx[vbSlot] = metalBufIdx;
             uint64_t va = zeroVa;
             uint32_t sizeBytes = 4096u;
-            if (vertex) {
-                id<MTLBuffer> rawBuf = vertex.buffers[@(metalBufIdx)];
+            if (vertex && metalBufIdx < A840_BIND_MAX_BUFFERS) {
+                id<MTLBuffer> rawBuf = vertex->_bufs[metalBufIdx];
                 if ([(id)rawBuf isKindOfClass:[A840MTLBuffer class]]) {
                     auto *nativeBuf = ((A840MTLBuffer *)rawBuf).native;
-                    const uint64_t off = vertex.bufferOffsets[@(metalBufIdx)].unsignedLongLongValue;
+                    const uint64_t off = vertex->_bufOffsets[metalBufIdx];
                     if (nativeBuf && off < nativeBuf->size_bytes) {
                         va = nativeBuf->gpu_va + off;
                         const uint64_t rem = nativeBuf->size_bytes - off;
@@ -2948,14 +3094,22 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             if (stage.const_data_words && stage.const_data_dwords > 0u && io.imm_offset_vec4 != UINT32_MAX) {
                 const uint32_t countVec4 = (stage.const_data_dwords + 3u) / 4u;
                 if (io.imm_offset_vec4 + countVec4 <= stage.constlen_vec4) {
-                    std::vector<uint32_t> padded(countVec4 * 4u, 0u);
-                    std::memcpy(padded.data(), stage.const_data_words, stage.const_data_dwords * sizeof(uint32_t));
+                    uint32_t stackPadded[256];
+                    std::vector<uint32_t> heapPadded;
+                    uint32_t *dstWords = stackPadded;
+                    if (countVec4 * 4u > 256u) {
+                        heapPadded.assign(countVec4 * 4u, 0u);
+                        dstWords = heapPadded.data();
+                    } else {
+                        std::memset(stackPadded, 0, countVec4 * 16u);
+                    }
+                    std::memcpy(dstWords, stage.const_data_words, stage.const_data_dwords * sizeof(uint32_t));
                     A840GfxConstUpload up{};
                     up.stage = stageKinds[s];
                     up.dst_vec4 = io.imm_offset_vec4;
                     up.count_vec4 = countVec4;
                     up.constlen_vec4 = stage.constlen_vec4;
-                    up.words = padded.data();
+                    up.words = dstWords;
                     const auto est = a840_gfx_sds_emit_consts(&sdsCs, &up);
                     if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
                 }

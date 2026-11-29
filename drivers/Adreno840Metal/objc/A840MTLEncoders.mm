@@ -20,49 +20,173 @@
 
 @interface A840MTLBindings ()
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index;
+- (void)setBufferOffset:(NSUInteger)offset index:(NSUInteger)index;
 - (void)setTexture:(id<MTLTexture>)texture index:(NSUInteger)index;
 - (void)setSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index;
 - (void)setData:(NSData *)data index:(NSUInteger)index;
+- (void)setRawBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index;
 @end
 
-@implementation A840MTLBindings {
-    NSMutableDictionary<NSNumber *, id<MTLBuffer>> *_bufferEntries;
-    NSMutableDictionary<NSNumber *, NSNumber *> *_offsetEntries;
-    NSMutableDictionary<NSNumber *, id<MTLTexture>> *_textureEntries;
-    NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *_samplerEntries;
-    NSMutableDictionary<NSNumber *, NSData *> *_byteEntries;
-}
+@implementation A840MTLBindings
 - (instancetype)init
 {
     if ((self = [super init])) {
-        _bufferEntries = [NSMutableDictionary new];
-        _offsetEntries = [NSMutableDictionary new];
-        _textureEntries = [NSMutableDictionary new];
-        _samplerEntries = [NSMutableDictionary new];
-        _byteEntries = [NSMutableDictionary new];
+        _generation = 1u;
     }
     return self;
 }
-- (NSDictionary<NSNumber *, id<MTLBuffer>> *)buffers { return [_bufferEntries copy]; }
-- (NSDictionary<NSNumber *, NSNumber *> *)bufferOffsets { return [_offsetEntries copy]; }
-- (NSDictionary<NSNumber *, id<MTLTexture>> *)textures { return [_textureEntries copy]; }
-- (NSDictionary<NSNumber *, id<MTLSamplerState>> *)samplers { return [_samplerEntries copy]; }
-- (NSDictionary<NSNumber *, NSData *> *)inlineBytes { return [_byteEntries copy]; }
+- (NSDictionary<NSNumber *, id<MTLBuffer>> *)buffers
+{
+    NSMutableDictionary<NSNumber *, id<MTLBuffer>> *d = [NSMutableDictionary new];
+    uint32_t m = _bufMask;
+    while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= m - 1u;
+        if (_bufs[i]) d[@(i)] = _bufs[i];
+    }
+    return d;
+}
+- (NSDictionary<NSNumber *, NSNumber *> *)bufferOffsets
+{
+    NSMutableDictionary<NSNumber *, NSNumber *> *d = [NSMutableDictionary new];
+    uint32_t m = _bufMask;
+    while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= m - 1u;
+        if (_bufs[i]) d[@(i)] = @(_bufOffsets[i]);
+    }
+    return d;
+}
+- (NSDictionary<NSNumber *, id<MTLTexture>> *)textures
+{
+    NSMutableDictionary<NSNumber *, id<MTLTexture>> *d = [NSMutableDictionary new];
+    uint64_t lo = _texMaskLo;
+    while (lo) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(lo));
+        lo &= lo - 1u;
+        if (_texs[i]) d[@(i)] = _texs[i];
+    }
+    uint64_t hi = _texMaskHi;
+    while (hi) {
+        const uint32_t i = 64u + static_cast<uint32_t>(__builtin_ctzll(hi));
+        hi &= hi - 1u;
+        if (_texs[i]) d[@(i)] = _texs[i];
+    }
+    return d;
+}
+- (NSDictionary<NSNumber *, id<MTLSamplerState>> *)samplers
+{
+    NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *d = [NSMutableDictionary new];
+    uint32_t m = _sampMask;
+    while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= m - 1u;
+        if (_samps[i]) d[@(i)] = _samps[i];
+    }
+    return d;
+}
+- (NSDictionary<NSNumber *, NSData *> *)inlineBytes
+{
+    NSMutableDictionary<NSNumber *, NSData *> *d = [NSMutableDictionary new];
+    uint32_t m = _inlineMask;
+    while (m) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+        m &= m - 1u;
+        if (_inlineLens[i] > 0u) {
+            if (_inlineBig[i]) d[@(i)] = _inlineBig[i];
+            else d[@(i)] = [NSData dataWithBytes:_inlineSmall[i] length:_inlineLens[i]];
+        }
+    }
+    return d;
+}
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index
 {
-    NSNumber *key = @(index);
-    _bufferEntries[key] = buffer;
-    _offsetEntries[key] = buffer ? @(offset) : nil;
-    [_byteEntries removeObjectForKey:key];
+    if (index >= A840_BIND_MAX_BUFFERS) return;
+    const uint32_t bit = UINT32_C(1) << index;
+    const uint64_t off64 = buffer ? static_cast<uint64_t>(offset) : 0u;
+    if (_bufs[index] == buffer && _bufOffsets[index] == off64 && (_inlineMask & bit) == 0u) return;
+    _bufs[index] = buffer;
+    _bufOffsets[index] = off64;
+    if (buffer) _bufMask |= bit; else _bufMask &= ~bit;
+    _inlineMask &= ~bit;
+    _inlineLens[index] = 0u;
+    _inlineBig[index] = nil;
+    _generation++;
 }
-- (void)setTexture:(id<MTLTexture>)texture index:(NSUInteger)index { _textureEntries[@(index)] = texture; }
-- (void)setSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index { _samplerEntries[@(index)] = sampler; }
+- (void)setBufferOffset:(NSUInteger)offset index:(NSUInteger)index
+{
+    if (index >= A840_BIND_MAX_BUFFERS || !_bufs[index]) return;
+    const uint64_t off64 = static_cast<uint64_t>(offset);
+    if (_bufOffsets[index] == off64) return;
+    _bufOffsets[index] = off64;
+    _generation++;
+}
+- (void)setTexture:(id<MTLTexture>)texture index:(NSUInteger)index
+{
+    if (index >= A840_BIND_MAX_TEXTURES) return;
+    void *rtPtr = [(id)texture isKindOfClass:A840MTLTexture.class] ? static_cast<void *>(((A840MTLTexture *)texture).native) : nullptr;
+    if (_texs[index] == texture && _texNatives[index] == rtPtr) return;
+    _texs[index] = texture;
+    _texNatives[index] = rtPtr;
+    if (index < 64u) {
+        const uint64_t bit = UINT64_C(1) << index;
+        if (texture) _texMaskLo |= bit; else _texMaskLo &= ~bit;
+    } else {
+        const uint64_t bit = UINT64_C(1) << (index - 64u);
+        if (texture) _texMaskHi |= bit; else _texMaskHi &= ~bit;
+    }
+    _generation++;
+}
+- (void)setSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index
+{
+    if (index >= A840_BIND_MAX_SAMPLERS) return;
+    if (_samps[index] == sampler) return;
+    _samps[index] = sampler;
+    const uint16_t bit = static_cast<uint16_t>(1u << index);
+    if (sampler) _sampMask |= bit; else _sampMask &= static_cast<uint16_t>(~bit);
+    _generation++;
+}
 - (void)setData:(NSData *)data index:(NSUInteger)index
 {
-    NSNumber *key = @(index);
-    [_bufferEntries removeObjectForKey:key];
-    [_offsetEntries removeObjectForKey:key];
-    _byteEntries[key] = data;
+    [self setRawBytes:data.bytes length:data.length index:index];
+}
+- (void)setRawBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index
+{
+    if (index >= A840_BIND_MAX_BUFFERS) return;
+    const uint32_t bit = UINT32_C(1) << index;
+    _bufs[index] = nil;
+    _bufOffsets[index] = 0u;
+    _bufMask &= ~bit;
+    if (!bytes || length == 0u) {
+        if ((_inlineMask & bit) == 0u) return;
+        _inlineMask &= ~bit;
+        _inlineLens[index] = 0u;
+        _inlineBig[index] = nil;
+        _generation++;
+        return;
+    }
+    if (length <= A840_BIND_INLINE_SMALL_BYTES) {
+        if ((_inlineMask & bit) != 0u && !_inlineBig[index] &&
+            _inlineLens[index] == static_cast<uint32_t>(length) &&
+            std::memcmp(_inlineSmall[index], bytes, length) == 0) {
+            return;
+        }
+        std::memcpy(_inlineSmall[index], bytes, length);
+        _inlineBig[index] = nil;
+        _inlineLens[index] = static_cast<uint32_t>(length);
+        _inlineMask |= bit;
+        _generation++;
+    } else {
+        if ((_inlineMask & bit) != 0u && _inlineBig[index] &&
+            _inlineBig[index].length == length &&
+            std::memcmp(_inlineBig[index].bytes, bytes, length) == 0) {
+            return;
+        }
+        _inlineBig[index] = [NSData dataWithBytes:bytes length:length];
+        _inlineLens[index] = static_cast<uint32_t>(length);
+        _inlineMask |= bit;
+        _generation++;
+    }
 }
 @end
 
@@ -306,6 +430,26 @@ static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner
         a840_rt_texture_release(dstView);
         return st == A840_RT_OK;
     }
+}
+- (BOOL)encodeCachedScanoutBlitFromView:(A840RtTexture *)srcView
+                                 toView:(A840RtTexture *)dstView
+                                  width:(uint32_t)width
+                                 height:(uint32_t)height
+                           sourceBuffer:(id<MTLBuffer>)sourceBuffer
+                      destinationBuffer:(id<MTLBuffer>)destinationBuffer
+{
+    if (![self checkActive] || !srcView || !dstView || !width || !height) return NO;
+    A840MTLCommandBuffer *cb = self.command;
+    if (sourceBuffer) [cb useResource:sourceBuffer];
+    if (destinationBuffer) [cb useWrittenResource:destinationBuffer];
+    if (!cb.wantsRaw) return YES;
+    const A840Rect2D rect{0u, 0u, width, height};
+    const A840RtStatus st = a840_rt_blit_2d(_native, srcView, &rect, dstView, &rect, A840_FILTER_NEAREST);
+    if (st != A840_RT_OK) {
+        [cb recordFailure:st reason:[NSString stringWithFormat:@"scanout_2d_c %ux%u", width, height]];
+        return NO;
+    }
+    return YES;
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
@@ -773,8 +917,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (![self checkActive]) return;
-    id<MTLBuffer> buffer = _bindings.buffers[@(index)];
-    if (buffer) [_bindings setBuffer:buffer offset:offset index:index];
+    [_bindings setBufferOffset:offset index:index];
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
@@ -819,8 +962,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
     if (!bytes && length) { [self.command recordFailure:A840_RT_INVALID_ARG reason:@"cs_setbytes_null"]; return; }
     if (![self checkActive]) return;
-    NSData *data = [NSData dataWithBytes:bytes length:length];
-    [_bindings setData:data index:index];
+    [_bindings setRawBytes:bytes length:length index:index];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
@@ -911,20 +1053,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         ((grid.width % lxw) != 0u || (grid.height % lyh) != 0u || (grid.depth % lzd) != 0u);
     if (desc && state.device == cb.owner) {
         if ([cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:imageblockWidth:imageblockHeight:threadgroupLengths:threadgroupLengthCount:multiRegion:forDevice:descriptor:)]) {
-            @synchronized (cb.owner) {
-                id variantPlan = [cb.owner.pipelineProvider prepareComputeVariantForPlan:state.plan
-                                                                               localSize:local
-                                                                         imageblockWidth:_imageblockWidth
-                                                                        imageblockHeight:_imageblockHeight
-                                                                      threadgroupLengths:_tgLengths
-                                                                  threadgroupLengthCount:32u
-                                                                             multiRegion:isRaggedGrid
-                                                                               forDevice:cb.owner
-                                                                              descriptor:&variantDesc];
-                if (variantPlan && variantDesc.stage) {
-                    activePlan = variantPlan;
-                    desc = &variantDesc;
-                }
+            id variantPlan = [cb.owner.pipelineProvider prepareComputeVariantForPlan:state.plan
+                                                                           localSize:local
+                                                                     imageblockWidth:_imageblockWidth
+                                                                    imageblockHeight:_imageblockHeight
+                                                                  threadgroupLengths:_tgLengths
+                                                              threadgroupLengthCount:32u
+                                                                         multiRegion:isRaggedGrid
+                                                                           forDevice:cb.owner
+                                                                          descriptor:&variantDesc];
+            if (variantPlan && variantDesc.stage) {
+                activePlan = variantPlan;
+                desc = &variantDesc;
             }
         } else if ([cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:imageblockWidth:imageblockHeight:threadgroupLengths:threadgroupLengthCount:forDevice:descriptor:)]) {
             @synchronized (cb.owner) {
@@ -1276,6 +1416,10 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     uint32_t _passHeight;
     uint32_t _drawCount;
     BOOL _usesFbfetch;
+    __unsafe_unretained id _lastBindPlan;
+    uint64_t _lastBindVsGen;
+    uint64_t _lastBindFsGen;
+    bool _boundForceLateZ;
 }
 
 - (instancetype)initWithCommand:(A840MTLCommandBuffer *)command pass:(MTLRenderPassDescriptor *)pass
@@ -1514,10 +1658,10 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline
 {
     if (![self checkActive]) return;
+    if (_pipeline == pipeline) return;
     if ([(id)pipeline isKindOfClass:A840MTLRenderPipelineState.class] && pipeline.device != self.device)
         [self.command recordFailure:A840_RT_WRONG_DEVICE reason:@"rp_pipe_dev"];
     _pipeline = pipeline;
-    _stateDirty = YES;
 }
 - (void)setViewport:(MTLViewport)viewport
 {
@@ -1577,14 +1721,19 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)setCullMode:(MTLCullMode)cull
 {
     if (![self checkActive]) return;
-    _state.cull_front = cull == MTLCullModeFront;
-    _state.cull_back = cull == MTLCullModeBack;
+    const bool cf = (cull == MTLCullModeFront);
+    const bool cb = (cull == MTLCullModeBack);
+    if (_state.cull_front == cf && _state.cull_back == cb) return;
+    _state.cull_front = cf;
+    _state.cull_back = cb;
     _stateDirty = YES;
 }
 - (void)setFrontFacingWinding:(MTLWinding)winding
 {
     if (![self checkActive]) return;
-    _state.front_clockwise = winding == MTLWindingClockwise;
+    const bool cw = (winding == MTLWindingClockwise);
+    if (_state.front_clockwise == cw) return;
+    _state.front_clockwise = cw;
     _stateDirty = YES;
 }
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha
@@ -1599,7 +1748,9 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
 {
     if (![self checkActive]) return;
-    _state.depth_clamp = (depthClipMode == MTLDepthClipModeClamp);
+    const bool dc = (depthClipMode == MTLDepthClipModeClamp);
+    if (_state.depth_clamp == dc) return;
+    _state.depth_clamp = dc;
     _stateDirty = YES;
 }
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
@@ -1617,6 +1768,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state
 {
     if (![self checkActive]) return;
+    if (_depthStencilState == state) return;
     if (!state) {
         _depthStencilState = nil;
         _state.depth_test = false;
@@ -1799,8 +1951,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (![self checkActive]) return;
-    id<MTLBuffer> buf = _vertexBindings.buffers[@(index)];
-    if (buf) [_vertexBindings setBuffer:buf offset:offset index:index];
+    [_vertexBindings setBufferOffset:offset index:index];
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
@@ -1814,15 +1965,13 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (![self checkActive]) return;
-    id<MTLBuffer> buf = _fragmentBindings.buffers[@(index)];
-    if (buf) [_fragmentBindings setBuffer:buf offset:offset index:index];
+    [_fragmentBindings setBufferOffset:offset index:index];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index fragment:(BOOL)fragment
 {
     if (!bytes && length) { [self.command recordFailure:A840_RT_INVALID_ARG reason:@"rp_setbytes_null"]; return; }
     if (![self checkActive]) return;
-    NSData *data = [NSData dataWithBytes:bytes length:length];
-    [(fragment ? _fragmentBindings : _vertexBindings) setData:data index:index];
+    [(fragment ? _fragmentBindings : _vertexBindings) setRawBytes:bytes length:length index:index];
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
@@ -1929,14 +2078,28 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     }
     @synchronized (cb.owner) {
         if (_boundPipeline != state) {
-            if (!pipelineBlend(configuration, &_state)) {
+            A840RtRenderStateDesc nextBlendState{};
+            if (!pipelineBlend(configuration, &nextBlendState)) {
                 [cb recordFailure:A840_RT_UNSUPPORTED reason:@"rp_blend_unsup"];
                 return;
             }
+            const bool blendChanged = (!_stateEmitted) ||
+                (std::memcmp(_state.color_blends, nextBlendState.color_blends, sizeof(_state.color_blends)) != 0);
+            if (blendChanged) {
+                std::memcpy(_state.color_blends, nextBlendState.color_blends, sizeof(_state.color_blends));
+            }
+            const bool nextLateZ = (desc->emit_desc.fs.stage && desc->emit_desc.fs.stage->has_kill) ||
+                                   (desc->emit_desc.depth_output < A840_REGID_UNUSED) ||
+                                   (desc->emit_desc.stencil_output < A840_REGID_UNUSED) ||
+                                   (desc->emit_desc.sample_mask_output < A840_REGID_UNUSED);
             const A840RtStatus st = a840_rt_render_set_program(_native, desc);
             if (st != A840_RT_OK) { const auto &ed = desc->emit_desc; [cb recordFailure:st reason:[NSString stringWithFormat:@"render_set_program st=%d vs(c=%u ig=%u dw=%u fr=%d hr=%d pvt=%u) fs(c=%u ig=%u dw=%u fr=%d hr=%d pvt=%u) vid=%u pos=%u vinc=%u varc=%u c0=%u/%u fc=%u/%u", (int)st, ed.vs.stage->constlen_vec4, ed.vs.stage->instruction_groups, ed.vs.stage->isa_dwords, ed.vs.stage->max_full_reg, ed.vs.stage->max_half_reg, ed.vs.stage->private_mem_bytes, ed.fs.stage->constlen_vec4, ed.fs.stage->instruction_groups, ed.fs.stage->isa_dwords, ed.fs.stage->max_full_reg, ed.fs.stage->max_half_reg, ed.fs.stage->private_mem_bytes, (unsigned)ed.vertex_id, (unsigned)ed.position, ed.vertex_input_count, ed.varying_count, (unsigned)ed.colors[0].regid, (unsigned)ed.colors[0].component_mask, (unsigned)ed.fs_inputs.frag_coord, (unsigned)ed.fs_inputs.frag_coord_mask]]; return; }
             _boundPipeline = state;
-            _stateDirty = YES;
+            _lastBindPlan = nil;
+            if (blendChanged || !_stateEmitted || nextLateZ != _boundForceLateZ) {
+                _boundForceLateZ = nextLateZ;
+                _stateDirty = YES;
+            }
         }
         if (!_stateEmitted || _stateDirty) {
             A840RtRenderStateDesc effectiveState = _state;
@@ -1977,47 +2140,64 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
                 _stencilRefDirty = NO;
             }
         }
-        A840RtStatus bindSt = A840_RT_OK;
-        if ([cb.owner.pipelineProvider respondsToSelector:@selector(bindRender:plan:vertexBindings:fragmentBindings:colorTargets:colorTargetNatives:colorTargetCount:)]) {
-            __unsafe_unretained id<MTLTexture> rawColors[A840_MAX_COLOR_TARGETS] = {};
-            const uint32_t colorLim = _colorTextureCount < A840_MAX_COLOR_TARGETS ? _colorTextureCount : A840_MAX_COLOR_TARGETS;
-            for (uint32_t ci = 0u; ci < colorLim; ++ci) rawColors[ci] = _colorTextures[ci];
-            bindSt = [cb.owner.pipelineProvider bindRender:_native plan:state.plan
-                vertexBindings:_vertexBindings fragmentBindings:_fragmentBindings
-                  colorTargets:rawColors colorTargetNatives:_colorTargetNatives colorTargetCount:colorLim];
-        } else if ([cb.owner.pipelineProvider respondsToSelector:@selector(bindRender:plan:vertexBindings:fragmentBindings:colorTargets:colorTargetCount:)]) {
-            __unsafe_unretained id<MTLTexture> rawColors[A840_MAX_COLOR_TARGETS] = {};
-            const uint32_t colorLim = _colorTextureCount < A840_MAX_COLOR_TARGETS ? _colorTextureCount : A840_MAX_COLOR_TARGETS;
-            for (uint32_t ci = 0u; ci < colorLim; ++ci) rawColors[ci] = _colorTextures[ci];
-            bindSt = [cb.owner.pipelineProvider bindRender:_native plan:state.plan
-                vertexBindings:_vertexBindings fragmentBindings:_fragmentBindings
-                  colorTargets:rawColors colorTargetCount:colorLim];
-        } else {
-            bindSt = [cb.owner.pipelineProvider bindRender:_native plan:state.plan
-                vertexBindings:_vertexBindings fragmentBindings:_fragmentBindings];
+        const BOOL needBind = (_lastBindPlan != state.plan ||
+                               _lastBindVsGen != _vertexBindings->_generation ||
+                               _lastBindFsGen != _fragmentBindings->_generation);
+        if (needBind) {
+            A840RtStatus bindSt = A840_RT_OK;
+            if ([cb.owner.pipelineProvider respondsToSelector:@selector(bindRender:plan:vertexBindings:fragmentBindings:colorTargets:colorTargetNatives:colorTargetCount:)]) {
+                __unsafe_unretained id<MTLTexture> rawColors[A840_MAX_COLOR_TARGETS] = {};
+                const uint32_t colorLim = _colorTextureCount < A840_MAX_COLOR_TARGETS ? _colorTextureCount : A840_MAX_COLOR_TARGETS;
+                for (uint32_t ci = 0u; ci < colorLim; ++ci) rawColors[ci] = _colorTextures[ci];
+                bindSt = [cb.owner.pipelineProvider bindRender:_native plan:state.plan
+                    vertexBindings:_vertexBindings fragmentBindings:_fragmentBindings
+                      colorTargets:rawColors colorTargetNatives:_colorTargetNatives colorTargetCount:colorLim];
+            } else if ([cb.owner.pipelineProvider respondsToSelector:@selector(bindRender:plan:vertexBindings:fragmentBindings:colorTargets:colorTargetCount:)]) {
+                __unsafe_unretained id<MTLTexture> rawColors[A840_MAX_COLOR_TARGETS] = {};
+                const uint32_t colorLim = _colorTextureCount < A840_MAX_COLOR_TARGETS ? _colorTextureCount : A840_MAX_COLOR_TARGETS;
+                for (uint32_t ci = 0u; ci < colorLim; ++ci) rawColors[ci] = _colorTextures[ci];
+                bindSt = [cb.owner.pipelineProvider bindRender:_native plan:state.plan
+                    vertexBindings:_vertexBindings fragmentBindings:_fragmentBindings
+                      colorTargets:rawColors colorTargetCount:colorLim];
+            } else {
+                bindSt = [cb.owner.pipelineProvider bindRender:_native plan:state.plan
+                    vertexBindings:_vertexBindings fragmentBindings:_fragmentBindings];
+            }
+            if (bindSt != A840_RT_OK) { [cb recordFailure:bindSt reason:[NSString stringWithFormat:@"bindRender failed st=%d", (int)bindSt]]; return; }
+            _lastBindPlan = state.plan;
+            _lastBindVsGen = _vertexBindings->_generation;
+            _lastBindFsGen = _fragmentBindings->_generation;
         }
-        if (bindSt != A840_RT_OK) { [cb recordFailure:bindSt reason:[NSString stringWithFormat:@"bindRender failed st=%d", (int)bindSt]]; return; }
         /* Adreno 840 Color CCU is not coherent with TPL1/UCHE. Flush Color CCU + clean UCHE
-         * and invalidate CCU/UCHE before every FetchedColor ([[color(N)]]) or self-sampling
-         * draw so TPL1 never reads unwritten CCU-resident rows (fixes y=96 half-icons & snow). */
+         * and invalidate CCU/UCHE before FetchedColor ([[color(N)]]) or self-sampling draws
+         * AFTER a prior draw in this pass (_drawCount > 0; pass entry already has clean CCU). */
         BOOL needsCcuBarrier = NO;
         if ([cb.owner.pipelineProvider respondsToSelector:@selector(planUsesFetchedColor:)] &&
             [cb.owner.pipelineProvider planUsesFetchedColor:state.plan]) {
-            needsCcuBarrier = YES;
             _usesFbfetch = YES;
+            if (_drawCount > 0u) needsCcuBarrier = YES;
         }
-        if (!needsCcuBarrier && _colorTextureCount > 0u) {
+        if (!needsCcuBarrier && _drawCount > 0u && _colorTextureCount > 0u) {
             A840MTLBindings *bArr[2] = {_vertexBindings, _fragmentBindings};
             for (uint32_t ci = 0u; ci < _colorTextureCount && !needsCcuBarrier; ++ci) {
                 A840RtTexture *ct = nativeTexture(_colorTextures[ci], cb.owner);
                 if (!ct) continue;
+                const uint64_t targetBo = ct->bo_handle;
                 for (int bi = 0; bi < 2 && !needsCcuBarrier; ++bi) {
-                    for (id<MTLTexture> bt in bArr[bi].textures.allValues) {
-                        A840RtTexture *rt = nativeTexture(bt, cb.owner);
-                        if (rt && rt->bo_handle == ct->bo_handle) {
-                            needsCcuBarrier = YES;
-                            break;
-                        }
+                    A840MTLBindings *b = bArr[bi];
+                    uint64_t lo = b->_texMaskLo;
+                    while (lo) {
+                        const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(lo));
+                        lo &= lo - 1u;
+                        A840RtTexture *rt = nativeTexture(b->_texs[idx], cb.owner);
+                        if (rt && rt->bo_handle == targetBo) { needsCcuBarrier = YES; break; }
+                    }
+                    uint64_t hi = b->_texMaskHi;
+                    while (hi && !needsCcuBarrier) {
+                        const uint32_t idx = 64u + static_cast<uint32_t>(__builtin_ctzll(hi));
+                        hi &= hi - 1u;
+                        A840RtTexture *rt = nativeTexture(b->_texs[idx], cb.owner);
+                        if (rt && rt->bo_handle == targetBo) { needsCcuBarrier = YES; break; }
                     }
                 }
             }

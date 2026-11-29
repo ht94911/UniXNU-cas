@@ -15,7 +15,15 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
+extern "C" void sys_dcache_flush(void *start, size_t length);
+static inline uint64_t a840ScanoutNowUs(void)
+{
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000) + static_cast<uint64_t>(ts.tv_nsec) / 1000u;
+}
 
 static void *hwtestPhase3NewUbwcTexture(void *rawDevice,
                                         uint32_t width,
@@ -244,7 +252,27 @@ static void *a840GopScanoutThreadMain(void *rawArg)
         NSMutableDictionary<NSNumber *, id<MTLBuffer>> *srcCache = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, NSNumber *> *srcAddrMap = [NSMutableDictionary new];
         NSMutableDictionary<NSNumber *, NSNumber *> *srcBytesMap = [NSMutableDictionary new];
+        NSMutableDictionary<NSNumber *, NSValue *> *srcViewMap = [NSMutableDictionary new];
+        NSMutableDictionary<NSNumber *, NSNumber *> *srcStrideMap = [NSMutableDictionary new];
+
+        A840RtTexture *cachedDstView = nullptr;
+        uint32_t cachedDstW = 0u, cachedDstH = 0u;
+        auto clearSrcCache = [&]() {
+            for (NSValue *v in srcViewMap.allValues) {
+                auto *tv = static_cast<A840RtTexture *>(v.pointerValue);
+                if (tv) a840_rt_texture_release(tv);
+            }
+            [srcViewMap removeAllObjects];
+            [srcStrideMap removeAllObjects];
+            [srcCache removeAllObjects];
+            [srcAddrMap removeAllObjects];
+            [srcBytesMap removeAllObjects];
+        };
+
         uint64_t frames = 0u, failures = 0u;
+        uint64_t prevFrameUs = 0u, lastReportUs = 0u;
+        uint64_t winFrames = 0u, winAnimFrames = 0u, winAnimDtSum = 0u, winAnimDtMax = 0u;
+        uint64_t winBlitSum = 0u, winBlitMax = 0u, winFast120 = 0u;
 
         for (;;) {
             @autoreleasepool {
@@ -260,71 +288,144 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                     a840diag::reportText(msg);
                     break;
                 }
-                a840diag::markPort(port, 0x6730u);
+                const uint64_t tStartUs = a840ScanoutNowUs();
+                if (prevFrameUs != 0u && tStartUs > prevFrameUs) {
+                    const uint64_t dt = tStartUs - prevFrameUs;
+                    if (dt < 50000u) {
+                        winAnimFrames++;
+                        winAnimDtSum += dt;
+                        if (dt > winAnimDtMax) winAnimDtMax = dt;
+                        if (dt <= 9500u) winFast120++;
+                    }
+                }
+                prevFrameUs = tStartUs;
+
                 bool ok = false;
-                /* Strictly require 8-bit BGRX8888 (kNgpBgrx8888) for raw blit into BGRX8888 scanout;
-                 * non-BGRX formats (e.g. RGBA16F) return 0xe00002bc so XNU NativeLegacyDisplay runs
-                 * its half-float scanout converter instead of corrupting the framebuffer. */
                 if (swap.format == kNgpBgrx8888 &&
                     swap.address && swap.bytes >= swap.stride * swap.height &&
                     swap.width <= mode.width && swap.height <= mode.height && swap.stride >= swap.width * 4u) {
                     const size_t alignedSrcBytes = ((size_t)swap.bytes + page - 1u) & ~(page - 1u);
                     id<MTLBuffer> srcBuf = nil;
-                    if (swap.reserved != 0u) {
-                        NSNumber *key = @(swap.reserved);
-                        NSNumber *prevAddr = srcAddrMap[key];
-                        NSNumber *prevBytes = srcBytesMap[key];
+                    A840RtTexture *cachedSrcView = nullptr;
+                    NSNumber *cacheKey = swap.reserved ? @(swap.reserved) : nil;
+                    if (cacheKey) {
+                        NSNumber *prevAddr = srcAddrMap[cacheKey];
+                        NSNumber *prevBytes = srcBytesMap[cacheKey];
                         if (prevAddr && prevAddr.unsignedLongLongValue == swap.address &&
                             prevBytes && prevBytes.unsignedLongLongValue == swap.bytes) {
-                            srcBuf = srcCache[key];
+                            srcBuf = srcCache[cacheKey];
+                            NSNumber *prevStride = srcStrideMap[cacheKey];
+                            if (prevStride && prevStride.unsignedLongLongValue == swap.stride) {
+                                NSValue *svVal = srcViewMap[cacheKey];
+                                if (svVal) cachedSrcView = static_cast<A840RtTexture *>(svVal.pointerValue);
+                            }
                         }
                     }
                     if (!srcBuf) {
+                        /* Use WriteCombined on swap source after initial frames so GPU-rendered frames
+                         * skip redundant 12.6 MB CPU sys_dcache_flush on every scanout present. */
                         srcBuf = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)swap.address
                                                            length:alignedSrcBytes
-                                                          options:MTLResourceStorageModeShared
+                                                          options:(MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
                                                       deallocator:nil];
-                        if (srcBuf && swap.reserved != 0u) {
-                            if (srcCache.count >= 16u) {
-                                [srcCache removeAllObjects];
-                                [srcAddrMap removeAllObjects];
-                                [srcBytesMap removeAllObjects];
-                            }
-                            NSNumber *key = @(swap.reserved);
-                            srcCache[key] = srcBuf;
-                            srcAddrMap[key] = @(swap.address);
-                            srcBytesMap[key] = @(swap.bytes);
+                        if (srcBuf && cacheKey) {
+                            if (srcCache.count >= 16u) clearSrcCache();
+                            srcCache[cacheKey] = srcBuf;
+                            srcAddrMap[cacheKey] = @(swap.address);
+                            srcBytesMap[cacheKey] = @(swap.bytes);
                         }
+                    }
+                    if (frames < 4u) {
+                        sys_dcache_flush(reinterpret_cast<void *>(static_cast<uintptr_t>(swap.address)), alignedSrcBytes);
                     }
                     if (srcBuf) {
                         if ((swap.stride % 64u) == 0u && (mode.stride % 64u) == 0u &&
                             swap.stride <= UINT32_MAX && mode.stride <= UINT32_MAX) {
-                            /* Native single-packet Adreno 840 2D hardware blit for ALL 64B-aligned
-                             * strides (equal or unequal): converts BGRX->BGRA with opaque alpha=0xff. */
-                            id<MTLCommandBuffer> cb = [queue commandBuffer];
+                            /* Reuse cached A840RtTexture views to avoid per-frame view alloc/free. */
+                            if (!cachedDstView || cachedDstW != swap.width || cachedDstH != swap.height) {
+                                if (cachedDstView) { a840_rt_texture_release(cachedDstView); cachedDstView = nullptr; }
+                                A840RtTextureDesc dstDesc{};
+                                dstDesc.mtl_pixel_format = (uint32_t)MTLPixelFormatBGRA8Unorm;
+                                dstDesc.tex_type = A840_TEX_2D;
+                                dstDesc.width = swap.width;
+                                dstDesc.height = swap.height;
+                                dstDesc.depth = 1u;
+                                dstDesc.array_layers = 1u;
+                                dstDesc.mip_levels = 1u;
+                                dstDesc.samples = 1u;
+                                dstDesc.tile_mode = A840_TILE_LINEAR;
+                                dstDesc.pitch_bytes = (uint32_t)mode.stride;
+                                dstDesc.usage_flags = A840_TEX_USAGE_RENDER_TARGET;
+                                if (a840_rt_texture_create_on_buffer(device.runtime, ((A840MTLBuffer *)targetBuf).native,
+                                                                     0u, &dstDesc, &cachedDstView) == A840_RT_OK) {
+                                    cachedDstW = swap.width;
+                                    cachedDstH = swap.height;
+                                }
+                            }
+                            A840RtTexture *tempSrcView = nullptr;
+                            if (!cachedSrcView && [(id)srcBuf isKindOfClass:A840MTLBuffer.class] && ((A840MTLBuffer *)srcBuf).native) {
+                                A840RtTextureDesc srcDesc{};
+                                srcDesc.mtl_pixel_format = (uint32_t)MTLPixelFormatBGRA8Unorm;
+                                srcDesc.tex_type = A840_TEX_2D;
+                                srcDesc.width = swap.width;
+                                srcDesc.height = swap.height;
+                                srcDesc.depth = 1u;
+                                srcDesc.array_layers = 1u;
+                                srcDesc.mip_levels = 1u;
+                                srcDesc.samples = 1u;
+                                srcDesc.tile_mode = A840_TILE_LINEAR;
+                                srcDesc.pitch_bytes = (uint32_t)swap.stride;
+                                srcDesc.usage_flags = A840_TEX_USAGE_SHADER_READ;
+                                A840RtTexture *sv = nullptr;
+                                if (a840_rt_texture_create_on_buffer(device.runtime, ((A840MTLBuffer *)srcBuf).native,
+                                                                     0u, &srcDesc, &sv) == A840_RT_OK && sv) {
+                                    sv->color_format_id = A840_FMT6_8_8_8_X8_UNORM;
+                                    if (cacheKey) {
+                                        NSValue *oldVal = srcViewMap[cacheKey];
+                                        if (oldVal) {
+                                            auto *oldTv = static_cast<A840RtTexture *>(oldVal.pointerValue);
+                                            if (oldTv) a840_rt_texture_release(oldTv);
+                                        }
+                                        srcViewMap[cacheKey] = [NSValue valueWithPointer:sv];
+                                        srcStrideMap[cacheKey] = @(swap.stride);
+                                        cachedSrcView = sv;
+                                    } else {
+                                        tempSrcView = sv;
+                                        cachedSrcView = sv;
+                                    }
+                                }
+                            }
+                            A840MTLCommandBuffer *cb = (A840MTLCommandBuffer *)[queue commandBuffer];
                             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                             if (cb && blit && [(id)blit isKindOfClass:A840MTLBlitEncoder.class]) {
-                                const BOOL encoded = [(A840MTLBlitEncoder *)blit
-                                    encodeLinearScanoutBlitFromBuffer:srcBuf
-                                                         sourceStride:(uint32_t)swap.stride
-                                                             toBuffer:targetBuf
-                                                    destinationStride:(uint32_t)mode.stride
-                                                                width:swap.width
-                                                               height:swap.height];
+                                const BOOL encoded = (cachedSrcView && cachedDstView)
+                                    ? [(A840MTLBlitEncoder *)blit encodeCachedScanoutBlitFromView:cachedSrcView
+                                                                                           toView:cachedDstView
+                                                                                            width:swap.width
+                                                                                           height:swap.height
+                                                                                     sourceBuffer:srcBuf
+                                                                                destinationBuffer:targetBuf]
+                                    : [(A840MTLBlitEncoder *)blit encodeLinearScanoutBlitFromBuffer:srcBuf
+                                                                                       sourceStride:(uint32_t)swap.stride
+                                                                                           toBuffer:targetBuf
+                                                                                  destinationStride:(uint32_t)mode.stride
+                                                                                              width:swap.width
+                                                                                             height:swap.height];
                                 [blit endEncoding];
                                 if (encoded) {
-                                    [cb commit];
-                                    [cb waitUntilCompleted];
+                                    /* Direct synchronous submit+wait on dedicated USER_INTERACTIVE scanout thread:
+                                     * zero GCD hops, zero _workQueue head-of-line blocking, zero _callbackQueue bounce. */
+                                    [cb commitAndWaitSync];
                                     ok = (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
                                 }
                             }
+                            if (tempSrcView) a840_rt_texture_release(tempSrcView);
                         } else {
-                            /* Unaligned-stride fallback: chunk rows (<= 128 per CB) so CB capacity is never exceeded. */
                             const NSUInteger rowCopy = ((NSUInteger)swap.width * 4u) & ~(NSUInteger)3u;
                             ok = true;
                             for (uint32_t y0 = 0u; y0 < swap.height && ok; y0 += 128u) {
                                 const uint32_t yEnd = (y0 + 128u < swap.height) ? (y0 + 128u) : swap.height;
-                                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                                A840MTLCommandBuffer *cb = (A840MTLCommandBuffer *)[queue commandBuffer];
                                 id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                                 if (!cb || !blit) { ok = false; break; }
                                 for (uint32_t y = y0; y < yEnd; ++y) {
@@ -333,26 +434,29 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                                                     size:rowCopy];
                                 }
                                 [blit endEncoding];
-                                [cb commit];
-                                [cb waitUntilCompleted];
+                                [cb commitAndWaitSync];
                                 ok = (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
                             }
                         }
                     }
                 }
-                a840diag::markPort(port, 0x6731u);
+                const uint64_t tEndUs = a840ScanoutNowUs();
+                const uint64_t blitUs = (tEndUs >= tStartUs) ? (tEndUs - tStartUs) : 0u;
+                winFrames++;
+                winBlitSum += blitUs;
+                if (blitUs > winBlitMax) winBlitMax = blitUs;
+
                 A840NgpComplete done{swap.sequence, ok ? 0u : 0xe00002bcu, 0u};
                 const int compRc = link.method(kNgpTunnelBase + kNgpMethodCompleteSwap,
                                                &done, sizeof(done), nullptr, 0u);
                 if (ok) ++frames; else ++failures;
-                if (frames == 1u || (frames % 10u) == 0u || (!ok && failures <= 3u)) {
-                    char msg[96] = {};
+                const BOOL periodicReport = (lastReportUs == 0u) || (tEndUs - lastReportUs >= UINT64_C(2000000)) || (winFrames >= 120u);
+                if (frames == 1u || frames == 10u || frames == 50u || (!ok && failures <= 3u) || (ok && periodicReport)) {
+                    char msg[128] = {};
                     if (ok) {
-                        if (frames == 1u || frames == 10u || frames == 50u || frames == 120u || frames == 240u) {
+                        if (frames == 1u || frames == 10u || frames == 50u) {
                             const uint32_t rgbMask = (UINT32_C(1) << 24) - 1u;
                             uint32_t sNz = 0u, dNz = 0u, sHex = 0u, dHex = 0u;
-                            uint32_t dSeen[64] = {};
-                            uint32_t dUniq = 0u;
                             const uint8_t *sBase = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(swap.address));
                             const uint8_t *dBase = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(scanoutAddr));
                             for (uint32_t gy = 0u; gy < 8u; ++gy) {
@@ -363,19 +467,25 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                                     const uint32_t dv = *reinterpret_cast<const volatile uint32_t *>(dBase + (size_t)py * (size_t)mode.stride + (size_t)px * 4u);
                                     if ((sv & rgbMask) != 0u) { ++sNz; if (!sHex) sHex = sv; }
                                     if ((dv & rgbMask) != 0u) { ++dNz; if (!dHex) dHex = dv; }
-                                    if (!sHex && sv != 0u) sHex = sv;
-                                    if (!dHex && dv != 0u) dHex = dv;
-                                    uint32_t drgb = dv & rgbMask;
-                                    bool dup = false;
-                                    for (uint32_t u = 0u; u < dUniq; ++u) { if (dSeen[u] == drgb) { dup = true; break; } }
-                                    if (!dup && dUniq < 64u) dSeen[dUniq++] = drgb;
                                 }
                             }
-                            snprintf(msg, sizeof(msg), "PF %llu/%llu s=%u/%08x d=%u/%08x u=%u",
+                            snprintf(msg, sizeof(msg), "PF %llu/%llu s=%u/%08x d=%u/%08x bl=%lluus",
                                      (unsigned long long)frames, (unsigned long long)failures,
-                                     sNz, sHex, dNz, dHex, dUniq);
+                                     sNz, sHex, dNz, dHex, (unsigned long long)blitUs);
                         } else {
-                            snprintf(msg, sizeof(msg), "PF %llu/%llu", (unsigned long long)frames, (unsigned long long)failures);
+                            uint64_t hits = 0u, misses = 0u, evicts = 0u, cachedB = 0u;
+                            a840_rt_device_bo_cache_stats(device.runtime, &hits, &misses, &evicts, &cachedB);
+                            const uint64_t avgBl = winFrames ? (winBlitSum / winFrames) : 0u;
+                            const uint64_t avgDt = winAnimFrames ? (winAnimDtSum / winAnimFrames) : 0u;
+                            const uint64_t fps10 = avgDt ? (UINT64_C(10000000) / avgDt) : 0u;
+                            snprintf(msg, sizeof(msg), "PF %llu/%llu a=%llu/%llu fps=%llu.%llu dt=%llu/%llu bl=%llu/%llu bo=%llu/%llu/%lluM",
+                                     (unsigned long long)frames, (unsigned long long)failures,
+                                     (unsigned long long)winFast120, (unsigned long long)winAnimFrames,
+                                     (unsigned long long)(fps10 / 10u), (unsigned long long)(fps10 % 10u),
+                                     (unsigned long long)avgDt, (unsigned long long)winAnimDtMax,
+                                     (unsigned long long)avgBl, (unsigned long long)winBlitMax,
+                                     (unsigned long long)hits, (unsigned long long)misses,
+                                     (unsigned long long)(cachedB >> 20u));
                         }
                     } else {
                         snprintf(msg, sizeof(msg), "PF %llu/%llu fail %ux%u s=%llu/%llu f=%u",
@@ -385,11 +495,16 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                                  swap.format);
                     }
                     a840diag::reportText(msg);
+                    lastReportUs = tEndUs;
+                    winFrames = 0u; winAnimFrames = 0u; winAnimDtSum = 0u; winAnimDtMax = 0u;
+                    winBlitSum = 0u; winBlitMax = 0u; winFast120 = 0u;
                 }
                 if (compRc != 0) break;
                 (void)bridge;
             }
         }
+        clearSrcCache();
+        if (cachedDstView) a840_rt_texture_release(cachedDstView);
         if (link.closeFn && link.conn) link.closeFn(link.conn);
     }
     return nullptr;

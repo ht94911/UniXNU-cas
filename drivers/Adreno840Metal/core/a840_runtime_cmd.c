@@ -598,13 +598,29 @@ A840RtStatus a840_rt_queue_poll_completions(A840RtQueue *queue)
     if (!queue) {
         return A840_RT_INVALID_ARG;
     }
-    while (queue->pending_head) {
+    for (;;) {
+        A840RtDevice *dev = queue->device;
+        uint64_t fence = 0u;
+        uint64_t qh = 0u;
+        A840BackendTransport tr;
         uint64_t ticks = 0u;
-        A840TransportStatus tst = queue->device->transport.ops->fence_wait(
-            queue->device->transport.ctx, queue->queue_handle,
-            queue->pending_head->submit_fence, 0u, &ticks);
+        A840TransportStatus tst;
+
+        a840_rt_device_lock(dev);
+        if (!queue->pending_head) {
+            a840_rt_device_unlock(dev);
+            return A840_RT_OK;
+        }
+        fence = queue->pending_head->submit_fence;
+        qh = queue->queue_handle;
+        tr = dev->transport;
+        a840_rt_device_unlock(dev);
+
+        tst = tr.ops->fence_wait(tr.ctx, qh, fence, 0u, &ticks);
         if (tst == A840_TRANSPORT_OK) {
-            complete_pending_head(queue);
+            a840_rt_device_lock(dev);
+            drain_queue_up_to_fence(queue, fence);
+            a840_rt_device_unlock(dev);
         } else if (tst == A840_TRANSPORT_TIMEOUT) {
             break;
         } else {
@@ -616,13 +632,22 @@ A840RtStatus a840_rt_queue_poll_completions(A840RtQueue *queue)
 
 A840RtStatus a840_rt_queue_wait_idle(A840RtQueue *queue, uint64_t timeout_ns)
 {
+    A840RtCmdBuffer *tail;
+    A840RtStatus st;
     if (!queue) {
         return A840_RT_INVALID_ARG;
     }
-    if (!queue->pending_tail) {
+    a840_rt_device_lock(queue->device);
+    tail = queue->pending_tail;
+    if (!tail) {
+        a840_rt_device_unlock(queue->device);
         return A840_RT_OK;
     }
-    return a840_rt_cb_wait_until_completed(queue->pending_tail, timeout_ns);
+    a840_rt_cb_retain(tail);
+    a840_rt_device_unlock(queue->device);
+    st = a840_rt_cb_wait_until_completed(tail, timeout_ns);
+    a840_rt_cb_release(tail);
+    return st;
 }
 
 /* ---------- Command Buffer API ---------- */
@@ -699,18 +724,31 @@ A840RtStatus a840_rt_cb_create(A840RtQueue *queue,
 
 void a840_rt_cb_retain(A840RtCmdBuffer *cb)
 {
-    if (cb && cb->refcount > 0u) {
+    if (!cb) {
+        return;
+    }
+    a840_rt_device_lock(cb->device);
+    if (cb->refcount > 0u) {
         cb->refcount++;
     }
+    a840_rt_device_unlock(cb->device);
 }
 
 void a840_rt_cb_release(A840RtCmdBuffer *cb)
 {
-    if (!cb || cb->refcount == 0u) {
+    A840RtDevice *dev;
+    if (!cb) {
+        return;
+    }
+    dev = cb->device;
+    a840_rt_device_lock(dev);
+    if (cb->refcount == 0u) {
+        a840_rt_device_unlock(dev);
         return;
     }
     cb->refcount--;
     if (cb->refcount > 0u) {
+        a840_rt_device_unlock(dev);
         return;
     }
     release_all_retained(cb);
@@ -719,9 +757,10 @@ void a840_rt_cb_release(A840RtCmdBuffer *cb)
     free(cb->transient_slabs);
     free(cb->scheduled_handlers);
     free(cb->completed_handlers);
-    a840_rt_device_recycle_pooled_bo(cb->device, cb->ib_buffer, false);
+    a840_rt_device_recycle_pooled_bo(dev, cb->ib_buffer, false);
     free(cb->relocs);
     free(cb);
+    a840_rt_device_unlock(dev);
 }
 
 A840CmdBufferState a840_rt_cb_state(const A840RtCmdBuffer *cb)
@@ -998,13 +1037,11 @@ A840RtStatus a840_rt_cb_commit(A840RtCmdBuffer *cb)
     if (!cb) {
         return A840_RT_INVALID_ARG;
     }
-    if (cb->state != A840_CB_RECORDING) {
-        return A840_RT_STATE_ERROR;
-    }
-    if (cb->active_encoder != A840_ENCODER_NONE) {
-        return A840_RT_STATE_ERROR;
-    }
-    if (cb->cs.used_dwords == 0u) {
+    a840_rt_device_lock(cb->device);
+    if (cb->state != A840_CB_RECORDING ||
+        cb->active_encoder != A840_ENCODER_NONE ||
+        cb->cs.used_dwords == 0u) {
+        a840_rt_device_unlock(cb->device);
         return A840_RT_STATE_ERROR;
     }
 
@@ -1016,11 +1053,13 @@ A840RtStatus a840_rt_cb_commit(A840RtCmdBuffer *cb)
 
     st = pre_reserve_buffers(cb, 1u);
     if (st != A840_RT_OK) {
+        a840_rt_device_unlock(cb->device);
         return st;
     }
 
     st = ensure_cb_headroom(cb, A840_EMIT_TIMESTAMP_EVENT_MAX_DWORDS, 1u);
     if (st != A840_RT_OK) {
+        a840_rt_device_unlock(cb->device);
         return st;
     }
     saved_words = cb->cs.used_dwords;
@@ -1031,6 +1070,7 @@ A840RtStatus a840_rt_cb_commit(A840RtCmdBuffer *cb)
         /* Transactional rollback: preserve CS & RECORDING state. */
         cb->cs.used_dwords = saved_words;
         cb->cs.reloc_count = saved_relocs;
+        a840_rt_device_unlock(cb->device);
         return a840_rt_status_from_emit(est);
     }
 
@@ -1055,6 +1095,7 @@ A840RtStatus a840_rt_cb_commit(A840RtCmdBuffer *cb)
         cb->cs.used_dwords = saved_words;
         cb->cs.reloc_count = saved_relocs;
         cb->state = A840_CB_ERROR;
+        a840_rt_device_unlock(cb->device);
         return A840_RT_TRANSPORT_ERROR;
     }
 
@@ -1079,67 +1120,81 @@ A840RtStatus a840_rt_cb_commit(A840RtCmdBuffer *cb)
     cb->state = A840_CB_SCHEDULED;
     fire_callbacks(cb, cb->scheduled_handlers, cb->scheduled_count);
 
-    /* Only poll earlier backlog when >1 CB is pending; avoids a guaranteed
-     * fence_wait(0) kernel trap/timeout on the CB we just submitted. */
-    if (q->pending_count > 1u) {
-        a840_rt_queue_poll_completions(q);
+    {
+        const bool should_poll = (q->pending_count > 1u);
+        a840_rt_device_unlock(cb->device);
+        if (should_poll) {
+            a840_rt_queue_poll_completions(q);
+        }
     }
     return A840_RT_OK;
 }
 
 A840RtStatus a840_rt_cb_get_wait_info(const A840RtCmdBuffer *cb, A840RtWaitInfo *out_info)
 {
+    A840RtDevice *dev;
     if (!cb || !out_info) {
         return A840_RT_INVALID_ARG;
     }
     memset(out_info, 0, sizeof(*out_info));
+    dev = cb->device;
+    a840_rt_device_lock(dev);
     if (cb->state == A840_CB_COMPLETED) {
         out_info->already_completed = true;
+        a840_rt_device_unlock(dev);
         return A840_RT_OK;
     }
     if (cb->state != A840_CB_SCHEDULED) {
+        a840_rt_device_unlock(dev);
         return A840_RT_STATE_ERROR;
     }
-    out_info->transport = cb->device->transport;
+    out_info->transport = dev->transport;
     out_info->queue_handle = cb->queue->queue_handle;
     out_info->submit_fence = cb->submit_fence;
     out_info->already_completed = false;
+    a840_rt_device_unlock(dev);
     return A840_RT_OK;
 }
 
 A840RtStatus a840_rt_cb_complete_waited(A840RtCmdBuffer *cb)
 {
+    A840RtDevice *dev;
     if (!cb) {
         return A840_RT_INVALID_ARG;
     }
+    dev = cb->device;
+    a840_rt_device_lock(dev);
     if (cb->state == A840_CB_COMPLETED) {
+        a840_rt_device_unlock(dev);
         return A840_RT_OK;
     }
     if (cb->state != A840_CB_SCHEDULED) {
+        a840_rt_device_unlock(dev);
         return A840_RT_STATE_ERROR;
     }
     drain_queue_up_to_fence(cb->queue, cb->submit_fence);
+    a840_rt_device_unlock(dev);
     return A840_RT_OK;
 }
 
 A840RtStatus a840_rt_cb_wait_until_completed(A840RtCmdBuffer *cb, uint64_t timeout_ns)
 {
+    A840RtWaitInfo wi;
+    A840RtStatus st;
     uint64_t ticks = 0u;
     A840TransportStatus tst;
 
-    if (!cb) {
-        return A840_RT_INVALID_ARG;
+    st = a840_rt_cb_get_wait_info(cb, &wi);
+    if (st != A840_RT_OK) {
+        return st;
     }
-    if (cb->state == A840_CB_COMPLETED) {
+    if (wi.already_completed) {
         return A840_RT_OK;
     }
-    if (cb->state != A840_CB_SCHEDULED) {
-        return A840_RT_STATE_ERROR;
-    }
 
-    tst = cb->device->transport.ops->fence_wait(cb->device->transport.ctx,
-                                                cb->queue->queue_handle,
-                                                cb->submit_fence, timeout_ns, &ticks);
+    tst = wi.transport.ops->fence_wait(wi.transport.ctx,
+                                       wi.queue_handle,
+                                       wi.submit_fence, timeout_ns, &ticks);
     if (tst == A840_TRANSPORT_TIMEOUT) {
         return A840_RT_TIMEOUT;
     }
@@ -1147,8 +1202,7 @@ A840RtStatus a840_rt_cb_wait_until_completed(A840RtCmdBuffer *cb, uint64_t timeo
         return A840_RT_TRANSPORT_ERROR;
     }
 
-    drain_queue_up_to_fence(cb->queue, cb->submit_fence);
-    return A840_RT_OK;
+    return a840_rt_cb_complete_waited(cb);
 }
 
 /* ---------- Blit Encoder ---------- */

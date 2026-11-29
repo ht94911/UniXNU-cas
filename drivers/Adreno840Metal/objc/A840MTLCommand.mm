@@ -7,6 +7,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import "A840MTLEncoders.h"
 #import "A840MTLDiagnostics.h"
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #import "A840MTLHeapAndEvents.h"
@@ -62,10 +63,15 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (void)reserve:(A840MTLCommandBuffer *)command;
 - (void)ready:(A840MTLCommandBuffer *)command;
 - (void)discardReservation:(void *)command;
+- (pthread_mutex_t *)submitLockPtr;
 @end
 
 @interface A840MTLCommandBuffer ()
-- (void)execute;
+- (BOOL)hasWaitOps;
+- (void)executePipelinedOnRetireQueue:(dispatch_queue_t)retireQueue
+                           submitLock:(pthread_mutex_t *)submitLock
+                           waitEvents:(BOOL)waitEvents;
+- (void)finishRetireWithWaitInfo:(A840RtWaitInfo)waitInfo;
 @end
 
 @interface A840PendingSignalOp : NSObject
@@ -81,6 +87,12 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 @implementation A840MTLCommandQueue {
     NSMutableArray<NSValue *> *_order;
     NSMutableDictionary<NSValue *, A840MTLCommandBuffer *> *_committed;
+    dispatch_queue_t _submitQueue;
+    dispatch_queue_t _retireQueue;
+    pthread_mutex_t _submitLock;
+    BOOL _submitLockInit;
+    BOOL _inlineSubmitActive;
+    uint32_t _asyncSubmitPending;
     NSUInteger _maxCommandBufferCount;
     NSUInteger _gpuPriority;
     NSUInteger _backgroundGpuPriority;
@@ -107,6 +119,11 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         if (a840_rt_queue_create(owner.runtime, prio, &_native) != A840_RT_OK)
             return nil;
     }
+    dispatch_queue_attr_t uiAttr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    _submitQueue = dispatch_queue_create("org.unixnu.adreno840.q.submit", uiAttr);
+    _retireQueue = dispatch_queue_create("org.unixnu.adreno840.q.retire", uiAttr);
+    if (pthread_mutex_init(&_submitLock, nullptr) == 0) _submitLockInit = YES;
     _gpuPriority = 1u;
     _backgroundGpuPriority = 3u;
     _executionEnabled = YES;
@@ -117,13 +134,20 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (void)dealloc
 {
-    @synchronized (_owner) {
-        if (_native) {
-            (void)a840_rt_queue_wait_idle(_native, fenceWaitNanoseconds);
+    if (_native) {
+        (void)a840_rt_queue_wait_idle(_native, fenceWaitNanoseconds);
+        @synchronized (_owner) {
             a840_rt_queue_destroy(_native);
+            _native = nullptr;
         }
     }
+    if (_submitLockInit) {
+        (void)pthread_mutex_destroy(&_submitLock);
+        _submitLockInit = NO;
+    }
 }
+
+- (pthread_mutex_t *)submitLockPtr { return _submitLockInit ? &_submitLock : nullptr; }
 
 - (id<MTLDevice>)device { return _owner; }
 - (NSUInteger)maxCommandBufferCount { return _maxCommandBufferCount; }
@@ -135,15 +159,46 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     return [self commandBuffer];
 }
 
-- (void)launchReady
+- (void)drainReadyLoop
 {
-    while (_order.count) {
-        NSValue *key = _order.firstObject;
-        A840MTLCommandBuffer *command = _committed[key];
-        if (!command) break;
-        [_order removeObjectAtIndex:0];
-        [_committed removeObjectForKey:key];
-        dispatch_async(_owner.workQueue, ^{ @autoreleasepool { [command execute]; } });
+    for (;;) {
+        A840MTLCommandBuffer *nextInline = nil;
+        @synchronized (self) {
+            if (_inlineSubmitActive) return;
+            while (_order.count) {
+                NSValue *key = _order.firstObject;
+                A840MTLCommandBuffer *command = _committed[key];
+                if (!command) break;
+                [_order removeObjectAtIndex:0];
+                [_committed removeObjectForKey:key];
+                if (_asyncSubmitPending > 0u || [command hasWaitOps]) {
+                    _asyncSubmitPending++;
+                    dispatch_queue_t retireQ = _retireQueue;
+                    dispatch_async(_submitQueue, ^{
+                        @autoreleasepool {
+                            [command executePipelinedOnRetireQueue:retireQ
+                                                        submitLock:self->_submitLockInit ? &self->_submitLock : nullptr
+                                                        waitEvents:YES];
+                        }
+                        @synchronized (self) {
+                            if (self->_asyncSubmitPending > 0u) self->_asyncSubmitPending--;
+                        }
+                        [self drainReadyLoop];
+                    });
+                } else {
+                    _inlineSubmitActive = YES;
+                    nextInline = command;
+                    break;
+                }
+            }
+        }
+        if (!nextInline) return;
+        [nextInline executePipelinedOnRetireQueue:_retireQueue
+                                       submitLock:_submitLockInit ? &_submitLock : nullptr
+                                       waitEvents:NO];
+        @synchronized (self) {
+            _inlineSubmitActive = NO;
+        }
     }
 }
 - (void)reserve:(A840MTLCommandBuffer *)command
@@ -156,8 +211,8 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         NSValue *key = [NSValue valueWithPointer:(__bridge void *)command];
         if (![_order containsObject:key]) [_order addObject:key];
         _committed[key] = command;
-        [self launchReady];
     }
+    [self drainReadyLoop];
 }
 - (NSUInteger)getGPUPriority { return _gpuPriority; }
 - (BOOL)setGPUPriority:(NSUInteger)priority
@@ -193,9 +248,13 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (void)insertDebugCaptureBoundary {}
 - (void)finish
 {
-    @synchronized (_owner) {
-        if (_native) (void)a840_rt_queue_wait_idle(_native, fenceWaitNanoseconds);
+    if (_submitQueue) dispatch_sync(_submitQueue, ^{});
+    if (_submitLockInit) {
+        (void)pthread_mutex_lock(&_submitLock);
+        (void)pthread_mutex_unlock(&_submitLock);
     }
+    if (_native) (void)a840_rt_queue_wait_idle(_native, fenceWaitNanoseconds);
+    if (_retireQueue) dispatch_sync(_retireQueue, ^{});
 }
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
@@ -206,8 +265,8 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 {
     @synchronized (self) {
         [_order removeObject:[NSValue valueWithPointer:command]];
-        [self launchReady];
     }
+    [self drainReadyLoop];
 }
 @end
 
@@ -647,23 +706,30 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [_scheduledHandlers removeAllObjects];
     [_completedHandlers removeAllObjects];
     _scheduled = YES;
-    dispatch_queue_t targetQ = _queue.completionQueue ?: _owner.callbackQueue;
-    dispatch_async(targetQ, ^{
-        const bool prev = gInCompletionCallback;
-        gInCompletionCallback = true;
-        @try {
-            for (MTLCommandBufferHandler handler in scheduled) handler(self);
-            for (MTLCommandBufferHandler handler in completed) handler(self);
-        } @finally {
-            gInCompletionCallback = prev;
-            [self->_changed lock];
-            self->_callbacksDone = YES;
-            [self->_changed broadcast];
-            [self->_changed unlock];
-        }
-    });
-    [_changed broadcast];
-    [_changed unlock];
+    if (scheduled.count == 0u && completed.count == 0u) {
+        /* Zero-hop fast path: avoid waking _callbackQueue when there are no handlers. */
+        _callbacksDone = YES;
+        [_changed broadcast];
+        [_changed unlock];
+    } else {
+        dispatch_queue_t targetQ = _queue.completionQueue ?: _owner.callbackQueue;
+        dispatch_async(targetQ, ^{
+            const bool prev = gInCompletionCallback;
+            gInCompletionCallback = true;
+            @try {
+                for (MTLCommandBufferHandler handler in scheduled) handler(self);
+                for (MTLCommandBufferHandler handler in completed) handler(self);
+            } @finally {
+                gInCompletionCallback = prev;
+                [self->_changed lock];
+                self->_callbacksDone = YES;
+                [self->_changed broadcast];
+                [self->_changed unlock];
+            }
+        });
+        [_changed broadcast];
+        [_changed unlock];
+    }
     a840InitInFlightTracking();
     [gInFlightLock lock];
     [gInFlightBuffers removeObject:self];
@@ -816,67 +882,12 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     }
 }
 
-- (NSError *)executeRaw
+- (BOOL)hasWaitOps
 {
-    [self waitForPendingEvents];
-    [self flushImportedHostMemoryWrittenOnly:NO];
-    A840RtStatus status;
-    uint64_t fence = 0u;
-    A840RtWaitInfo waitInfo{};
-    @synchronized (_owner) {
-        status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
-            a840_rt_cb_encode_barrier(_native, 0, false, true);
-        if (status == A840_RT_OK) status = a840_rt_cb_commit(_native);
-        if (status == A840_RT_OK) {
-            fence = a840_rt_cb_submit_fence(_native);
-            status = a840_rt_cb_get_wait_info(_native, &waitInfo);
-        }
-    }
-    if (status != A840_RT_OK) return a840_metal_error(status, @"Raw command buffer submission failed");
-    a840_hwtest_record_command_buffer((__bridge void *)self, A840_PRED_NONE);
-    if (_hasPhase3Evidence) {
-        (void)a840_hwtest_phase3_record_evidence((__bridge void *)self, &_phase3Evidence);
-    }
-    [self publishScheduled];
-
-    if (_owner.processRole == A840_SYS_ROLE_RENDER_SERVER && _owner.scanoutBridge && _drawables.count > 0u) {
-        [_owner.scanoutBridge notifyDisplayHandoffForSurface:1u
-                                                     queueId:a840_rt_queue_handle(_queue.native)
-                                                       fence:fence
-                                                earlyPromise:YES];
-    }
-
-    /* Execute blocking kernel fence wait OUTSIDE @synchronized(_owner) so other threads
-     * (encoding, surface import, scanout presentation) never stall behind GPU execution. */
-    if (!waitInfo.already_completed) {
-        uint64_t ticks = 0u;
-        const A840TransportStatus tst = waitInfo.transport.ops->fence_wait(
-            waitInfo.transport.ctx, waitInfo.queue_handle, waitInfo.submit_fence,
-            fenceWaitNanoseconds, &ticks);
-        if (tst == A840_TRANSPORT_TIMEOUT) status = A840_RT_TIMEOUT;
-        else if (tst != A840_TRANSPORT_OK) status = A840_RT_TRANSPORT_ERROR;
-        else {
-            @synchronized (_owner) { status = a840_rt_cb_complete_waited(_native); }
-        }
-    }
-    [self flushImportedHostMemoryWrittenOnly:YES];
-    if (status != A840_RT_OK) {
-        return a840_metal_error(status, @"Raw command buffer wait failed");
-    }
-
-    for (A840PendingSignalOp *op in _signalOps) {
-        if ([(id)op.event isKindOfClass:A840MTLEvent.class]) {
-            if (_owner.systemFrontend) {
-                (void)a840_sys_event_signal(_owner.systemFrontend, ((A840MTLEvent *)op.event).eventHandle, op.value);
-            }
-        } else if ([(id)op.event respondsToSelector:@selector(setSignaledValue:)]) {
-            [(id<MTLSharedEvent>)op.event setSignaledValue:op.value];
-        }
-    }
-    for (id<MTLDrawable> drawable in _drawables) {
-        [drawable present];
-    }
-    return nil;
+    [_changed lock];
+    const BOOL has = (_waitOps.count > 0u);
+    [_changed unlock];
+    return has;
 }
 
 - (void)releaseCommandSurfaces
@@ -900,16 +911,143 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [_drawables removeAllObjects];
 }
 
-- (void)execute
+- (void)finishRetireWithWaitInfo:(A840RtWaitInfo)waitInfo
 {
-    NSError *error = _recordingError;
+    NSError *error = nil;
     @try {
-        if (!error) error = [self executeRaw];
+        A840RtStatus status = A840_RT_OK;
+        /* Wait on GPU fence completely OUTSIDE @synchronized(_owner) and _submitLock so
+         * subsequent CBs on this queue AND other queues submit with zero bubble. */
+        if (!waitInfo.already_completed) {
+            uint64_t ticks = 0u;
+            const A840TransportStatus tst = waitInfo.transport.ops->fence_wait(
+                waitInfo.transport.ctx, waitInfo.queue_handle, waitInfo.submit_fence,
+                fenceWaitNanoseconds, &ticks);
+            if (tst == A840_TRANSPORT_TIMEOUT) status = A840_RT_TIMEOUT;
+            else if (tst != A840_TRANSPORT_OK) status = A840_RT_TRANSPORT_ERROR;
+            else status = a840_rt_cb_complete_waited(_native);
+        }
+        [self flushImportedHostMemoryWrittenOnly:YES];
+        if (status != A840_RT_OK) {
+            error = a840_metal_error(status, @"Raw command buffer wait failed");
+        } else {
+            for (A840PendingSignalOp *op in _signalOps) {
+                if ([(id)op.event isKindOfClass:A840MTLEvent.class]) {
+                    if (_owner.systemFrontend) {
+                        (void)a840_sys_event_signal(_owner.systemFrontend, ((A840MTLEvent *)op.event).eventHandle, op.value);
+                    }
+                } else if ([(id)op.event respondsToSelector:@selector(setSignaledValue:)]) {
+                    [(id<MTLSharedEvent>)op.event setSignaledValue:op.value];
+                }
+            }
+            for (id<MTLDrawable> drawable in _drawables) {
+                [drawable present];
+            }
+        }
     } @catch (NSException *failure) {
         error = a840_metal_error(A840_RT_STATE_ERROR, failure.reason ?: @"Metal adapter exception");
     }
     [self releaseCommandSurfaces];
     [self publishCompletion:error];
+}
+
+- (void)executePipelinedOnRetireQueue:(dispatch_queue_t)retireQueue
+                           submitLock:(pthread_mutex_t *)submitLock
+                           waitEvents:(BOOL)waitEvents
+{
+    NSError *error = _recordingError;
+    if (error) {
+        [self releaseCommandSurfaces];
+        [self publishCompletion:error];
+        return;
+    }
+    @try {
+        if (waitEvents) [self waitForPendingEvents];
+        [self flushImportedHostMemoryWrittenOnly:NO];
+        A840RtStatus status = A840_RT_OK;
+        uint64_t fence = 0u;
+        A840RtWaitInfo waitInfo{};
+        if (submitLock) (void)pthread_mutex_lock(submitLock);
+        status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
+            a840_rt_cb_encode_barrier(_native, 0, false, true);
+        if (status == A840_RT_OK) status = a840_rt_cb_commit(_native);
+        if (status == A840_RT_OK) {
+            fence = a840_rt_cb_submit_fence(_native);
+            status = a840_rt_cb_get_wait_info(_native, &waitInfo);
+        }
+        if (status == A840_RT_OK) {
+            a840_hwtest_record_command_buffer((__bridge void *)self, A840_PRED_NONE);
+            if (_hasPhase3Evidence) {
+                (void)a840_hwtest_phase3_record_evidence((__bridge void *)self, &_phase3Evidence);
+            }
+            [self publishScheduled];
+            if (_owner.processRole == A840_SYS_ROLE_RENDER_SERVER && _owner.scanoutBridge && _drawables.count > 0u) {
+                [_owner.scanoutBridge notifyDisplayHandoffForSurface:1u
+                                                             queueId:a840_rt_queue_handle(_queue.native)
+                                                               fence:fence
+                                                        earlyPromise:YES];
+            }
+            if (retireQueue) {
+                /* Enqueue retire BEFORE releasing submitLock so retireQueue strictly matches KMD FIFO order,
+                 * and AFTER publishScheduled/hwtest so Scheduled strictly precedes Completed. */
+                dispatch_async(retireQueue, ^{
+                    @autoreleasepool {
+                        [self finishRetireWithWaitInfo:waitInfo];
+                    }
+                });
+            }
+        }
+        if (submitLock) (void)pthread_mutex_unlock(submitLock);
+        if (status != A840_RT_OK) {
+            [self releaseCommandSurfaces];
+            [self publishCompletion:a840_metal_error(status, @"Raw command buffer submission failed")];
+            return;
+        }
+        if (!retireQueue) {
+            [self finishRetireWithWaitInfo:waitInfo];
+        }
+    } @catch (NSException *failure) {
+        [self releaseCommandSurfaces];
+        [self publishCompletion:a840_metal_error(A840_RT_STATE_ERROR, failure.reason ?: @"Metal adapter exception")];
+    }
+}
+
+- (void)commitAndWaitSync
+{
+    BOOL shouldSubmit = NO;
+    [_changed lock];
+    if (_status < MTLCommandBufferStatusCommitted) {
+        if (_activeEncoder && !_recordingError)
+            _recordingError = a840_metal_error(A840_RT_STATE_ERROR, @"Active command encoder at commit");
+        _status = MTLCommandBufferStatusCommitted;
+        shouldSubmit = YES;
+    }
+    [_changed unlock];
+    if (!shouldSubmit) {
+        [self waitUntilCompleted];
+        return;
+    }
+    if (_recordingError) {
+        [self releaseCommandSurfaces];
+        [self publishCompletion:_recordingError];
+        return;
+    }
+    [self flushImportedHostMemoryWrittenOnly:NO];
+    A840RtStatus status = A840_RT_OK;
+    A840RtWaitInfo waitInfo{};
+    pthread_mutex_t *sLock = [_queue submitLockPtr];
+    if (sLock) (void)pthread_mutex_lock(sLock);
+    status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
+        a840_rt_cb_encode_barrier(_native, 0, false, true);
+    if (status == A840_RT_OK) status = a840_rt_cb_commit(_native);
+    if (status == A840_RT_OK) status = a840_rt_cb_get_wait_info(_native, &waitInfo);
+    if (sLock) (void)pthread_mutex_unlock(sLock);
+    if (status != A840_RT_OK) {
+        [self releaseCommandSurfaces];
+        [self publishCompletion:a840_metal_error(status, @"Raw command buffer submission failed")];
+        return;
+    }
+    [self finishRetireWithWaitInfo:waitInfo];
 }
 @end
 #pragma clang diagnostic pop
