@@ -426,22 +426,37 @@ static A840RtStatus emit_barrier_tx(A840CmdStream *cs,
         return A840_RT_RANGE_ERROR;
     }
 
-    /* On Adreno 840 (Mesa tu_cmd_buffer.cc:391-395), clean/flush events
-     * (CCU_RESOLVE_CLEAN / CCU_FLUSH_* / CACHE_CLEAN) MUST drain via
-     * WAIT_MEM_WRITES + WFI BEFORE CCU/UCHE invalidations execute. */
+    /* On Adreno 840 (Mesa tu_cmd_buffer.cc:386-414 & a840_emit_gmem.c:398-400):
+     * - GMEM resolve-clean + UCHE inv (wait_mem_writes=false) uses Mesa's exact
+     *   order: CACHE_INVALIDATE7 -> CCU_RESOLVE_CLEAN -> WFI, with ZERO
+     *   CP_WAIT_MEM_WRITES inside GMEM mode.
+     * - Other flush+inv combinations drain flush via (optional wait_mem_writes)
+     *   + WFI before invalidation. */
     if (flush_bits != 0u && inv_bits != 0u) {
-        est = emit_rt_cache_events(cs, flush_bits);
-        if (est == A840_EMIT_OK) {
-            est = a840_emit_wait_mem_writes(cs);
-        }
-        if (est == A840_EMIT_OK) {
-            est = a840_emit_wfi(cs);
-        }
-        if (est == A840_EMIT_OK) {
+        if (!wait_mem_writes &&
+            flush_bits == A840_RT_CACHE_CCU_RESOLVE_CLEAN &&
+            inv_bits == A840_CACHE_UCHE_INV) {
             est = emit_rt_cache_events(cs, inv_bits);
-        }
-        if (est == A840_EMIT_OK && wfi) {
-            est = a840_emit_wfi(cs);
+            if (est == A840_EMIT_OK) {
+                est = emit_rt_cache_events(cs, flush_bits);
+            }
+            if (est == A840_EMIT_OK && wfi) {
+                est = a840_emit_wfi(cs);
+            }
+        } else {
+            est = emit_rt_cache_events(cs, flush_bits);
+            if (est == A840_EMIT_OK && wait_mem_writes) {
+                est = a840_emit_wait_mem_writes(cs);
+            }
+            if (est == A840_EMIT_OK) {
+                est = a840_emit_wfi(cs);
+            }
+            if (est == A840_EMIT_OK) {
+                est = emit_rt_cache_events(cs, inv_bits);
+            }
+            if (est == A840_EMIT_OK && wfi) {
+                est = a840_emit_wfi(cs);
+            }
         }
         if (est != A840_EMIT_OK) {
             cs->used_dwords = saved_words;
@@ -3302,8 +3317,12 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
         if (tile_count == 1u) {
             st = ensure_cb_headroom(cb, 768u, 32u);
             if (st == A840_RT_OK) {
+                uint32_t skip_ib2_zero = 0u;
                 A840EmitStatus est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_binning_end(&cb->cs, NULL);
+                if (est == A840_EMIT_OK) {
+                    est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_zero, 1u);
+                }
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, 0u, 0u, NULL);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_load(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_clear(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
@@ -4059,6 +4078,54 @@ A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
         return st;
     }
 
+    /* In GMEM mode (RM6_BIN_RENDER_START | USES_GMEM on BR thread), inline
+     * CPU-visible SDS packets (PKT4 SP_GFX_BINDLESS_BASE_* + PKT7
+     * CP_LOAD_STATE6_*) directly into the tile stream instead of wrapping in
+     * CP_SET_DRAW_STATE (0x43). Eliminates GMEM SQE draw-state-cache stalls and
+     * avoids per-draw indirect SDS DMA fetches across tiles. */
+    if (enc->using_gmem) {
+        bool can_inline = true;
+        size_t total_inline_dw = 0u;
+        for (i = 0; i < count; ++i) {
+            if (groups[i].state_dwords > 0u) {
+                if (!groups[i].state_buffer || !groups[i].state_buffer->cpu_ptr ||
+                    (groups[i].state_offset % 4u) != 0u) {
+                    can_inline = false;
+                    break;
+                }
+                if (total_inline_dw > SIZE_MAX - groups[i].state_dwords) {
+                    return A840_RT_RANGE_ERROR;
+                }
+                total_inline_dw += groups[i].state_dwords;
+            }
+        }
+        if (can_inline) {
+            if (total_inline_dw > 0u) {
+                A840CmdStream *rcs;
+                st = ensure_render_headroom(enc, total_inline_dw, 0u);
+                if (st != A840_RT_OK) {
+                    return st;
+                }
+                rcs = render_target_cs(enc);
+                for (i = 0; i < count; ++i) {
+                    if (groups[i].state_dwords > 0u) {
+                        const uint8_t *src =
+                            (const uint8_t *)groups[i].state_buffer->cpu_ptr + groups[i].state_offset;
+                        memcpy(rcs->words + rcs->used_dwords, src,
+                               (size_t)groups[i].state_dwords * sizeof(uint32_t));
+                        rcs->used_dwords += groups[i].state_dwords;
+                    }
+                }
+            }
+            for (i = 0; i < count; ++i) {
+                if (groups[i].state_dwords > 0u && groups[i].state_buffer != NULL) {
+                    retain_buffer_reserved(cb, groups[i].state_buffer);
+                }
+            }
+            return A840_RT_OK;
+        }
+    }
+
     st = ensure_render_headroom(enc, A840_EMIT_SDS_GROUP_MAX_DWORDS, count);
     if (st != A840_RT_OK) {
         return st;
@@ -4192,10 +4259,15 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
             if (st != A840_RT_OK) {
                 return st;
             }
-            est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
-            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            est = a840_emit_gmem_binning_end(&cb->cs, NULL);
-            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            {
+                uint32_t skip_ib2_zero = 0u;
+                est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                est = a840_emit_gmem_binning_end(&cb->cs, NULL);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_zero, 1u);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            }
             for (ty = 0u; ty < enc->gmem_plan.tiles_y; ++ty) {
                 for (tx = 0u; tx < enc->gmem_plan.tiles_x; ++tx) {
                     est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, tx, ty, NULL);

@@ -18,6 +18,7 @@
 #include "a840_runtime_cmd.h"
 #include "a840_runtime_device.h"
 #include "a840_emit_3d.h"
+#include "a840_gfx_bind_sds.h"
 #include "a840_emit_gmem.h"
 #include "Adreno840Regs.h"
 #include "gen/a840_bitfields.h"
@@ -376,8 +377,28 @@ int main(int argc, char **argv)
         dd.count = 3u;
         dd.instance_count = 1u;
 
+        /* sys022: exercise GMEM resolve-clean barrier, on-chip CCU flush barrier
+         * (both wait_mem_writes=false), and GMEM inline SDS (SP_GFX_BINDLESS_BASE_0). */
+        A840RtBuffer *sds_bo = NULL;
+        assert(a840_rt_buffer_create(dev, &bdesc, &sds_bo) == A840_RT_OK);
+        A840CmdStream sds_cs;
+        assert(a840_cs_init(&sds_cs, (uint32_t *)sds_bo->cpu_ptr, 64u, NULL, 0u) == A840_EMIT_OK);
+        const uint64_t bind_vas[1] = {vs_bo->gpu_va};
+        assert(a840_gfx_sds_emit_bindless(&sds_cs, 1u, bind_vas) == A840_EMIT_OK);
+        A840RtSdsGroupDesc sds_grp = {0};
+        sds_grp.group_id = 0u;
+        sds_grp.enable_mask = A840_SDS_SYSMEM | A840_SDS_GMEM;
+        sds_grp.state_dwords = (uint32_t)sds_cs.used_dwords;
+        sds_grp.state_buffer = sds_bo;
+
+        assert(a840_rt_render_barrier(re, A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
+                                      false, true) == A840_RT_OK);
         assert(a840_rt_render_set_program(re, &gp) == A840_RT_OK);
         assert(a840_rt_render_set_state(re, &rs) == A840_RT_OK);
+        assert(a840_rt_render_set_sds(re, &sds_grp, 1u) == A840_RT_OK);
+        assert(a840_rt_render_draw(re, &dd) == A840_RT_OK);
+        assert(a840_rt_render_barrier(re, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV,
+                                      false, true) == A840_RT_OK);
         assert(a840_rt_render_draw(re, &dd) == A840_RT_OK);
         assert(a840_rt_render_end_pass(re) == A840_RT_OK);
         a840_rt_render_destroy(re);
@@ -387,6 +408,7 @@ int main(int argc, char **argv)
         assert(a840_rt_cb_commit(cb) == A840_RT_OK);
         assert(a840_rt_cb_wait_until_completed(cb, UINT64_C(1000000000)) == A840_RT_OK);
         uint32_t last_buf_cntl = 0u;
+        uint32_t last_bindless_lo = 0u;
         {
             size_t total_n = 0u;
             const uint32_t *all_w = a840_mock_transport_captured_words(mock, &total_n);
@@ -396,12 +418,18 @@ int main(int argc, char **argv)
             assert(has_pkt4_reg_value(cap_w, cap_n, A840_REG_RB_BUFFER_CNTL, &last_buf_cntl));
             assert(last_buf_cntl == 0x3ffu); /* pass_end restored SYSMEM RB_BUFFER_CNTL */
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_INDIRECT_BUFFER) == 0u);
+            assert(count_pkt7_op(cap_w, cap_n, A840_CP_WAIT_MEM_WRITES) == 0u);
+            assert(count_pkt7_op(cap_w, cap_n, A840_CP_SKIP_IB2_ENABLE_GLOBAL) >= 1u);
+            assert(count_pkt7_op(cap_w, cap_n, A840_CP_SET_DRAW_STATE) == 0u);
+            assert(has_pkt4_reg_value(cap_w, cap_n, A840_REG_A6XX_SP_GFX_BINDLESS_BASE_0_DESCRIPTOR, &last_bindless_lo));
+            assert(last_bindless_lo == ((uint32_t)vs_bo->gpu_va | 3u));
             write_pm4_dump(pm4_1t_path, cap_w, cap_n);
         }
         a840_rt_cb_release(cb);
+        a840_rt_buffer_release(sds_bo);
         a840_rt_texture_release(color);
-        printf("  [OK] Test 2 (1-tile 1200x2608 BGRA8 GMEM inline, tile=%ux%u, RB_BUFFER_CNTL restored=0x%x)\n",
-               tw, th, last_buf_cntl);
+        printf("  [OK] Test 2 (1-tile 1200x2608 BGRA8 GMEM inline SDS=0x%08x, 0 WAIT_MEM_WRITES, 0 CP_SET_DRAW_STATE, tile=%ux%u, RB_BUFFER_CNTL=0x%x)\n",
+               last_bindless_lo, tw, th, last_buf_cntl);
     }
 
     /* ---- Test 3: 2-tile 1200x2608 RGBA16F HDR Liquid Glass ---- */

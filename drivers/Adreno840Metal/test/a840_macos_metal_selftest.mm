@@ -673,6 +673,18 @@ int main(int argc, const char **argv)
                     plan1 = nil; plan2 = nil; cp1 = nil; cp2 = nil;
                 }
                 unsetenv("A840_PIPE_CACHE_DIR");
+                /* sys022: also verify default DARWIN_USER_CACHE_DIR (no env var) works cleanly. */
+                {
+                    A840MTLNativePipelineProvider *pd = [[A840MTLNativePipelineProvider alloc] init];
+                    A840MTLDevice *a840Dev = (A840MTLDevice *)dev;
+                    if (pd && a840Dev) {
+                        A840RtComputePipelineDesc cdd{};
+                        id cpd = [pd prepareCompute:csFn forDevice:a840Dev descriptor:&cdd];
+                        REQUIRE(cpd != nil, "sys022 default DARWIN_USER_CACHE_DIR compute compile/load");
+                        cpd = nil;
+                    }
+                    pd = nil;
+                }
             }
             REQUIRE(a840_canonical_backing_pixel_format_plane(500u, 0u) == (uint32_t)MTLPixelFormatR8Unorm,
                     "sys021 f=500 plane 0 -> R8Unorm");

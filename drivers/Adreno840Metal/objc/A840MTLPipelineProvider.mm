@@ -145,6 +145,35 @@ static bool a840EnsureDir(const std::string &path, mode_t mode)
     return (errno == EEXIST) && (stat(path.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
 }
 
+static std::string a840AppendCacheSubdir(std::string base)
+{
+    while (base.size() > 1u && base.back() == '/') base.pop_back();
+    if (base.empty()) return {};
+    base += "/org.unixnu.nezha.a840-pipe-v1";
+    return base;
+}
+
+static std::vector<std::string> a840SandboxWritableCacheDirs(void)
+{
+    std::vector<std::string> dirs;
+#ifdef _CS_DARWIN_USER_CACHE_DIR
+    char cbuf[1024] = {};
+    const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, cbuf, sizeof(cbuf));
+    if (n > 1u && n < sizeof(cbuf) && cbuf[0] == '/') {
+        std::string d = a840AppendCacheSubdir(std::string(cbuf));
+        if (!d.empty()) dirs.push_back(std::move(d));
+    }
+#endif
+    NSString *tmpDir = NSTemporaryDirectory();
+    if (tmpDir && tmpDir.length > 0u) {
+        std::string t = a840AppendCacheSubdir(std::string(tmpDir.UTF8String));
+        if (!t.empty() && (dirs.empty() || dirs.back() != t)) {
+            dirs.push_back(std::move(t));
+        }
+    }
+    return dirs;
+}
+
 static std::vector<std::string> a840DiskCacheReadDirs(void)
 {
     std::vector<std::string> dirs;
@@ -153,13 +182,11 @@ static std::vector<std::string> a840DiskCacheReadDirs(void)
         dirs.emplace_back(envDir);
         return dirs;
     }
+    /* Read-only prewarmed system cache first, then per-process Sandbox-permitted
+     * DARWIN_USER_CACHE_DIR (never touch /var/mobile/Library/Caches directly). */
     dirs.emplace_back("/usr/share/nezha/a840-pipe-cache-v1");
-    dirs.emplace_back("/var/mobile/Library/Caches/org.unixnu.nezha.a840-pipe-v1");
-    NSString *home = NSHomeDirectory();
-    if (home && home.length > 0u) {
-        std::string h(home.UTF8String);
-        h += "/Library/Caches/org.unixnu.nezha.a840-pipe-v1";
-        if (h != dirs.back()) dirs.push_back(std::move(h));
+    for (std::string &d : a840SandboxWritableCacheDirs()) {
+        dirs.push_back(std::move(d));
     }
     return dirs;
 }
@@ -172,14 +199,17 @@ static std::vector<std::string> a840DiskCacheWriteDirs(void)
         dirs.emplace_back(envDir);
         return dirs;
     }
-    dirs.emplace_back("/var/mobile/Library/Caches/org.unixnu.nezha.a840-pipe-v1");
-    NSString *home = NSHomeDirectory();
-    if (home && home.length > 0u) {
-        std::string h(home.UTF8String);
-        h += "/Library/Caches/org.unixnu.nezha.a840-pipe-v1";
-        if (h != dirs.back()) dirs.push_back(std::move(h));
-    }
-    return dirs;
+    return a840SandboxWritableCacheDirs();
+}
+
+static void a840LogDiskCacheWriteOnce(bool ok, int errVal, const std::string &root)
+{
+    static std::atomic<bool> sLogged{false};
+    if (sLogged.exchange(true, std::memory_order_relaxed)) return;
+    char msg[256] = {};
+    std::snprintf(msg, sizeof(msg), "A840DCACHE pid=%lu ok=%d err=%d dir=%.160s",
+                  static_cast<unsigned long>(getpid()), ok ? 1 : 0, errVal, root.c_str());
+    a840diag::reportText(msg);
 }
 
 static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<uint8_t> &fileBytes)
@@ -189,40 +219,58 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
     static std::atomic<uint64_t> tmpSeq{0u};
     const uint64_t seq = tmpSeq.fetch_add(1u, std::memory_order_relaxed);
     const unsigned long pidVal = static_cast<unsigned long>(getpid());
+    int lastErr = 0;
+    std::string lastRoot;
 
     for (const std::string &root : a840DiskCacheWriteDirs()) {
-        const mode_t dirMode = (root.find("/var/mobile/Library/Caches/") == 0u) ? 0777 : 0755;
+        lastRoot = root;
         const std::string sub = root + "/" + shard;
-        if (!a840EnsureDir(sub, dirMode)) continue;
+        if (!a840EnsureDir(sub, 0755)) {
+            lastErr = errno;
+            continue;
+        }
         const std::string finalPath = sub + "/" + hexKey + ".a840pc";
         struct stat st{};
-        if (stat(finalPath.c_str(), &st) == 0 && st.st_size > 16) return;
+        if (stat(finalPath.c_str(), &st) == 0 && st.st_size > 16) {
+            a840LogDiskCacheWriteOnce(true, 0, root);
+            return;
+        }
         char tmpSuffix[64] = {};
         std::snprintf(tmpSuffix, sizeof(tmpSuffix), ".tmp.%lu.%llu",
                       pidVal, static_cast<unsigned long long>(seq));
         const std::string tmpPath = finalPath + tmpSuffix;
         const int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            lastErr = errno;
+            continue;
+        }
         size_t written = 0u;
         bool writeOk = true;
         while (written < fileBytes.size()) {
             const ssize_t rc = write(fd, fileBytes.data() + written, fileBytes.size() - written);
             if (rc < 0) {
                 if (errno == EINTR) continue;
+                lastErr = errno;
                 writeOk = false;
                 break;
             }
             written += static_cast<size_t>(rc);
         }
-        if (close(fd) != 0) writeOk = false;
+        if (close(fd) != 0) {
+            lastErr = errno;
+            writeOk = false;
+        }
         if (writeOk) {
             (void)chmod(tmpPath.c_str(), 0644);
             if (rename(tmpPath.c_str(), finalPath.c_str()) == 0) {
+                a840LogDiskCacheWriteOnce(true, 0, root);
                 return;
             }
+            lastErr = errno;
         }
         (void)unlink(tmpPath.c_str());
     }
+    a840LogDiskCacheWriteOnce(false, lastErr, lastRoot);
 }
 
 static bool a840ReadCachedBytes(const std::string &hexKey, std::vector<uint8_t> &out)
