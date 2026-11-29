@@ -154,7 +154,9 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 - (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return A840_LIMIT_THREADSIZE_BASE * A840_LIMIT_MAX_WAVES; }
 - (NSUInteger)maxViewportCount { return 16u; }
 - (BOOL)isFramebufferReadSupported { return YES; }
-- (BOOL)supportsProgrammableBlending { return YES; }
+/* sys026: match sys018/sys019 (0/2 MapKit faults) & upstream NativeMetal:15935 (NO);
+ * QuartzCore/RenderBox/Liquid Glass use isFramebufferReadSupported=YES. */
+- (BOOL)supportsProgrammableBlending { return NO; }
 - (BOOL)isLargeMRTSupported { return YES; }
 - (BOOL)isRGB10A2GammaSupported { return NO; }
 - (BOOL)supportsBufferWithAddressRanges { return NO; }
@@ -162,7 +164,8 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 - (BOOL)supportsCommandBufferJump { return NO; }
 - (BOOL)supportsComputeCompressedTextureWrite { return NO; }
 - (BOOL)supportsConditionalLoadStore { return NO; }
-- (BOOL)supportsDynamicAttributeStride { return YES; }
+/* sys026: match sys018/sys019 (0/2 MapKit faults); encoder methods remain implemented. */
+- (BOOL)supportsDynamicAttributeStride { return NO; }
 - (BOOL)supportsExtendedXR10Formats { return NO; }
 - (BOOL)supportsYCBCRFormats12 { return NO; }
 - (BOOL)supportsYCBCRPackedFormats12 { return NO; }
@@ -201,7 +204,8 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 - (BOOL)supportsRasterOrderGroups { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return NO; }
 
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+/* sys026: match upstream NativeMetal:15911 (Tier1; no MTLArgumentEncoder). */
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (uint64_t)recommendedMaxWorkingSetSize { return self.systemCaps.recommended_max_working_set_bytes; }
 

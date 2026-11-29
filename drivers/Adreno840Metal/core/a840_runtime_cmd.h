@@ -171,6 +171,7 @@ typedef struct A840RtRenderStateDesc {
     uint16_t sample_mask;
     float blend_color[4];
     A840BlendDesc color_blends[A840_MAX_COLOR_TARGETS];
+    bool raster_order_feedback;
 } A840RtRenderStateDesc;
 
 typedef struct A840RtSdsGroupDesc {
@@ -369,6 +370,16 @@ A840RtStatus a840_rt_render_retain_texture(A840RtRenderEncoder *enc,
 A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
                                     const A840RtSdsGroupDesc *groups,
                                     size_t count);
+A840RtStatus a840_rt_render_emit_inline_sds(A840RtRenderEncoder *enc,
+                                            const uint32_t *words,
+                                            size_t dwords);
+A840RtStatus a840_rt_render_set_color_store_action(A840RtRenderEncoder *enc,
+                                                   uint32_t index,
+                                                   uint8_t store_action);
+A840RtStatus a840_rt_render_set_depth_store_action(A840RtRenderEncoder *enc,
+                                                   uint8_t store_action);
+A840RtStatus a840_rt_render_set_stencil_store_action(A840RtRenderEncoder *enc,
+                                                     uint8_t store_action);
 A840RtStatus a840_rt_render_draw(A840RtRenderEncoder *enc,
                                  const A840RtDrawDesc *desc);
 A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc);

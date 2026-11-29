@@ -109,6 +109,7 @@ typedef struct A840RenderStateDesc {
     A840MrtDesc colors[A840_MAX_COLOR_TARGETS]; /* data.gpu_va == 0 unbinds a slot */
     uint32_t depth_format; /* A840_DEPTH_NONE / _16 / _24_8 / _32 */
     A840AttachmentStorage depth, stencil; /* stencil is a separate S8 plane */
+    bool raster_order_feedback; /* sys026 (NativeMetal PR #12): GRAS_SC_CNTL FLUSH_PER_OVERLAP_AND_OVERWRITE */
 } A840RenderStateDesc;
 
 typedef enum A840IndexType {

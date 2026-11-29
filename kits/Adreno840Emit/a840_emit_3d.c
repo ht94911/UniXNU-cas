@@ -500,8 +500,12 @@ static A840EmitStatus emit_raster_depth_stencil(A840CmdStream *batch, const A840
     A840_OPS_TRY(a840_emit_reg(batch, A840_REG_GRAS_CL_CNTL, gras_cl_cntl));
     A840_OPS_TRY(a840_emit_reg(batch, A840_REG_GRAS_SU_CNTL, raster));
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_GRAS_SU_POINT_MINMAX, gras_su_aux, 4));
+    /* sys026 (NativeMetal PR #12 / Mesa a6xx.xml:1747): A8XX_GRAS_SC_CNTL.SINGLE_PRIM_MODE
+     * bits [4:3] = FLUSH_PER_OVERLAP_AND_OVERWRITE (1 << 3 = 0x8) serializes overlapping
+     * primitives within a draw for framebuffer-fetch / self-feedback passes. */
+    const uint32_t gras_sc_cntl = desc->raster_order_feedback ? (UINT32_C(1) << 3) : 0u;
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_GRAS_RAST_CNTL, gras_rast_lrz, 2));
-    A840_OPS_TRY(a840_emit_reg(batch, A840_REG_GRAS_SC_CNTL, 0u));
+    A840_OPS_TRY(a840_emit_reg(batch, A840_REG_GRAS_SC_CNTL, gras_sc_cntl));
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_GRAS_SC_RAS_MSAA_CNTL, gras_msaa, 2));
     A840_OPS_TRY(a840_emit_reg(batch, A840_REG_GRAS_SC_MSAA_SAMPLE_POS_CNTL, 0u));
     A840_OPS_TRY(a840_cs_emit_pkt4(batch, A840_REG_RB_RENDER_CNTL, rb_render_msaa, 4));

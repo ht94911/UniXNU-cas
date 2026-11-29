@@ -448,9 +448,11 @@ int main(int argc, const char **argv)
             }
         }
 
-        /* sys020 PR #2 & #9 & AdrenoMetal PR #74 capabilities */
-        REQUIRE([(A840MTLDevice *)dev supportsProgrammableBlending] == YES, "sys020 PR #2 supportsProgrammableBlending == YES");
-        REQUIRE([(A840MTLDevice *)dev supportsDynamicAttributeStride] == YES, "sys020 PR #9 supportsDynamicAttributeStride == YES");
+        /* sys026 capability alignment (sys019 0/2 MapKit faults + upstream NativeMetal) */
+        REQUIRE([(A840MTLDevice *)dev isFramebufferReadSupported] == YES, "sys026 isFramebufferReadSupported == YES");
+        REQUIRE([(A840MTLDevice *)dev supportsProgrammableBlending] == NO, "sys026 supportsProgrammableBlending == NO");
+        REQUIRE([(A840MTLDevice *)dev supportsDynamicAttributeStride] == NO, "sys026 supportsDynamicAttributeStride == NO");
+        REQUIRE([(A840MTLDevice *)dev argumentBuffersSupport] == MTLArgumentBuffersTier1, "sys026 argumentBuffersSupport == Tier1");
         REQUIRE([(A840MTLDevice *)dev iosurfaceReadOnlyTextureAlignmentBytes] == 16u, "sys020 PR #74 iosurfaceReadOnlyTextureAlignmentBytes == 16");
         REQUIRE([(A840MTLDevice *)dev iosurfaceTextureAlignmentBytes] == 16u, "sys020 PR #74 iosurfaceTextureAlignmentBytes == 16");
 
@@ -787,6 +789,44 @@ int main(int argc, const char **argv)
                 compileStatsCount:&cN totalUs:&cUs diskHits:&dH diskMisses:&dM seedHits:&sH stageRamHits:&srH];
             REQUIRE(srH >= 2u, "sys025 stage RAM IR3 cache hit both VS & FS for blend variant");
             rpsoBlend = nil;
+
+            /* sys026: verify PR #18 4-row linear RT padding, deferred storeAction, PR #14 A8Unorm clear, and fusion reject stats */
+            {
+                MTLTextureDescriptor *rt300d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                  width:300 height:150 mipmapped:NO];
+                rt300d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> rt300 = [dev newTextureWithDescriptor:rt300d];
+                REQUIRE(rt300 != nil && rt300.height == 150u, "sys026 300x150 linear RT created with logical height 150");
+                A840RtTexture *rt300n = [(A840MTLTexture *)rt300 native];
+                REQUIRE(rt300n != nullptr && rt300n->alloc_bytes >= (uint64_t)rt300n->pitch_bytes * 152u,
+                        "sys026 PR #18 linear RT backing height padded to 4-row multiple (152)");
+
+                MTLTextureDescriptor *a8d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatA8Unorm
+                                                                                               width:64 height:64 mipmapped:NO];
+                a8d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> a8Tex = [dev newTextureWithDescriptor:a8d];
+                REQUIRE(a8Tex != nil, "sys026 A8Unorm RT created");
+
+                id<MTLCommandBuffer> dcb = [q commandBuffer];
+                MTLRenderPassDescriptor *drp = [MTLRenderPassDescriptor renderPassDescriptor];
+                drp.colorAttachments[0].texture = a8Tex;
+                drp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                drp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 0.5);
+                drp.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+                id<MTLRenderCommandEncoder> de = [dcb renderCommandEncoderWithDescriptor:drp];
+                REQUIRE(de != nil, "sys026 deferred storeAction render encoder created");
+                [de setColorStoreAction:MTLStoreActionStore atIndex:0];
+                [de endEncoding];
+                [dcb commit];
+                [dcb waitUntilCompleted];
+                REQUIRE(dcb.status == MTLCommandBufferStatusCompleted, "sys026 deferred storeAction + A8Unorm clear CB completed");
+
+                uint64_t fOk = 0u, fTgt = 0u, fAct = 0u, fOth = 0u;
+                [(A840MTLDevice *)dev fusedRenderStatsOk:&fOk rejectTarget:&fTgt rejectAction:&fAct rejectFlush:&fOth];
+                REQUIRE(fOk >= 1u, "sys026 fusedRenderStatsOk reports fused passes");
+                rt300 = nil;
+                a8Tex = nil;
+            }
 
             std::printf("SYS021_SELFTEST PASS: diskHits=%llu diskCompiles=%llu gmemPasses=%llu sysmemPasses=%llu multiTile=%llu fused=%llu stageRamHits=%llu\n",
                         (unsigned long long)diskH2, (unsigned long long)diskC2,

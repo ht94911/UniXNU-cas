@@ -264,6 +264,9 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     std::atomic<uint64_t> _fbBarriersEmitted;
     std::atomic<uint64_t> _fbBarriersSkipped;
     std::atomic<uint64_t> _fusedRenderPasses;
+    std::atomic<uint64_t> _fusedRejectTarget;
+    std::atomic<uint64_t> _fusedRejectAction;
+    std::atomic<uint64_t> _fusedRejectFlush;
 }
 
 + (void)initialize
@@ -330,6 +333,9 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     _fbBarriersEmitted.store(0u, std::memory_order_relaxed);
     _fbBarriersSkipped.store(0u, std::memory_order_relaxed);
     _fusedRenderPasses.store(0u, std::memory_order_relaxed);
+    _fusedRejectTarget.store(0u, std::memory_order_relaxed);
+    _fusedRejectAction.store(0u, std::memory_order_relaxed);
+    _fusedRejectFlush.store(0u, std::memory_order_relaxed);
 
     dispatch_queue_attr_t maintAttr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
@@ -680,9 +686,35 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     _fusedRenderPasses.fetch_add(1u, std::memory_order_relaxed);
 }
 
+- (void)recordFusedRejectTarget
+{
+    _fusedRejectTarget.fetch_add(1u, std::memory_order_relaxed);
+}
+
+- (void)recordFusedRejectAction
+{
+    _fusedRejectAction.fetch_add(1u, std::memory_order_relaxed);
+}
+
+- (void)recordFusedRejectFlush
+{
+    _fusedRejectFlush.fetch_add(1u, std::memory_order_relaxed);
+}
+
 - (uint64_t)fusedRenderPassCount
 {
     return _fusedRenderPasses.load(std::memory_order_relaxed);
+}
+
+- (void)fusedRenderStatsOk:(uint64_t *)ok
+              rejectTarget:(uint64_t *)tgt
+              rejectAction:(uint64_t *)act
+               rejectFlush:(uint64_t *)oth
+{
+    if (ok) *ok = _fusedRenderPasses.load(std::memory_order_relaxed);
+    if (tgt) *tgt = _fusedRejectTarget.load(std::memory_order_relaxed);
+    if (act) *act = _fusedRejectAction.load(std::memory_order_relaxed);
+    if (oth) *oth = _fusedRejectFlush.load(std::memory_order_relaxed);
 }
 
 - (A840IokitWire *)wire { return _transport.wire; }

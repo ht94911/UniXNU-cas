@@ -15,14 +15,17 @@ enum {
 
 @interface A840MTLBindings : NSObject {
 @public
-    __strong id<MTLBuffer> _bufs[A840_BIND_MAX_BUFFERS];
+    /* sys026 (NativeMetal PR #10): _bufs and _texs are strongly retained by
+     * A840MTLCommandBuffer._resources before binding; __unsafe_unretained eliminates
+     * per-bind/teardown ARC retain/release overhead across 160 resource slots per stage. */
+    __unsafe_unretained id<MTLBuffer> _bufs[A840_BIND_MAX_BUFFERS];
     uint64_t _bufOffsets[A840_BIND_MAX_BUFFERS];
     uint32_t _bufStrides[A840_BIND_MAX_BUFFERS];
     uint32_t _bufStrideSetMask;
     uint8_t _inlineSmall[A840_BIND_MAX_BUFFERS][A840_BIND_INLINE_SMALL_BYTES];
     __strong NSData *_inlineBig[A840_BIND_MAX_BUFFERS];
     uint32_t _inlineLens[A840_BIND_MAX_BUFFERS];
-    __strong id<MTLTexture> _texs[A840_BIND_MAX_TEXTURES];
+    __unsafe_unretained id<MTLTexture> _texs[A840_BIND_MAX_TEXTURES];
     void *_texNatives[A840_BIND_MAX_TEXTURES];
     __strong id<MTLSamplerState> _samps[A840_BIND_MAX_SAMPLERS];
     uint32_t _bufMask;

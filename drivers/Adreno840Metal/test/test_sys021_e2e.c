@@ -631,14 +631,16 @@ int main(int argc, char **argv)
                 uint32_t dis_all = 0u, act_grp = 0u, act_gmem = 0u;
                 assert(all4 != NULL && tot4 > prev4);
                 scan_sds_packets(all4 + prev4, tot4 - prev4, &dis_all, &act_grp, &act_gmem);
-                assert(dis_all == 2u);
-                assert(act_grp == 1u);
+                /* sys026: CPU-visible SDS packets now inline directly into IB1 in SYSMEM too
+                 * (0 CP_SET_DRAW_STATE active groups, 0 GMEM SDS tags, 1x begin DISABLE_ALL_GROUPS). */
+                assert(dis_all == 1u);
+                assert(act_grp == 0u);
                 assert(act_gmem == 0u);
             }
             a840_rt_cb_release(cb4);
             a840_rt_buffer_release(sds4);
             a840_rt_texture_release(tex4);
-            printf("  [OK] Test 4 (SYSMEM SDS strips A840_SDS_GMEM + emits 2x DISABLE_ALL_GROUPS)\n");
+            printf("  [OK] Test 4 (sys026 SYSMEM CPU-visible SDS inlined into IB1: 0 CP_SET_DRAW_STATE)\n");
             printf("  [OK] Test 3b (runtime GMEM capability gates verified)\n");
         }
     }

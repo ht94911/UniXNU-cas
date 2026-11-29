@@ -1709,7 +1709,12 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
                         (uint64_t)row_align * (uint64_t)row_align;
             } else {
                 lrows = (uint64_t)lby;
-                if (mips > 1u && lvl == mips - 1u) {
+                /* sys026 (NativeMetal PR #18): Adreno GMEM CCU_RESOLVE writes 16x4 blocks.
+                 * Pad driver-owned linear RT / MSAA backing height to 4 rows while keeping
+                 * logical desc->height intact so unaligned linear surfaces stay GMEM-eligible. */
+                if ((desc->usage_flags & A840_TEX_USAGE_RENDER_TARGET) != 0u ||
+                    samples > 1u ||
+                    (mips > 1u && lvl == mips - 1u)) {
                     lrows = (lrows + 3u) & ~UINT64_C(3);
                 }
             }

@@ -217,17 +217,33 @@
 }
 @end
 
-static A840RtBuffer *nativeBuffer(id<MTLBuffer> buffer, A840MTLDevice *owner)
+static inline A840MTLBuffer *a840AsBuffer(__unsafe_unretained id obj)
 {
-    if (![(id)buffer isKindOfClass:A840MTLBuffer.class]) return nullptr;
-    A840MTLBuffer *native = (A840MTLBuffer *)buffer;
-    return native.owner == owner ? native.native : nullptr;
+    if (!obj) return nil;
+    static Class sCls = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sCls = A840MTLBuffer.class; });
+    if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (A840MTLBuffer *)obj;
+    return [obj isKindOfClass:sCls] ? (A840MTLBuffer *)obj : nil;
 }
-static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner)
+static inline A840MTLTexture *a840AsTexture(__unsafe_unretained id obj)
 {
-    if (![(id)texture isKindOfClass:A840MTLTexture.class]) return nullptr;
-    A840MTLTexture *native = (A840MTLTexture *)texture;
-    return native.owner == owner ? native.native : nullptr;
+    if (!obj) return nil;
+    static Class sCls = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sCls = A840MTLTexture.class; });
+    if (__builtin_expect(object_getClass(obj) == sCls, 1)) return (A840MTLTexture *)obj;
+    return [obj isKindOfClass:sCls] ? (A840MTLTexture *)obj : nil;
+}
+static A840RtBuffer *nativeBuffer(__unsafe_unretained id<MTLBuffer> buffer, A840MTLDevice *owner)
+{
+    A840MTLBuffer *native = a840AsBuffer(buffer);
+    return (native && native.owner == owner) ? native.native : nullptr;
+}
+static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, A840MTLDevice *owner)
+{
+    A840MTLTexture *native = a840AsTexture(texture);
+    return (native && native.owner == owner) ? native.native : nullptr;
 }
 
 @interface A840MTLEncoder ()
@@ -906,8 +922,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (![self checkActive]) return;
-    [_bindings setBuffer:buffer offset:offset index:index];
     [self.command useWrittenResource:buffer];
+    [_bindings setBuffer:buffer offset:offset index:index];
     if (buffer && !nativeBuffer(buffer, self.command.owner) &&
         !([(id)buffer isKindOfClass:A840MTLBuffer.class] && [(A840MTLBuffer *)buffer heapSubAlloc]))
         [self.command recordFailure:A840_RT_WRONG_DEVICE reason:@"wrong_dev_3"];
@@ -930,6 +946,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
     }
     if (![self checkActive]) return;
+    [self.command useResource:texture];
     [_bindings setTexture:texture index:index];
     /* Only mark shader-writable compute textures as GPU write targets so read-only
      * CPU-drawn 'b3a8' textures stay on their decoded shadow instead of reverting to raw XR10. */
@@ -1428,6 +1445,14 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
             std::memcpy(&output[i], &v, sizeof(uint32_t));
         }
         return YES;
+    case MTLPixelFormatA8Unorm:
+        /* sys026 (NativeMetal PR #14 / Mesa tu_clear_blit.cc:343): PIPE_FORMAT_A8_UNORM
+         * swizzle is {0, 0, 0, X}, so R2D clear DW0..2 stay 0 and only DW3 carries alpha. */
+        output[0] = 0u;
+        output[1] = 0u;
+        output[2] = 0u;
+        output[3] = (uint32_t)std::lround(std::fmax(0.0, std::fmin(1.0, components[3])) * 255.0);
+        return YES;
     default: {
         const bool isSrgb = (caps->flags & A840_FORMAT_SRGB) != 0u;
         for (unsigned i = 0u; i < 4u; ++i) {
@@ -1440,7 +1465,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 }
 
 @interface A840MTLRenderEncoder ()
-- (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next;
+- (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next rejectKind:(int *)rejectKind;
 - (BOOL)ensureNativePassStartedForDraw:(BOOL)forDraw isFetchedColor:(BOOL)isFetchedColor;
 - (void)finalizeParkedNativePass;
 @end
@@ -1727,10 +1752,23 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
              * Attempt safe same-CB adjacent render-encoder fusion with any parked pass. */
             A840MTLRenderEncoder *parked = [command takeParkedRenderEncoder];
             if (parked) {
-                if (_canParkForFusion && [parked canFuseWithNextDesc:&passDesc]) {
+                int rejectKind = 0;
+                if (_canParkForFusion && [parked canFuseWithNextDesc:&passDesc rejectKind:&rejectKind]) {
                     if (parked->_native != nullptr) {
                         _native = parked->_native;
                         parked->_native = nullptr;
+                        /* Propagate fused pass final store actions into the active native pass. */
+                        for (uint32_t ci = 0u; ci < passDesc.color_count; ++ci) {
+                            if (passDesc.color_store_action[ci] == A840_RT_STORE_STORE) {
+                                (void)a840_rt_render_set_color_store_action(_native, ci, A840_RT_STORE_STORE);
+                            }
+                        }
+                        if (passDesc.depth_target && passDesc.depth_store_action == A840_RT_STORE_STORE) {
+                            (void)a840_rt_render_set_depth_store_action(_native, A840_RT_STORE_STORE);
+                        }
+                        if (passDesc.stencil_target && passDesc.stencil_store_action == A840_RT_STORE_STORE) {
+                            (void)a840_rt_render_set_stencil_store_action(_native, A840_RT_STORE_STORE);
+                        }
                         _drawCount = parked->_drawCount;
                         _usesFbfetch = parked->_usesFbfetch;
                         _passHasUavWrite = parked->_passHasUavWrite;
@@ -1786,9 +1824,12 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                         parked->_finalized = YES;
                         [command.owner recordFusedRenderPass];
                     } else {
+                        [command.owner recordFusedRejectAction];
                         [parked finalizeParkedNativePass];
                     }
                 } else {
+                    if (rejectKind == 1) [command.owner recordFusedRejectTarget];
+                    else [command.owner recordFusedRejectAction];
                     [parked finalizeParkedNativePass];
                 }
             }
@@ -1826,18 +1867,25 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
     return true;
 }
 
-- (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next
+- (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next rejectKind:(int *)rejectKind
 {
+    if (rejectKind) *rejectKind = 2;
     if (!next || !_pendingPassValid || !_canParkForFusion || _usedFenceOrBarrier || _finalized) return NO;
     if (_native && !a840_rt_render_has_ib2_headroom(_native)) return NO;
     const A840RtRenderPassDesc &prev = _pendingPassDesc;
-    if (prev.color_count != next->color_count || prev.color_count == 0u ||
-        prev.sample_count != 1u || next->sample_count != 1u ||
+    if (prev.color_count != next->color_count || prev.color_count == 0u) {
+        if (rejectKind) *rejectKind = 1;
+        return NO;
+    }
+    if (prev.sample_count != 1u || next->sample_count != 1u ||
         prev.has_msaa_resolve || next->has_msaa_resolve) {
         return NO;
     }
     for (uint32_t i = 0u; i < prev.color_count; ++i) {
-        if (!a840RtTargetsMatch(prev.color_targets[i], next->color_targets[i])) return NO;
+        if (!a840RtTargetsMatch(prev.color_targets[i], next->color_targets[i])) {
+            if (rejectKind) *rejectKind = 1;
+            return NO;
+        }
         if (prev.color_targets[i] &&
             !a840FusionActionsCompatible(prev.color_store_action[i],
                                          next->color_load_action[i],
@@ -1845,20 +1893,27 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
             return NO;
         }
     }
-    if (!a840RtTargetsMatch(prev.depth_target, next->depth_target)) return NO;
+    if (!a840RtTargetsMatch(prev.depth_target, next->depth_target)) {
+        if (rejectKind) *rejectKind = 1;
+        return NO;
+    }
     if (prev.depth_target &&
         !a840FusionActionsCompatible(prev.depth_store_action,
                                      next->depth_load_action,
                                      next->depth_store_action)) {
         return NO;
     }
-    if (!a840RtTargetsMatch(prev.stencil_target, next->stencil_target)) return NO;
+    if (!a840RtTargetsMatch(prev.stencil_target, next->stencil_target)) {
+        if (rejectKind) *rejectKind = 1;
+        return NO;
+    }
     if (prev.stencil_target &&
         !a840FusionActionsCompatible(prev.stencil_store_action,
                                      next->stencil_load_action,
                                      next->stencil_store_action)) {
         return NO;
     }
+    if (rejectKind) *rejectKind = 0;
     return YES;
 }
 
@@ -2005,6 +2060,56 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
         return;
     }
     [self finalizeParkedNativePass];
+}
+static uint8_t a840MapStoreAction(MTLStoreAction action)
+{
+    switch (action) {
+    case MTLStoreActionDontCare:                   return A840_RT_STORE_DONT_CARE;
+    case MTLStoreActionStore:                      return A840_RT_STORE_STORE;
+    case MTLStoreActionMultisampleResolve:         return A840_RT_STORE_RESOLVE;
+    case MTLStoreActionStoreAndMultisampleResolve: return A840_RT_STORE_STORE_AND_RESOLVE;
+    default:                                       return A840_RT_STORE_AUTO;
+    }
+}
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
+{
+    if (![self checkActive] || colorAttachmentIndex >= A840_MAX_COLOR_TARGETS) return;
+    const uint8_t mapped = a840MapStoreAction(storeAction);
+    _pendingPassDesc.color_store_action[colorAttachmentIndex] = mapped;
+    if (_native) {
+        (void)a840_rt_render_set_color_store_action(_native, (uint32_t)colorAttachmentIndex, mapped);
+    }
+}
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex
+{
+    (void)storeActionOptions;
+    (void)colorAttachmentIndex;
+}
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction
+{
+    if (![self checkActive]) return;
+    const uint8_t mapped = a840MapStoreAction(storeAction);
+    _pendingPassDesc.depth_store_action = mapped;
+    if (_native) {
+        (void)a840_rt_render_set_depth_store_action(_native, mapped);
+    }
+}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
+{
+    (void)storeActionOptions;
+}
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction
+{
+    if (![self checkActive]) return;
+    const uint8_t mapped = a840MapStoreAction(storeAction);
+    _pendingPassDesc.stencil_store_action = mapped;
+    if (_native) {
+        (void)a840_rt_render_set_stencil_store_action(_native, mapped);
+    }
+}
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
+{
+    (void)storeActionOptions;
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline
 {
@@ -2287,8 +2392,8 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index fragment:(BOOL)fragment
 {
     if (![self checkActive]) return;
-    [(fragment ? _fragmentBindings : _vertexBindings) setBuffer:buffer offset:offset index:index];
     [self.command useResource:buffer];
+    [(fragment ? _fragmentBindings : _vertexBindings) setBuffer:buffer offset:offset index:index];
     if (buffer && !nativeBuffer(buffer, self.command.owner) &&
         !([(id)buffer isKindOfClass:A840MTLBuffer.class] && [(A840MTLBuffer *)buffer heapSubAlloc]))
         [self.command recordFailure:A840_RT_WRONG_DEVICE reason:[NSString stringWithFormat:@"rp_buf_dev f=%d i=%lu %s", fragment ? 1 : 0, (unsigned long)index, object_getClassName(buffer)]];
@@ -2383,8 +2488,8 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 - (void)setTexture:(id<MTLTexture>)texture index:(NSUInteger)index fragment:(BOOL)fragment
 {
     if (![self checkActive]) return;
-    [(fragment ? _fragmentBindings : _vertexBindings) setTexture:texture index:index];
     [self.command useResource:texture];
+    [(fragment ? _fragmentBindings : _vertexBindings) setTexture:texture index:index];
     if (texture && !nativeTexture(texture, self.command.owner))
         [self.command recordFailure:A840_RT_WRONG_DEVICE reason:[NSString stringWithFormat:@"rp_tex_dev f=%d i=%lu %s", fragment ? 1 : 0, (unsigned long)index, object_getClassName(texture)]];
 }
@@ -2576,6 +2681,13 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
                 _boundForceLateZ = nextLateZ;
                 _stateDirty = YES;
             }
+        }
+        /* sys026 (NativeMetal PR #12): serialize overlapping primitives in FetchedColor draws
+         * via GRAS_SC_CNTL.SINGLE_PRIM_MODE = FLUSH_PER_OVERLAP_AND_OVERWRITE (0x8). */
+        const bool wantRof = drawUsesFbfetch ? true : false;
+        if (_state.raster_order_feedback != wantRof) {
+            _state.raster_order_feedback = wantRof;
+            _stateDirty = YES;
         }
         if (!_stateEmitted || _stateDirty) {
             A840RtRenderStateDesc effectiveState = _state;

@@ -152,6 +152,10 @@ struct A840RtRenderEncoder {
     A840RtTexture *color_resolve_targets[A840_MAX_COLOR_TARGETS];
     A840RtTexture *depth_target;
     A840RtTexture *stencil_target;
+    uint8_t color_store_action[A840_MAX_COLOR_TARGETS];
+    uint8_t depth_store_action;
+    uint8_t stencil_store_action;
+    bool used_indirect_sds;
     /* sys021: real Adreno 840 on-chip GMEM tile rendering state. */
     bool using_gmem;
     bool gmem_multitile;
@@ -3883,6 +3887,12 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
     if (pass->stencil_target != NULL) {
         retain_texture_reserved(cb, pass->stencil_target);
     }
+    for (i = 0u; i < A840_MAX_COLOR_TARGETS; ++i) {
+        enc->color_store_action[i] = pass->color_store_action[i];
+    }
+    enc->depth_store_action = pass->depth_store_action;
+    enc->stencil_store_action = pass->stencil_store_action;
+    enc->used_indirect_sds = false;
 
     cb->active_encoder = A840_ENCODER_RENDER_3D;
     cb->active_encoder_ptr = enc;
@@ -4014,6 +4024,7 @@ A840RtStatus a840_rt_render_set_state(A840RtRenderEncoder *enc,
     emit_desc.depth_write = desc->depth_write;
     emit_desc.depth_clamp = desc->depth_clamp;
     emit_desc.stencil_test = desc->stencil_test;
+    emit_desc.raster_order_feedback = desc->raster_order_feedback;
     emit_desc.depth_compare = desc->depth_compare;
     emit_desc.front = desc->front;
     emit_desc.back = desc->back;
@@ -4322,12 +4333,13 @@ A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
         return st;
     }
 
-    /* In GMEM mode (RM6_BIN_RENDER_START | USES_GMEM on BR thread), inline
-     * CPU-visible SDS packets (PKT4 SP_GFX_BINDLESS_BASE_* + PKT7
-     * CP_LOAD_STATE6_*) directly into the tile stream instead of wrapping in
-     * CP_SET_DRAW_STATE (0x43). Eliminates GMEM SQE draw-state-cache stalls and
-     * avoids per-draw indirect SDS DMA fetches across tiles. */
-    if (enc->using_gmem) {
+    /* sys026: Inline CPU-visible SDS packets (PKT4 SP_GFX_BINDLESS_BASE_* +
+     * PKT7 CP_LOAD_STATE6_*) directly into IB1 for BOTH SYSMEM and GMEM!
+     * Eliminates CP_SET_DRAW_STATE (0x43) indirect IB2 fetches across both
+     * render paths (kills the 4/5 MapKit SYSMEM IB2 SMMU fault path and saves
+     * SQE draw-state-cache overhead). Non-CPU-visible SDS BOs still fall back
+     * to CP_SET_DRAW_STATE cleanly. */
+    {
         bool can_inline = true;
         size_t total_inline_dw = 0u;
         for (i = 0; i < count; ++i) {
@@ -4336,6 +4348,22 @@ A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
                     (groups[i].state_offset % 4u) != 0u) {
                     can_inline = false;
                     break;
+                }
+                {
+                    /* Verify valid PKT4/PKT7 packet framing before inlining into IB1. */
+                    const uint32_t *sw = (const uint32_t *)((const uint8_t *)groups[i].state_buffer->cpu_ptr + groups[i].state_offset);
+                    uint32_t wi = 0u, wn = groups[i].state_dwords;
+                    while (wi < wn) {
+                        uint32_t hdr = sw[wi];
+                        uint32_t ptype = hdr >> 28;
+                        uint32_t pcnt;
+                        if (ptype == 4u) pcnt = hdr & 0x7fu;
+                        else if (ptype == 7u) pcnt = hdr & 0x7fffu;
+                        else { can_inline = false; break; }
+                        if (pcnt > wn - 1u - wi) { can_inline = false; break; }
+                        wi += 1u + pcnt;
+                    }
+                    if (!can_inline || wi != wn) { can_inline = false; break; }
                 }
                 if (total_inline_dw > SIZE_MAX - groups[i].state_dwords) {
                     return A840_RT_RANGE_ERROR;
@@ -4388,10 +4416,97 @@ A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
     if (est != A840_EMIT_OK) {
         return a840_rt_status_from_emit(est);
     }
+    enc->used_indirect_sds = true;
     for (i = 0; i < count; ++i) {
         if (groups[i].state_dwords > 0u && groups[i].state_buffer != NULL) {
             retain_buffer_reserved(cb, groups[i].state_buffer);
         }
+    }
+    return A840_RT_OK;
+}
+
+A840RtStatus a840_rt_render_emit_inline_sds(A840RtRenderEncoder *enc,
+                                            const uint32_t *words,
+                                            size_t dwords)
+{
+    A840RtStatus st;
+    A840CmdStream *rcs;
+
+    st = check_render_active(enc);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    if (dwords == 0u) {
+        return A840_RT_OK;
+    }
+    if (!words) {
+        return A840_RT_INVALID_ARG;
+    }
+    st = ensure_render_headroom(enc, dwords, 0u);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    rcs = render_target_cs(enc);
+    memcpy(rcs->words + rcs->used_dwords, words, dwords * sizeof(uint32_t));
+    rcs->used_dwords += dwords;
+    return A840_RT_OK;
+}
+
+A840RtStatus a840_rt_render_set_color_store_action(A840RtRenderEncoder *enc,
+                                                   uint32_t index,
+                                                   uint8_t store_action)
+{
+    A840RtStatus st = check_render_active(enc);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    if (index >= A840_MAX_COLOR_TARGETS) {
+        return A840_RT_RANGE_ERROR;
+    }
+    enc->color_store_action[index] = store_action;
+    if (enc->using_gmem && index < A840_GMEM_COLORS &&
+        enc->gmem_plan.pass.attachments[index].cpp != 0u) {
+        A840GmemStore gs = A840_STORE_STORE;
+        if (store_action == A840_RT_STORE_DONT_CARE) {
+            gs = A840_STORE_DONT_CARE;
+        } else if (store_action == A840_RT_STORE_RESOLVE &&
+                   enc->color_resolve_targets[index] != NULL &&
+                   enc->color_targets[index] != NULL &&
+                   enc->color_targets[index]->samples > 1u) {
+            gs = A840_STORE_RESOLVE;
+            enc->gmem_plan.pass.has_msaa_resolve = true;
+        }
+        enc->gmem_plan.pass.attachments[index].store = gs;
+    }
+    return A840_RT_OK;
+}
+
+A840RtStatus a840_rt_render_set_depth_store_action(A840RtRenderEncoder *enc,
+                                                   uint8_t store_action)
+{
+    A840RtStatus st = check_render_active(enc);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    enc->depth_store_action = store_action;
+    if (enc->using_gmem && enc->gmem_plan.pass.attachments[A840_GMEM_DEPTH].cpp != 0u) {
+        enc->gmem_plan.pass.attachments[A840_GMEM_DEPTH].store =
+            (store_action == A840_RT_STORE_DONT_CARE) ? A840_STORE_DONT_CARE : A840_STORE_STORE;
+    }
+    return A840_RT_OK;
+}
+
+A840RtStatus a840_rt_render_set_stencil_store_action(A840RtRenderEncoder *enc,
+                                                     uint8_t store_action)
+{
+    A840RtStatus st = check_render_active(enc);
+    if (st != A840_RT_OK) {
+        return st;
+    }
+    enc->stencil_store_action = store_action;
+    if (enc->using_gmem && enc->gmem_plan.pass.attachments[A840_GMEM_STENCIL].cpp != 0u) {
+        enc->gmem_plan.pass.attachments[A840_GMEM_STENCIL].store =
+            (store_action == A840_RT_STORE_DONT_CARE) ? A840_STORE_DONT_CARE : A840_STORE_STORE;
     }
     return A840_RT_OK;
 }
@@ -4588,7 +4703,12 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
     {
         uint32_t resolve_count = 0u;
         for (i = 0; i < enc->color_count; ++i) {
-            if (enc->color_targets[i] != NULL &&
+            const uint8_t csa = enc->color_store_action[i];
+            const bool want_resolve = (csa == A840_RT_STORE_RESOLVE ||
+                                       csa == A840_RT_STORE_STORE_AND_RESOLVE ||
+                                       csa == A840_RT_STORE_AUTO);
+            if (want_resolve &&
+                enc->color_targets[i] != NULL &&
                 enc->color_resolve_targets[i] != NULL &&
                 enc->color_targets[i]->samples > 1u) {
                 resolve_count++;
@@ -4598,7 +4718,7 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
         if (st != A840_RT_OK) {
             return st;
         }
-        {
+        if (enc->used_indirect_sds) {
             const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u };
             A840EmitStatus dest = a840_cs_emit_pkt7(&enc->cb->cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
             if (dest != A840_EMIT_OK) {
@@ -4611,9 +4731,13 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
         }
         if (resolve_count > 0u) {
             for (i = 0; i < enc->color_count; ++i) {
+                const uint8_t csa = enc->color_store_action[i];
+                const bool want_resolve = (csa == A840_RT_STORE_RESOLVE ||
+                                           csa == A840_RT_STORE_STORE_AND_RESOLVE ||
+                                           csa == A840_RT_STORE_AUTO);
                 A840RtTexture *src = enc->color_targets[i];
                 A840RtTexture *dst = enc->color_resolve_targets[i];
-                if (src != NULL && dst != NULL && src->samples > 1u) {
+                if (want_resolve && src != NULL && dst != NULL && src->samples > 1u) {
                     st = emit_sysmem_msaa_resolve_2d(&enc->cb->cs, src, dst);
                     if (st != A840_RT_OK) {
                         return st;

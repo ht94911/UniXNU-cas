@@ -159,23 +159,56 @@ static std::string a840AppendCacheSubdir(std::string base)
 
 static std::vector<std::string> a840SandboxWritableCacheDirs(void)
 {
+    /* sys026 (NativeMetal PR #18): broaden writable cache dir candidates for sandboxed daemons. */
     std::vector<std::string> dirs;
+    auto pushUnique = [&](std::string d) {
+        if (d.empty()) return;
+        for (const std::string &e : dirs) {
+            if (e == d) return;
+        }
+        dirs.push_back(std::move(d));
+    };
 #ifdef _CS_DARWIN_USER_CACHE_DIR
     char cbuf[1024] = {};
     const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, cbuf, sizeof(cbuf));
     if (n > 1u && n < sizeof(cbuf) && cbuf[0] == '/') {
-        std::string d = a840AppendCacheSubdir(std::string(cbuf));
-        if (!d.empty()) dirs.push_back(std::move(d));
+        pushUnique(a840AppendCacheSubdir(std::string(cbuf)));
     }
 #endif
     NSString *tmpDir = NSTemporaryDirectory();
     if (tmpDir && tmpDir.length > 0u) {
-        std::string t = a840AppendCacheSubdir(std::string(tmpDir.UTF8String));
-        if (!t.empty() && (dirs.empty() || dirs.back() != t)) {
-            dirs.push_back(std::move(t));
-        }
+        pushUnique(a840AppendCacheSubdir(std::string(tmpDir.UTF8String)));
     }
+    NSString *userCaches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (userCaches && userCaches.length > 0u) {
+        pushUnique(a840AppendCacheSubdir(std::string(userCaches.UTF8String)));
+    }
+    char vtmp[96] = {};
+    std::snprintf(vtmp, sizeof(vtmp), "/var/tmp/org.unixnu.nezha.a840-pipe-v1-%u", (unsigned)getuid());
+    pushUnique(std::string(vtmp));
     return dirs;
+}
+
+static inline bool a840IsMapKitProcess(void)
+{
+    static bool sIsMk = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        sIsMk = (pn && std::strstr(pn, "MapKit") != nullptr);
+    });
+    return sIsMk;
+}
+
+static inline bool a840IsBackboardProcess(void)
+{
+    static bool sIsBb = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        sIsBb = (pn && std::strcmp(pn, "backboardd") == 0);
+    });
+    return sIsBb;
 }
 
 static std::vector<std::string> a840DiskCacheReadDirs(void)
@@ -1634,6 +1667,18 @@ static inline uint64_t a840PipeNowUs(void)
         }
     }
 
+    if (a840IsBackboardProcess()) {
+        static std::atomic<uint32_t> sBbSeedMissLog{0u};
+        const uint32_t idx = sBbSeedMissLog.fetch_add(1u, std::memory_order_relaxed);
+        if (idx < 6u) {
+            char msg[160] = {};
+            std::snprintf(msg, sizeof(msg), "A840SDMISS #%u st=%u cm=%u sc=%u loc=%ux%ux%u %.48s",
+                          idx, stageIn->stage, stageIn->color_rt_mask, stageIn->sample_count,
+                          stageIn->local_size[0], stageIn->local_size[1], stageIn->local_size[2],
+                          plan ? plan->debugLabel.c_str() : "?");
+            a840diag::reportText(msg);
+        }
+    }
     A840CompiledStage tmpStage{};
     A840Ir3StageIoInfo tmpIo{};
     const auto cst = a840_compile_stage(target, stageIn, &tmpStage, errBuf, errCap);
@@ -3303,6 +3348,21 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         return nil;
     }
     nmb_spirv_result_free(spv);
+    if (__builtin_expect(a840IsMapKitProcess(), 0)) {
+        static std::atomic<uint32_t> sMkPipeLog{0u};
+        const uint32_t idx = sMkPipeLog.fetch_add(1u, std::memory_order_relaxed);
+        if (idx < 8u) {
+            char msg[180] = {};
+            std::snprintf(msg, sizeof(msg),
+                          "A840MK p#%u %.24s/%.20s cc=%u sc=%u df=%u va=%u fbf=%d pf=%zu/%zu cl=%u/%u",
+                          idx, vsName, fsLabel, rdesc.color_attachment_count, rdesc.sample_count,
+                          rdesc.depth_mtl_format, rdesc.vertex_attribute_count,
+                          plan->usesFetchedColor ? 1 : 0,
+                          plan->identityPushFields[0].size(), plan->identityPushFields[1].size(),
+                          plan->stages[0].constlen_vec4, plan->stages[1].constlen_vec4);
+            a840diag::reportText(msg);
+        }
+    }
 
     const auto bpst = a840_binding_plan_build(bindings.empty() ? nullptr : bindings.data(),
                                               bindings.size(), plan->stages, 2u,
@@ -4059,6 +4119,28 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             uint32_t pushWords[kIdentityMaxPushBytes / 4u] = {};
             if (stagePushWindow(stage, io, idRes.pushBuf[s], idRes.pushVec4Count[s],
                                 &pushDstVec4, &pushCountVec4, pushWords)) {
+                /* sys026 defensive invariant: verify every direct push VA field sits inside the uploaded window. */
+                if (io.push_const_size_vec4 > 0u) {
+                    const uint32_t winBase = io.push_const_base_bytes;
+                    const uint32_t winEnd = winBase + pushCountVec4 * 16u;
+                    for (const auto &pf : plan->identityPushFields[s]) {
+                        if (pf.in_arg_table == 0u &&
+                            (pf.kind == NMB_PUSH_BUFFER_ADDRESS || pf.kind == NMB_PUSH_ARGUMENT_TABLE_ADDRESS)) {
+                            const uint32_t fEnd = pf.offset_bytes + (pf.size_bytes ? pf.size_bytes : 8u);
+                            if (pf.offset_bytes < winBase || fEnd > winEnd) {
+                                static std::atomic<uint32_t> sClipLog{0u};
+                                if (sClipLog.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                                    char msg[160] = {};
+                                    std::snprintf(msg, sizeof(msg),
+                                                  "A840VAGUARD push-clip s=%u off=%u..%u win=%u..%u cl=%u %.32s",
+                                                  s, pf.offset_bytes, fEnd, winBase, winEnd,
+                                                  stage.constlen_vec4, plan->debugLabel.c_str());
+                                    a840diag::reportText(msg);
+                                }
+                            }
+                        }
+                    }
+                }
                 A840GfxConstUpload up{};
                 up.stage = stageKinds[s];
                 up.dst_vec4 = pushDstVec4;
@@ -4095,23 +4177,27 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                                                       stageIndex:s stageKind:stageKinds[s] intoCs:&sdsCs];
             if (uboSt != A840_RT_OK) return uboSt;
         }
+        if (__builtin_expect(a840IsMapKitProcess(), 0)) {
+            static std::atomic<uint32_t> sMkDrawLog{0u};
+            const uint32_t idx = sMkDrawLog.fetch_add(1u, std::memory_order_relaxed);
+            if (idx < 4u) {
+                uint64_t p0 = 0u, p1 = 0u;
+                std::memcpy(&p0, idRes.pushBuf[0], sizeof(p0));
+                std::memcpy(&p1, idRes.pushBuf[1], sizeof(p1));
+                char msg[160] = {};
+                std::snprintf(msg, sizeof(msg),
+                              "A840MK d#%u gm=%d dw=%zu sets=%u %.24s p0=%llx p1=%llx",
+                              idx, a840_rt_render_is_gmem(encoder) ? 1 : 0,
+                              sdsCs.used_dwords, idRes.activeSetCount,
+                              plan->debugLabel.c_str(),
+                              (unsigned long long)p0, (unsigned long long)p1);
+                a840diag::reportText(msg);
+            }
+        }
         if (sdsCs.used_dwords == 0u) return A840_RT_OK;
-        const size_t sdsBytes = alignUp(sdsCs.used_dwords * sizeof(uint32_t), 64u);
-        A840RtBuffer *sdsBo = nullptr;
-        uint64_t sdsOff = 0u;
-        void *sdsCpu = nullptr;
-        uint64_t sdsVa = 0u;
-        const auto sdsAllocSt = a840_rt_render_alloc_transient(encoder, sdsBytes, 64u, &sdsBo, &sdsOff, &sdsCpu, &sdsVa);
-        if (sdsAllocSt != A840_RT_OK || !sdsBo || !sdsCpu) return A840_RT_OOM;
-        std::memcpy(sdsCpu, sdsWords, sdsCs.used_dwords * sizeof(uint32_t));
-
-        A840RtSdsGroupDesc grp{};
-        grp.group_id = 0u;
-        grp.enable_mask = a840_rt_render_is_gmem(encoder) ? (A840_SDS_SYSMEM | A840_SDS_GMEM) : A840_SDS_SYSMEM;
-        grp.state_dwords = static_cast<uint32_t>(sdsCs.used_dwords);
-        grp.state_buffer = sdsBo;
-        grp.state_offset = sdsOff;
-        return a840_rt_render_set_sds(encoder, &grp, 1u);
+        /* sys026: Emit SDS packets directly inline into IB1 (BOTH SYSMEM and GMEM) —
+         * zero CP_SET_DRAW_STATE indirect IB2 fetch and zero per-draw transient BO alloc! */
+        return a840_rt_render_emit_inline_sds(encoder, sdsWords, sdsCs.used_dwords);
     }
 
     uint64_t descOff = 0u;
@@ -4189,22 +4275,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     }
 
     if (sdsCs.used_dwords == 0u) return A840_RT_OK;
-    const size_t sdsBytes = alignUp(sdsCs.used_dwords * sizeof(uint32_t), 64u);
-    A840RtBuffer *sdsBo = nullptr;
-    uint64_t sdsOff = 0u;
-    void *sdsCpu = nullptr;
-    uint64_t sdsVa = 0u;
-    const auto sdsAllocSt = a840_rt_render_alloc_transient(encoder, sdsBytes, 64u, &sdsBo, &sdsOff, &sdsCpu, &sdsVa);
-    if (sdsAllocSt != A840_RT_OK || !sdsBo || !sdsCpu) return A840_RT_OOM;
-    std::memcpy(sdsCpu, sdsWords, sdsCs.used_dwords * sizeof(uint32_t));
-
-    A840RtSdsGroupDesc grp{};
-    grp.group_id = 0u;
-    grp.enable_mask = A840_SDS_SYSMEM | A840_SDS_GMEM;
-    grp.state_dwords = static_cast<uint32_t>(sdsCs.used_dwords);
-    grp.state_buffer = sdsBo;
-    grp.state_offset = sdsOff;
-    return a840_rt_render_set_sds(encoder, &grp, 1u);
+    /* sys026: Direct IB1 inlining on legacy bind path too (zero CP_SET_DRAW_STATE IB2). */
+    return a840_rt_render_emit_inline_sds(encoder, sdsWords, sdsCs.used_dwords);
 }
 @end
 

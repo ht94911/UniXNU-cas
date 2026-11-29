@@ -136,7 +136,14 @@
 - (void)recordFbBarrierEmitted:(BOOL)emitted;
 - (void)fbBarrierStatsEmitted:(uint64_t *)emitted skipped:(uint64_t *)skipped;
 - (void)recordFusedRenderPass;
+- (void)recordFusedRejectTarget;
+- (void)recordFusedRejectAction;
+- (void)recordFusedRejectFlush;
 - (uint64_t)fusedRenderPassCount;
+- (void)fusedRenderStatsOk:(uint64_t *)ok
+              rejectTarget:(uint64_t *)tgt
+              rejectAction:(uint64_t *)act
+               rejectFlush:(uint64_t *)oth;
 - (BOOL)isCallbackThread;
 @end
 

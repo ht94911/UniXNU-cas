@@ -3,6 +3,7 @@
  * Wave 12 zero-fallback production command queue/buffer: strictly native Adreno 840
  * submission with SharedEvent signaling, Drawable/Scanout handoff, Heap residency,
  * bounded 15s fence wait, and Phase 3 executed-feature evidence reporting. */
+#import <objc/runtime.h>
 #import "A840MTLCommand.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import "A840MTLEncoders.h"
@@ -292,6 +293,8 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     NSMutableArray<id<MTLDrawable>> *_drawables;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers, *_completedHandlers;
     id<A840ParkableRenderEncoder> _parkedRenderEncoder;
+    /* sys026 (NativeMetal PR #10): 64-slot direct-mapped pointer dedup ring for useResource:. */
+    uintptr_t _retainedRecent[64];
     A840Phase3Evidence _phase3Evidence;
     BOOL _hasPhase3Evidence;
     uint64_t _protectionOptions;
@@ -317,6 +320,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     _drawables = nil;
     _scheduledHandlers = nil;
     _completedHandlers = nil;
+    std::memset(_retainedRecent, 0, sizeof(_retainedRecent));
     std::memset(&_phase3Evidence, 0, sizeof(_phase3Evidence));
     _phase3Evidence.bytes = sizeof(_phase3Evidence);
     _phase3Evidence.version = A840_HWTEST_PHASE3_EVIDENCE_VERSION;
@@ -417,14 +421,33 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     id<A840ParkableRenderEncoder> parked = _parkedRenderEncoder;
     _parkedRenderEncoder = nil;
     [_changed unlock];
-    if (parked) [parked finalizeParkedNativePass];
+    if (parked) {
+        [_owner recordFusedRejectFlush];
+        [parked finalizeParkedNativePass];
+    }
 }
 
 - (void)useResource:(id<MTLResource>)resource
 {
     if (!resource) return;
-    if ([(id)resource isKindOfClass:A840MTLAllocation.class] &&
-        [(A840MTLAllocation *)resource owner] != _owner) {
+    /* sys026 (NativeMetal PR #10): lock-free 64-slot fast hit path. Any pointer stored in
+     * _retainedRecent is strongly held in _resources until CB completion, so its address
+     * cannot be reused while this CB is recording. */
+    const uintptr_t resPtr = reinterpret_cast<uintptr_t>((__bridge void *)resource);
+    const uint32_t recentSlot = static_cast<uint32_t>((resPtr >> 6u) ^ (resPtr >> 14u)) & 63u;
+    if (__builtin_expect(_retainedRecent[recentSlot] == resPtr, 1)) {
+        return;
+    }
+    static Class sBufCls = nil, sTexCls = nil;
+    static dispatch_once_t sClsOnce;
+    dispatch_once(&sClsOnce, ^{
+        sBufCls = A840MTLBuffer.class;
+        sTexCls = A840MTLTexture.class;
+    });
+    const Class objCls = object_getClass((id)resource);
+    const BOOL isTex = (objCls == sTexCls) || [(id)resource isKindOfClass:sTexCls];
+    const BOOL isAlloc = isTex || (objCls == sBufCls) || [(id)resource isKindOfClass:A840MTLAllocation.class];
+    if (isAlloc && [(A840MTLAllocation *)resource owner] != _owner) {
         [self recordFailure:A840_RT_WRONG_DEVICE reason:@"useRes_dev"];
         return;
     }
@@ -432,16 +455,17 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     if (_status < MTLCommandBufferStatusCommitted) {
         if (![_resources containsObject:resource]) {
             [_resources addObject:resource];
-            if ([(id)resource isKindOfClass:A840MTLAllocation.class]) {
+            if (isAlloc) {
                 [(A840MTLAllocation *)resource retainInFlightUse];
             }
-            if ([(id)resource isKindOfClass:A840MTLTexture.class]) {
+            if (isTex) {
                 A840MTLTexture *tex = (A840MTLTexture *)resource;
                 if (tex.surfaceHandle != A840_SYS_INVALID_HANDLE && _owner.systemFrontend) {
                     (void)a840_sys_surface_increment_use(_owner.systemFrontend, tex.surfaceHandle);
                 }
             }
         }
+        _retainedRecent[recentSlot] = resPtr;
     }
     [_changed unlock];
 }
