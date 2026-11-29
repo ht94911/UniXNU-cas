@@ -104,9 +104,15 @@ NSError *a840_metal_error(A840RtStatus status, NSString *operation)
                             userInfo:@{NSLocalizedDescriptionKey: operation}];
 }
 
-uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format)
+uint32_t a840_canonical_backing_pixel_format_plane(uint32_t mtl_pixel_format, uint32_t plane)
 {
     switch (mtl_pixel_format) {
+    case 500u: /* MTLPixelFormatYCBCR8_420_2P (NV12: plane 0 Y=R8, plane 1 UV=RG8) */
+        return (plane == 0u) ? (uint32_t)MTLPixelFormatR8Unorm : (uint32_t)MTLPixelFormatRG8Unorm;
+    case 502u: /* MTLPixelFormatYCBCR8_420_2P_sRGB */
+        return (plane == 0u) ? (uint32_t)MTLPixelFormatR8Unorm_sRGB : (uint32_t)MTLPixelFormatRG8Unorm_sRGB;
+    case 505u: /* MTLPixelFormatYCBCR10_420_2P (P010: plane 0 Y=R16, plane 1 UV=RG16) */
+        return (plane == 0u) ? (uint32_t)MTLPixelFormatR16Unorm : (uint32_t)MTLPixelFormatRG16Unorm;
     case 550u: /* MTLPixelFormatRGB10A8_2P_XR10 ('b3a8' plane 0 = 4 B/px) */
     case 554u: /* MTLPixelFormatBGR10_XR */
         return (uint32_t)MTLPixelFormatBGRA8Unorm;
@@ -119,6 +125,11 @@ uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format)
     default:
         return mtl_pixel_format;
     }
+}
+
+uint32_t a840_canonical_backing_pixel_format(uint32_t mtl_pixel_format)
+{
+    return a840_canonical_backing_pixel_format_plane(mtl_pixel_format, 0u);
 }
 
 static uint32_t a840MapMtlSwizzle(MTLTextureSwizzle ch, uint32_t fallback)
@@ -341,8 +352,22 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
         dispatch_source_set_event_handler(_memPressureSource, ^{
             A840MTLDevice *strong = weakSelf;
             if (!strong) return;
-            [strong purgeIdleSurfaceBoCache];
-            if (strong->_runtime) a840_rt_device_drain_bo_cache(strong->_runtime);
+            const unsigned long flags = strong->_memPressureSource
+                ? dispatch_source_get_data(strong->_memPressureSource)
+                : 0ul;
+            if ((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0ul) {
+                [strong purgeIdleSurfaceBoCache];
+                if (strong->_runtime) {
+                    a840_rt_device_trim_bo_cache(strong->_runtime, UINT64_C(64) << 20);
+                }
+            } else {
+                /* Routine WARN: keep hot BO pool intact (trim gently to 160 MiB) to avoid
+                 * re-inducing 10-12ms kernel wiring stalls observed in sys020. */
+                [strong sweepExpiredSurfaceBoCache];
+                if (strong->_runtime) {
+                    a840_rt_device_trim_bo_cache(strong->_runtime, UINT64_C(160) << 20);
+                }
+            }
         });
         dispatch_resume(_memPressureSource);
     }

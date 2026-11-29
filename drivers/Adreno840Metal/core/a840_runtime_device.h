@@ -135,6 +135,11 @@ typedef struct A840RtDevice {
     uint64_t bo_cache_misses;
     uint64_t bo_cache_evictions;
 
+    /* On-chip GMEM vs SYSMEM render pass telemetry counters (sys021). */
+    uint64_t gmem_pass_count;
+    uint64_t sysmem_pass_count;
+    uint64_t gmem_multitile_count;
+
     /* Recursive mutex guarding VA allocator, BO pools, refcounts, and KMD BO calls (sys018). */
     pthread_mutex_t lock;
     bool lock_init;
@@ -264,6 +269,11 @@ void a840_rt_device_bo_cache_stats(const A840RtDevice *device,
                                    uint64_t *evictions,
                                    uint64_t *cached_bytes);
 void a840_rt_device_drain_bo_cache(A840RtDevice *device);
+void a840_rt_device_trim_bo_cache(A840RtDevice *device, uint64_t target_max_bytes);
+void a840_rt_device_gmem_stats(A840RtDevice *device,
+                               uint64_t *out_gmem_passes,
+                               uint64_t *out_sysmem_passes,
+                               uint64_t *out_multitile_passes);
 A840RtStatus a840_rt_device_acquire_pooled_bo(A840RtDevice *device,
                                               uint64_t size_bytes,
                                               bool is_slab,

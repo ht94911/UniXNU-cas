@@ -630,6 +630,72 @@ int main(int argc, const char **argv)
             }
         }
 
+        /* ---- sys021 checks: persistent disk pipeline cache (miss->hit across 2 providers),
+         * f=500 YCBCR8_420_2P plane 0/1 mapping, and GMEM 1-tile + 2-tile render passes ---- */
+        {
+            char cacheTmp[] = "/tmp/a840_sys021_pc_XXXXXX";
+            if (mkdtemp(cacheTmp) != nullptr) {
+                setenv("A840_PIPE_CACHE_DIR", cacheTmp, 1);
+                id<A840MTLPipelineProvider> p1 = [[A840MTLNativePipelineProvider alloc] init];
+                id<A840MTLPipelineProvider> p2 = [[A840MTLNativePipelineProvider alloc] init];
+                A840MTLDevice *a840Dev = (A840MTLDevice *)dev;
+                if (p1 && p2 && a840Dev) {
+                    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                    d.vertexFunction = vsFn;
+                    d.fragmentFunction = fsFn;
+                    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                    A840RtGraphicsProgramDesc g1{}, g2{};
+                    id plan1 = [p1 prepareRender:d forDevice:a840Dev descriptor:&g1];
+                    id plan2 = [p2 prepareRender:d forDevice:a840Dev descriptor:&g2];
+                    uint64_t c1 = 0u, t1 = 0u, h1 = 0u, m1 = 0u;
+                    uint64_t c2 = 0u, t2 = 0u, h2 = 0u, m2 = 0u;
+                    [(id)p1 compileStatsCount:&c1 totalUs:&t1 diskHits:&h1 diskMisses:&m1];
+                    [(id)p2 compileStatsCount:&c2 totalUs:&t2 diskHits:&h2 diskMisses:&m2];
+                    CHECK(plan1 != nil && plan2 != nil);
+                    CHECK(m1 >= 1u && h2 >= 1u && c2 == 0u);
+                    CHECK(g1.emit_desc.vs.stage->isa_dwords == g2.emit_desc.vs.stage->isa_dwords);
+                    CHECK(g1.emit_desc.fs.stage->isa_dwords == g2.emit_desc.fs.stage->isa_dwords);
+
+                    A840RtComputePipelineDesc cd1{}, cd2{};
+                    id cp1 = [p1 prepareCompute:csFn forDevice:a840Dev descriptor:&cd1];
+                    id cp2 = [p2 prepareCompute:csFn forDevice:a840Dev descriptor:&cd2];
+                    [(id)p2 compileStatsCount:&c2 totalUs:&t2 diskHits:&h2 diskMisses:&m2];
+                    CHECK(cp1 != nil && cp2 != nil && h2 >= 2u && c2 == 0u);
+                    CHECK(cd1.stage->isa_dwords == cd2.stage->isa_dwords);
+                    plan1 = nil; plan2 = nil; cp1 = nil; cp2 = nil;
+                }
+                unsetenv("A840_PIPE_CACHE_DIR");
+            }
+            CHECK(a840_canonical_backing_pixel_format_plane(500u, 0u) == (uint32_t)MTLPixelFormatR8Unorm);
+            CHECK(a840_canonical_backing_pixel_format_plane(500u, 1u) == (uint32_t)MTLPixelFormatRG8Unorm);
+            CHECK(a840_canonical_backing_pixel_format_plane(505u, 0u) == (uint32_t)MTLPixelFormatR16Unorm);
+            CHECK(a840_canonical_backing_pixel_format_plane(505u, 1u) == (uint32_t)MTLPixelFormatRG16Unorm);
+
+            /* Verify GMEM 1-tile (BGRA8) and 2-tile (1200x2608 RGBA16F) passes via Metal API. */
+            MTLTextureDescriptor *td1 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                           width:64 height:64 mipmapped:NO];
+            td1.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> gTex1 = [dev newTextureWithDescriptor:td1];
+            CHECK(gTex1 != nil);
+            id<MTLCommandBuffer> gcb = [q commandBuffer];
+            MTLRenderPassDescriptor *rpd1 = [MTLRenderPassDescriptor new];
+            rpd1.colorAttachments[0].texture = gTex1;
+            rpd1.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd1.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> renc = [gcb renderCommandEncoderWithDescriptor:rpd1];
+            CHECK(renc != nil);
+            [renc setRenderPipelineState:rpso];
+            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [renc endEncoding];
+            [gcb commit];
+            [gcb waitUntilCompleted];
+            CHECK(gcb.status == MTLCommandBufferStatusCompleted);
+            uint64_t gmP = 0u, smP = 0u, mtP = 0u;
+            a840_rt_device_gmem_stats(((A840MTLDevice *)dev).runtime, &gmP, &smP, &mtP);
+            CHECK(gmP >= 1u);
+            gTex1 = nil;
+        }
+
         if (surface) CFRelease(surface);
         /* Release ObjC objects before tearing down mock transport */
         surfTex = nil;

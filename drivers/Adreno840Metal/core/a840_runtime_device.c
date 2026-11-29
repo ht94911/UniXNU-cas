@@ -885,6 +885,41 @@ void a840_rt_device_drain_bo_cache(A840RtDevice *device)
     rt_dev_unlock(device);
 }
 
+void a840_rt_device_trim_bo_cache(A840RtDevice *device, uint64_t target_max_bytes)
+{
+    if (!device) {
+        return;
+    }
+    rt_dev_lock(device);
+    while (device->bo_cache_count > 0u && device->bo_cache_bytes > target_max_bytes) {
+        size_t victim = 0u;
+        size_t i;
+        for (i = 1u; i < device->bo_cache_count; ++i) {
+            if (device->bo_cache[i].last_used_seq < device->bo_cache[victim].last_used_seq) {
+                victim = i;
+            }
+        }
+        bo_cache_free_entry_locked(device, victim);
+    }
+    rt_dev_unlock(device);
+}
+
+void a840_rt_device_gmem_stats(A840RtDevice *device,
+                               uint64_t *out_gmem_passes,
+                               uint64_t *out_sysmem_passes,
+                               uint64_t *out_multitile_passes)
+{
+    if (!device) {
+        if (out_gmem_passes) *out_gmem_passes = 0u;
+        if (out_sysmem_passes) *out_sysmem_passes = 0u;
+        if (out_multitile_passes) *out_multitile_passes = 0u;
+        return;
+    }
+    if (out_gmem_passes) *out_gmem_passes = __atomic_load_n(&device->gmem_pass_count, __ATOMIC_RELAXED);
+    if (out_sysmem_passes) *out_sysmem_passes = __atomic_load_n(&device->sysmem_pass_count, __ATOMIC_RELAXED);
+    if (out_multitile_passes) *out_multitile_passes = __atomic_load_n(&device->gmem_multitile_count, __ATOMIC_RELAXED);
+}
+
 void a840_rt_device_set_bo_pool_enabled(A840RtDevice *device, bool enabled)
 {
     if (!device) {
@@ -1567,6 +1602,20 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
     if (desc->tile_mode == A840_TILE_LINEAR) {
         pitch_align_log2 = 6u;
         row_align = 1u;
+        /* Pad driver-chosen 2D linear render targets to GMEM 16x4 resolve block alignment
+         * (a840_emit_gmem.c surface_state: pitch >= rounded(w,16)*cpp, rows >= rounded(h,4)). */
+        if (desc->pitch_bytes == 0u &&
+            desc->tex_type == A840_TEX_2D &&
+            mips == 1u &&
+            samples == 1u &&
+            (desc->usage_flags & A840_TEX_USAGE_RENDER_TARGET) != 0u &&
+            (caps->flags & (A840_FORMAT_COMPRESSED | A840_FORMAT_DEPTH | A840_FORMAT_STENCIL)) == 0u) {
+            uint64_t gmem_min_row = ((uint64_t)(desc->width + 15u) & ~UINT64_C(15)) * (uint64_t)elem_bytes;
+            if (gmem_min_row > min_row_bytes) {
+                min_row_bytes = gmem_min_row;
+            }
+            row_align = 4u;
+        }
     } else {
         compute_tiled_alignment(caps, samples, &pitch_align_log2, &row_align);
     }

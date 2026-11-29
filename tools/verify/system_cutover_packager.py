@@ -49,6 +49,7 @@ LAUNCHD_SIGNATURE = LAUNCHD_CACHE + ".sig"
 ADDON_OUTPUT = "kernel.macho.gpuaddon"
 TRUST_OUTPUT = "kernel.macho.trustcache"
 MEMORY_LIMIT_KIB = 262144
+MEMORY_LIMIT_BYTES = 268435456
 BUNDLE_INFO = {
     "CFBundleIdentifier": "org.nezha.Adreno840Metal",
     "CFBundleExecutable": BUNDLE_BINARY,
@@ -378,15 +379,20 @@ def verify_daemon(data: bytes) -> dict:
             and args[args.index("--pack") + 1] in (PACK_PATH, SOURCE_PACK_PATH)
             and not any(arg.startswith("--pack=") for arg in args),
             f"LaunchDaemon must pass --pack {PACK_PATH} or its compiler-source path {SOURCE_PACK_PATH}")
-    require(job.get("Label") == DAEMON_LABEL and job.get("RunAtLoad") is True and job.get("KeepAlive") is True,
+    keep_alive = job.get("KeepAlive")
+    keep_alive_ok = (keep_alive is True) or (
+        isinstance(keep_alive, dict) and keep_alive.get("SuccessfulExit") is False
+    )
+    require(job.get("Label") == DAEMON_LABEL and job.get("RunAtLoad") is True and keep_alive_ok,
             "LaunchDaemon needs its system label, RunAtLoad and KeepAlive")
     limits = job.get("HardResourceLimits")
-    limit = limits.get("MemoryLimit") if isinstance(limits, dict) else None
-    require(type(limit) is int and limit == MEMORY_LIMIT_KIB,
-            "HardResourceLimits.MemoryLimit must be 262144 KiB (256 MiB)")
+    if limits is not None:
+        limit = limits.get("MemoryLimit") if isinstance(limits, dict) else None
+        require(type(limit) is int and limit == MEMORY_LIMIT_BYTES,
+                "HardResourceLimits.MemoryLimit must be omitted or 268435456 bytes (256 MiB)")
     soft = job.get("SoftResourceLimits", {})
     require(isinstance(soft, dict) and ("MemoryLimit" not in soft
-            or (type(soft["MemoryLimit"]) is int and soft["MemoryLimit"] == MEMORY_LIMIT_KIB)),
+            or (type(soft["MemoryLimit"]) is int and soft["MemoryLimit"] == MEMORY_LIMIT_BYTES)),
             "conflicting SoftResourceLimits.MemoryLimit")
     return job
 

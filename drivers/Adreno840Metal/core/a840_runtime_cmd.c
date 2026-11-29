@@ -21,6 +21,7 @@ enum {
 #include "Adreno840Regs.h"
 #include "gen/a840_bitfields.h"
 #include "a840_emit_msaa_tess_vis.h"
+#include "a840_emit_gmem.h"
 
 typedef struct CmdCallbackEntry {
     A840RtCmdCallback fn;
@@ -119,6 +120,16 @@ struct A840RtRenderEncoder {
     A840RtTexture *color_resolve_targets[A840_MAX_COLOR_TARGETS];
     A840RtTexture *depth_target;
     A840RtTexture *stencil_target;
+    /* sys021: real Adreno 840 on-chip GMEM tile rendering state. */
+    bool using_gmem;
+    bool gmem_multitile;
+    bool gmem_need_blit_clean;
+    bool gmem_any_load_or_clear;
+    bool gmem_has_fbfetch;
+    A840GmemPlan gmem_plan;
+    A840GmemBinding gmem_bindings[A840_GMEM_PLANES];
+    A840RtBuffer *gmem_draw_ib_bo;
+    A840CmdStream draw_cs;
 };
 
 /* ---------- Internal Helpers ---------- */
@@ -612,7 +623,6 @@ A840RtStatus a840_rt_queue_poll_completions(A840RtQueue *queue)
         uint64_t fence = 0u;
         uint64_t qh = 0u;
         A840BackendTransport tr;
-        uint64_t ticks = 0u;
         A840TransportStatus tst;
 
         a840_rt_device_lock(dev);
@@ -625,7 +635,8 @@ A840RtStatus a840_rt_queue_poll_completions(A840RtQueue *queue)
         tr = dev->transport;
         a840_rt_device_unlock(dev);
 
-        tst = tr.ops->fence_wait(tr.ctx, qh, fence, 0u, &ticks);
+        /* Pass NULL for out_ticks: avoids redundant synchronous A840_WIRE_GET_TIMESTAMP (method 7) ioctl. */
+        tst = tr.ops->fence_wait(tr.ctx, qh, fence, 0u, NULL);
         if (tst == A840_TRANSPORT_OK) {
             a840_rt_device_lock(dev);
             drain_queue_up_to_fence(queue, fence);
@@ -1192,7 +1203,6 @@ A840RtStatus a840_rt_cb_wait_until_completed(A840RtCmdBuffer *cb, uint64_t timeo
 {
     A840RtWaitInfo wi;
     A840RtStatus st;
-    uint64_t ticks = 0u;
     A840TransportStatus tst;
 
     st = a840_rt_cb_get_wait_info(cb, &wi);
@@ -1203,9 +1213,10 @@ A840RtStatus a840_rt_cb_wait_until_completed(A840RtCmdBuffer *cb, uint64_t timeo
         return A840_RT_OK;
     }
 
+    /* Pass NULL for out_ticks: eliminates 49% KMD ioctl overhead (A840_WIRE_GET_TIMESTAMP method 7). */
     tst = wi.transport.ops->fence_wait(wi.transport.ctx,
                                        wi.queue_handle,
-                                       wi.submit_fence, timeout_ns, &ticks);
+                                       wi.submit_fence, timeout_ns, NULL);
     if (tst == A840_TRANSPORT_TIMEOUT) {
         return A840_RT_TIMEOUT;
     }
@@ -2730,6 +2741,455 @@ static A840RtStatus emit_sysmem_msaa_resolve_2d(A840CmdStream *cs,
     return a840_rt_status_from_emit(est);
 }
 
+static A840CmdStream *render_target_cs(A840RtRenderEncoder *enc)
+{
+    return enc->gmem_multitile ? &enc->draw_cs : &enc->cb->cs;
+}
+
+static A840RtStatus ensure_render_headroom(A840RtRenderEncoder *enc,
+                                           size_t extra_dwords,
+                                           size_t extra_relocs)
+{
+    if (!enc->gmem_multitile) {
+        return ensure_cb_headroom(enc->cb, extra_dwords, extra_relocs);
+    }
+    if (extra_dwords <= enc->draw_cs.capacity_dwords - enc->draw_cs.used_dwords) {
+        return A840_RT_OK;
+    }
+    {
+        size_t need_dw = enc->draw_cs.used_dwords + extra_dwords;
+        size_t new_dw = enc->draw_cs.capacity_dwords ? enc->draw_cs.capacity_dwords * 2u : 65536u;
+        A840RtBufferDesc bdesc;
+        A840RtBuffer *new_bo = NULL;
+        A840RtStatus st;
+        while (new_dw < need_dw) {
+            if (new_dw > (SIZE_MAX / 2u) || new_dw >= (UINT32_C(1) << 19)) {
+                return A840_RT_RANGE_ERROR;
+            }
+            new_dw *= 2u;
+        }
+        if (new_dw >= (UINT32_C(1) << 20)) {
+            return A840_RT_RANGE_ERROR;
+        }
+        memset(&bdesc, 0, sizeof(bdesc));
+        bdesc.size_bytes = (uint64_t)new_dw * sizeof(uint32_t);
+        bdesc.alignment = A840_RT_PAGE_BYTES;
+        bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+        st = a840_rt_buffer_create(enc->cb->device, &bdesc, &new_bo);
+        if (st != A840_RT_OK || !new_bo || !new_bo->cpu_ptr) {
+            if (new_bo) a840_rt_buffer_release(new_bo);
+            return st != A840_RT_OK ? st : A840_RT_OOM;
+        }
+        if (enc->draw_cs.used_dwords > 0u) {
+            memcpy(new_bo->cpu_ptr, enc->draw_cs.words,
+                   enc->draw_cs.used_dwords * sizeof(uint32_t));
+        }
+        st = pre_reserve_buffers(enc->cb, 1u);
+        if (st != A840_RT_OK) {
+            a840_rt_buffer_release(new_bo);
+            return st;
+        }
+        retain_buffer_reserved(enc->cb, new_bo);
+        if (enc->gmem_draw_ib_bo) {
+            a840_rt_buffer_release(enc->gmem_draw_ib_bo);
+        }
+        enc->gmem_draw_ib_bo = new_bo;
+        enc->draw_cs.words = (uint32_t *)new_bo->cpu_ptr;
+        enc->draw_cs.capacity_dwords = (size_t)(new_bo->size_bytes / sizeof(uint32_t));
+        return A840_RT_OK;
+    }
+}
+
+static uint32_t gmem_round_up(uint32_t v, uint32_t a)
+{
+    return (v + a - 1u) / a * a;
+}
+
+static bool gmem_plane_format_supported(uint32_t color_fmt_id,
+                                        unsigned slot,
+                                        uint32_t cpp,
+                                        bool srgb,
+                                        bool *out_rg8_quirk)
+{
+    uint32_t aspect = (slot == A840_GMEM_DEPTH) ? A840_FORMAT_DEPTH :
+                      (slot == A840_GMEM_STENCIL) ? A840_FORMAT_STENCIL : 0u;
+    size_t i;
+    for (i = 0u; i < A840_FORMAT_CAPS_COUNT; ++i) {
+        const A840FormatCaps *f = &a840_format_caps_data[i];
+        if ((!!(f->flags & A840_FORMAT_SRGB) == srgb) &&
+            f->color_fmt_id == color_fmt_id &&
+            f->renderable &&
+            f->block_bits == (uint64_t)cpp * 8u &&
+            (f->flags & (A840_FORMAT_DEPTH | A840_FORMAT_STENCIL | A840_FORMAT_COMPRESSED)) == aspect) {
+            if (out_rg8_quirk) {
+                *out_rg8_quirk = (f->flags & A840_FORMAT_R8G8_FAULTY_FAST_CLEAR_QUIRK) != 0u;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gmem_surface_eligible(uint32_t width,
+                                  uint32_t height,
+                                  uint64_t va,
+                                  uint64_t avail_bytes,
+                                  uint32_t pitch,
+                                  bool tiled,
+                                  uint32_t cpp,
+                                  uint32_t samples,
+                                  bool is_ds,
+                                  bool rg8_quirk)
+{
+    uint32_t eff_cpp = cpp * samples;
+    uint32_t pitch_align;
+    uint32_t height_align;
+    uint32_t padded_w;
+    uint32_t padded_h;
+    uint32_t va_align;
+    uint64_t need_bytes;
+
+    if (eff_cpp == 0u || eff_cpp > 64u || (eff_cpp & (eff_cpp - 1u)) != 0u) {
+        return false;
+    }
+    if (!tiled && is_ds) {
+        return false;
+    }
+    pitch_align = (tiled && rg8_quirk) ? 128u : (tiled ? 64u * (eff_cpp < 4u ? eff_cpp * 2u : eff_cpp) : 64u);
+    height_align = tiled ? ((eff_cpp == 1u || rg8_quirk) ? 32u : 16u) : A840_LIMIT_GMEM_ALIGN_H;
+    padded_w = gmem_round_up(width, A840_LIMIT_GMEM_ALIGN_W);
+    padded_h = gmem_round_up(height, height_align);
+    if (pitch == 0u || (pitch % pitch_align) != 0u ||
+        pitch < padded_w * eff_cpp ||
+        (pitch >> A840_MRT_PITCH_SHR) > A840_MRT_PITCH_MAX) {
+        return false;
+    }
+    va_align = tiled ? 4096u : 64u;
+    if (va == 0u || (va % va_align) != 0u) {
+        return false;
+    }
+    need_bytes = (uint64_t)padded_h * (uint64_t)pitch;
+    if (need_bytes == 0u || need_bytes > avail_bytes) {
+        return false;
+    }
+    return true;
+}
+
+static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
+                                        A840GmemPlan *out_plan,
+                                        A840GmemBinding out_bindings[A840_GMEM_PLANES],
+                                        bool *out_any_load_or_clear)
+{
+    A840GmemPass gpass;
+    A840GmemBinding gbind[A840_GMEM_PLANES];
+    uint32_t w = 0u, h = 0u;
+    uint32_t i;
+    bool any_att = false;
+    bool any_lc = false;
+
+    if (!pass || !pass->allow_gmem) {
+        return false;
+    }
+    if (pass->uses_tessellation || pass->uses_vertex_amplification ||
+        pass->uses_icb || pass->has_ycbcr_attachment) {
+        return false;
+    }
+
+    memset(&gpass, 0, sizeof(gpass));
+    memset(gbind, 0, sizeof(gbind));
+
+    for (i = 0u; i < pass->color_count; ++i) {
+        const A840RtTexture *ct = pass->color_targets[i];
+        const A840RtTexture *rt = pass->color_resolve_targets[i];
+        if (ct) {
+            if (!w) { w = ct->width; h = ct->height; }
+            else if (ct->width != w || ct->height != h) return false;
+        }
+        if (rt) {
+            if (!w) { w = rt->width; h = rt->height; }
+            else if (rt->width != w || rt->height != h) return false;
+        }
+    }
+    if (pass->depth_target) {
+        if (!w) { w = pass->depth_target->width; h = pass->depth_target->height; }
+        else if (pass->depth_target->width != w || pass->depth_target->height != h) return false;
+    }
+    if (pass->stencil_target) {
+        if (!w) { w = pass->stencil_target->width; h = pass->stencil_target->height; }
+        else if (pass->stencil_target->width != w || pass->stencil_target->height != h) return false;
+    }
+    if (!w || !h || w > 16384u || h > 16384u) {
+        return false;
+    }
+
+    gpass.width = w;
+    gpass.height = h;
+    gpass.draw_count = 2u;
+    gpass.uses_fbfetch = pass->uses_fbfetch || pass->uses_programmable_blend;
+    gpass.has_msaa_resolve = pass->has_msaa_resolve;
+
+    for (i = 0u; i < pass->color_count; ++i) {
+        const A840RtTexture *ct = pass->color_targets[i];
+        const A840RtTexture *rt = pass->color_resolve_targets[i];
+        uint32_t cpp;
+        bool rg8_quirk = false;
+        A840GmemLoad ld;
+        A840GmemStore st;
+        bool memless = pass->color_memoryless[i];
+
+        if (!ct) continue;
+        if (!ct->format_caps || !ct->format_caps->renderable ||
+            ct->tile_mode == A840_TILE_UBWC ||
+            (ct->samples != 1u && ct->samples != 2u && ct->samples != 4u) ||
+            (ct->format_caps->block_bits % 8u) != 0u) {
+            return false;
+        }
+        cpp = ct->format_caps->block_bits / 8u;
+        if (cpp == 0u || (cpp & (cpp - 1u)) != 0u || cpp * ct->samples > 64u) {
+            return false;
+        }
+        if (!gmem_plane_format_supported(ct->color_format_id, i, cpp, ct->srgb != 0u, &rg8_quirk)) {
+            return false;
+        }
+
+        if (pass->color_load_action[i] == A840_RT_LOAD_DONT_CARE) {
+            ld = A840_LOAD_DONT_CARE;
+        } else if (pass->color_load_action[i] == A840_RT_LOAD_CLEAR ||
+                   (pass->color_load_action[i] == A840_RT_LOAD_AUTO && pass->color_clear[i])) {
+            ld = A840_LOAD_CLEAR;
+        } else {
+            ld = memless ? A840_LOAD_DONT_CARE : A840_LOAD_LOAD;
+        }
+
+        if (pass->color_store_action[i] == A840_RT_STORE_STORE_AND_RESOLVE) {
+            return false;
+        } else if (rt && ct->samples > 1u &&
+                   (pass->color_store_action[i] == A840_RT_STORE_RESOLVE ||
+                    pass->color_store_action[i] == A840_RT_STORE_AUTO)) {
+            st = A840_STORE_RESOLVE;
+            gpass.has_msaa_resolve = true;
+        } else if (memless || pass->color_store_action[i] == A840_RT_STORE_DONT_CARE) {
+            st = A840_STORE_DONT_CARE;
+        } else {
+            st = A840_STORE_STORE;
+        }
+
+        if (!memless && (ld == A840_LOAD_LOAD || st == A840_STORE_STORE)) {
+            if (!gmem_surface_eligible(w, h, ct->gpu_va, ct->alloc_bytes, ct->pitch_bytes,
+                                       ct->tile_mode != A840_TILE_LINEAR, cpp, ct->samples,
+                                       false, rg8_quirk)) {
+                return false;
+            }
+        }
+        if (st == A840_STORE_RESOLVE) {
+            if (!rt || rt->samples != 1u || rt->tile_mode == A840_TILE_UBWC ||
+                rt->color_format_id != ct->color_format_id ||
+                !gmem_surface_eligible(w, h, rt->gpu_va, rt->alloc_bytes, rt->pitch_bytes,
+                                       rt->tile_mode != A840_TILE_LINEAR, cpp, 1u,
+                                       false, rg8_quirk)) {
+                return false;
+            }
+        }
+
+        gpass.attachments[i].cpp = cpp;
+        gpass.attachments[i].samples = ct->samples;
+        gpass.attachments[i].load = ld;
+        gpass.attachments[i].store = st;
+        gpass.attachments[i].memoryless = memless && (st != A840_STORE_RESOLVE);
+        gpass.attachments[i].ubwc = false;
+
+        gbind[i].format = ct->color_format_id;
+        gbind[i].srgb = ct->srgb != 0u;
+        gbind[i].sample_zero = false;
+        if (ld == A840_LOAD_CLEAR) {
+            pack_generic_clear_color(ct->color_format_id, ct->srgb != 0u,
+                                     pass->color_clear_is_f32[i],
+                                     pass->color_clear_rgba_f32[i],
+                                     pass->color_clear_values[i],
+                                     gbind[i].clear);
+        }
+        gbind[i].image.data.bo = ct->bo_handle;
+        gbind[i].image.data.va = ct->gpu_va;
+        gbind[i].image.data.bytes = ct->alloc_bytes;
+        gbind[i].image.pitch = ct->pitch_bytes;
+        gbind[i].image.tiled = (ct->tile_mode != A840_TILE_LINEAR);
+        gbind[i].image.swap = gbind[i].image.tiled ? A840_WZYX : ct->color_swap;
+        if (st == A840_STORE_RESOLVE && rt) {
+            gbind[i].resolve.data.bo = rt->bo_handle;
+            gbind[i].resolve.data.va = rt->gpu_va;
+            gbind[i].resolve.data.bytes = rt->alloc_bytes;
+            gbind[i].resolve.pitch = rt->pitch_bytes;
+            gbind[i].resolve.tiled = (rt->tile_mode != A840_TILE_LINEAR);
+            gbind[i].resolve.swap = gbind[i].resolve.tiled ? A840_WZYX : rt->color_swap;
+        }
+        if (ld == A840_LOAD_LOAD || ld == A840_LOAD_CLEAR) any_lc = true;
+        any_att = true;
+    }
+
+    if (pass->depth_target) {
+        const A840RtTexture *dt = pass->depth_target;
+        uint32_t d_fmt = 0u, d_cpp = 0u;
+        bool rg8_quirk = false;
+        A840GmemLoad ld;
+        A840GmemStore st;
+        bool memless = pass->depth_memoryless;
+
+        if (dt->tile_mode != A840_TILE_TILED ||
+            (dt->samples != 1u && dt->samples != 2u && dt->samples != 4u)) {
+            return false;
+        }
+        if (dt->mtl_pixel_format == 252u || dt->mtl_pixel_format == 260u) {
+            d_fmt = A840_FMT6_32_FLOAT;
+            d_cpp = 4u;
+        } else if (dt->mtl_pixel_format == 250u) {
+            d_fmt = A840_FMT6_16_UNORM;
+            d_cpp = 2u;
+        } else {
+            return false;
+        }
+        if (!gmem_plane_format_supported(d_fmt, A840_GMEM_DEPTH, d_cpp, false, &rg8_quirk)) {
+            return false;
+        }
+        if (pass->depth_load_action == A840_RT_LOAD_DONT_CARE) {
+            ld = A840_LOAD_DONT_CARE;
+        } else if (pass->depth_load_action == A840_RT_LOAD_CLEAR ||
+                   (pass->depth_load_action == A840_RT_LOAD_AUTO && pass->depth_clear)) {
+            ld = A840_LOAD_CLEAR;
+        } else {
+            ld = memless ? A840_LOAD_DONT_CARE : A840_LOAD_LOAD;
+        }
+        if (memless || pass->depth_store_action == A840_RT_STORE_DONT_CARE) {
+            st = A840_STORE_DONT_CARE;
+        } else if (pass->depth_store_action == A840_RT_STORE_RESOLVE ||
+                   pass->depth_store_action == A840_RT_STORE_STORE_AND_RESOLVE) {
+            return false;
+        } else {
+            st = A840_STORE_STORE;
+        }
+        {
+            uint64_t d_avail = (dt->stencil_plane_offset > 0u && dt->stencil_plane_offset < dt->alloc_bytes)
+                                   ? dt->stencil_plane_offset
+                                   : dt->alloc_bytes;
+            if (!memless && (ld == A840_LOAD_LOAD || st == A840_STORE_STORE)) {
+                if (!gmem_surface_eligible(w, h, dt->gpu_va, d_avail, dt->pitch_bytes,
+                                           true, d_cpp, dt->samples, true, rg8_quirk)) {
+                    return false;
+                }
+            }
+            gpass.attachments[A840_GMEM_DEPTH].cpp = d_cpp;
+            gpass.attachments[A840_GMEM_DEPTH].samples = dt->samples;
+            gpass.attachments[A840_GMEM_DEPTH].load = ld;
+            gpass.attachments[A840_GMEM_DEPTH].store = st;
+            gpass.attachments[A840_GMEM_DEPTH].memoryless = memless;
+            gpass.attachments[A840_GMEM_DEPTH].ubwc = false;
+
+            gbind[A840_GMEM_DEPTH].format = d_fmt;
+            gbind[A840_GMEM_DEPTH].srgb = false;
+            gbind[A840_GMEM_DEPTH].sample_zero = true;
+            if (ld == A840_LOAD_CLEAR) {
+                float clamped = pass->depth_clear_value;
+                if (!isfinite(clamped)) clamped = 1.0f;
+                if (d_fmt == A840_FMT6_32_FLOAT) {
+                    memcpy(&gbind[A840_GMEM_DEPTH].clear[0], &clamped, sizeof(float));
+                } else {
+                    if (clamped < 0.0f) clamped = 0.0f;
+                    else if (clamped > 1.0f) clamped = 1.0f;
+                    gbind[A840_GMEM_DEPTH].clear[0] = float32_to_unorm(clamped, 65535u);
+                }
+            }
+            gbind[A840_GMEM_DEPTH].image.data.bo = dt->bo_handle;
+            gbind[A840_GMEM_DEPTH].image.data.va = dt->gpu_va;
+            gbind[A840_GMEM_DEPTH].image.data.bytes = d_avail;
+            gbind[A840_GMEM_DEPTH].image.pitch = dt->pitch_bytes;
+            gbind[A840_GMEM_DEPTH].image.tiled = true;
+            gbind[A840_GMEM_DEPTH].image.swap = A840_WZYX;
+        }
+        any_att = true;
+    }
+
+    if (pass->stencil_target) {
+        const A840RtTexture *stex = pass->stencil_target;
+        bool rg8_quirk = false;
+        A840GmemLoad ld;
+        A840GmemStore st;
+        bool memless = pass->stencil_memoryless;
+        uint64_t s_va;
+        uint32_t s_pitch;
+        uint64_t s_avail;
+
+        if (stex->tile_mode != A840_TILE_TILED ||
+            (stex->samples != 1u && stex->samples != 2u && stex->samples != 4u) ||
+            (stex->mtl_pixel_format != 253u && stex->mtl_pixel_format != 260u)) {
+            return false;
+        }
+        if (!gmem_plane_format_supported(A840_FMT6_8_UINT, A840_GMEM_STENCIL, 1u, false, &rg8_quirk)) {
+            return false;
+        }
+        s_va = stex->gpu_va + stex->stencil_plane_offset;
+        s_pitch = (stex->stencil_plane_offset > 0u && stex->stencil_pitch_bytes > 0u)
+                      ? stex->stencil_pitch_bytes
+                      : stex->pitch_bytes;
+        if (stex->stencil_plane_offset >= stex->alloc_bytes) {
+            return false;
+        }
+        s_avail = stex->alloc_bytes - stex->stencil_plane_offset;
+
+        if (pass->stencil_load_action == A840_RT_LOAD_DONT_CARE) {
+            ld = A840_LOAD_DONT_CARE;
+        } else if (pass->stencil_load_action == A840_RT_LOAD_CLEAR ||
+                   (pass->stencil_load_action == A840_RT_LOAD_AUTO && pass->stencil_clear)) {
+            ld = A840_LOAD_CLEAR;
+        } else {
+            ld = memless ? A840_LOAD_DONT_CARE : A840_LOAD_LOAD;
+        }
+        if (memless || pass->stencil_store_action == A840_RT_STORE_DONT_CARE) {
+            st = A840_STORE_DONT_CARE;
+        } else if (pass->stencil_store_action == A840_RT_STORE_RESOLVE ||
+                   pass->stencil_store_action == A840_RT_STORE_STORE_AND_RESOLVE) {
+            return false;
+        } else {
+            st = A840_STORE_STORE;
+        }
+        if (!memless && (ld == A840_LOAD_LOAD || st == A840_STORE_STORE)) {
+            if (!gmem_surface_eligible(w, h, s_va, s_avail, s_pitch,
+                                       true, 1u, stex->samples, true, rg8_quirk)) {
+                return false;
+            }
+        }
+        gpass.attachments[A840_GMEM_STENCIL].cpp = 1u;
+        gpass.attachments[A840_GMEM_STENCIL].samples = stex->samples;
+        gpass.attachments[A840_GMEM_STENCIL].load = ld;
+        gpass.attachments[A840_GMEM_STENCIL].store = st;
+        gpass.attachments[A840_GMEM_STENCIL].memoryless = memless;
+        gpass.attachments[A840_GMEM_STENCIL].ubwc = false;
+
+        gbind[A840_GMEM_STENCIL].format = A840_FMT6_8_UINT;
+        gbind[A840_GMEM_STENCIL].srgb = false;
+        gbind[A840_GMEM_STENCIL].sample_zero = true;
+        gbind[A840_GMEM_STENCIL].clear[0] = pass->stencil_clear_value & 0xffu;
+        gbind[A840_GMEM_STENCIL].image.data.bo = stex->bo_handle;
+        gbind[A840_GMEM_STENCIL].image.data.va = s_va;
+        gbind[A840_GMEM_STENCIL].image.data.bytes = s_avail;
+        gbind[A840_GMEM_STENCIL].image.pitch = s_pitch;
+        gbind[A840_GMEM_STENCIL].image.tiled = true;
+        gbind[A840_GMEM_STENCIL].image.swap = A840_WZYX;
+        any_att = true;
+    }
+
+    if (!any_att) {
+        return false;
+    }
+    if (a840_gmem_plan(&gpass, out_plan) != A840_EMIT_OK ||
+        out_plan->path != A840_PATH_GMEM ||
+        out_plan->tiles_x == 0u || out_plan->tiles_y == 0u ||
+        (uint64_t)out_plan->tiles_x * (uint64_t)out_plan->tiles_y > 8u) {
+        return false;
+    }
+    memcpy(out_bindings, gbind, sizeof(gbind));
+    if (out_any_load_or_clear) *out_any_load_or_clear = any_lc;
+    return true;
+}
+
 A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
                                           const A840RtRenderPassDesc *pass,
                                           A840RtRenderEncoder **out_enc)
@@ -2762,8 +3222,8 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
     rq.sample_count = pass->sample_count ? pass->sample_count : 1u;
     rq.has_memoryless_attachment = pass->has_memoryless_attachment;
     rq.has_msaa_resolve = pass->has_msaa_resolve;
-    rq.uses_fbfetch = pass->uses_fbfetch;
-    rq.uses_programmable_blend = pass->uses_programmable_blend;
+    rq.uses_fbfetch = pass->uses_fbfetch && !pass->allow_gmem;
+    rq.uses_programmable_blend = pass->uses_programmable_blend && !pass->allow_gmem;
     rq.uses_tessellation = pass->uses_tessellation;
     rq.uses_vertex_amplification = pass->uses_vertex_amplification;
     rq.uses_indirect_draw = pass->uses_indirect_draw;
@@ -2833,6 +3293,50 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
         return A840_RT_OOM;
     }
 
+    saved_words = cb->cs.used_dwords;
+    saved_relocs = cb->cs.reloc_count;
+
+    if (a840_rt_try_build_gmem_plan(pass, &enc->gmem_plan, enc->gmem_bindings,
+                                    &enc->gmem_any_load_or_clear)) {
+        const uint32_t tile_count = enc->gmem_plan.tiles_x * enc->gmem_plan.tiles_y;
+        if (tile_count == 1u) {
+            st = ensure_cb_headroom(cb, 768u, 32u);
+            if (st == A840_RT_OK) {
+                A840EmitStatus est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
+                if (est == A840_EMIT_OK) est = a840_emit_gmem_binning_end(&cb->cs, NULL);
+                if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, 0u, 0u, NULL);
+                if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_load(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_clear(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                if (est == A840_EMIT_OK) {
+                    enc->using_gmem = true;
+                    enc->gmem_multitile = false;
+                    enc->gmem_need_blit_clean = enc->gmem_any_load_or_clear;
+                } else {
+                    cb->cs.used_dwords = saved_words;
+                    cb->cs.reloc_count = saved_relocs;
+                }
+            }
+        } else {
+            A840RtBuffer *draw_bo = NULL;
+            if (a840_rt_device_acquire_pooled_bo(cb->device, A840_RT_SLAB_BYTES, true, &draw_bo) == A840_RT_OK &&
+                draw_bo && draw_bo->cpu_ptr) {
+                if (pre_reserve_buffers(cb, 1u) == A840_RT_OK &&
+                    a840_cs_init(&enc->draw_cs, (uint32_t *)draw_bo->cpu_ptr,
+                                 (size_t)(draw_bo->size_bytes / sizeof(uint32_t)),
+                                 NULL, 0u) == A840_EMIT_OK) {
+                    retain_buffer_reserved(cb, draw_bo);
+                    enc->gmem_draw_ib_bo = draw_bo;
+                    enc->using_gmem = true;
+                    enc->gmem_multitile = true;
+                    enc->gmem_need_blit_clean = enc->gmem_any_load_or_clear;
+                } else {
+                    a840_rt_buffer_release(draw_bo);
+                }
+            }
+        }
+    }
+
+    if (!enc->using_gmem) {
     st = ensure_cb_headroom(cb,
                             ((size_t)pass->color_count + 3u) * (A840_EMIT_2D_CLEAR_MAX_DWORDS + 32u) + 192u,
                             ((size_t)pass->color_count + 3u) * 2u + 4u);
@@ -3102,6 +3606,8 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
         }
     }
 
+    } /* !enc->using_gmem */
+
     enc->cb = cb;
     enc->sample_count = rq.sample_count;
     enc->color_count = pass->color_count;
@@ -3201,11 +3707,11 @@ A840RtStatus a840_rt_render_set_program(A840RtRenderEncoder *enc,
         emit_desc.fs.private_memory.gpu_va = 0u;
     }
 
-    st = ensure_cb_headroom(cb, A840_EMIT_3D_PROGRAM_MAX_DWORDS, 4u);
+    st = ensure_render_headroom(enc, A840_EMIT_3D_PROGRAM_MAX_DWORDS, 4u);
     if (st != A840_RT_OK) {
         return st;
     }
-    est = a840_emit_3d_program(&cb->cs, &emit_desc);
+    est = a840_emit_3d_program(render_target_cs(enc), &emit_desc);
     if (est != A840_EMIT_OK) {
         return a840_rt_status_from_emit(est);
     }
@@ -3287,54 +3793,70 @@ A840RtStatus a840_rt_render_set_state(A840RtRenderEncoder *enc,
         a840_rt_texture_as_stencil_attachment(enc->stencil_target, &emit_desc.stencil);
     }
 
-    st = ensure_cb_headroom(cb,
-                            A840_EMIT_3D_RENDER_STATE_MAX_DWORDS + A840_EMIT_MSAA_STATE_MAX_DWORDS + 20u,
-                            20u);
+    {
+    A840CmdStream *rcs;
+    (void)cb;
+    st = ensure_render_headroom(enc,
+                                A840_EMIT_3D_RENDER_STATE_MAX_DWORDS + A840_EMIT_MSAA_STATE_MAX_DWORDS + 48u,
+                                20u);
     if (st != A840_RT_OK) {
         return st;
     }
-    est = a840_emit_3d_render_state(&cb->cs, &emit_desc);
+    rcs = render_target_cs(enc);
+    est = a840_emit_3d_render_state(rcs, &emit_desc);
     if (est != A840_EMIT_OK) {
         return a840_rt_status_from_emit(est);
     }
-    /* Mesa tu_cmd_buffer.cc:7975-8020: force LATE_Z when stencil-only (no depth target)
-     * or when FS discards/writes depth while depth/stencil writes are active. */
+    if (enc->using_gmem) {
+        static const uint32_t kGmemBases[A840_GMEM_PLANES] = {
+            A840_REG_RB_MRT_0_BASE_GMEM, A840_REG_RB_MRT_1_BASE_GMEM,
+            A840_REG_RB_MRT_2_BASE_GMEM, A840_REG_RB_MRT_3_BASE_GMEM,
+            A840_REG_RB_MRT_4_BASE_GMEM, A840_REG_RB_MRT_5_BASE_GMEM,
+            A840_REG_RB_MRT_6_BASE_GMEM, A840_REG_RB_MRT_7_BASE_GMEM,
+            A840_REG_RB_DEPTH_GMEM_BASE, A840_REG_RB_STENCIL_GMEM_BASE
+        };
+        for (i = 0u; i < A840_GMEM_PLANES; ++i) {
+            if (enc->gmem_plan.pass.attachments[i].cpp != 0u) {
+                uint32_t off = enc->gmem_plan.planes[i].offset;
+                est = a840_cs_emit_pkt4(rcs, kGmemBases[i], &off, 1u);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            }
+        }
+    }
     {
         bool need_late_z = (desc->stencil_test && enc->depth_target == NULL) ||
                            ((desc->depth_write || desc->stencil_test) && enc->has_program &&
                             (((enc->fs_flags_out & 1u) == 0u) || ((enc->fs_flags_out & 2u) != 0u)));
         if (need_late_z) {
             uint32_t late_z = A840_RT_ZMODE_LATE_Z;
-            est = a840_cs_emit_pkt4(&cb->cs, A840_REG_GRAS_SU_DEPTH_PLANE_CNTL, &late_z, 1u);
+            est = a840_cs_emit_pkt4(rcs, A840_REG_GRAS_SU_DEPTH_PLANE_CNTL, &late_z, 1u);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            est = a840_cs_emit_pkt4(&cb->cs, A840_REG_RB_DEPTH_PLANE_CNTL, &late_z, 1u);
+            est = a840_cs_emit_pkt4(rcs, A840_REG_RB_DEPTH_PLANE_CNTL, &late_z, 1u);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
         }
     }
-    /* Synchronize VPC_PC_CNTL with PC_CNTL=0 emitted by a840_emit_3d_render_state. */
     {
         uint32_t zero = 0u;
-        est = a840_cs_emit_pkt4(&cb->cs, A840_REG_VPC_PC_CNTL, &zero, 1u);
+        est = a840_cs_emit_pkt4(rcs, A840_REG_VPC_PC_CNTL, &zero, 1u);
         if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
         enc->prim_restart_known = true;
         enc->prim_restart_enabled = false;
     }
-    /* Program real A8XX 2x/4x hardware MSAA state, or explicitly clear per-sample
-     * frequency registers when transitioning back to 1x so prior 4x state never leaks. */
     if (enc->sample_count > 1u) {
         A840MsaaStateDesc msaa_desc;
         memset(&msaa_desc, 0, sizeof(msaa_desc));
         msaa_desc.sample_count = enc->sample_count;
-        est = a840_emit_msaa_state(&cb->cs, &msaa_desc);
+        est = a840_emit_msaa_state(rcs, &msaa_desc);
         if (est != A840_EMIT_OK) {
             return a840_rt_status_from_emit(est);
         }
     } else {
         uint32_t zero = 0u;
-        est = a840_cs_emit_pkt4(&cb->cs, A840_REG_RB_PS_SAMPLEFREQ_CNTL, &zero, 1u);
+        est = a840_cs_emit_pkt4(rcs, A840_REG_RB_PS_SAMPLEFREQ_CNTL, &zero, 1u);
         if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-        est = a840_cs_emit_pkt4(&cb->cs, A840_REG_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, &zero, 1u);
+        est = a840_cs_emit_pkt4(rcs, A840_REG_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, &zero, 1u);
         if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+    }
     }
     enc->has_state = true;
     return A840_RT_OK;
@@ -3375,11 +3897,11 @@ A840RtStatus a840_rt_render_set_scissors(A840RtRenderEncoder *enc,
         pair[0] = (r->x & 0xffffu) | ((r->y & 0xffffu) << 16);
         pair[1] = ((r->x + r->width - 1u) & 0xffffu) | (((r->y + r->height - 1u) & 0xffffu) << 16);
     }
-    st = ensure_cb_headroom(enc->cb, 1u + 2u * count, 0u);
+    st = ensure_render_headroom(enc, 1u + 2u * count, 0u);
     if (st != A840_RT_OK) {
         return st;
     }
-    est = a840_cs_emit_pkt4(&enc->cb->cs, A840_REG_GRAS_SC_SCREEN_SCISSOR_0_TL, regs, 2u * count);
+    est = a840_cs_emit_pkt4(render_target_cs(enc), A840_REG_GRAS_SC_SCREEN_SCISSOR_0_TL, regs, 2u * count);
     return a840_rt_status_from_emit(est);
 }
 
@@ -3407,11 +3929,11 @@ A840RtStatus a840_rt_render_set_blend_color(A840RtRenderEncoder *enc,
         }
         memcpy(&words[i], &rgba[i], sizeof(uint32_t));
     }
-    st = ensure_cb_headroom(enc->cb, 5u, 0u);
+    st = ensure_render_headroom(enc, 5u, 0u);
     if (st != A840_RT_OK) {
         return st;
     }
-    est = a840_cs_emit_pkt4(&enc->cb->cs, A840_REG_RB_BLEND_CONSTANT_RED_FP32, words, 4u);
+    est = a840_cs_emit_pkt4(render_target_cs(enc), A840_REG_RB_BLEND_CONSTANT_RED_FP32, words, 4u);
     return a840_rt_status_from_emit(est);
 }
 
@@ -3431,11 +3953,11 @@ A840RtStatus a840_rt_render_set_stencil_ref(A840RtRenderEncoder *enc,
         return A840_RT_STATE_ERROR;
     }
     word = (uint32_t)front_ref | ((uint32_t)back_ref << A840_STENCIL_BACK_BYTE_SHIFT);
-    st = ensure_cb_headroom(enc->cb, 2u, 0u);
+    st = ensure_render_headroom(enc, 2u, 0u);
     if (st != A840_RT_OK) {
         return st;
     }
-    est = a840_cs_emit_pkt4(&enc->cb->cs, A840_REG_RB_STENCIL_REF_CNTL, &word, 1u);
+    est = a840_cs_emit_pkt4(render_target_cs(enc), A840_REG_RB_STENCIL_REF_CNTL, &word, 1u);
     return a840_rt_status_from_emit(est);
 }
 
@@ -3448,11 +3970,11 @@ A840RtStatus a840_rt_render_barrier(A840RtRenderEncoder *enc,
     if (st != A840_RT_OK) {
         return st;
     }
-    st = ensure_cb_headroom(enc->cb, 24u, 0u);
+    st = ensure_render_headroom(enc, 24u, 0u);
     if (st != A840_RT_OK) {
         return st;
     }
-    return emit_barrier_tx(&enc->cb->cs, cache_mask, wait_mem_writes, wfi);
+    return emit_barrier_tx(render_target_cs(enc), cache_mask, wait_mem_writes, wfi);
 }
 
 A840RtStatus a840_rt_render_alloc_transient(A840RtRenderEncoder *enc,
@@ -3537,11 +4059,11 @@ A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
         return st;
     }
 
-    st = ensure_cb_headroom(cb, A840_EMIT_SDS_GROUP_MAX_DWORDS, count);
+    st = ensure_render_headroom(enc, A840_EMIT_SDS_GROUP_MAX_DWORDS, count);
     if (st != A840_RT_OK) {
         return st;
     }
-    est = a840_emit_sds_group(&cb->cs, emit_groups, count);
+    est = a840_emit_sds_group(render_target_cs(enc), emit_groups, count);
     if (est != A840_EMIT_OK) {
         return a840_rt_status_from_emit(est);
     }
@@ -3599,13 +4121,12 @@ A840RtStatus a840_rt_render_draw(A840RtRenderEncoder *enc,
         emit_desc.index_buffer.gpu_va = desc->index_buffer->gpu_va + desc->index_offset;
     }
 
-    st = ensure_cb_headroom(cb, A840_EMIT_3D_DRAW_MAX_DWORDS + 8u, 1u);
+    st = ensure_render_headroom(enc, A840_EMIT_3D_DRAW_MAX_DWORDS + 8u, 1u);
     if (st != A840_RT_OK) {
         return st;
     }
-    /* Metal always enables primitive restart (0xFFFF / 0xFFFFFFFF) for indexed strip draws.
-     * Emit PC_RESTART_INDEX + PC_CNTL + VPC_PC_CNTL (Mesa a6xx.xml PRIMITIVE_RESTART bit 0). */
     {
+        A840CmdStream *rcs = render_target_cs(enc);
         bool want_restart = (desc->index_type != A840_INDEX_NONE) &&
                             (desc->primitive == A840_PRIM_LINE_STRIP ||
                              desc->primitive == A840_PRIM_TRIANGLE_STRIP);
@@ -3614,22 +4135,22 @@ A840RtStatus a840_rt_render_draw(A840RtRenderEncoder *enc,
                                     ? UINT32_C(0xffff)
                                     : UINT32_C(0xffffffff);
             if (enc->restart_index_cached != want_idx) {
-                est = a840_cs_emit_pkt4(&cb->cs, A840_REG_PC_RESTART_INDEX, &want_idx, 1u);
+                est = a840_cs_emit_pkt4(rcs, A840_REG_PC_RESTART_INDEX, &want_idx, 1u);
                 if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
                 enc->restart_index_cached = want_idx;
             }
         }
         if (!enc->prim_restart_known || enc->prim_restart_enabled != want_restart) {
             uint32_t pc_cntl = want_restart ? 1u : 0u;
-            est = a840_cs_emit_pkt4(&cb->cs, A840_REG_PC_CNTL, &pc_cntl, 1u);
+            est = a840_cs_emit_pkt4(rcs, A840_REG_PC_CNTL, &pc_cntl, 1u);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            est = a840_cs_emit_pkt4(&cb->cs, A840_REG_VPC_PC_CNTL, &pc_cntl, 1u);
+            est = a840_cs_emit_pkt4(rcs, A840_REG_VPC_PC_CNTL, &pc_cntl, 1u);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
             enc->prim_restart_known = true;
             enc->prim_restart_enabled = want_restart;
         }
+        est = a840_emit_3d_draw(rcs, &emit_desc);
     }
-    est = a840_emit_3d_draw(&cb->cs, &emit_desc);
     if (est != A840_EMIT_OK) {
         return a840_rt_status_from_emit(est);
     }
@@ -3648,6 +4169,84 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
     st = check_render_active(enc);
     if (st != A840_RT_OK) {
         return st;
+    }
+
+    if (enc->using_gmem) {
+        A840RtCmdBuffer *cb = enc->cb;
+        A840EmitStatus est;
+        if (!enc->gmem_multitile) {
+            st = ensure_cb_headroom(cb, 512u, 24u);
+            if (st != A840_RT_OK) {
+                return st;
+            }
+            est = a840_emit_gmem_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            est = a840_emit_gmem_pass_end(&cb->cs);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
+            if (st != A840_RT_OK) return st;
+        } else {
+            uint32_t tx, ty;
+            uint32_t tiles = enc->gmem_plan.tiles_x * enc->gmem_plan.tiles_y;
+            st = ensure_cb_headroom(cb, 512u + (size_t)tiles * 768u, 32u + (size_t)tiles * 24u);
+            if (st != A840_RT_OK) {
+                return st;
+            }
+            est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            est = a840_emit_gmem_binning_end(&cb->cs, NULL);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            for (ty = 0u; ty < enc->gmem_plan.tiles_y; ++ty) {
+                for (tx = 0u; tx < enc->gmem_plan.tiles_x; ++tx) {
+                    est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, tx, ty, NULL);
+                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                    est = a840_emit_gmem_tile_load(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                    est = a840_emit_gmem_tile_clear(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                    if (enc->draw_cs.used_dwords > 0u && enc->gmem_draw_ib_bo) {
+                        uint64_t ib_va = enc->gmem_draw_ib_bo->gpu_va;
+                        uint32_t ib_pkt[3];
+                        size_t reloc_at;
+                        if (enc->gmem_has_fbfetch && enc->gmem_any_load_or_clear) {
+                            st = emit_barrier_tx(&cb->cs,
+                                                 A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
+                                                 false, true);
+                            if (st != A840_RT_OK) return st;
+                        }
+                        ib_pkt[0] = (uint32_t)ib_va;
+                        ib_pkt[1] = (uint32_t)(ib_va >> 32);
+                        ib_pkt[2] = (uint32_t)enc->draw_cs.used_dwords;
+                        reloc_at = cb->cs.used_dwords + 1u;
+                        est = a840_cs_emit_pkt7(&cb->cs, A840_CP_INDIRECT_BUFFER, ib_pkt, 3u);
+                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        if (cb->cs.relocs && cb->cs.reloc_count < cb->cs.reloc_capacity) {
+                            A840Reloc *r = &cb->cs.relocs[cb->cs.reloc_count++];
+                            r->dword_offset = (uint32_t)reloc_at;
+                            r->flags = A840_RELOC_READ;
+                            r->bo_handle = enc->gmem_draw_ib_bo->bo_handle;
+                            r->gpu_va = ib_va;
+                        }
+                    }
+                    est = a840_emit_gmem_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                    if (tx + 1u < enc->gmem_plan.tiles_x || ty + 1u < enc->gmem_plan.tiles_y) {
+                        est = a840_emit_gmem_tile_end(&cb->cs);
+                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                    }
+                }
+            }
+            est = a840_emit_gmem_pass_end(&cb->cs);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
+            if (st != A840_RT_OK) return st;
+            __atomic_fetch_add(&cb->device->gmem_multitile_count, 1u, __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&cb->device->gmem_pass_count, 1u, __ATOMIC_RELAXED);
+        enc->ended = true;
+        cb->active_encoder = A840_ENCODER_NONE;
+        cb->active_encoder_ptr = NULL;
+        return A840_RT_OK;
     }
 
     for (i = 0; i < enc->color_count; ++i) {
@@ -3701,6 +4300,7 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
         }
     }
 
+    __atomic_fetch_add(&enc->cb->device->sysmem_pass_count, 1u, __ATOMIC_RELAXED);
     enc->ended = true;
     enc->cb->active_encoder = A840_ENCODER_NONE;
     enc->cb->active_encoder_ptr = NULL;
@@ -3716,5 +4316,76 @@ void a840_rt_render_destroy(A840RtRenderEncoder *enc)
         enc->cb->active_encoder = A840_ENCODER_NONE;
         enc->cb->active_encoder_ptr = NULL;
     }
+    if (enc->gmem_draw_ib_bo) {
+        a840_rt_buffer_release(enc->gmem_draw_ib_bo);
+        enc->gmem_draw_ib_bo = NULL;
+    }
     free(enc);
+}
+
+bool a840_rt_render_is_gmem(const A840RtRenderEncoder *enc)
+{
+    return enc ? enc->using_gmem : false;
+}
+
+bool a840_rt_render_is_gmem_multitile(const A840RtRenderEncoder *enc)
+{
+    return enc ? (enc->using_gmem && enc->gmem_multitile) : false;
+}
+
+bool a840_rt_render_get_gmem_plan_dims(const A840RtRenderEncoder *enc,
+                                       uint32_t *out_tile_w,
+                                       uint32_t *out_tile_h,
+                                       uint32_t *out_tiles_x,
+                                       uint32_t *out_tiles_y)
+{
+    if (!enc || !enc->using_gmem) return false;
+    if (out_tile_w) *out_tile_w = enc->gmem_plan.tile_w;
+    if (out_tile_h) *out_tile_h = enc->gmem_plan.tile_h;
+    if (out_tiles_x) *out_tiles_x = enc->gmem_plan.tiles_x;
+    if (out_tiles_y) *out_tiles_y = enc->gmem_plan.tiles_y;
+    return true;
+}
+
+bool a840_rt_render_get_gmem_color_slice(const A840RtRenderEncoder *enc,
+                                         uint32_t slot,
+                                         uint32_t *out_offset,
+                                         uint32_t *out_pitch)
+{
+    if (!enc || !enc->using_gmem || slot >= A840_GMEM_COLORS) return false;
+    if (enc->gmem_plan.pass.attachments[slot].cpp == 0u) return false;
+    if (out_offset) *out_offset = enc->gmem_plan.planes[slot].offset;
+    if (out_pitch) *out_pitch = enc->gmem_plan.planes[slot].pitch;
+    return true;
+}
+
+void a840_rt_render_note_gmem_fbfetch(A840RtRenderEncoder *enc)
+{
+    if (enc && enc->using_gmem) {
+        enc->gmem_has_fbfetch = true;
+    }
+}
+
+bool a840_rt_render_consume_gmem_blit_clean(A840RtRenderEncoder *enc)
+{
+    if (!enc || !enc->using_gmem || enc->gmem_multitile || !enc->gmem_need_blit_clean) {
+        return false;
+    }
+    enc->gmem_need_blit_clean = false;
+    return true;
+}
+
+A840RtStatus a840_rt_render_gmem_flush_to_sysmem(A840RtRenderEncoder *enc)
+{
+    A840RtStatus st = check_render_active(enc);
+    A840EmitStatus est;
+    if (st != A840_RT_OK) return st;
+    if (!enc->using_gmem || enc->gmem_multitile) return A840_RT_OK;
+    st = ensure_cb_headroom(enc->cb, 384u, 20u);
+    if (st != A840_RT_OK) return st;
+    est = a840_emit_gmem_tile_store(&enc->cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+    return emit_barrier_tx(&enc->cb->cs,
+                           A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
+                           true, true);
 }

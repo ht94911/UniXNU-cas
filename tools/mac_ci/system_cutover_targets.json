@@ -60,9 +60,9 @@
         "gpuaddon_path": "daemons/org.unixnu.nezha.shader-compiler.plist",
         "label": "org.unixnu.nezha.shader-compiler",
         "HardResourceLimits": {
-          "MemoryLimit": 262144
+          "MemoryLimit": 268435456
         },
-        "memory_limit_unit": "KiB"
+        "memory_limit_unit": "bytes"
       },
       "new_sources": [
         "adreno_compile/service/a840_system_cache_store.c"

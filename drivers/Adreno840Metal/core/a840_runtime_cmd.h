@@ -85,6 +85,21 @@ typedef struct A840RtComputePipelineDesc {
     bool linear_dispatch;
 } A840RtComputePipelineDesc;
 
+typedef enum A840RtLoadAction {
+    A840_RT_LOAD_AUTO = 0,
+    A840_RT_LOAD_DONT_CARE = 1,
+    A840_RT_LOAD_LOAD = 2,
+    A840_RT_LOAD_CLEAR = 3
+} A840RtLoadAction;
+
+typedef enum A840RtStoreAction {
+    A840_RT_STORE_AUTO = 0,
+    A840_RT_STORE_DONT_CARE = 1,
+    A840_RT_STORE_STORE = 2,
+    A840_RT_STORE_RESOLVE = 3,
+    A840_RT_STORE_STORE_AND_RESOLVE = 4
+} A840RtStoreAction;
+
 typedef struct A840RtRenderPassDesc {
     uint32_t color_count; /* 0..A840_MAX_COLOR_TARGETS */
     A840RtTexture *color_targets[A840_MAX_COLOR_TARGETS];
@@ -109,6 +124,18 @@ typedef struct A840RtRenderPassDesc {
     float depth_clear_value;
     bool stencil_clear;
     uint32_t stencil_clear_value;
+    /* sys021: opt-in real Adreno 840 on-chip GMEM tile rendering & explicit load/store actions.
+     * Zero-initialized descriptors retain exact legacy SYSMEM behavior for offline PM4 tests. */
+    bool allow_gmem;
+    uint8_t color_load_action[A840_MAX_COLOR_TARGETS];
+    uint8_t color_store_action[A840_MAX_COLOR_TARGETS];
+    bool color_memoryless[A840_MAX_COLOR_TARGETS];
+    uint8_t depth_load_action;
+    uint8_t depth_store_action;
+    bool depth_memoryless;
+    uint8_t stencil_load_action;
+    uint8_t stencil_store_action;
+    bool stencil_memoryless;
 } A840RtRenderPassDesc;
 
 typedef struct A840RtGraphicsProgramDesc {
@@ -344,6 +371,22 @@ A840RtStatus a840_rt_render_draw(A840RtRenderEncoder *enc,
                                  const A840RtDrawDesc *desc);
 A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc);
 void a840_rt_render_destroy(A840RtRenderEncoder *enc);
+
+/* Adreno 840 on-chip GMEM inspection & FetchedColor sync helpers (sys021). */
+bool a840_rt_render_is_gmem(const A840RtRenderEncoder *enc);
+bool a840_rt_render_is_gmem_multitile(const A840RtRenderEncoder *enc);
+bool a840_rt_render_get_gmem_plan_dims(const A840RtRenderEncoder *enc,
+                                       uint32_t *out_tile_w,
+                                       uint32_t *out_tile_h,
+                                       uint32_t *out_tiles_x,
+                                       uint32_t *out_tiles_y);
+bool a840_rt_render_get_gmem_color_slice(const A840RtRenderEncoder *enc,
+                                         uint32_t slot,
+                                         uint32_t *out_offset,
+                                         uint32_t *out_pitch);
+void a840_rt_render_note_gmem_fbfetch(A840RtRenderEncoder *enc);
+bool a840_rt_render_consume_gmem_blit_clean(A840RtRenderEncoder *enc);
+A840RtStatus a840_rt_render_gmem_flush_to_sysmem(A840RtRenderEncoder *enc);
 
 #ifdef __cplusplus
 }

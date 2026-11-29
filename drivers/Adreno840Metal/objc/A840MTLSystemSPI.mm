@@ -264,7 +264,7 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     const size_t iosAllocSize = IOSurfaceGetAllocSize(iosurface);
     size_t b3a8Layout[4] = {};
     const bool hasB3a8Layout = computeB3a8Planes(iosurface, iosAllocSize, b3a8Layout);
-    const uint32_t backingFmt = a840_canonical_backing_pixel_format(sdesc.mtl_pixel_format);
+    const uint32_t backingFmt = a840_canonical_backing_pixel_format_plane(sdesc.mtl_pixel_format, (uint32_t)plane);
 
     sdesc.bytes_per_row = (uint32_t)(planeCount > 0u ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
                                                      : IOSurfaceGetBytesPerRow(iosurface));

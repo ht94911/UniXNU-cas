@@ -59,7 +59,7 @@ def tier0_pack():
 
 def daemon_plist():
     return {"Label": cut.DAEMON_LABEL, "ProgramArguments": [cut.DAEMON_EXECUTABLE, "--pack", cut.PACK_PATH],
-            "HardResourceLimits": {"MemoryLimit": cut.MEMORY_LIMIT_KIB}, "KeepAlive": True, "RunAtLoad": True}
+            "HardResourceLimits": {"MemoryLimit": cut.MEMORY_LIMIT_BYTES}, "KeepAlive": {"SuccessfulExit": False}, "RunAtLoad": True}
 
 
 def prepare_package(directory: Path) -> dict:
@@ -328,10 +328,10 @@ def reject_job(self, changes, reason):
 
 
 for name, changes, reason in (
-    ("launchd_MiB", {"HardResourceLimits": {"MemoryLimit": 256}}, "262144 KiB"),
-    ("launchd_bytes", {"HardResourceLimits": {"MemoryLimit": 268435456}}, "262144 KiB"),
-    ("launchd_string", {"HardResourceLimits": {"MemoryLimit": "262144"}}, "262144 KiB"),
-    ("launchd_bool", {"HardResourceLimits": {"MemoryLimit": True}}, "262144 KiB"),
+    ("launchd_MiB", {"HardResourceLimits": {"MemoryLimit": 256}}, "268435456 bytes"),
+    ("launchd_kib_bug", {"HardResourceLimits": {"MemoryLimit": 262144}}, "268435456 bytes"),
+    ("launchd_string", {"HardResourceLimits": {"MemoryLimit": "268435456"}}, "268435456 bytes"),
+    ("launchd_bool", {"HardResourceLimits": {"MemoryLimit": True}}, "268435456 bytes"),
     ("launchd_soft_limit", {"SoftResourceLimits": {"MemoryLimit": 256}}, "conflicting"),
     ("launchd_ngpu", {"StandardOutPath": "/private/var/ngpu/test.log"}, "/private/var/ngpu"),
     ("launchd_ngpu_alias", {"EnvironmentVariables": {"STORE": "/var//./ngpu/write"}}, "/private/var/ngpu"),
@@ -780,8 +780,8 @@ class SystemTargetsTests(unittest.TestCase):
         self.assertEqual(daemon["install_path"], cut.DAEMON_EXECUTABLE)
         self.assertEqual(daemon["launch_daemon"]["install_path"], cut.DAEMON_PLIST)
         self.assertEqual(daemon["launch_daemon"]["gpuaddon_path"], cut.DAEMON_ADDON_PLIST)
-        self.assertEqual(daemon["launch_daemon"]["HardResourceLimits"], {"MemoryLimit": cut.MEMORY_LIMIT_KIB})
-        self.assertEqual(daemon["launch_daemon"]["memory_limit_unit"], "KiB")
+        self.assertEqual(daemon["launch_daemon"]["HardResourceLimits"], {"MemoryLimit": cut.MEMORY_LIMIT_BYTES})
+        self.assertEqual(daemon["launch_daemon"]["memory_limit_unit"], "bytes")
 
     def test_pack_paths_and_readonly_mode_match_packager(self):
         pack = self.targets["pack.bin"]

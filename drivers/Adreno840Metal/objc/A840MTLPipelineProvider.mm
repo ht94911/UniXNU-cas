@@ -24,7 +24,11 @@
 #include <cstdlib>
 #include <stdlib.h>
 #include <cstring>
+#include <errno.h>
+#include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #pragma clang diagnostic push
@@ -32,6 +36,229 @@
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
 
 namespace {
+
+/* ---------- Persistent Cross-Process On-Disk Pipeline Cache (sys021 A840PC01) ---------- */
+
+constexpr uint32_t kA840DiskCacheMagic = 0x31304350u; /* "PC01" */
+constexpr uint32_t kA840DiskCacheVersion = 1u;
+constexpr size_t kA840DiskCacheMaxFileBytes = 8u * 1024u * 1024u;
+
+static uint32_t a840Crc32(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = (crc & 1u) ? 0xedb88320u : 0u;
+            crc = (crc >> 1u) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+struct A840BinWriter {
+    std::vector<uint8_t> buf;
+    void writeRaw(const void *p, size_t n) {
+        if (n == 0u) return;
+        const auto *b = static_cast<const uint8_t *>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+    template <typename T>
+    void writePod(const T &v) { writeRaw(&v, sizeof(T)); }
+    void writeU32(uint32_t v) { writePod(v); }
+    void writeStr(const std::string &s) {
+        writeU32(static_cast<uint32_t>(s.size()));
+        writeRaw(s.data(), s.size());
+    }
+    template <typename T>
+    void writeVec(const std::vector<T> &v) {
+        writeU32(static_cast<uint32_t>(v.size()));
+        if (!v.empty()) writeRaw(v.data(), v.size() * sizeof(T));
+    }
+    void writeU32Slice(const uint32_t *words, uint32_t count) {
+        writeU32(count);
+        if (count > 0u && words) writeRaw(words, static_cast<size_t>(count) * sizeof(uint32_t));
+    }
+};
+
+struct A840BinReader {
+    const uint8_t *ptr;
+    size_t len;
+    size_t pos;
+    bool ok;
+    A840BinReader(const uint8_t *p, size_t n) : ptr(p), len(n), pos(0u), ok(true) {}
+    bool readRaw(void *dst, size_t n) {
+        if (!ok || n > len - pos) { ok = false; return false; }
+        if (n > 0u) std::memcpy(dst, ptr + pos, n);
+        pos += n;
+        return true;
+    }
+    template <typename T>
+    bool readPod(T &v) { return readRaw(&v, sizeof(T)); }
+    bool readU32(uint32_t &v) { return readPod(v); }
+    bool readStr(std::string &s, uint32_t maxLen = 4096u) {
+        uint32_t n = 0u;
+        if (!readU32(n) || n > maxLen || n > len - pos) { ok = false; return false; }
+        s.assign(reinterpret_cast<const char *>(ptr + pos), n);
+        pos += n;
+        return true;
+    }
+    template <typename T>
+    bool readVec(std::vector<T> &v, uint32_t maxElems = 262144u) {
+        uint32_t n = 0u;
+        if (!readU32(n) || n > maxElems) { ok = false; return false; }
+        const size_t bytes = static_cast<size_t>(n) * sizeof(T);
+        if (bytes > len - pos) { ok = false; return false; }
+        v.resize(n);
+        if (bytes > 0u) std::memcpy(v.data(), ptr + pos, bytes);
+        pos += bytes;
+        return true;
+    }
+};
+
+static std::string a840Sha256Hex(const void *data, size_t len)
+{
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
+    CC_SHA256(data, static_cast<CC_LONG>(len), digest);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out(CC_SHA256_DIGEST_LENGTH * 2u, '0');
+    for (size_t i = 0u; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        out[i * 2u] = kHex[(digest[i] >> 4u) & 0xfu];
+        out[i * 2u + 1u] = kHex[digest[i] & 0xfu];
+    }
+    return out;
+}
+
+static bool a840EnsureDir(const std::string &path, mode_t mode)
+{
+    if (path.empty()) return false;
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0u) {
+        (void)a840EnsureDir(path.substr(0u, slash), mode);
+    }
+    if (mkdir(path.c_str(), mode) == 0) {
+        (void)chmod(path.c_str(), mode);
+        return true;
+    }
+    return (errno == EEXIST) && (stat(path.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
+}
+
+static std::vector<std::string> a840DiskCacheReadDirs(void)
+{
+    std::vector<std::string> dirs;
+    const char *envDir = std::getenv("A840_PIPE_CACHE_DIR");
+    if (envDir && envDir[0]) {
+        dirs.emplace_back(envDir);
+        return dirs;
+    }
+    dirs.emplace_back("/usr/share/nezha/a840-pipe-cache-v1");
+    dirs.emplace_back("/var/mobile/Library/Caches/org.unixnu.nezha.a840-pipe-v1");
+    NSString *home = NSHomeDirectory();
+    if (home && home.length > 0u) {
+        std::string h(home.UTF8String);
+        h += "/Library/Caches/org.unixnu.nezha.a840-pipe-v1";
+        if (h != dirs.back()) dirs.push_back(std::move(h));
+    }
+    return dirs;
+}
+
+static std::vector<std::string> a840DiskCacheWriteDirs(void)
+{
+    std::vector<std::string> dirs;
+    const char *envDir = std::getenv("A840_PIPE_CACHE_DIR");
+    if (envDir && envDir[0]) {
+        dirs.emplace_back(envDir);
+        return dirs;
+    }
+    dirs.emplace_back("/var/mobile/Library/Caches/org.unixnu.nezha.a840-pipe-v1");
+    NSString *home = NSHomeDirectory();
+    if (home && home.length > 0u) {
+        std::string h(home.UTF8String);
+        h += "/Library/Caches/org.unixnu.nezha.a840-pipe-v1";
+        if (h != dirs.back()) dirs.push_back(std::move(h));
+    }
+    return dirs;
+}
+
+static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<uint8_t> &fileBytes)
+{
+    if (hexKey.size() < 4u || fileBytes.empty() || fileBytes.size() > kA840DiskCacheMaxFileBytes) return;
+    const std::string shard = hexKey.substr(0u, 2u);
+    static std::atomic<uint64_t> tmpSeq{0u};
+    const uint64_t seq = tmpSeq.fetch_add(1u, std::memory_order_relaxed);
+    const unsigned long pidVal = static_cast<unsigned long>(getpid());
+
+    for (const std::string &root : a840DiskCacheWriteDirs()) {
+        const mode_t dirMode = (root.find("/var/mobile/Library/Caches/") == 0u) ? 0777 : 0755;
+        const std::string sub = root + "/" + shard;
+        if (!a840EnsureDir(sub, dirMode)) continue;
+        const std::string finalPath = sub + "/" + hexKey + ".a840pc";
+        struct stat st{};
+        if (stat(finalPath.c_str(), &st) == 0 && st.st_size > 16) return;
+        char tmpSuffix[64] = {};
+        std::snprintf(tmpSuffix, sizeof(tmpSuffix), ".tmp.%lu.%llu",
+                      pidVal, static_cast<unsigned long long>(seq));
+        const std::string tmpPath = finalPath + tmpSuffix;
+        const int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd < 0) continue;
+        size_t written = 0u;
+        bool writeOk = true;
+        while (written < fileBytes.size()) {
+            const ssize_t rc = write(fd, fileBytes.data() + written, fileBytes.size() - written);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                writeOk = false;
+                break;
+            }
+            written += static_cast<size_t>(rc);
+        }
+        if (close(fd) != 0) writeOk = false;
+        if (writeOk) {
+            (void)chmod(tmpPath.c_str(), 0644);
+            if (rename(tmpPath.c_str(), finalPath.c_str()) == 0) {
+                return;
+            }
+        }
+        (void)unlink(tmpPath.c_str());
+    }
+}
+
+static bool a840ReadCachedBytes(const std::string &hexKey, std::vector<uint8_t> &out)
+{
+    if (hexKey.size() < 4u) return false;
+    const std::string shard = hexKey.substr(0u, 2u);
+    for (const std::string &root : a840DiskCacheReadDirs()) {
+        const std::string path = root + "/" + shard + "/" + hexKey + ".a840pc";
+        const int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size <= 16 || static_cast<size_t>(st.st_size) > kA840DiskCacheMaxFileBytes) {
+            (void)close(fd);
+            continue;
+        }
+        const size_t total = static_cast<size_t>(st.st_size);
+        out.resize(total);
+        size_t got = 0u;
+        bool readOk = true;
+        while (got < total) {
+            const ssize_t rc = read(fd, out.data() + got, total - got);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                readOk = false;
+                break;
+            }
+            if (rc == 0) { readOk = false; break; }
+            got += static_cast<size_t>(rc);
+        }
+        (void)close(fd);
+        if (readOk && got == total) return true;
+        out.clear();
+    }
+    return false;
+}
 
 constexpr uint32_t kDescTypeSampler = 0u;
 constexpr uint32_t kDescTypeSampledImage = 2u;
@@ -779,6 +1006,10 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 @interface A840MTLCompiledPlan : NSObject {
 @public
     BOOL isCompute;
+    BOOL loadedFromDisk;
+    std::vector<uint32_t> cachedIsaWords[2];
+    std::vector<uint32_t> cachedConstWords[2];
+    std::vector<uint32_t> cachedSdsWords[2];
     __weak A840MTLDevice *ownerDevice;
     A840RtDevice *rtDevice;
     std::string debugLabel;
@@ -873,13 +1104,245 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             if (codeBuffers[i]) a840_rt_buffer_release(codeBuffers[i]);
             if (constDataBuffers[i]) a840_rt_buffer_release(constDataBuffers[i]);
             if (privateBuffers[i]) a840_rt_buffer_release(privateBuffers[i]);
-            a840_compile_stage_free(&stages[i]);
+            if (!loadedFromDisk) a840_compile_stage_free(&stages[i]);
         }
     };
     (void)ownerDevice;
     releaseAll();
 }
 @end
+
+
+static void a840AppendDiskLinked(std::vector<uint8_t> &buf, MTLLinkedFunctions *linked)
+{
+    NSArray<id<MTLFunction>> *fns = linked ? linked.functions : nil;
+    NSArray<id<MTLFunction>> *priv = linked ? linked.privateFunctions : nil;
+    const uint32_t n1 = static_cast<uint32_t>(fns.count);
+    const uint32_t n2 = static_cast<uint32_t>(priv.count);
+    a840AppendCacheBytes(buf, &n1, sizeof(n1));
+    for (id<MTLFunction> f in fns) {
+        if ([f isKindOfClass:[A840MTLFunction class]]) {
+            auto *af = static_cast<A840MTLFunction *>(f);
+            a840AppendCacheBytes(buf, [af bitCodeHash], 32u);
+            a840AppendCacheStr(buf, (af.sourceName ?: af.name).UTF8String);
+        }
+    }
+    a840AppendCacheBytes(buf, &n2, sizeof(n2));
+    for (id<MTLFunction> f in priv) {
+        if ([f isKindOfClass:[A840MTLFunction class]]) {
+            auto *af = static_cast<A840MTLFunction *>(f);
+            a840AppendCacheBytes(buf, [af bitCodeHash], 32u);
+            a840AppendCacheStr(buf, (af.sourceName ?: af.name).UTF8String);
+        }
+    }
+}
+
+static bool a840SerializePlanToDisk(const std::string &hexKey, A840MTLCompiledPlan *plan)
+{
+    if (!plan || plan->stageCount == 0u || plan->stageCount > 2u) return false;
+    A840BinWriter w;
+    w.buf.reserve(4096u);
+    w.writeU32(plan->isCompute ? 1u : 0u);
+    w.writeU32(plan->stageCount);
+    w.writeStr(plan->debugLabel);
+    for (uint32_t s = 0u; s < plan->stageCount; ++s) {
+        A840CompiledStage pod = plan->stages[s];
+        pod.isa_words = nullptr;
+        pod.const_data_words = nullptr;
+        pod.sds_state_words = nullptr;
+        pod.owner = nullptr;
+        w.writePod(pod);
+        w.writeU32Slice(plan->stages[s].isa_words, plan->stages[s].isa_dwords);
+        w.writeU32Slice(plan->stages[s].const_data_words, plan->stages[s].const_data_dwords);
+        w.writeU32Slice(plan->stages[s].sds_state_words, plan->stages[s].sds_state_dwords);
+        w.writePod(plan->ioInfo[s]);
+        w.writeVec(plan->pushFields[s]);
+        w.writeU32(plan->argTableBytes[s]);
+        w.writePod(plan->pushRanges[s]);
+    }
+    w.writePod(plan->bindingPlan);
+    w.writePod(plan->sampledImageSet);
+    w.writePod(plan->storageImageSet);
+    w.writePod(plan->samplerSet);
+    w.writeU32(plan->usesFetchedColor ? 1u : 0u);
+    w.writeU32(plan->vfdInputCount);
+    w.writeRaw(plan->vfdInputAttrLocations, sizeof(plan->vfdInputAttrLocations));
+    w.writeVec(plan->reflectedVertexInputs);
+    w.writeVec(plan->constexprSamplers);
+    w.writeU32(plan->vertexAttributeCount);
+    w.writeRaw(plan->vertexAttributes, sizeof(plan->vertexAttributes));
+    w.writeU32(plan->vertexLayoutCount);
+    w.writeRaw(plan->vertexLayouts, sizeof(plan->vertexLayouts));
+    if (plan->isCompute) {
+        A840RtComputePipelineDesc cpod = plan->computeDesc;
+        cpod.stage = nullptr;
+        cpod.code_buffer = nullptr;
+        cpod.private_buffer = nullptr;
+        w.writePod(cpod);
+        w.writeVec(plan->baseSpirvWords);
+        w.writeStr(plan->baseEntryPoint);
+        w.writeVec(plan->baseBindings);
+        w.writeVec(plan->specConstants);
+        w.writeU32(plan->imageblockCellBytes);
+        w.writeU32(plan->usesImageblock ? 1u : 0u);
+        w.writeU32(plan->usesMultiRegion ? 1u : 0u);
+        w.writeU32(plan->activeMultiRegion ? 1u : 0u);
+        w.writeU32(plan->usedTgMask);
+        w.writeRaw(plan->activeImageblock, sizeof(plan->activeImageblock));
+        w.writeRaw(plan->activeTgLengths, sizeof(plan->activeTgLengths));
+    } else {
+        A840GraphicsProgramDesc gpod = plan->graphicsDesc.emit_desc;
+        gpod.vs.stage = nullptr;
+        gpod.fs.stage = nullptr;
+        w.writePod(gpod);
+    }
+
+    const uint32_t payloadLen = static_cast<uint32_t>(w.buf.size());
+    const uint32_t crc = a840Crc32(w.buf.data(), w.buf.size());
+    std::vector<uint8_t> fileBytes;
+    fileBytes.resize(16u + w.buf.size());
+    uint32_t hdr[4] = {kA840DiskCacheMagic, kA840DiskCacheVersion, payloadLen, crc};
+    std::memcpy(fileBytes.data(), hdr, sizeof(hdr));
+    std::memcpy(fileBytes.data() + 16u, w.buf.data(), w.buf.size());
+    a840WriteBytesAtomic(hexKey, fileBytes);
+    return true;
+}
+
+static A840MTLCompiledPlan *a840LoadPlanFromDisk(const std::string &hexKey,
+                                                 BOOL expectCompute,
+                                                 A840MTLDevice *device)
+{
+    if (!device || !device.runtime) return nil;
+    std::vector<uint8_t> fileBytes;
+    if (!a840ReadCachedBytes(hexKey, fileBytes) || fileBytes.size() <= 16u) return nil;
+    uint32_t hdr[4] = {};
+    std::memcpy(hdr, fileBytes.data(), sizeof(hdr));
+    if (hdr[0] != kA840DiskCacheMagic || hdr[1] != kA840DiskCacheVersion) return nil;
+    const size_t payloadLen = fileBytes.size() - 16u;
+    if (hdr[2] != payloadLen) return nil;
+    if (a840Crc32(fileBytes.data() + 16u, payloadLen) != hdr[3]) return nil;
+
+    A840BinReader r(fileBytes.data() + 16u, payloadLen);
+    uint32_t isCompU = 0u, stCount = 0u;
+    if (!r.readU32(isCompU) || !r.readU32(stCount)) return nil;
+    if ((isCompU != 0u) != (expectCompute ? true : false)) return nil;
+    if (stCount == 0u || stCount > 2u || (expectCompute && stCount != 1u) || (!expectCompute && stCount != 2u)) {
+        return nil;
+    }
+
+    A840MTLCompiledPlan *plan = [A840MTLCompiledPlan new];
+    plan->loadedFromDisk = YES;
+    plan->isCompute = expectCompute;
+    plan->ownerDevice = device;
+    plan->rtDevice = device.runtime;
+    plan->stageCount = stCount;
+    if (!r.readStr(plan->debugLabel, 1024u)) return nil;
+
+    for (uint32_t s = 0u; s < stCount; ++s) {
+        if (!r.readPod(plan->stages[s])) return nil;
+        if (!r.readVec(plan->cachedIsaWords[s], 262144u)) return nil;
+        if (!r.readVec(plan->cachedConstWords[s], 262144u)) return nil;
+        if (!r.readVec(plan->cachedSdsWords[s], 65536u)) return nil;
+        if (plan->cachedIsaWords[s].empty() ||
+            plan->cachedIsaWords[s].size() != plan->stages[s].isa_dwords ||
+            plan->cachedConstWords[s].size() != plan->stages[s].const_data_dwords ||
+            plan->cachedSdsWords[s].size() != plan->stages[s].sds_state_dwords) {
+            return nil;
+        }
+        plan->stages[s].isa_words = plan->cachedIsaWords[s].data();
+        plan->stages[s].const_data_words = plan->cachedConstWords[s].empty() ? nullptr : plan->cachedConstWords[s].data();
+        plan->stages[s].sds_state_words = plan->cachedSdsWords[s].empty() ? nullptr : plan->cachedSdsWords[s].data();
+        plan->stages[s].owner = nullptr;
+        if (!r.readPod(plan->ioInfo[s])) return nil;
+        if (!r.readVec(plan->pushFields[s], 4096u)) return nil;
+        if (!r.readU32(plan->argTableBytes[s])) return nil;
+        if (!r.readPod(plan->pushRanges[s])) return nil;
+    }
+
+    uint32_t fetchedU = 0u;
+    if (!r.readPod(plan->bindingPlan) ||
+        !r.readPod(plan->sampledImageSet) ||
+        !r.readPod(plan->storageImageSet) ||
+        !r.readPod(plan->samplerSet) ||
+        !r.readU32(fetchedU) ||
+        !r.readU32(plan->vfdInputCount) ||
+        plan->vfdInputCount > A840_MAX_VERTEX_INPUTS ||
+        !r.readRaw(plan->vfdInputAttrLocations, sizeof(plan->vfdInputAttrLocations)) ||
+        !r.readVec(plan->reflectedVertexInputs, 256u) ||
+        !r.readVec(plan->constexprSamplers, 256u) ||
+        !r.readU32(plan->vertexAttributeCount) ||
+        plan->vertexAttributeCount > NMB_MAX_VERTEX_ATTRIBUTES ||
+        !r.readRaw(plan->vertexAttributes, sizeof(plan->vertexAttributes)) ||
+        !r.readU32(plan->vertexLayoutCount) ||
+        plan->vertexLayoutCount > NMB_MAX_VERTEX_LAYOUTS ||
+        !r.readRaw(plan->vertexLayouts, sizeof(plan->vertexLayouts))) {
+        return nil;
+    }
+    plan->usesFetchedColor = (fetchedU != 0u);
+
+    if (expectCompute) {
+        uint32_t uIb = 0u, uMr = 0u, aMr = 0u;
+        if (!r.readPod(plan->computeDesc) ||
+            !r.readVec(plan->baseSpirvWords, 262144u) ||
+            !r.readStr(plan->baseEntryPoint, 1024u) ||
+            !r.readVec(plan->baseBindings, 1024u) ||
+            !r.readVec(plan->specConstants, 256u) ||
+            !r.readU32(plan->imageblockCellBytes) ||
+            !r.readU32(uIb) || !r.readU32(uMr) || !r.readU32(aMr) ||
+            !r.readU32(plan->usedTgMask) ||
+            !r.readRaw(plan->activeImageblock, sizeof(plan->activeImageblock)) ||
+            !r.readRaw(plan->activeTgLengths, sizeof(plan->activeTgLengths))) {
+            return nil;
+        }
+        plan->usesImageblock = (uIb != 0u);
+        plan->usesMultiRegion = (uMr != 0u);
+        plan->activeMultiRegion = (aMr != 0u);
+    } else {
+        std::memset(&plan->graphicsDesc, 0, sizeof(plan->graphicsDesc));
+        if (!r.readPod(plan->graphicsDesc.emit_desc)) return nil;
+    }
+    if (!r.ok || r.pos != r.len) return nil;
+
+    /* Upload cached ISA / const UBO / private scratch buffers onto this device's runtime. */
+    for (uint32_t s = 0u; s < stCount; ++s) {
+        plan->codeBuffers[s] = uploadIsaBuffer(device.runtime,
+                                               plan->stages[s].isa_words,
+                                               plan->stages[s].isa_dwords);
+        if (!plan->codeBuffers[s]) return nil;
+        if (plan->ioInfo[s].consts_ubo_idx >= 0 &&
+            plan->stages[s].const_data_words &&
+            plan->stages[s].const_data_dwords > 0u) {
+            plan->constDataBuffers[s] = uploadConstDataBuffer(
+                device.runtime, plan->stages[s].const_data_words,
+                plan->stages[s].const_data_dwords, plan->ioInfo[s].constant_data_size);
+            if (!plan->constDataBuffers[s]) return nil;
+        }
+        if (plan->stages[s].private_mem_bytes > 0u) {
+            plan->privateBuffers[s] = allocPrivateScratch(device.runtime, plan->stages[s].private_mem_bytes);
+            if (!plan->privateBuffers[s]) return nil;
+        }
+    }
+
+    if (expectCompute) {
+        plan->computeDesc.stage = &plan->stages[0];
+        plan->computeDesc.code_buffer = plan->codeBuffers[0];
+        plan->computeDesc.code_offset = 0u;
+        plan->computeDesc.private_buffer = plan->privateBuffers[0];
+        plan->computeDesc.private_offset = 0u;
+    } else {
+        plan->graphicsDesc.emit_desc.vs.stage = &plan->stages[0];
+        plan->graphicsDesc.emit_desc.fs.stage = &plan->stages[1];
+        plan->graphicsDesc.vs_code_buffer = plan->codeBuffers[0];
+        plan->graphicsDesc.vs_code_offset = 0u;
+        plan->graphicsDesc.vs_private_buffer = plan->privateBuffers[0];
+        plan->graphicsDesc.vs_private_offset = 0u;
+        plan->graphicsDesc.fs_code_buffer = plan->codeBuffers[1];
+        plan->graphicsDesc.fs_code_offset = 0u;
+        plan->graphicsDesc.fs_private_buffer = plan->privateBuffers[1];
+        plan->graphicsDesc.fs_private_offset = 0u;
+    }
+    return plan;
+}
 
 static inline uint64_t a840PipeNowUs(void)
 {
@@ -896,6 +1359,8 @@ static inline uint64_t a840PipeNowUs(void)
     NSMutableDictionary<NSData *, A840MTLCompiledPlan *> *_computeCache;
     std::atomic<uint64_t> _compileCount;
     std::atomic<uint64_t> _compileTotalUs;
+    std::atomic<uint64_t> _diskCacheHits;
+    std::atomic<uint64_t> _diskCacheMisses;
 }
 
 - (instancetype)init
@@ -913,6 +1378,8 @@ static inline uint64_t a840PipeNowUs(void)
     _computeCache = [NSMutableDictionary new];
     _compileCount.store(0u, std::memory_order_relaxed);
     _compileTotalUs.store(0u, std::memory_order_relaxed);
+    _diskCacheHits.store(0u, std::memory_order_relaxed);
+    _diskCacheMisses.store(0u, std::memory_order_relaxed);
     return self;
 }
 
@@ -922,9 +1389,11 @@ static inline uint64_t a840PipeNowUs(void)
     const uint64_t totUs = _compileTotalUs.fetch_add(us, std::memory_order_relaxed) + us;
     if (device && device.processRole != A840_SYS_ROLE_RENDER_SERVER &&
         (n == 10u || n == 50u || n == 100u || n == 250u)) {
-        char msg[96] = {};
-        snprintf(msg, sizeof(msg), "A840COMP %s n=%llu t=%llums",
-                 getprogname() ?: "?", (unsigned long long)n, (unsigned long long)(totUs / 1000u));
+        char msg[112] = {};
+        snprintf(msg, sizeof(msg), "A840COMP %s n=%llu t=%llums dc=%llu/%llu",
+                 getprogname() ?: "?", (unsigned long long)n, (unsigned long long)(totUs / 1000u),
+                 (unsigned long long)_diskCacheHits.load(std::memory_order_relaxed),
+                 (unsigned long long)_diskCacheMisses.load(std::memory_order_relaxed));
         a840diag::reportText(msg);
     }
 }
@@ -933,6 +1402,17 @@ static inline uint64_t a840PipeNowUs(void)
 {
     if (count) *count = _compileCount.load(std::memory_order_relaxed);
     if (totalUs) *totalUs = _compileTotalUs.load(std::memory_order_relaxed);
+}
+
+- (void)compileStatsCount:(uint64_t *)count
+                  totalUs:(uint64_t *)totalUs
+                 diskHits:(uint64_t *)diskHits
+               diskMisses:(uint64_t *)diskMisses
+{
+    if (count) *count = _compileCount.load(std::memory_order_relaxed);
+    if (totalUs) *totalUs = _compileTotalUs.load(std::memory_order_relaxed);
+    if (diskHits) *diskHits = _diskCacheHits.load(std::memory_order_relaxed);
+    if (diskMisses) *diskMisses = _diskCacheMisses.load(std::memory_order_relaxed);
 }
 
 - (BOOL)planUsesUavWrite:(id)planObj
@@ -1201,6 +1681,12 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
         }
     }
 
+    int8_t uniqueTexGmemColorSlot[kMaxUniqueTex];
+    std::memset(uniqueTexGmemColorSlot, -1, sizeof(uniqueTexGmemColorSlot));
+    const bool gmemActive = (renderEnc != nullptr) && a840_rt_render_is_gmem(renderEnc);
+    if (gmemActive && plan->usesFetchedColor) {
+        a840_rt_render_note_gmem_fbfetch(renderEnc);
+    }
     if (colorTargets && colorTargetCount > 0u) {
         const uint32_t lim = colorTargetCount > A840_MAX_COLOR_TARGETS ? A840_MAX_COLOR_TARGETS : colorTargetCount;
         for (uint32_t c = 0u; c < lim; ++c) {
@@ -1210,15 +1696,24 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
             A840RtTexture *targetRt = (colorTargetNatives && colorTargetNatives[c]) ? colorTargetNatives[c] : tex.native;
             if (!targetRt) continue;
             uint32_t slotIdx = 0u;
-            for (uint32_t i = 0u; i < uniqueTexCount; ++i) {
-                if (uniqueTextures[i] == tex && uniqueTexNatives[i] == targetRt) {
-                    slotIdx = i + 1u;
-                    break;
+            uint32_t gOffCheck = 0u, gPitchCheck = 0u;
+            const bool useGmemTile62 = gmemActive &&
+                a840_rt_render_get_gmem_color_slice(renderEnc, c, &gOffCheck, &gPitchCheck);
+            if (!useGmemTile62) {
+                for (uint32_t i = 0u; i < uniqueTexCount; ++i) {
+                    if (uniqueTextures[i] == tex && uniqueTexNatives[i] == targetRt &&
+                        uniqueTexGmemColorSlot[i] < 0) {
+                        slotIdx = i + 1u;
+                        break;
+                    }
                 }
             }
             if (slotIdx == 0u && uniqueTexCount < kMaxUniqueTex) {
                 uniqueTextures[uniqueTexCount] = tex;
                 uniqueTexNatives[uniqueTexCount] = targetRt;
+                if (useGmemTile62) {
+                    uniqueTexGmemColorSlot[uniqueTexCount] = static_cast<int8_t>(c);
+                }
                 slotIdx = ++uniqueTexCount;
             }
             fetchedColorSlots[c] = slotIdx;
@@ -1340,7 +1835,29 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
             if (outRes->setActive[setIdx]) {
                 uint32_t sampWords[A840_TEX_CONST_DWORDS];
                 std::memcpy(sampWords, rtTex->tex_const, sizeof(sampWords));
-                (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), i + 1u, sampWords);
+                if (uniqueTexGmemColorSlot[i] >= 0 && renderEnc) {
+                    uint32_t gOff = 0u, gPitch = 0u;
+                    if (a840_rt_render_get_gmem_color_slice(
+                            renderEnc, static_cast<uint32_t>(uniqueTexGmemColorSlot[i]), &gOff, &gPitch)) {
+                        /* Mesa 85fda3b36405 tu_cmd_buffer.cc:2905-2950 (CHIP == A8XX):
+                         * Patch input/FetchedColor descriptor to on-chip GMEM TILE6_2, WZYX swap,
+                         * raw GMEM offset (BASE_HI=0 on A8XX), pitch*8, MIN_LINE_OFFSET=0, UBWC=0. */
+                        sampWords[0] = gOff;
+                        sampWords[1] = (A840_TEX_2D << A840_TEX_1_TYPE_SHIFT) |
+                                       (1u << A840_TEX_1_DEPTH_SHIFT);
+                        sampWords[3] = (sampWords[3] & ~(UINT32_C(3) << A840_TEX_3_SWAP_SHIFT)) |
+                                       (A840_WZYX << A840_TEX_3_SWAP_SHIFT);
+                        sampWords[4] = (sampWords[4] & A840_TEX_4_SRGB) | A840_TILE6_2;
+                        sampWords[5] = 0u;
+                        sampWords[6] = gPitch * 8u;
+                        sampWords[7] = 0u;
+                        sampWords[8] = 0u;
+                    } else {
+                        (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), i + 1u, sampWords);
+                    }
+                } else {
+                    (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), i + 1u, sampWords);
+                }
                 std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff, sampWords, sizeof(sampWords));
             }
         }
@@ -1755,6 +2272,27 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         *descriptor = hit->computeDesc;
         return hit;
     }
+
+    std::vector<uint8_t> diskKeyBytes;
+    diskKeyBytes.reserve(160u);
+    a840AppendCacheStr(diskKeyBytes, "A840PC01-CS");
+    a840AppendCacheBytes(diskKeyBytes, [fn bitCodeHash], 32u);
+    a840AppendCacheStr(diskKeyBytes, entry);
+    a840AppendCacheBytes(diskKeyBytes, &specFlag, sizeof(specFlag));
+    a840AppendCacheBytes(diskKeyBytes, &cdesc, sizeof(cdesc));
+    a840AppendCacheConsts(diskKeyBytes, ffiConsts);
+    a840AppendDiskLinked(diskKeyBytes, linkedFunctions);
+    const std::string diskHexKey = a840Sha256Hex(diskKeyBytes.data(), diskKeyBytes.size());
+    if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(diskHexKey, YES, device)) {
+        diskPlan->computeFunction = fn;
+        diskPlan->computeLinkedFunctions = [linkedFunctions copy];
+        *descriptor = diskPlan->computeDesc;
+        if (_computeCache.count < 2048u) _computeCache[cacheKey] = diskPlan;
+        _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
+        return diskPlan;
+    }
+    _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
+
     const uint64_t tCompStartUs = a840PipeNowUs();
     NmbSpirvResult *spv = nmb_compile_compute_spirv_v3(
         _translator, lib, entry,
@@ -1901,7 +2439,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     descriptor->wg_id_regid = plan->ioInfo[0].cs_wg_id_regid;
     descriptor->linear_dispatch = true;
     plan->computeDesc = *descriptor;
-    if (_computeCache.count < 512u) _computeCache[cacheKey] = plan;
+    if (_computeCache.count < 2048u) _computeCache[cacheKey] = plan;
+    (void)a840SerializePlanToDisk(diskHexKey, plan);
     [self recordCompileDurationUs:(a840PipeNowUs() - tCompStartUs) forDevice:device];
     return plan;
 }
@@ -2035,6 +2574,39 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         return cached;
     }
 
+    std::string varDiskHexKey;
+    {
+        std::vector<uint8_t> vk;
+        vk.reserve(192u);
+        a840AppendCacheStr(vk, "A840PC01-CSV");
+        a840AppendCacheBytes(vk, [base->computeFunction bitCodeHash], 32u);
+        a840AppendCacheStr(vk, (base->computeFunction.sourceName ?: base->computeFunction.name).UTF8String);
+        const uint32_t ls3[3] = {static_cast<uint32_t>(localSize.width),
+                                 static_cast<uint32_t>(localSize.height),
+                                 static_cast<uint32_t>(localSize.depth)};
+        a840AppendCacheBytes(vk, ls3, sizeof(ls3));
+        a840AppendCacheBytes(vk, &effIbW, sizeof(effIbW));
+        a840AppendCacheBytes(vk, &effIbH, sizeof(effIbH));
+        const uint8_t mrByte = effMr ? 1u : 0u;
+        a840AppendCacheBytes(vk, &mrByte, sizeof(mrByte));
+        a840AppendCacheBytes(vk, &base->usedTgMask, sizeof(base->usedTgMask));
+        a840AppendCacheBytes(vk, effTg, sizeof(effTg));
+        std::vector<NmbFunctionConstant> baseConsts;
+        a840MarshalConstants([base->computeFunction ownedConstants], baseConsts);
+        a840AppendCacheConsts(vk, baseConsts);
+        a840AppendDiskLinked(vk, base->computeLinkedFunctions);
+        varDiskHexKey = a840Sha256Hex(vk.data(), vk.size());
+        if (A840MTLCompiledPlan *diskVar = a840LoadPlanFromDisk(varDiskHexKey, YES, device)) {
+            diskVar->computeFunction = base->computeFunction;
+            diskVar->computeLinkedFunctions = base->computeLinkedFunctions;
+            *descriptor = diskVar->computeDesc;
+            base->computeVariants[key] = diskVar;
+            _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
+            return diskVar;
+        }
+        _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
+    }
+
     /* Fast path: specialize cached base SPIR-V in-memory without re-parsing AIR bitcode! */
     if (!base->baseSpirvWords.empty() && !base->baseEntryPoint.empty()) {
         std::vector<uint32_t> patched = base->baseSpirvWords;
@@ -2126,6 +2698,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
                         descriptor->linear_dispatch = true;
                         variant->computeDesc = *descriptor;
                         base->computeVariants[key] = variant;
+                        if (!varDiskHexKey.empty()) (void)a840SerializePlanToDisk(varDiskHexKey, variant);
                         return variant;
                     }
                 }
@@ -2296,6 +2869,39 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         *descriptor = hit->graphicsDesc;
         return hit;
     }
+
+    std::vector<uint8_t> rpDiskKeyBytes;
+    rpDiskKeyBytes.reserve(256u);
+    a840AppendCacheStr(rpDiskKeyBytes, "A840PC01-RP");
+    a840AppendCacheBytes(rpDiskKeyBytes, [vsFn bitCodeHash], 32u);
+    a840AppendCacheStr(rpDiskKeyBytes, vsName);
+    const uint8_t hasFsByte = hasFs ? 1u : 0u;
+    a840AppendCacheBytes(rpDiskKeyBytes, &hasFsByte, sizeof(hasFsByte));
+    if (hasFs && fsFn) {
+        a840AppendCacheBytes(rpDiskKeyBytes, [fsFn bitCodeHash], 32u);
+        a840AppendCacheStr(rpDiskKeyBytes, fsName);
+    }
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.base, sizeof(rdescV3.base));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.has_color_states, sizeof(rdescV3.has_color_states));
+    a840AppendCacheBytes(rpDiskKeyBytes, rdescV3.color_states, sizeof(rdescV3.color_states));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.rasterization_enabled, sizeof(rdescV3.rasterization_enabled));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.alpha_to_coverage_enabled, sizeof(rdescV3.alpha_to_coverage_enabled));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.alpha_to_one_enabled, sizeof(rdescV3.alpha_to_one_enabled));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.input_primitive_topology, sizeof(rdescV3.input_primitive_topology));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.vs_specialized, sizeof(rdescV3.vs_specialized));
+    a840AppendCacheBytes(rpDiskKeyBytes, &rdescV3.fs_specialized, sizeof(rdescV3.fs_specialized));
+    a840AppendCacheConsts(rpDiskKeyBytes, vsConsts);
+    a840AppendCacheConsts(rpDiskKeyBytes, fsConsts);
+    a840AppendDiskLinked(rpDiskKeyBytes, pipeline.vertexLinkedFunctions);
+    if (hasFs) a840AppendDiskLinked(rpDiskKeyBytes, pipeline.fragmentLinkedFunctions);
+    const std::string rpDiskHexKey = a840Sha256Hex(rpDiskKeyBytes.data(), rpDiskKeyBytes.size());
+    if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(rpDiskHexKey, NO, device)) {
+        *descriptor = diskPlan->graphicsDesc;
+        if (_renderCache.count < 2048u) _renderCache[cacheKey] = diskPlan;
+        _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
+        return diskPlan;
+    }
+    _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
 
     const uint64_t tRpStartUs = a840PipeNowUs();
     NmbSpirvResult *spv = nmb_compile_render_spirv_v3(
@@ -2558,7 +3164,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     descriptor->fs_private_buffer = plan->privateBuffers[1];
     descriptor->fs_private_offset = 0u;
     plan->graphicsDesc = *descriptor;
-    if (_renderCache.count < 512u) _renderCache[cacheKey] = plan;
+    if (_renderCache.count < 2048u) _renderCache[cacheKey] = plan;
+    (void)a840SerializePlanToDisk(rpDiskHexKey, plan);
     [self recordCompileDurationUs:(a840PipeNowUs() - tRpStartUs) forDevice:device];
     return plan;
 }
