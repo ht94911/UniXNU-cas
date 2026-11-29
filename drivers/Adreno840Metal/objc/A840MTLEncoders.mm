@@ -2088,7 +2088,8 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
             if (blendChanged) {
                 std::memcpy(_state.color_blends, nextBlendState.color_blends, sizeof(_state.color_blends));
             }
-            const bool nextLateZ = (desc->emit_desc.fs.stage && desc->emit_desc.fs.stage->has_kill) ||
+            const uint32_t fsFlags = desc->emit_desc.fs.stage ? desc->emit_desc.fs.stage->flags_out : 0u;
+            const bool nextLateZ = ((fsFlags & 1u) == 0u) || ((fsFlags & 2u) != 0u) ||
                                    (desc->emit_desc.depth_output < A840_REGID_UNUSED) ||
                                    (desc->emit_desc.stencil_output < A840_REGID_UNUSED) ||
                                    (desc->emit_desc.sample_mask_output < A840_REGID_UNUSED);

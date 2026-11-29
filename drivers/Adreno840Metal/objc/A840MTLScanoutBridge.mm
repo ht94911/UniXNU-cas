@@ -7,6 +7,7 @@
 #import "A840MTLEncoders.h"
 #import "A840MTLResource.h"
 #include "../transport/a840_hwtest_hook.h"
+#include "Adreno840Regs.h"
 #include "NativeAdrenoABI_v3.h"
 
 #import "A840MTLDiagnostics.h"
