@@ -1374,8 +1374,8 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         A840RtTexture *dstGm = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x11u);
         A840RtBuffer *descSys = nullptr, *sdsSys = nullptr, *descGm = nullptr, *sdsGm = nullptr;
         A840RtCmdBuffer *cbSys = nullptr, *cbGm = nullptr;
-        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeSwizFsSpv,
-                                                   sizeof(kProbeSwizFsSpv) / sizeof(uint32_t),
+        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeSwizConstsFsSpv,
+                                                   sizeof(kProbeSwizConstsFsSpv) / sizeof(uint32_t),
                                                    &fsSt, &fsIo, &fsBo, &fsConst);
         A840RtStatus st = (fsOk && r8Zero && r8Half && dstSys && dstGm && fsConst && fsIo.consts_ubo_idx >= 0)
                               ? A840_RT_OK
