@@ -116,6 +116,41 @@ static bool has_pkt4_reg_value(const uint32_t *words, size_t dwords, uint32_t re
     return found;
 }
 
+static void scan_sds_packets(const uint32_t *w, size_t n,
+                             uint32_t *out_disable_all,
+                             uint32_t *out_active_groups,
+                             uint32_t *out_active_gmem_groups)
+{
+    size_t i = 0u;
+    *out_disable_all = 0u;
+    *out_active_groups = 0u;
+    *out_active_gmem_groups = 0u;
+    while (i < n) {
+        uint32_t hdr = w[i];
+        uint32_t type = hdr >> 28;
+        if (type == 7u) {
+            uint32_t cnt = hdr & 0x7fffu;
+            uint32_t op = (hdr >> 16) & 0x7fu;
+            if (op == A840_CP_SET_DRAW_STATE && cnt >= 3u && i + 3u < n) {
+                for (uint32_t off = 1u; off + 2u <= cnt && i + off + 2u < n; off += 3u) {
+                    uint32_t d0 = w[i + off];
+                    if ((d0 & (UINT32_C(1) << 18)) != 0u) {
+                        (*out_disable_all)++;
+                    } else if ((d0 & 0xffffu) > 0u) {
+                        (*out_active_groups)++;
+                        if ((d0 & A840_SDS_GMEM) != 0u) (*out_active_gmem_groups)++;
+                    }
+                }
+            }
+            i += 1u + cnt;
+        } else if (type == 4u) {
+            i += 1u + (hdr & 0x7fu);
+        } else {
+            break;
+        }
+    }
+}
+
 static unsigned count_pkt7_op(const uint32_t *words, size_t dwords, uint32_t op)
 {
     A840PM4Packet *pkts = (A840PM4Packet *)calloc(dwords ? dwords : 1u, sizeof(*pkts));
@@ -335,6 +370,13 @@ int main(int argc, char **argv)
             assert(cap_w != NULL && cap_n > 0u);
             /* Verify CP_INDIRECT_BUFFER was emitted once per tile + Mesa A8XX non-binning marker invariants! */
             uint32_t last_win_off = 0xffffffffu;
+            {
+                uint32_t dis_all = 0u, act_grp = 0u, act_gmem = 0u;
+                scan_sds_packets(cap_w, cap_n, &dis_all, &act_grp, &act_gmem);
+                assert(dis_all >= 2u);
+                assert(act_grp == 0u);
+                assert(act_gmem == 0u);
+            }
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_INDIRECT_BUFFER) == tx * ty);
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_WAIT_MEM_WRITES) == 0u);
             assert(count_pkt7_marker(cap_w, cap_n, 0x01u) == 0u); /* NO RM6_DIRECT_RENDER in GMEM */
@@ -446,7 +488,13 @@ int main(int argc, char **argv)
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_INDIRECT_BUFFER) == 0u);
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_WAIT_MEM_WRITES) == 0u);
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_SKIP_IB2_ENABLE_GLOBAL) >= 1u);
-            assert(count_pkt7_op(cap_w, cap_n, A840_CP_SET_DRAW_STATE) == 0u);
+            {
+                uint32_t dis_all = 0u, act_grp = 0u, act_gmem = 0u;
+                scan_sds_packets(cap_w, cap_n, &dis_all, &act_grp, &act_gmem);
+                assert(dis_all == 2u);
+                assert(act_grp == 0u);
+                assert(act_gmem == 0u);
+            }
             assert(count_pkt7_marker(cap_w, cap_n, 0x01u) == 0u); /* NO RM6_DIRECT_RENDER in GMEM */
             assert(count_pkt7_marker(cap_w, cap_n, 0x02u) == 0u); /* NO RM6_BIN_VISIBILITY */
             assert(count_pkt7_marker(cap_w, cap_n, 0x0fu) == 0u); /* NO RM7_BIN_VISIBILITY_END */
@@ -519,6 +567,77 @@ int main(int argc, char **argv)
             a840_rt_cb_release(cb2);
             a840_rt_texture_release(hdr2);
             a840_rt_set_gmem_caps(true, true, true);
+        }
+
+        /* Test 4 (sys024): SYSMEM pass with CP_SET_DRAW_STATE(SYSMEM|GMEM) must strip
+         * A840_SDS_GMEM AND emit DISABLE_ALL_GROUPS at begin+end so a following GMEM
+         * pass can NEVER execute stale SYSMEM Group 0. */
+        {
+            A840RtTextureDesc ctd4 = {0};
+            ctd4.mtl_pixel_format = 80u;
+            ctd4.tex_type = A840_TEX_2D;
+            ctd4.width = 64u; ctd4.height = 64u;
+            ctd4.depth = 1u; ctd4.array_layers = 1u; ctd4.mip_levels = 1u; ctd4.samples = 1u;
+            ctd4.tile_mode = A840_TILE_LINEAR;
+            ctd4.usage_flags = A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ;
+            A840RtTexture *tex4 = NULL;
+            assert(a840_rt_texture_create(dev, &ctd4, &tex4) == A840_RT_OK);
+
+            A840RtBuffer *sds4 = NULL;
+            assert(a840_rt_buffer_create(dev, &bdesc, &sds4) == A840_RT_OK);
+            A840CmdStream sc4;
+            assert(a840_cs_init(&sc4, (uint32_t *)sds4->cpu_ptr, 64u, NULL, 0u) == A840_EMIT_OK);
+            const uint64_t bvas4[1] = {vs_bo->gpu_va};
+            assert(a840_gfx_sds_emit_bindless(&sc4, 1u, bvas4) == A840_EMIT_OK);
+
+            A840RtCmdBuffer *cb4 = NULL;
+            assert(a840_rt_cb_create(q, NULL, &cb4) == A840_RT_OK);
+            A840RtRenderPassDesc rp4 = {0};
+            rp4.color_count = 1u; rp4.color_targets[0] = tex4;
+            rp4.sample_count = 1u; rp4.allow_gmem = false;
+            A840RtRenderEncoder *re4 = NULL;
+            assert(a840_rt_cb_begin_render_pass(cb4, &rp4, &re4) == A840_RT_OK);
+            assert(!a840_rt_render_is_gmem(re4));
+
+            A840RtGraphicsProgramDesc gp4;
+            init_graphics_prog(&gp4, &vs, vs_bo, &fs, fs_bo);
+            A840RtRenderStateDesc rs4 = {0};
+            rs4.viewport_count = 1u; rs4.viewports[0] = (A840Viewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+            rs4.scissor_count = 1u; rs4.scissors[0] = (A840Rect2D){0u, 0u, 64u, 64u};
+            rs4.line_width = 1.0f; rs4.sample_mask = 0xffffu; rs4.color_blends[0].write_mask = 0xfu;
+            A840RtSdsGroupDesc sg4 = {0};
+            sg4.group_id = 0u;
+            sg4.enable_mask = A840_SDS_SYSMEM | A840_SDS_GMEM;
+            sg4.state_dwords = (uint32_t)sc4.used_dwords;
+            sg4.state_buffer = sds4;
+            A840RtDrawDesc dd4 = {0};
+            dd4.primitive = A840_PRIM_TRIANGLES; dd4.index_type = A840_INDEX_NONE;
+            dd4.count = 3u; dd4.instance_count = 1u;
+            assert(a840_rt_render_set_program(re4, &gp4) == A840_RT_OK);
+            assert(a840_rt_render_set_state(re4, &rs4) == A840_RT_OK);
+            assert(a840_rt_render_set_sds(re4, &sg4, 1u) == A840_RT_OK);
+            assert(a840_rt_render_draw(re4, &dd4) == A840_RT_OK);
+            assert(a840_rt_render_end_pass(re4) == A840_RT_OK);
+            a840_rt_render_destroy(re4);
+
+            size_t prev4 = 0u;
+            (void)a840_mock_transport_captured_words(mock, &prev4);
+            assert(a840_rt_cb_commit(cb4) == A840_RT_OK);
+            assert(a840_rt_cb_wait_until_completed(cb4, UINT64_C(1000000000)) == A840_RT_OK);
+            {
+                size_t tot4 = 0u;
+                const uint32_t *all4 = a840_mock_transport_captured_words(mock, &tot4);
+                uint32_t dis_all = 0u, act_grp = 0u, act_gmem = 0u;
+                assert(all4 != NULL && tot4 > prev4);
+                scan_sds_packets(all4 + prev4, tot4 - prev4, &dis_all, &act_grp, &act_gmem);
+                assert(dis_all == 2u);
+                assert(act_grp == 1u);
+                assert(act_gmem == 0u);
+            }
+            a840_rt_cb_release(cb4);
+            a840_rt_buffer_release(sds4);
+            a840_rt_texture_release(tex4);
+            printf("  [OK] Test 4 (SYSMEM SDS strips A840_SDS_GMEM + emits 2x DISABLE_ALL_GROUPS)\n");
             printf("  [OK] Test 3b (runtime GMEM capability gates verified)\n");
         }
     }

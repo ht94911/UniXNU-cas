@@ -344,7 +344,13 @@ static void writeFieldBytes(uint8_t *pushBuf, size_t pushCap,
     const size_t cap = pf.in_arg_table ? argCap : pushCap;
     if (!dst || !src || pf.size_bytes == 0u) return;
     const size_t n = srcBytes < pf.size_bytes ? srcBytes : static_cast<size_t>(pf.size_bytes);
-    if (static_cast<size_t>(pf.offset_bytes) + n > cap) return;
+    if (static_cast<size_t>(pf.offset_bytes) + n > cap) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840VAGUARD pf_clip arg=%u k=%u off=%u n=%zu cap=%zu",
+                 pf.in_arg_table, pf.kind, pf.offset_bytes, n, cap);
+        a840diag::reportText(msg);
+        return;
+    }
     std::memcpy(dst + pf.offset_bytes, src, n);
 }
 
@@ -2260,7 +2266,9 @@ static bool a840MarshalLinkedFunctions(MTLLinkedFunctions *linked, A840Marshaled
     return true;
 }
 
-static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpirvPushConstantRange &push)
+static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
+                                         const NmbSpirvPushConstantRange &push,
+                                         const A840Ir3StageIoInfo &io)
 {
     uint32_t aligned = (rawConstlenVec4 + 3u) & ~3u;
     if (push.size_bytes > 0u) {
@@ -2269,6 +2277,10 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         const uint32_t end = (push.offset_bytes + push.size_bytes + mask) & ~mask;
         const uint32_t minVec4 = (end - src) / 16u;
         if (aligned < minVec4) aligned = minVec4;
+    }
+    if (io.push_const_size_vec4 > 0u && io.push_const_dst_vec4 < A840_BINDING_PLAN_MAX_CONST_VEC4) {
+        const uint32_t ioEnd = (io.push_const_dst_vec4 + io.push_const_size_vec4 + 3u) & ~3u;
+        if (aligned < ioEnd) aligned = ioEnd;
     }
     if (aligned > A840_BINDING_PLAN_MAX_CONST_VEC4) aligned = A840_BINDING_PLAN_MAX_CONST_VEC4;
     return aligned;
@@ -2414,7 +2426,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         (void)nmb_spirv_binding(spv, i, &bindings[i]);
     NmbSpirvPushConstantRange pushRange{};
     (void)nmb_spirv_push_constant_range(spv, 0u, &pushRange);
-    plan->stages[0].constlen_vec4 = a840AlignConstlenForPush(plan->stages[0].constlen_vec4, pushRange);
+    plan->stages[0].constlen_vec4 = a840AlignConstlenForPush(plan->stages[0].constlen_vec4, pushRange, plan->ioInfo[0]);
     if (![self captureIdentityReflection:spv intoPlan:plan stageCount:1u]) {
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840PIPE cs-refl %.40s", entry);
@@ -2720,7 +2732,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             const auto cst = a840_compile_stage(&target, &stageIn, &variant->stages[0], errBuf, sizeof(errBuf));
             if (cst == A840_COMPILE_OK && a840_ir3_get_stage_io_info(&variant->stages[0], &variant->ioInfo[0])) {
                 variant->stages[0].constlen_vec4 =
-                    a840AlignConstlenForPush(variant->stages[0].constlen_vec4, variant->pushRanges[0]);
+                    a840AlignConstlenForPush(variant->stages[0].constlen_vec4, variant->pushRanges[0], variant->ioInfo[0]);
                 const auto bpst = a840_binding_plan_build(
                     base->baseBindings.empty() ? nullptr : base->baseBindings.data(),
                     base->baseBindings.size(), &variant->stages[0], 1u,
@@ -3037,7 +3049,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     (void)nmb_spirv_push_constant_range(spv, 0u, &pushRanges[0]);
     if (spvStages >= 2u) (void)nmb_spirv_push_constant_range(spv, 1u, &pushRanges[1]);
     for (uint32_t s = 0u; s < 2u; ++s) {
-        plan->stages[s].constlen_vec4 = a840AlignConstlenForPush(plan->stages[s].constlen_vec4, pushRanges[s]);
+        plan->stages[s].constlen_vec4 = a840AlignConstlenForPush(plan->stages[s].constlen_vec4, pushRanges[s], plan->ioInfo[s]);
     }
     const uint32_t reflStages = spvStages >= 2u ? 2u : 1u;
     if (![self captureIdentityReflection:spv intoPlan:plan stageCount:reflStages]) {
@@ -3852,7 +3864,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
 
         A840RtSdsGroupDesc grp{};
         grp.group_id = 0u;
-        grp.enable_mask = A840_SDS_SYSMEM | A840_SDS_GMEM;
+        grp.enable_mask = a840_rt_render_is_gmem(encoder) ? (A840_SDS_SYSMEM | A840_SDS_GMEM) : A840_SDS_SYSMEM;
         grp.state_dwords = static_cast<uint32_t>(sdsCs.used_dwords);
         grp.state_buffer = sdsBo;
         grp.state_offset = sdsOff;

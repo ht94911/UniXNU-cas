@@ -2330,6 +2330,14 @@ static A840RtStatus emit_sysmem_render_begin(A840CmdStream *cs,
 
     est = a840_cs_emit_pkt7(cs, A840_CP_SET_MARKER, &direct_mode, 1u);
     if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+    {
+        /* Mesa 85fda3b36405 tu_cmd_buffer.cc:2138 + a840_context_init.c:378:
+         * Clear all 32 hardware SDS groups at pass entry so stale SDS pointers
+         * from prior passes/CBs never leak across render pass boundaries. */
+        const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u };
+        est = a840_cs_emit_pkt7(cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
+        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+    }
     est = a840_cs_emit_pkt7(cs, A840_CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1u);
     if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
     est = a840_cs_emit_pkt7(cs, A840_CP_SET_VISIBILITY_OVERRIDE, &vis_override, 1u);
@@ -2993,7 +3001,7 @@ static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
         if (!ct) continue;
         if (!ct->format_caps || !ct->format_caps->renderable ||
             ct->tile_mode == A840_TILE_UBWC ||
-            (ct->samples != 1u && ct->samples != 2u && ct->samples != 4u) ||
+            ct->samples != 1u ||
             (ct->format_caps->block_bits % 8u) != 0u) {
             return false;
         }
@@ -3088,7 +3096,7 @@ static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
         bool memless = pass->depth_memoryless;
 
         if (dt->tile_mode != A840_TILE_TILED ||
-            (dt->samples != 1u && dt->samples != 2u && dt->samples != 4u)) {
+            dt->samples != 1u) {
             return false;
         }
         if (dt->mtl_pixel_format == 252u || dt->mtl_pixel_format == 260u) {
@@ -3171,7 +3179,7 @@ static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
         uint64_t s_avail;
 
         if (stex->tile_mode != A840_TILE_TILED ||
-            (stex->samples != 1u && stex->samples != 2u && stex->samples != 4u) ||
+            stex->samples != 1u ||
             (stex->mtl_pixel_format != 253u && stex->mtl_pixel_format != 260u)) {
             return false;
         }
@@ -3339,6 +3347,17 @@ static A840EmitStatus emit_gmem_nonbinning_begin(A840CmdStream *cs)
 
     est = emit_gmem_cache_mode(cs, true);
     if (est != A840_EMIT_OK) return est;
+    {
+        /* CRITICAL (sys024 / Mesa tu_cmd_buffer.cc:2138 / a840_context_init.c:378):
+         * Disable ALL 32 hardware CP_SET_DRAW_STATE groups on GMEM entry!
+         * Prior SYSMEM passes bind Group 0 via CP_SET_DRAW_STATE while GMEM
+         * inlines push constants/bindless bases into IB1/IB2 without emitting
+         * CP_SET_DRAW_STATE; without DISABLE_ALL_GROUPS, Adreno 840 SQE re-runs
+         * stale SYSMEM Group 0 on GMEM draws, clobbering push constants -> 0x80000000 fault. */
+        const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u };
+        est = a840_cs_emit_pkt7(cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
+        if (est != A840_EMIT_OK) return est;
+    }
     est = a840_cs_emit_pkt4(cs, A840_REG_RB_BUFFER_CNTL, &zero, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt4(cs, A840_REG_RB_CLEAR_TARGET, &one, 1u);
@@ -3376,6 +3395,11 @@ static A840EmitStatus emit_gmem_nonbinning_pass_end(A840CmdStream *cs)
     const uint32_t sysmem_bufs = UINT32_C(0x3ff);
     A840EmitStatus est;
 
+    {
+        const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u };
+        est = a840_cs_emit_pkt7(cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
+        if (est != A840_EMIT_OK) return est;
+    }
     est = a840_emit_gmem_tile_end(cs);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_rc, 1u);
@@ -3544,7 +3568,7 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
 
     if (!enc->using_gmem) {
     st = ensure_cb_headroom(cb,
-                            ((size_t)pass->color_count + 3u) * (A840_EMIT_2D_CLEAR_MAX_DWORDS + 32u) + 192u,
+                            ((size_t)pass->color_count + 3u) * (A840_EMIT_2D_CLEAR_MAX_DWORDS + 32u) + 208u,
                             ((size_t)pass->color_count + 3u) * 2u + 4u);
     if (st != A840_RT_OK) {
         free(enc);
@@ -4322,6 +4346,16 @@ A840RtStatus a840_rt_render_set_sds(A840RtRenderEncoder *enc,
         }
     }
 
+    if (!enc->using_gmem) {
+        /* Never tag a SYSMEM SDS group with A840_SDS_GMEM so it can never
+         * fire during a subsequent GMEM render pass even defensively. */
+        for (i = 0; i < count; ++i) {
+            emit_groups[i].enable_mask &= ~A840_SDS_GMEM;
+            if (emit_groups[i].enable_mask == 0u) {
+                emit_groups[i].enable_mask = A840_SDS_SYSMEM;
+            }
+        }
+    }
     st = ensure_render_headroom(enc, A840_EMIT_SDS_GROUP_MAX_DWORDS, count);
     if (st != A840_RT_OK) {
         return st;
@@ -4531,9 +4565,16 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
                 resolve_count++;
             }
         }
-        st = ensure_cb_headroom(enc->cb, 48u + (size_t)resolve_count * 64u, (size_t)resolve_count * 2u);
+        st = ensure_cb_headroom(enc->cb, 56u + (size_t)resolve_count * 64u, (size_t)resolve_count * 2u);
         if (st != A840_RT_OK) {
             return st;
+        }
+        {
+            const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u };
+            A840EmitStatus dest = a840_cs_emit_pkt7(&enc->cb->cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
+            if (dest != A840_EMIT_OK) {
+                return a840_rt_status_from_emit(dest);
+            }
         }
         st = emit_barrier_tx(&enc->cb->cs, flush_mask, true, true);
         if (st != A840_RT_OK) {

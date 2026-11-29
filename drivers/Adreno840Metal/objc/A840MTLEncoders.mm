@@ -175,13 +175,17 @@
 {
     if (index >= A840_BIND_MAX_BUFFERS) return;
     const uint32_t bit = UINT32_C(1) << index;
+    const BOOL hadBuf = (_bufs[index] != nil) || ((_bufMask & bit) != 0u);
     _bufs[index] = nil;
     _bufOffsets[index] = 0u;
     _bufStrides[index] = 0u;
     _bufStrideSetMask &= ~bit;
     _bufMask &= ~bit;
     if (!bytes || length == 0u) {
-        if ((_inlineMask & bit) == 0u) return;
+        if ((_inlineMask & bit) == 0u) {
+            if (hadBuf) _generation++;
+            return;
+        }
         _inlineMask &= ~bit;
         _inlineLens[index] = 0u;
         _inlineBig[index] = nil;
