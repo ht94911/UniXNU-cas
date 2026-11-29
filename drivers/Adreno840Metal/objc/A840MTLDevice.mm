@@ -10,7 +10,9 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <atomic>
 #include <mutex>
+#include <time.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -157,6 +159,78 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
 @implementation A840MTLResourceGroup
 @end
 
+typedef struct A840SurfaceBoKey {
+    uint64_t surfaceId;
+    uint64_t baseAddr;
+    uint64_t alignedAlloc;
+} A840SurfaceBoKey;
+
+static inline uint64_t a840DeviceNowNs(void)
+{
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static constexpr NSUInteger kA840SurfaceIdleMaxEntries = 48u;
+static constexpr uint64_t kA840SurfaceIdleMaxTotalBytes = UINT64_C(256) * 1024u * 1024u;
+static constexpr uint64_t kA840SurfaceIdleMaxSingleBytes = UINT64_C(64) * 1024u * 1024u;
+static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u;
+
+@implementation A840MTLSurfaceBoBox {
+    A840RtBuffer *_native;
+    IOSurfaceRef _iosurface;
+    BOOL _writable;
+    BOOL _coherentRo;
+    uint64_t _alignedAlloc;
+    NSValue *_cacheKey;
+    std::atomic<bool> _released;
+}
+- (instancetype)initWithOwner:(A840MTLDevice *)owner
+                       native:(A840RtBuffer *)buffer
+                    iosurface:(IOSurfaceRef)iosurface
+                     writable:(BOOL)writable
+                 alignedAlloc:(uint64_t)alignedAlloc
+                     cacheKey:(NSValue *)cacheKey
+{
+    if ((self = [super init])) {
+        (void)owner;
+        _native = buffer;
+        _iosurface = iosurface ? (IOSurfaceRef)CFRetain(iosurface) : nullptr;
+        _writable = writable;
+        _coherentRo = !writable;
+        _alignedAlloc = alignedAlloc;
+        _cacheKey = cacheKey;
+        _activeUsers = 1u;
+        _inIdleLru = NO;
+        _idleSinceNs = 0u;
+        _released.store(false, std::memory_order_relaxed);
+    }
+    return self;
+}
+- (A840RtBuffer *)native { return _native; }
+- (BOOL)writable { return _writable; }
+- (BOOL)coherentRo { return _coherentRo; }
+- (uint64_t)alignedAlloc { return _alignedAlloc; }
+- (NSValue *)cacheKey { return _cacheKey; }
+- (void)releaseNativeNow
+{
+    if (_released.exchange(true, std::memory_order_acq_rel)) return;
+    if (_native) {
+        a840_rt_buffer_release(_native);
+        _native = nullptr;
+    }
+    if (_iosurface) {
+        CFRelease(_iosurface);
+        _iosurface = nullptr;
+    }
+}
+- (void)dealloc
+{
+    [self releaseNativeNow];
+}
+@end
+
 @implementation A840MTLDevice {
     A840IokitTransport *_transport;
     A840ProdRouter _prodRouter;
@@ -166,6 +240,18 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     uint64_t _systemRegistryID;
     A840MTLScanoutBridge *_scanoutBridge;
     BOOL _ownsContext;
+    os_unfair_lock _surfaceLock;
+    NSMutableDictionary<NSValue *, A840MTLSurfaceBoBox *> *_surfaceBoMap;
+    NSMutableArray<A840MTLSurfaceBoBox *> *_idleSurfaceLru;
+    uint64_t _idleSurfaceBytes;
+    BOOL _tornDown;
+    dispatch_queue_t _maintenanceQueue;
+    dispatch_source_t _idleSweepTimer;
+    dispatch_source_t _memPressureSource;
+    std::atomic<uint64_t> _surfaceIdleHits;
+    std::atomic<uint64_t> _surfaceIdleMisses;
+    std::atomic<uint64_t> _fbBarriersEmitted;
+    std::atomic<uint64_t> _fbBarriersSkipped;
 }
 
 + (void)initialize
@@ -222,7 +308,45 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     _workQueue = dispatch_queue_create("org.unixnu.adreno840.submit", uiAttr);
     _callbackQueue = dispatch_queue_create("org.unixnu.adreno840.callbacks", uiAttr);
     dispatch_queue_set_specific(_callbackQueue, &callbackKey, (__bridge void *)self, nullptr);
-    _surfaceBoCache = [NSMapTable strongToWeakObjectsMapTable];
+    _surfaceLock = OS_UNFAIR_LOCK_INIT;
+    _surfaceBoMap = [NSMutableDictionary new];
+    _idleSurfaceLru = [NSMutableArray new];
+    _idleSurfaceBytes = 0u;
+    _tornDown = NO;
+    _surfaceIdleHits.store(0u, std::memory_order_relaxed);
+    _surfaceIdleMisses.store(0u, std::memory_order_relaxed);
+    _fbBarriersEmitted.store(0u, std::memory_order_relaxed);
+    _fbBarriersSkipped.store(0u, std::memory_order_relaxed);
+
+    dispatch_queue_attr_t maintAttr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    _maintenanceQueue = dispatch_queue_create("org.unixnu.adreno840.maint", maintAttr);
+    __weak A840MTLDevice *weakSelf = self;
+    _idleSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _maintenanceQueue);
+    if (_idleSweepTimer) {
+        dispatch_source_set_timer(_idleSweepTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500ull * 1000000ull)),
+                                  500ull * 1000000ull, 250ull * 1000000ull);
+        dispatch_source_set_event_handler(_idleSweepTimer, ^{
+            A840MTLDevice *strong = weakSelf;
+            if (strong) [strong sweepExpiredSurfaceBoCache];
+        });
+        dispatch_resume(_idleSweepTimer);
+    }
+    _memPressureSource = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        _maintenanceQueue);
+    if (_memPressureSource) {
+        dispatch_source_set_event_handler(_memPressureSource, ^{
+            A840MTLDevice *strong = weakSelf;
+            if (!strong) return;
+            [strong purgeIdleSurfaceBoCache];
+            if (strong->_runtime) a840_rt_device_drain_bo_cache(strong->_runtime);
+        });
+        dispatch_resume(_memPressureSource);
+    }
+
     _scanoutBridge = [[A840MTLScanoutBridge alloc] initWithDevice:self];
     a840FillBaseLimits(self);
     return self;
@@ -242,18 +366,286 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
 
 - (void)dealloc
 {
+    if (_idleSweepTimer) {
+        dispatch_source_cancel(_idleSweepTimer);
+        _idleSweepTimer = nil;
+    }
+    if (_memPressureSource) {
+        dispatch_source_cancel(_memPressureSource);
+        _memPressureSource = nil;
+    }
     if ([_pipelineProvider respondsToSelector:@selector(invalidateCachesForDevice:)]) {
         [(id)_pipelineProvider performSelector:@selector(invalidateCachesForDevice:) withObject:self];
     }
     _pipelineProvider = nil;
     _scanoutBridge = nil;
-    _surfaceBoCache = nil;
+
+    NSMutableArray<A840MTLSurfaceBoBox *> *toRelease = [NSMutableArray new];
+    os_unfair_lock_lock(&_surfaceLock);
+    _tornDown = YES;
+    for (A840MTLSurfaceBoBox *b in _idleSurfaceLru) {
+        b.inIdleLru = NO;
+        [toRelease addObject:b];
+    }
+    [_idleSurfaceLru removeAllObjects];
+    _idleSurfaceBytes = 0u;
+    for (A840MTLSurfaceBoBox *b in _surfaceBoMap.allValues) {
+        [toRelease addObject:b];
+    }
+    [_surfaceBoMap removeAllObjects];
+    os_unfair_lock_unlock(&_surfaceLock);
+    for (A840MTLSurfaceBoBox *b in toRelease) {
+        [b releaseNativeNow];
+    }
+
     if (_systemFrontend) {
         a840_sys_frontend_destroy(_systemFrontend);
         _systemFrontend = nullptr;
     }
     if (_ownsContext) a840_wire_detach_context(_transport.wire);
     a840_rt_device_destroy(_runtime);
+}
+
+- (void)sweepExpiredSurfaceBoCache
+{
+    const uint64_t nowNs = a840DeviceNowNs();
+    NSMutableArray<A840MTLSurfaceBoBox *> *expired = nil;
+    os_unfair_lock_lock(&_surfaceLock);
+    while (_idleSurfaceLru.count > 0u) {
+        A840MTLSurfaceBoBox *front = _idleSurfaceLru[0];
+        if (nowNs >= front.idleSinceNs && (nowNs - front.idleSinceNs) >= kA840SurfaceIdleTtlNs) {
+            [_idleSurfaceLru removeObjectAtIndex:0u];
+            front.inIdleLru = NO;
+            if (_idleSurfaceBytes >= front.alignedAlloc) _idleSurfaceBytes -= front.alignedAlloc;
+            else _idleSurfaceBytes = 0u;
+            if (front.cacheKey && _surfaceBoMap[front.cacheKey] == front) {
+                [_surfaceBoMap removeObjectForKey:front.cacheKey];
+            }
+            if (!expired) expired = [NSMutableArray new];
+            [expired addObject:front];
+        } else {
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&_surfaceLock);
+    for (A840MTLSurfaceBoBox *b in expired) {
+        [b releaseNativeNow];
+    }
+}
+
+- (void)purgeIdleSurfaceBoCache
+{
+    NSArray<A840MTLSurfaceBoBox *> *evicted = nil;
+    os_unfair_lock_lock(&_surfaceLock);
+    if (_idleSurfaceLru.count > 0u) {
+        evicted = [_idleSurfaceLru copy];
+        for (A840MTLSurfaceBoBox *b in _idleSurfaceLru) {
+            b.inIdleLru = NO;
+            if (b.cacheKey && _surfaceBoMap[b.cacheKey] == b) {
+                [_surfaceBoMap removeObjectForKey:b.cacheKey];
+            }
+        }
+        [_idleSurfaceLru removeAllObjects];
+        _idleSurfaceBytes = 0u;
+    }
+    os_unfair_lock_unlock(&_surfaceLock);
+    for (A840MTLSurfaceBoBox *b in evicted) {
+        [b releaseNativeNow];
+    }
+}
+
+- (A840MTLSurfaceBoBox *)acquireOrImportSurfaceBoForIOSurface:(IOSurfaceRef)iosurface
+                                                      basePtr:(void *)basePtr
+                                                 alignedAlloc:(uint64_t)alignedAlloc
+                                                  gpuWritable:(BOOL)gpuWritable
+                                             explicitGpuWrite:(BOOL)explicitGpuWrite
+                                                    outStatus:(A840RtStatus *)outStatus
+{
+    if (outStatus) *outStatus = A840_RT_INVALID_ARG;
+    if (!iosurface || !basePtr || alignedAlloc == 0u || !_runtime) return nil;
+
+    const uint32_t surfId = IOSurfaceGetID(iosurface);
+    NSValue *cacheKey = nil;
+    if (surfId != 0u) {
+        const A840SurfaceBoKey k{(uint64_t)surfId, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(basePtr)), alignedAlloc};
+        cacheKey = [NSValue valueWithBytes:&k objCType:@encode(A840SurfaceBoKey)];
+    }
+
+    /* 1. Fast cache lookup under os_unfair_lock (no KMD ioctl on hit!). */
+    if (cacheKey) {
+        A840MTLSurfaceBoBox *hit = nil;
+        A840MTLSurfaceBoBox *staleRoToEvict = nil;
+        os_unfair_lock_lock(&_surfaceLock);
+        A840MTLSurfaceBoBox *existing = _surfaceBoMap[cacheKey];
+        if (existing && existing.native) {
+            if (existing.writable || !explicitGpuWrite) {
+                if (existing.inIdleLru) {
+                    [_idleSurfaceLru removeObjectIdenticalTo:existing];
+                    existing.inIdleLru = NO;
+                    if (_idleSurfaceBytes >= existing.alignedAlloc) _idleSurfaceBytes -= existing.alignedAlloc;
+                    else _idleSurfaceBytes = 0u;
+                }
+                existing.activeUsers = existing.activeUsers + 1u;
+                hit = existing;
+            } else if (existing.inIdleLru) {
+                /* Caller needs RW while cached entry is idle RO: evict RO before RW import
+                 * to avoid NativeAdrenoVm physical-page aliasClass conflict (0xe00002c2). */
+                [_idleSurfaceLru removeObjectIdenticalTo:existing];
+                existing.inIdleLru = NO;
+                if (_idleSurfaceBytes >= existing.alignedAlloc) _idleSurfaceBytes -= existing.alignedAlloc;
+                else _idleSurfaceBytes = 0u;
+                [_surfaceBoMap removeObjectForKey:cacheKey];
+                staleRoToEvict = existing;
+            }
+        }
+        os_unfair_lock_unlock(&_surfaceLock);
+        if (staleRoToEvict) [staleRoToEvict releaseNativeNow];
+        if (hit) {
+            _surfaceIdleHits.fetch_add(1u, std::memory_order_relaxed);
+            if (outStatus) *outStatus = A840_RT_OK;
+            return hit;
+        }
+    }
+
+    _surfaceIdleMisses.fetch_add(1u, std::memory_order_relaxed);
+
+    /* 2. Miss: import IOSurface pages into GPU VA space outside _surfaceLock. */
+    A840RtBufferDesc bdesc{};
+    bdesc.size_bytes = alignedAlloc;
+    bdesc.alignment = A840_RT_PAGE_BYTES;
+    BOOL actualWritable = gpuWritable;
+    bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE |
+        (actualWritable ? A840_BUF_USAGE_WRITE : 0u);
+    bdesc.host_import = true;
+    bdesc.host_ptr = basePtr;
+    A840RtBuffer *surfBo = nullptr;
+    A840RtStatus st = a840_rt_buffer_create(_runtime, &bdesc, &surfBo);
+    if (st != A840_RT_OK) {
+        /* Purge idle RO cache in case another idle box holds overlapping physical pages. */
+        [self purgeIdleSurfaceBoCache];
+        st = a840_rt_buffer_create(_runtime, &bdesc, &surfBo);
+    }
+    if (st != A840_RT_OK && !actualWritable) {
+        actualWritable = YES;
+        bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE | A840_BUF_USAGE_WRITE;
+        st = a840_rt_buffer_create(_runtime, &bdesc, &surfBo);
+    } else if (st != A840_RT_OK && actualWritable && !explicitGpuWrite) {
+        actualWritable = NO;
+        bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+        st = a840_rt_buffer_create(_runtime, &bdesc, &surfBo);
+    }
+    if (outStatus) *outStatus = st;
+    if (st != A840_RT_OK || !surfBo) return nil;
+
+    A840MTLSurfaceBoBox *newBox = [[A840MTLSurfaceBoBox alloc] initWithOwner:self
+                                                                      native:surfBo
+                                                                   iosurface:iosurface
+                                                                    writable:actualWritable
+                                                                alignedAlloc:alignedAlloc
+                                                                    cacheKey:cacheKey];
+    if (!cacheKey) return newBox;
+
+    A840MTLSurfaceBoBox *winner = newBox;
+    A840MTLSurfaceBoBox *loserToRelease = nil;
+    os_unfair_lock_lock(&_surfaceLock);
+    if (!_tornDown) {
+        A840MTLSurfaceBoBox *existing = _surfaceBoMap[cacheKey];
+        if (existing && existing.native && (existing.writable || !explicitGpuWrite)) {
+            if (existing.inIdleLru) {
+                [_idleSurfaceLru removeObjectIdenticalTo:existing];
+                existing.inIdleLru = NO;
+                if (_idleSurfaceBytes >= existing.alignedAlloc) _idleSurfaceBytes -= existing.alignedAlloc;
+                else _idleSurfaceBytes = 0u;
+            }
+            existing.activeUsers = existing.activeUsers + 1u;
+            winner = existing;
+            loserToRelease = newBox;
+        } else {
+            if (existing && existing.inIdleLru) {
+                [_idleSurfaceLru removeObjectIdenticalTo:existing];
+                existing.inIdleLru = NO;
+                if (_idleSurfaceBytes >= existing.alignedAlloc) _idleSurfaceBytes -= existing.alignedAlloc;
+                else _idleSurfaceBytes = 0u;
+                loserToRelease = existing;
+            }
+            _surfaceBoMap[cacheKey] = newBox;
+        }
+    }
+    os_unfair_lock_unlock(&_surfaceLock);
+    if (loserToRelease) [loserToRelease releaseNativeNow];
+    return winner;
+}
+
+- (void)releaseSurfaceBoBox:(A840MTLSurfaceBoBox *)box
+{
+    if (!box) return;
+    NSMutableArray<A840MTLSurfaceBoBox *> *evicted = nil;
+    BOOL releaseNow = NO;
+    os_unfair_lock_lock(&_surfaceLock);
+    if (box.activeUsers > 0u) {
+        box.activeUsers = box.activeUsers - 1u;
+    }
+    if (box.activeUsers == 0u) {
+        const BOOL eligible = !_tornDown && box.coherentRo && box.cacheKey != nil &&
+                              _surfaceBoMap[box.cacheKey] == box &&
+                              box.alignedAlloc <= kA840SurfaceIdleMaxSingleBytes;
+        if (eligible) {
+            box.inIdleLru = YES;
+            box.idleSinceNs = a840DeviceNowNs();
+            [_idleSurfaceLru addObject:box];
+            _idleSurfaceBytes += box.alignedAlloc;
+            while (_idleSurfaceLru.count > kA840SurfaceIdleMaxEntries ||
+                   _idleSurfaceBytes > kA840SurfaceIdleMaxTotalBytes) {
+                A840MTLSurfaceBoBox *victim = _idleSurfaceLru[0];
+                [_idleSurfaceLru removeObjectAtIndex:0u];
+                victim.inIdleLru = NO;
+                if (_idleSurfaceBytes >= victim.alignedAlloc) _idleSurfaceBytes -= victim.alignedAlloc;
+                else _idleSurfaceBytes = 0u;
+                if (victim.cacheKey && _surfaceBoMap[victim.cacheKey] == victim) {
+                    [_surfaceBoMap removeObjectForKey:victim.cacheKey];
+                }
+                if (!evicted) evicted = [NSMutableArray new];
+                [evicted addObject:victim];
+            }
+        } else {
+            if (box.cacheKey && _surfaceBoMap[box.cacheKey] == box) {
+                [_surfaceBoMap removeObjectForKey:box.cacheKey];
+            }
+            releaseNow = YES;
+        }
+    }
+    os_unfair_lock_unlock(&_surfaceLock);
+    for (A840MTLSurfaceBoBox *v in evicted) {
+        [v releaseNativeNow];
+    }
+    if (releaseNow) {
+        [box releaseNativeNow];
+    }
+}
+
+- (void)surfaceIdleCacheStatsHits:(uint64_t *)hits
+                           misses:(uint64_t *)misses
+                      cachedBytes:(uint64_t *)cachedBytes
+{
+    if (hits) *hits = _surfaceIdleHits.load(std::memory_order_relaxed);
+    if (misses) *misses = _surfaceIdleMisses.load(std::memory_order_relaxed);
+    if (cachedBytes) {
+        os_unfair_lock_lock(&_surfaceLock);
+        *cachedBytes = _idleSurfaceBytes;
+        os_unfair_lock_unlock(&_surfaceLock);
+    }
+}
+
+- (void)recordFbBarrierEmitted:(BOOL)emitted
+{
+    if (emitted) _fbBarriersEmitted.fetch_add(1u, std::memory_order_relaxed);
+    else _fbBarriersSkipped.fetch_add(1u, std::memory_order_relaxed);
+}
+
+- (void)fbBarrierStatsEmitted:(uint64_t *)emitted skipped:(uint64_t *)skipped
+{
+    if (emitted) *emitted = _fbBarriersEmitted.load(std::memory_order_relaxed);
+    if (skipped) *skipped = _fbBarriersSkipped.load(std::memory_order_relaxed);
 }
 
 - (A840IokitWire *)wire { return _transport.wire; }
@@ -308,10 +700,8 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     if (mode == MTLStorageModeShared) usage |= A840_BUF_USAGE_CPU_VISIBLE;
     const A840RtBufferDesc desc{length, 0, usage, false, nullptr};
     A840RtBuffer *buffer = nullptr;
-    @synchronized (self) {
-        if (a840_rt_buffer_create(_runtime, &desc, &buffer) != A840_RT_OK)
-            return nil;
-    }
+    if (a840_rt_buffer_create(_runtime, &desc, &buffer) != A840_RT_OK)
+        return nil;
     return [[A840MTLBuffer alloc] initWithOwner:self native:buffer options:options];
 }
 
@@ -354,11 +744,9 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_SHADER_WRITE |
                          A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_CPU_VISIBLE;
     A840RtTexture *rtTex = nullptr;
-    @synchronized (self) {
-        if (a840_rt_texture_create(_runtime, &rtdesc, &rtTex) != A840_RT_OK) {
-            (void)a840_sys_unbind_iosurface(_systemFrontend, handle);
-            return nil;
-        }
+    if (a840_rt_texture_create(_runtime, &rtdesc, &rtTex) != A840_RT_OK) {
+        (void)a840_sys_unbind_iosurface(_systemFrontend, handle);
+        return nil;
     }
     return [[A840MTLTexture alloc] initWithOwner:self
                                           native:rtTex
@@ -409,11 +797,9 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
         rdesc.tile_mode = (isDepthStencil || rdesc.samples > 1u) ? A840_TILE_TILED : A840_TILE_LINEAR;
         rdesc.usage_flags = A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ;
         a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &rdesc.custom_swizzle, rdesc.swizzle);
-        @synchronized (self) {
-            if (a840_ubwc_texture_create(_runtime, &mdesc, &memTex) != A840_RT_OK) return nil;
-            if (a840_rt_texture_create(_runtime, &rdesc, &sysmemBacking) != A840_RT_OK) {
-                sysmemBacking = nullptr;
-            }
+        if (a840_ubwc_texture_create(_runtime, &mdesc, &memTex) != A840_RT_OK) return nil;
+        if (a840_rt_texture_create(_runtime, &rdesc, &sysmemBacking) != A840_RT_OK) {
+            sysmemBacking = nullptr;
         }
         return [[A840MTLTexture alloc] initWithOwner:self native:sysmemBacking
                                       memorylessUbwc:memTex descriptor:descriptor];
@@ -445,8 +831,7 @@ void a840_fill_rt_swizzle_from_mtl(MTLTextureSwizzleChannels sw, bool *outCustom
     a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &desc.custom_swizzle, desc.swizzle);
 
     A840RtTexture *texture = nullptr;
-    A840RtStatus status;
-    @synchronized (self) { status = a840_rt_texture_create(_runtime, &desc, &texture); }
+    const A840RtStatus status = a840_rt_texture_create(_runtime, &desc, &texture);
     if (status != A840_RT_OK) return nil;
     return [[A840MTLTexture alloc] initWithOwner:self native:texture descriptor:descriptor];
 }

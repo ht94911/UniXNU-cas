@@ -100,6 +100,7 @@ struct A840RtComputeEncoder {
     A840RtCmdBuffer *cb;
     bool ended;
     bool has_pipeline;
+    bool did_dispatch;
     A840CompiledStage bound_stage;
 };
 
@@ -551,7 +552,9 @@ A840RtStatus a840_rt_queue_create(A840RtDevice *device,
     q->device = device;
     q->device_id = device->device_id;
     q->priority = priority;
+    a840_rt_device_lock(device);
     device->live_queues++;
+    a840_rt_device_unlock(device);
 
     *out_queue = q;
     return A840_RT_OK;
@@ -559,10 +562,13 @@ A840RtStatus a840_rt_queue_create(A840RtDevice *device,
 
 void a840_rt_queue_destroy(A840RtQueue *queue)
 {
+    A840RtDevice *dev;
     if (!queue) {
         return;
     }
+    dev = queue->device;
     a840_rt_queue_poll_completions(queue);
+    a840_rt_device_lock(dev);
     while (queue->pending_head) {
         A840RtCmdBuffer *cb = queue->pending_head;
         queue->pending_head = cb->next_pending;
@@ -574,12 +580,15 @@ void a840_rt_queue_destroy(A840RtQueue *queue)
         a840_rt_cb_release(cb);
     }
     queue->pending_tail = NULL;
+    a840_rt_device_unlock(dev);
 
     a840_rt_buffer_release(queue->ts_buffer);
-    queue->device->transport.ops->queue_destroy(queue->device->transport.ctx, queue->queue_handle);
-    if (queue->device->live_queues > 0u) {
-        queue->device->live_queues--;
+    dev->transport.ops->queue_destroy(dev->transport.ctx, queue->queue_handle);
+    a840_rt_device_lock(dev);
+    if (dev->live_queues > 0u) {
+        dev->live_queues--;
     }
+    a840_rt_device_unlock(dev);
     free(queue);
 }
 
@@ -1121,7 +1130,9 @@ A840RtStatus a840_rt_cb_commit(A840RtCmdBuffer *cb)
     fire_callbacks(cb, cb->scheduled_handlers, cb->scheduled_count);
 
     {
-        const bool should_poll = (q->pending_count > 1u);
+        /* Avoid synchronous WaitFence(0) timeout ioctl spam on normal 2-4 deep pipelined frames;
+         * the retire queue drains fences asynchronously and only deep backlogs auto-poll here. */
+        const bool should_poll = (q->pending_count >= 16u);
         a840_rt_device_unlock(cb->device);
         if (should_poll) {
             a840_rt_queue_poll_completions(q);
@@ -2070,17 +2081,17 @@ static A840RtStatus compute_dispatch_common(A840RtComputeEncoder *enc,
         if (est != A840_EMIT_OK) {
             return a840_rt_status_from_emit(est);
         }
-        /* Serial Metal compute encoders: clean UCHE UAV writes to DRAM before
-         * invalidating CCU/UCHE for subsequent passes or dispatches. */
+        /* Serial Metal compute encoders: clean UCHE UAV writes to DRAM and invalidate UCHE
+         * between dispatches. Color CCU is unused by compute and invalidated once at compute_end. */
         st = emit_barrier_tx(&cb->cs,
-                             A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_CCU_INV_COLOR |
-                             A840_CACHE_UCHE_INV,
+                             A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_UCHE_INV,
                              true, true);
         if (st != A840_RT_OK) {
             cb->cs.used_dwords = saved_words;
             cb->cs.reloc_count = saved_relocs;
             return st;
         }
+        enc->did_dispatch = true;
     }
     return A840_RT_OK;
 }
@@ -2167,6 +2178,17 @@ A840RtStatus a840_rt_compute_end(A840RtComputeEncoder *enc)
     A840RtStatus st = check_compute_active(enc);
     if (st != A840_RT_OK) {
         return st;
+    }
+    if (enc->did_dispatch) {
+        st = ensure_cb_headroom(enc->cb, 24u, 0u);
+        if (st != A840_RT_OK) {
+            return st;
+        }
+        st = emit_barrier_tx(&enc->cb->cs, A840_CACHE_CCU_INV_COLOR, false, true);
+        if (st != A840_RT_OK) {
+            return st;
+        }
+        enc->did_dispatch = false;
     }
     enc->ended = true;
     enc->cb->active_encoder = A840_ENCODER_NONE;

@@ -81,17 +81,26 @@
 @property(nonatomic, readonly) IOSurfaceRef iosurface;
 @property(nonatomic, readonly) NSUInteger iosurfacePlane;
 @property(nonatomic, readonly) BOOL isB3a8Plane0;
-@property(nonatomic, strong) id surfaceBoBox;
+@property(nonatomic, readonly) BOOL isRowShadow;
+@property(nonatomic, strong) A840MTLSurfaceBoBox *surfaceBoBox;
 - (void)configureB3a8Plane0Offset:(size_t)plane0Offset
                         plane0Row:(size_t)plane0Row
                      plane1Offset:(size_t)plane1Offset
                         plane1Row:(size_t)plane1Row;
+- (void)configureRowShadowPlaneOffset:(size_t)planeOffset rowBytes:(size_t)rowBytes;
 - (void)syncB3a8CpuContentIfNeeded;
+- (void)syncCpuShadowIfNeeded;
 - (void)markB3a8GpuWriteTarget;
+- (void)markGpuWriteTarget;
+- (void)flushRowShadowToSurfaceIfNeeded;
 @end
 
 @interface A840MTLSamplerState : NSObject <MTLSamplerState>
 - (instancetype)initWithOwner:(A840MTLDevice *)owner descriptor:(MTLSamplerDescriptor *)descriptor;
+- (A840MTLSamplerState *)samplerWithLodMinClamp:(float)lodMinClamp
+                                   lodMaxClamp:(float)lodMaxClamp
+                                       lodBias:(float)lodBias
+                                       hasBias:(BOOL)hasBias;
 @property(nonatomic, readonly) const uint32_t *descriptorWords;
 @property(nonatomic, readonly) MTLSamplerDescriptor *descriptor;
 @end

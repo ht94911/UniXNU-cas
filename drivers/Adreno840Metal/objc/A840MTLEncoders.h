@@ -17,6 +17,8 @@ enum {
 @public
     __strong id<MTLBuffer> _bufs[A840_BIND_MAX_BUFFERS];
     uint64_t _bufOffsets[A840_BIND_MAX_BUFFERS];
+    uint32_t _bufStrides[A840_BIND_MAX_BUFFERS];
+    uint32_t _bufStrideSetMask;
     uint8_t _inlineSmall[A840_BIND_MAX_BUFFERS][A840_BIND_INLINE_SMALL_BYTES];
     __strong NSData *_inlineBig[A840_BIND_MAX_BUFFERS];
     uint32_t _inlineLens[A840_BIND_MAX_BUFFERS];

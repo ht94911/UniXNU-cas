@@ -3,6 +3,7 @@
 #define A840_MTL_HEAP_AND_EVENTS_H
 
 #import "A840MTLResource.h"
+#import <os/lock.h>
 #include "../core/a840_system_frontend_core.h"
 
 @interface A840MTLHeap : NSObject <MTLHeap>
@@ -10,6 +11,7 @@
 @property(nonatomic, strong, readonly) A840MTLDevice *owner;
 @property(nonatomic, readonly) A840SysHeapHandle heapHandle;
 @property(nonatomic, readonly) A840Heap *nativeHeap;
+- (os_unfair_lock_t)heapLockPtr;
 @end
 
 @interface A840MTLEvent : NSObject <MTLEvent>

@@ -496,6 +496,22 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                                  swap.format);
                     }
                     a840diag::reportText(msg);
+                    static uint32_t pfReportCount = 0u;
+                    if (ok && frames > 50u && ((pfReportCount++ % 5u) == 0u)) {
+                        uint64_t ioH = 0u, ioM = 0u, ioB = 0u, fbE = 0u, fbS = 0u, cpN = 0u, cpUs = 0u;
+                        [device surfaceIdleCacheStatsHits:&ioH misses:&ioM cachedBytes:&ioB];
+                        [device fbBarrierStatsEmitted:&fbE skipped:&fbS];
+                        if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:)]) {
+                            [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs];
+                        }
+                        char msg2[96] = {};
+                        snprintf(msg2, sizeof(msg2), "PF2 io=%llu/%llu/%lluM fb=%llu/%llu cp=%llu/%llums",
+                                 (unsigned long long)ioH, (unsigned long long)ioM,
+                                 (unsigned long long)(ioB >> 20u),
+                                 (unsigned long long)fbE, (unsigned long long)fbS,
+                                 (unsigned long long)cpN, (unsigned long long)(cpUs / 1000u));
+                        a840diag::reportText(msg2);
+                    }
                     lastReportUs = tEndUs;
                     winFrames = 0u; winAnimFrames = 0u; winAnimDtSum = 0u; winAnimDtMax = 0u;
                     winBlitSum = 0u; winBlitMax = 0u; winFast120 = 0u;

@@ -2,8 +2,10 @@
 #ifndef A840_MTL_DEVICE_H
 #define A840_MTL_DEVICE_H
 
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
+#import <os/lock.h>
 #import "../transport/a840_iokit_transport.h"
 #include "../core/a840_production_router.h"
 #include "../core/a840_runtime_cmd.h"
@@ -65,6 +67,26 @@
         colorTargetNatives:(A840RtTexture * const *)colorTargetNatives
           colorTargetCount:(uint32_t)colorTargetCount;
 - (BOOL)planUsesFetchedColor:(id)plan;
+- (BOOL)planUsesUavWrite:(id)plan;
+- (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs;
+@end
+
+@interface A840MTLSurfaceBoBox : NSObject
+@property(nonatomic, readonly) A840RtBuffer *native;
+@property(nonatomic, readonly) BOOL writable;
+@property(nonatomic, readonly) BOOL coherentRo;
+@property(nonatomic, readonly) uint64_t alignedAlloc;
+@property(nonatomic, strong, readonly) NSValue *cacheKey;
+@property(nonatomic, assign) uint32_t activeUsers;
+@property(nonatomic, assign) BOOL inIdleLru;
+@property(nonatomic, assign) uint64_t idleSinceNs;
+- (instancetype)initWithOwner:(A840MTLDevice *)owner
+                       native:(A840RtBuffer *)buffer
+                    iosurface:(IOSurfaceRef)iosurface
+                     writable:(BOOL)writable
+                 alignedAlloc:(uint64_t)alignedAlloc
+                     cacheKey:(NSValue *)cacheKey;
+- (void)releaseNativeNow;
 @end
 
 #if !TARGET_OS_OSX
@@ -95,7 +117,19 @@
 @property(nonatomic, strong, readonly) id<A840MTLPipelineProvider> pipelineProvider;
 @property(nonatomic, strong, readonly) dispatch_queue_t workQueue;
 @property(nonatomic, strong, readonly) dispatch_queue_t callbackQueue;
-@property(nonatomic, strong, readonly) NSMapTable<NSValue *, id> *surfaceBoCache;
+- (A840MTLSurfaceBoBox *)acquireOrImportSurfaceBoForIOSurface:(IOSurfaceRef)iosurface
+                                                      basePtr:(void *)basePtr
+                                                 alignedAlloc:(uint64_t)alignedAlloc
+                                                  gpuWritable:(BOOL)gpuWritable
+                                             explicitGpuWrite:(BOOL)explicitGpuWrite
+                                                    outStatus:(A840RtStatus *)outStatus;
+- (void)releaseSurfaceBoBox:(A840MTLSurfaceBoBox *)box;
+- (void)purgeIdleSurfaceBoCache;
+- (void)surfaceIdleCacheStatsHits:(uint64_t *)hits
+                           misses:(uint64_t *)misses
+                      cachedBytes:(uint64_t *)cachedBytes;
+- (void)recordFbBarrierEmitted:(BOOL)emitted;
+- (void)fbBarrierStatsEmitted:(uint64_t *)emitted skipped:(uint64_t *)skipped;
 - (BOOL)isCallbackThread;
 @end
 

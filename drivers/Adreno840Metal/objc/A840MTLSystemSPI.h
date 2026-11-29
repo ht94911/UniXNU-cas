@@ -17,6 +17,8 @@
 - (BOOL)supportsTextureWriteRoundingMode:(NSUInteger)mode;
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount;
 - (BOOL)isFramebufferReadSupported;
+- (BOOL)supportsProgrammableBlending;
+- (BOOL)supportsDynamicAttributeStride;
 - (BOOL)isLargeMRTSupported;
 - (BOOL)supportsExtendedXR10Formats;
 - (BOOL)supportsMemorylessRenderTargets;

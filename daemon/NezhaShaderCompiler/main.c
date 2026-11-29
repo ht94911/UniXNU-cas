@@ -778,7 +778,14 @@ int main(int argc, char **argv)
 
     const uint64_t abi_fp = a840_compile_abi_fingerprint();
     A840SystemCacheStore *cache_store = create_daemon_cache_store(&opts, abi_fp);
-    if ((opts.pack_path || opts.cache_dir) && !cache_store)
+    if (!cache_store && opts.pack_path) {
+        fprintf(stderr, "NezhaShaderCompiler: retrying without --pack (%s) after ABI/load mismatch\n",
+                opts.pack_path);
+        DaemonOptions fallback_opts = opts;
+        fallback_opts.pack_path = NULL;
+        cache_store = create_daemon_cache_store(&fallback_opts, abi_fp);
+    }
+    if (opts.cache_dir && !cache_store)
         return EXIT_FAILURE;
 
     A840ScIr3BackendConfig bcfg;

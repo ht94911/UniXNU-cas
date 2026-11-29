@@ -27,9 +27,9 @@ enum {
     A840_RT_SLAB_POOL_MAX = 16u,
     A840_RT_SLAB_BYTES = 262144u,
     A840_RT_POOLED_IB_BYTES = 65536u,
-    A840_RT_BO_CACHE_MAX = 48u,
-    A840_RT_BO_CACHE_MAX_BYTES = (160u * 1024u * 1024u),
-    A840_RT_BO_CACHE_MAX_ENTRY_BYTES = (32u * 1024u * 1024u)
+    A840_RT_BO_CACHE_MAX = 64u,
+    A840_RT_BO_CACHE_MAX_BYTES = (256u * 1024u * 1024u),
+    A840_RT_BO_CACHE_MAX_ENTRY_BYTES = (48u * 1024u * 1024u)
 };
 
 struct A840RtBuffer;
@@ -263,6 +263,7 @@ void a840_rt_device_bo_cache_stats(const A840RtDevice *device,
                                    uint64_t *misses,
                                    uint64_t *evictions,
                                    uint64_t *cached_bytes);
+void a840_rt_device_drain_bo_cache(A840RtDevice *device);
 A840RtStatus a840_rt_device_acquire_pooled_bo(A840RtDevice *device,
                                               uint64_t size_bytes,
                                               bool is_slab,
@@ -318,8 +319,6 @@ A840RtStatus a840_rt_texture_as_surface2d(const A840RtTexture *texture,
                                           A840Surface2D *out_surface);
 A840RtStatus a840_rt_texture_as_attachment(const A840RtTexture *texture,
                                            A840AttachmentStorage *out_storage);
-A840RtStatus a840_rt_texture_as_stencil_attachment(const A840RtTexture *texture,
-                                                   A840AttachmentStorage *out_storage);
 A840RtStatus a840_rt_texture_as_stencil_attachment(const A840RtTexture *texture,
                                                    A840AttachmentStorage *out_storage);
 A840RtStatus a840_rt_texture_get_subresource_layout(const A840RtTexture *texture,

@@ -21,6 +21,7 @@
 @interface A840MTLBindings ()
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index;
 - (void)setBufferOffset:(NSUInteger)offset index:(NSUInteger)index;
+- (void)setBufferStride:(NSUInteger)stride index:(NSUInteger)index;
 - (void)setTexture:(id<MTLTexture>)texture index:(NSUInteger)index;
 - (void)setSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index;
 - (void)setData:(NSData *)data index:(NSUInteger)index;
@@ -104,9 +105,12 @@
     if (index >= A840_BIND_MAX_BUFFERS) return;
     const uint32_t bit = UINT32_C(1) << index;
     const uint64_t off64 = buffer ? static_cast<uint64_t>(offset) : 0u;
-    if (_bufs[index] == buffer && _bufOffsets[index] == off64 && (_inlineMask & bit) == 0u) return;
+    if (_bufs[index] == buffer && _bufOffsets[index] == off64 &&
+        (_inlineMask & bit) == 0u && (_bufStrideSetMask & bit) == 0u) return;
     _bufs[index] = buffer;
     _bufOffsets[index] = off64;
+    _bufStrides[index] = 0u;
+    _bufStrideSetMask &= ~bit;
     if (buffer) _bufMask |= bit; else _bufMask &= ~bit;
     _inlineMask &= ~bit;
     _inlineLens[index] = 0u;
@@ -119,6 +123,23 @@
     const uint64_t off64 = static_cast<uint64_t>(offset);
     if (_bufOffsets[index] == off64) return;
     _bufOffsets[index] = off64;
+    _generation++;
+}
+- (void)setBufferStride:(NSUInteger)stride index:(NSUInteger)index
+{
+    if (index >= A840_BIND_MAX_BUFFERS) return;
+    const uint32_t bit = UINT32_C(1) << index;
+    if (stride == NSUIntegerMax) {
+        if ((_bufStrideSetMask & bit) == 0u) return;
+        _bufStrideSetMask &= ~bit;
+        _bufStrides[index] = 0u;
+        _generation++;
+        return;
+    }
+    const uint32_t s32 = static_cast<uint32_t>(stride);
+    if ((_bufStrideSetMask & bit) != 0u && _bufStrides[index] == s32) return;
+    _bufStrideSetMask |= bit;
+    _bufStrides[index] = s32;
     _generation++;
 }
 - (void)setTexture:(id<MTLTexture>)texture index:(NSUInteger)index
@@ -156,6 +177,8 @@
     const uint32_t bit = UINT32_C(1) << index;
     _bufs[index] = nil;
     _bufOffsets[index] = 0u;
+    _bufStrides[index] = 0u;
+    _bufStrideSetMask &= ~bit;
     _bufMask &= ~bit;
     if (!bytes || length == 0u) {
         if ((_inlineMask & bit) == 0u) return;
@@ -259,34 +282,30 @@ static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner
 - (instancetype)initWithCommand:(A840MTLCommandBuffer *)command
 {
     if (!(self = [super initWithCommand:command])) return nil;
-    @synchronized (command.owner) {
-        if (command.wantsRaw) {
-            const A840RtStatus st = a840_rt_cb_begin_blit(command.native, &_native);
-            if (st != A840_RT_OK) [command recordFailure:st reason:@"blit_begin"];
-        }
+    if (command.wantsRaw) {
+        const A840RtStatus st = a840_rt_cb_begin_blit(command.native, &_native);
+        if (st != A840_RT_OK) [command recordFailure:st reason:@"blit_begin"];
     }
     return self;
 }
 - (void)dealloc
 {
-    @synchronized (self.command.owner) { a840_rt_blit_destroy(_native); }
+    a840_rt_blit_destroy(_native);
 }
 - (void)endNative
 {
-    @synchronized (self.command.owner) {
-        if (_native) {
-            if (self.command.wantsRaw) {
-                if (_didNon2dWrite) {
-                    (void)a840_rt_blit_barrier(_native,
-                        A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_UCHE_INV, true, true);
-                    _didNon2dWrite = NO;
-                }
-                const A840RtStatus st = a840_rt_blit_end(_native);
-                if (st != A840_RT_OK) [self.command recordFailure:st reason:@"blit_end"];
+    if (_native) {
+        if (self.command.wantsRaw) {
+            if (_didNon2dWrite) {
+                (void)a840_rt_blit_barrier(_native,
+                    A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_UCHE_INV, true, true);
+                _didNon2dWrite = NO;
             }
-            a840_rt_blit_destroy(_native);
-            _native = nullptr;
+            const A840RtStatus st = a840_rt_blit_end(_native);
+            if (st != A840_RT_OK) [self.command recordFailure:st reason:@"blit_end"];
         }
+        a840_rt_blit_destroy(_native);
+        _native = nullptr;
     }
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)sourceOffset
@@ -297,16 +316,14 @@ static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner
     [cb useResource:src];
     [cb useWrittenResource:dst];
     if (!cb.wantsRaw || !size) return;
-    @synchronized (cb.owner) {
-        auto *s = nativeBuffer(src, cb.owner), *d = nativeBuffer(dst, cb.owner);
-        if (!s || !d || size > UINT32_MAX || (sourceOffset | destinationOffset | size) % 4) {
-            [cb recordFailure:A840_RT_UNSUPPORTED reason:@"blit_copy_buf_arg"];
-            return;
-        }
-        const A840RtStatus st = a840_rt_blit_copy_buffer(_native, s, sourceOffset, d, destinationOffset, (uint32_t)size);
-        if (st != A840_RT_OK) [cb recordFailure:st reason:@"blit_copy_buf"];
-        else _didNon2dWrite = YES;
+    auto *s = nativeBuffer(src, cb.owner), *d = nativeBuffer(dst, cb.owner);
+    if (!s || !d || size > UINT32_MAX || (sourceOffset | destinationOffset | size) % 4) {
+        [cb recordFailure:A840_RT_UNSUPPORTED reason:@"blit_copy_buf_arg"];
+        return;
     }
+    const A840RtStatus st = a840_rt_blit_copy_buffer(_native, s, sourceOffset, d, destinationOffset, (uint32_t)size);
+    if (st != A840_RT_OK) [cb recordFailure:st reason:@"blit_copy_buf"];
+    else _didNon2dWrite = YES;
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
@@ -317,55 +334,53 @@ static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner
     [cb useResource:src];
     [cb useWrittenResource:dst];
     if (!cb.wantsRaw || !size.width || !size.height) return;
-    if ([(id)src isKindOfClass:A840MTLTexture.class] && ((A840MTLTexture *)src).isB3a8Plane0) {
-        [(A840MTLTexture *)src syncB3a8CpuContentIfNeeded];
+    if ([(id)src isKindOfClass:A840MTLTexture.class]) {
+        [(A840MTLTexture *)src syncCpuShadowIfNeeded];
     }
-    @synchronized (cb.owner) {
-        auto *s = nativeTexture(src, cb.owner), *d = nativeTexture(dst, cb.owner);
-        if (so.z || dsto.z || size.depth != 1 ||
-            !s || !d || so.x > UINT32_MAX || so.y > UINT32_MAX || dsto.x > UINT32_MAX ||
-            dsto.y > UINT32_MAX || size.width > UINT32_MAX || size.height > UINT32_MAX ||
-            ss > UINT32_MAX || sl > UINT32_MAX || ds > UINT32_MAX || dl > UINT32_MAX) {
+    auto *s = nativeTexture(src, cb.owner), *d = nativeTexture(dst, cb.owner);
+    if (so.z || dsto.z || size.depth != 1 ||
+        !s || !d || so.x > UINT32_MAX || so.y > UINT32_MAX || dsto.x > UINT32_MAX ||
+        dsto.y > UINT32_MAX || size.width > UINT32_MAX || size.height > UINT32_MAX ||
+        ss > UINT32_MAX || sl > UINT32_MAX || ds > UINT32_MAX || dl > UINT32_MAX) {
+        [cb recordFailure:A840_RT_UNSUPPORTED
+                   reason:[NSString stringWithFormat:@"blit_2d_arg ss=%lu sl=%lu ds=%lu dl=%lu d=%lu",
+                           (unsigned long)ss, (unsigned long)sl, (unsigned long)ds, (unsigned long)dl,
+                           (unsigned long)size.depth]];
+        return;
+    }
+    A840RtTexture *sView = nullptr, *dView = nullptr;
+    A840RtTexture *effS = s, *effD = d;
+    if (ss || sl) {
+        if (a840_rt_texture_create_view(cb.owner.runtime, s, s->mtl_pixel_format, A840_TEX_2D,
+                                        (uint32_t)sl, 1u, (uint32_t)ss, 1u, false, nullptr, &sView) != A840_RT_OK || !sView) {
             [cb recordFailure:A840_RT_UNSUPPORTED
-                       reason:[NSString stringWithFormat:@"blit_2d_arg ss=%lu sl=%lu ds=%lu dl=%lu d=%lu",
-                               (unsigned long)ss, (unsigned long)sl, (unsigned long)ds, (unsigned long)dl,
-                               (unsigned long)size.depth]];
+                       reason:[NSString stringWithFormat:@"blit_2d_sview ss=%lu sl=%lu", (unsigned long)ss, (unsigned long)sl]];
             return;
         }
-        A840RtTexture *sView = nullptr, *dView = nullptr;
-        A840RtTexture *effS = s, *effD = d;
-        if (ss || sl) {
-            if (a840_rt_texture_create_view(cb.owner.runtime, s, s->mtl_pixel_format, A840_TEX_2D,
-                                            (uint32_t)sl, 1u, (uint32_t)ss, 1u, false, nullptr, &sView) != A840_RT_OK || !sView) {
-                [cb recordFailure:A840_RT_UNSUPPORTED
-                           reason:[NSString stringWithFormat:@"blit_2d_sview ss=%lu sl=%lu", (unsigned long)ss, (unsigned long)sl]];
-                return;
-            }
-            effS = sView;
-        }
-        if (ds || dl) {
-            if (a840_rt_texture_create_view(cb.owner.runtime, d, d->mtl_pixel_format, A840_TEX_2D,
-                                            (uint32_t)dl, 1u, (uint32_t)ds, 1u, false, nullptr, &dView) != A840_RT_OK || !dView) {
-                if (sView) a840_rt_texture_release(sView);
-                [cb recordFailure:A840_RT_UNSUPPORTED
-                           reason:[NSString stringWithFormat:@"blit_2d_dview ds=%lu dl=%lu", (unsigned long)ds, (unsigned long)dl]];
-                return;
-            }
-            effD = dView;
-        }
-        const A840Rect2D source{(uint32_t)so.x, (uint32_t)so.y, (uint32_t)size.width, (uint32_t)size.height};
-        const A840Rect2D dest{(uint32_t)dsto.x, (uint32_t)dsto.y, (uint32_t)size.width, (uint32_t)size.height};
-        const A840RtStatus st = a840_rt_blit_2d(_native, effS, &source, effD, &dest, A840_FILTER_NEAREST);
-        if (st != A840_RT_OK) {
-            [cb recordFailure:st
-                       reason:[NSString stringWithFormat:@"blit_2d s=%u/%u d=%u/%u %ux%u",
-                               effS->mtl_pixel_format, effS->tile_mode,
-                               effD->mtl_pixel_format, effD->tile_mode,
-                               source.width, source.height]];
-        }
-        if (sView) a840_rt_texture_release(sView);
-        if (dView) a840_rt_texture_release(dView);
+        effS = sView;
     }
+    if (ds || dl) {
+        if (a840_rt_texture_create_view(cb.owner.runtime, d, d->mtl_pixel_format, A840_TEX_2D,
+                                        (uint32_t)dl, 1u, (uint32_t)ds, 1u, false, nullptr, &dView) != A840_RT_OK || !dView) {
+            if (sView) a840_rt_texture_release(sView);
+            [cb recordFailure:A840_RT_UNSUPPORTED
+                       reason:[NSString stringWithFormat:@"blit_2d_dview ds=%lu dl=%lu", (unsigned long)ds, (unsigned long)dl]];
+            return;
+        }
+        effD = dView;
+    }
+    const A840Rect2D source{(uint32_t)so.x, (uint32_t)so.y, (uint32_t)size.width, (uint32_t)size.height};
+    const A840Rect2D dest{(uint32_t)dsto.x, (uint32_t)dsto.y, (uint32_t)size.width, (uint32_t)size.height};
+    const A840RtStatus st = a840_rt_blit_2d(_native, effS, &source, effD, &dest, A840_FILTER_NEAREST);
+    if (st != A840_RT_OK) {
+        [cb recordFailure:st
+                   reason:[NSString stringWithFormat:@"blit_2d s=%u/%u d=%u/%u %ux%u",
+                           effS->mtl_pixel_format, effS->tile_mode,
+                           effD->mtl_pixel_format, effD->tile_mode,
+                           source.width, source.height]];
+    }
+    if (sView) a840_rt_texture_release(sView);
+    if (dView) a840_rt_texture_release(dView);
 }
 - (BOOL)encodeLinearScanoutBlitFromBuffer:(id<MTLBuffer>)sourceBuffer
                              sourceStride:(uint32_t)sourceStride
@@ -383,7 +398,7 @@ static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner
     [cb useResource:sourceBuffer];
     [cb useWrittenResource:destinationBuffer];
     if (!cb.wantsRaw) return YES;
-    @synchronized (cb.owner) {
+    {
         auto *sb = nativeBuffer(sourceBuffer, cb.owner);
         auto *db = nativeBuffer(destinationBuffer, cb.owner);
         if (!sb || !db) return NO;
@@ -492,7 +507,7 @@ static A840RtTexture *nativeTexture(id<MTLTexture> texture, A840MTLDevice *owner
     const A840Rect2D dstRect{(uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
                              (uint32_t)sourceSize.width, (uint32_t)sourceSize.height};
 
-    @synchronized (cb.owner) {
+    {
         A840RtTexture *dstView = nullptr;
         A840RtTexture *effDst = dt;
         if (destinationLevel > 0u || destinationSlice > 0u) {
@@ -586,8 +601,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     [cb useResource:sourceTexture];
     [cb useWrittenResource:destinationBuffer];
     if (!cb.wantsRaw || !sourceSize.width || !sourceSize.height) return;
-    if ([(id)sourceTexture isKindOfClass:A840MTLTexture.class] && ((A840MTLTexture *)sourceTexture).isB3a8Plane0) {
-        [(A840MTLTexture *)sourceTexture syncB3a8CpuContentIfNeeded];
+    if ([(id)sourceTexture isKindOfClass:A840MTLTexture.class]) {
+        [(A840MTLTexture *)sourceTexture syncCpuShadowIfNeeded];
     }
     auto *st = nativeTexture(sourceTexture, cb.owner);
     auto *db = nativeBuffer(destinationBuffer, cb.owner);
@@ -615,7 +630,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
     /* 1. GPU-ordered 2D blit into buffer when 64B-aligned (works on Private & Shared textures). */
     if ((destinationOffset % 64u) == 0u && (effDstRow % 64u) == 0u && effDstRow <= UINT32_MAX) {
-        @synchronized (cb.owner) {
+        {
             A840RtTexture *srcView = nullptr;
             A840RtTexture *effSrc = st;
             if (sourceLevel > 0u || sourceSlice > 0u) {
@@ -670,9 +685,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         srcPtr += subPitch;
         dstPtr += effDstRow;
     }
-    @synchronized (cb.owner) {
-        (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
-    }
+    (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
 {
@@ -686,18 +699,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     std::memset(static_cast<uint8_t *>(b->cpu_ptr) + range.location, value, range.length);
-    @synchronized (cb.owner) {
-        (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_UCHE_INV, true, true);
-    }
+    (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_UCHE_INV, true, true);
 }
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
     if (![self checkActive]) return;
     [self.command useResource:resource];
-    @synchronized (self.command.owner) {
-        if (self.command.wantsRaw) {
-            (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
-        }
+    if (self.command.wantsRaw) {
+        (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
     }
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
@@ -708,7 +717,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (!cb.wantsRaw) return;
     auto *tex = nativeTexture(texture, cb.owner);
     if (!tex || tex->mip_levels <= 1u) return;
-    @synchronized (cb.owner) {
+    {
         for (uint32_t sl = 0u; sl < tex->array_layers; ++sl) {
             for (uint32_t lvl = 0u; lvl + 1u < tex->mip_levels; ++lvl) {
                 A840RtTexture *srcView = nullptr;
@@ -769,20 +778,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
     if (![self checkActive]) return;
     (void)fence;
-    @synchronized (self.command.owner) {
-        if (self.command.wantsRaw) {
-            (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
-        }
+    if (self.command.wantsRaw) {
+        (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
     }
 }
 - (void)waitForFence:(id<MTLFence>)fence
 {
     if (![self checkActive]) return;
     (void)fence;
-    @synchronized (self.command.owner) {
-        if (self.command.wantsRaw) {
-            (void)a840_rt_blit_barrier(_native, A840_CACHE_UCHE_INV, true, true);
-        }
+    if (self.command.wantsRaw) {
+        (void)a840_rt_blit_barrier(_native, A840_CACHE_UCHE_INV, true, true);
     }
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture
@@ -866,29 +871,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     _imageblockHeight = 1u;
     std::memset(_tgLengths, 0, sizeof(_tgLengths));
     (void)dispatchType;
-    @synchronized (command.owner) {
-        if (command.wantsRaw) {
-            const A840RtStatus st = a840_rt_cb_begin_compute(command.native, &_native);
-            if (st != A840_RT_OK) [command recordFailure:st reason:@"cs_begin"];
-        }
+    if (command.wantsRaw) {
+        const A840RtStatus st = a840_rt_cb_begin_compute(command.native, &_native);
+        if (st != A840_RT_OK) [command recordFailure:st reason:@"cs_begin"];
     }
     return self;
 }
 - (void)dealloc
 {
-    @synchronized (self.command.owner) { a840_rt_compute_destroy(_native); }
+    a840_rt_compute_destroy(_native);
 }
 - (void)endNative
 {
-    @synchronized (self.command.owner) {
-        if (_native) {
-            if (self.command.wantsRaw) {
-                const A840RtStatus st = a840_rt_compute_end(_native);
-                if (st != A840_RT_OK) [self.command recordFailure:st reason:@"cs_end"];
-            }
-            a840_rt_compute_destroy(_native);
-            _native = nullptr;
+    if (_native) {
+        if (self.command.wantsRaw) {
+            const A840RtStatus st = a840_rt_compute_end(_native);
+            if (st != A840_RT_OK) [self.command recordFailure:st reason:@"cs_end"];
         }
+        a840_rt_compute_destroy(_native);
+        _native = nullptr;
     }
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline
@@ -921,8 +922,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    if ([(id)texture isKindOfClass:A840MTLTexture.class] && ((A840MTLTexture *)texture).isB3a8Plane0) {
-        [(A840MTLTexture *)texture syncB3a8CpuContentIfNeeded];
+    if ([(id)texture isKindOfClass:A840MTLTexture.class]) {
+        [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
     }
     if (![self checkActive]) return;
     [_bindings setTexture:texture index:index];
@@ -957,6 +958,48 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     for (NSUInteger i = 0u; i < range.length; ++i) {
         [self setSamplerState:samplers[i] atIndex:range.location + i];
     }
+}
+- (void)setSamplerState:(id<MTLSamplerState>)sampler
+            lodMinClamp:(float)lodMinClamp
+            lodMaxClamp:(float)lodMaxClamp
+                atIndex:(NSUInteger)index
+{
+    id<MTLSamplerState> eff = sampler;
+    if ([(id)sampler isKindOfClass:A840MTLSamplerState.class]) {
+        eff = [(A840MTLSamplerState *)sampler samplerWithLodMinClamp:lodMinClamp
+                                                         lodMaxClamp:lodMaxClamp
+                                                             lodBias:0.0f
+                                                             hasBias:NO];
+    }
+    [self setSamplerState:eff atIndex:index];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers
+            lodMinClamps:(const float [])lodMinClamps
+            lodMaxClamps:(const float [])lodMaxClamps
+               withRange:(NSRange)range
+{
+    if (!samplers || !lodMinClamps || !lodMaxClamps) return;
+    for (NSUInteger i = 0u; i < range.length; ++i) {
+        [self setSamplerState:samplers[i]
+                  lodMinClamp:lodMinClamps[i]
+                  lodMaxClamp:lodMaxClamps[i]
+                      atIndex:range.location + i];
+    }
+}
+- (void)setSamplerState:(id<MTLSamplerState>)sampler
+            lodMinClamp:(float)lodMinClamp
+            lodMaxClamp:(float)lodMaxClamp
+                lodBias:(float)lodBias
+                atIndex:(NSUInteger)index
+{
+    id<MTLSamplerState> eff = sampler;
+    if ([(id)sampler isKindOfClass:A840MTLSamplerState.class]) {
+        eff = [(A840MTLSamplerState *)sampler samplerWithLodMinClamp:lodMinClamp
+                                                         lodMaxClamp:lodMaxClamp
+                                                             lodBias:lodBias
+                                                             hasBias:YES];
+    }
+    [self setSamplerState:eff atIndex:index];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
@@ -1012,7 +1055,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
     (void)scope;
     if (![self checkActive]) return;
-    @synchronized (self.command.owner) {
+    {
         if (self.command.wantsRaw) {
             const A840RtStatus st = a840_rt_compute_barrier(_native,
                 A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
@@ -1030,7 +1073,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     (void)executionRange;
-    @synchronized (cb.owner) {
+    {
         if (cb.wantsRaw) {
             (void)a840_rt_compute_barrier(_native, A840_CACHE_UCHE_INV, true, false);
         }
@@ -1067,7 +1110,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 desc = &variantDesc;
             }
         } else if ([cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:imageblockWidth:imageblockHeight:threadgroupLengths:threadgroupLengthCount:forDevice:descriptor:)]) {
-            @synchronized (cb.owner) {
+            {
                 id variantPlan = [cb.owner.pipelineProvider prepareComputeVariantForPlan:state.plan
                                                                                localSize:local
                                                                          imageblockWidth:_imageblockWidth
@@ -1085,7 +1128,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                     desc->stage->local_size[1] != local.height ||
                     desc->stage->local_size[2] != local.depth) &&
                    [cb.owner.pipelineProvider respondsToSelector:@selector(prepareComputeVariantForPlan:localSize:forDevice:descriptor:)]) {
-            @synchronized (cb.owner) {
+            {
                 id variantPlan = [cb.owner.pipelineProvider prepareComputeVariantForPlan:state.plan
                                                                                localSize:local
                                                                                forDevice:cb.owner
@@ -1103,7 +1146,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [cb recordFailure:A840_RT_UNSUPPORTED];
         return;
     }
-    @synchronized (cb.owner) {
+    {
         if (_boundPipeline != state || _boundVariantPlan != activePlan) {
             const A840RtStatus st = a840_rt_compute_set_pipeline(_native, desc);
             if (st != A840_RT_OK) { [cb recordFailure:st reason:@"cs_setpipe"]; return; }
@@ -1164,7 +1207,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     (void)local;
-    @synchronized (cb.owner) {
+    {
         if (_boundPipeline != state) {
             const A840RtStatus st = a840_rt_compute_set_pipeline(_native, desc);
             if (st != A840_RT_OK) { [cb recordFailure:st reason:@"cs_ind_pipe"]; return; }
@@ -1187,7 +1230,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [cb recordFailure:A840_RT_WRONG_DEVICE reason:@"wrong_dev_7"];
         return;
     }
-    @synchronized (cb.owner) {
+    {
         const A840RtStatus st = a840_rt_compute_barrier(_native,
             A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, true);
         if (st != A840_RT_OK) [cb recordFailure:st reason:@"cs_fence"];
@@ -1254,11 +1297,12 @@ static uint8_t blendOperation(MTLBlendOperation operation)
 
 static BOOL pipelineBlend(MTLRenderPipelineDescriptor *configuration, A840RtRenderStateDesc *out)
 {
+    const BOOL hasFs = (configuration.fragmentFunction != nil);
     for (unsigned i = 0; i < A840_MAX_COLOR_TARGETS; ++i) {
         auto *attachment = configuration.colorAttachments[i];
         auto &blend = out->color_blends[i];
         blend = {};
-        if (attachment.pixelFormat == MTLPixelFormatInvalid) continue;
+        if (!hasFs || attachment.pixelFormat == MTLPixelFormatInvalid) continue;
         const MTLColorWriteMask mask = attachment.writeMask;
         blend.write_mask = (mask & MTLColorWriteMaskRed ? 1u : 0u) |
             (mask & MTLColorWriteMaskGreen ? 2u : 0u) |
@@ -1420,6 +1464,19 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     uint64_t _lastBindVsGen;
     uint64_t _lastBindFsGen;
     bool _boundForceLateZ;
+    A840Rect2D _dirtyRects[32];
+    uint32_t _dirtyRectCount;
+    BOOL _dirtyFullPass;
+    BOOL _passHasUavWrite;
+}
+
+static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
+{
+    const uint64_t ax0 = a.x, ax1 = (uint64_t)a.x + a.width;
+    const uint64_t ay0 = a.y, ay1 = (uint64_t)a.y + a.height;
+    const uint64_t bx0 = b.x, bx1 = (uint64_t)b.x + b.width;
+    const uint64_t by0 = b.y, by1 = (uint64_t)b.y + b.height;
+    return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
 }
 
 - (instancetype)initWithCommand:(A840MTLCommandBuffer *)command pass:(MTLRenderPassDescriptor *)pass
@@ -1444,7 +1501,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     auto resolveAttachmentTarget = [&](MTLRenderPassAttachmentDescriptor *att, A840RtTexture *base) -> A840RtTexture * {
         if (!base || (att.level == 0u && att.slice == 0u)) return base;
         A840RtTexture *viewTex = nullptr;
-        @synchronized (command.owner) {
+        {
             if (a840_rt_texture_create_view(command.owner.runtime, base, base->mtl_pixel_format,
                                             A840_TEX_2D, (uint32_t)att.level, 1u,
                                             (uint32_t)att.slice, 1u, false, nullptr, &viewTex) == A840_RT_OK && viewTex) {
@@ -1459,7 +1516,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     auto resolveResolveTarget = [&](MTLRenderPassAttachmentDescriptor *att, A840RtTexture *base) -> A840RtTexture * {
         if (!base || (att.resolveLevel == 0u && att.resolveSlice == 0u)) return base;
         A840RtTexture *viewTex = nullptr;
-        @synchronized (command.owner) {
+        {
             if (a840_rt_texture_create_view(command.owner.runtime, base, base->mtl_pixel_format,
                                             A840_TEX_2D, (uint32_t)att.resolveLevel, 1u,
                                             (uint32_t)att.resolveSlice, 1u, false, nullptr, &viewTex) == A840_RT_OK && viewTex) {
@@ -1563,7 +1620,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
         }
     }
 
-    @synchronized (command.owner) {
+    {
         if (!command.wantsRaw) return self;
         A840ProdRenderQuery prodQuery{};
         prodQuery.color_attachment_count = descriptor.color_count;
@@ -1621,28 +1678,24 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 }
 - (void)dealloc
 {
-    @synchronized (self.command.owner) {
-        a840_rt_render_destroy(_native);
-        for (uint32_t i = 0u; i < _transientAttachmentViewCount; ++i) {
-            if (_transientAttachmentViews[i]) {
-                a840_rt_texture_release(_transientAttachmentViews[i]);
-                _transientAttachmentViews[i] = nullptr;
-            }
+    a840_rt_render_destroy(_native);
+    for (uint32_t i = 0u; i < _transientAttachmentViewCount; ++i) {
+        if (_transientAttachmentViews[i]) {
+            a840_rt_texture_release(_transientAttachmentViews[i]);
+            _transientAttachmentViews[i] = nullptr;
         }
-        _transientAttachmentViewCount = 0u;
     }
+    _transientAttachmentViewCount = 0u;
 }
 - (void)endNative
 {
-    @synchronized (self.command.owner) {
-        if (_native) {
-            if (self.command.wantsRaw) {
-                const A840RtStatus st = a840_rt_render_end_pass(_native);
-                if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_end"];
-            }
-            a840_rt_render_destroy(_native);
-            _native = nullptr;
+    if (_native) {
+        if (self.command.wantsRaw) {
+            const A840RtStatus st = a840_rt_render_end_pass(_native);
+            if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_end"];
         }
+        a840_rt_render_destroy(_native);
+        _native = nullptr;
     }
     if (_passWidth && _passHeight) {
         const uint32_t tw = _useGmemScope ? 96u : 0u;
@@ -1885,13 +1938,14 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     (void)after;
     (void)before;
     if (![self checkActive]) return;
-    @synchronized (self.command.owner) {
-        if (self.command.wantsRaw && _native) {
-            const A840RtStatus st = a840_rt_render_barrier(_native,
-                A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
-                A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
-            if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_barrier"];
-        }
+    if (self.command.wantsRaw && _native) {
+        const A840RtStatus st = a840_rt_render_barrier(_native,
+            A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
+            A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
+        if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_barrier"];
+        _dirtyRectCount = 0u;
+        _dirtyFullPass = NO;
+        _passHasUavWrite = NO;
     }
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
@@ -1899,12 +1953,13 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     (void)fence;
     (void)stages;
     if (![self checkActive]) return;
-    @synchronized (self.command.owner) {
-        if (self.command.wantsRaw && _native) {
-            (void)a840_rt_render_barrier(_native,
-                A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
-                A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
-        }
+    if (self.command.wantsRaw && _native) {
+        (void)a840_rt_render_barrier(_native,
+            A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
+            A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
+        _dirtyRectCount = 0u;
+        _dirtyFullPass = NO;
+        _passHasUavWrite = NO;
     }
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
@@ -1912,11 +1967,9 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     (void)fence;
     (void)stages;
     if (![self checkActive]) return;
-    @synchronized (self.command.owner) {
-        if (self.command.wantsRaw && _native) {
-            (void)a840_rt_render_barrier(_native,
-                A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
-        }
+    if (self.command.wantsRaw && _native) {
+        (void)a840_rt_render_barrier(_native,
+            A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
     }
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange
@@ -1952,6 +2005,51 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 {
     if (![self checkActive]) return;
     [_vertexBindings setBufferOffset:offset index:index];
+}
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+    if (![self checkActive]) return;
+    if (stride != NSUIntegerMax && stride > 4095u) {
+        [self.command recordFailure:A840_RT_UNSUPPORTED reason:@"vfd_dyn_stride_range"];
+        return;
+    }
+    [self setBuffer:buffer offset:offset index:index fragment:NO];
+    [_vertexBindings setBufferStride:stride index:index];
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers
+                 offsets:(const NSUInteger [])offsets
+        attributeStrides:(const NSUInteger [])strides
+               withRange:(NSRange)range
+{
+    if (!buffers || !offsets || !strides) return;
+    for (NSUInteger i = 0u; i < range.length; ++i) {
+        [self setVertexBuffer:buffers[i] offset:offsets[i]
+              attributeStride:strides[i] atIndex:range.location + i];
+    }
+}
+- (void)setVertexBufferOffset:(NSUInteger)offset
+              attributeStride:(NSUInteger)stride
+                      atIndex:(NSUInteger)index
+{
+    if (![self checkActive]) return;
+    if (stride != NSUIntegerMax && stride > 4095u) {
+        [self.command recordFailure:A840_RT_UNSUPPORTED reason:@"vfd_dyn_stride_range"];
+        return;
+    }
+    [_vertexBindings setBufferOffset:offset index:index];
+    [_vertexBindings setBufferStride:stride index:index];
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length
+       attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+    if (![self checkActive]) return;
+    if (stride != NSUIntegerMax && stride > 4095u) {
+        [self.command recordFailure:A840_RT_UNSUPPORTED reason:@"vfd_dyn_stride_range"];
+        return;
+    }
+    [self setBytes:bytes length:length index:index fragment:NO];
+    [_vertexBindings setBufferStride:stride index:index];
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
@@ -1991,8 +2089,8 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    if ([(id)texture isKindOfClass:A840MTLTexture.class] && ((A840MTLTexture *)texture).isB3a8Plane0) {
-        [(A840MTLTexture *)texture syncB3a8CpuContentIfNeeded];
+    if ([(id)texture isKindOfClass:A840MTLTexture.class]) {
+        [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
     }
     [self setTexture:texture index:index fragment:NO];
 }
@@ -2022,8 +2120,8 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)region withRenderTargetArrayIndex:(NSUInteger)index { (void)threadsPerTile; (void)region; (void)index; }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    if ([(id)texture isKindOfClass:A840MTLTexture.class] && ((A840MTLTexture *)texture).isB3a8Plane0) {
-        [(A840MTLTexture *)texture syncB3a8CpuContentIfNeeded];
+    if ([(id)texture isKindOfClass:A840MTLTexture.class]) {
+        [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
     }
     [self setTexture:texture index:index fragment:YES];
 }
@@ -2057,6 +2155,73 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     if (!samplers) return;
     for (NSUInteger i = 0u; i < range.length; ++i) [self setFragmentSamplerState:samplers[i] atIndex:range.location + i];
 }
+- (void)setSampler:(id<MTLSamplerState>)sampler
+       lodMinClamp:(float)lodMinClamp
+       lodMaxClamp:(float)lodMaxClamp
+           lodBias:(float)lodBias
+           hasBias:(BOOL)hasBias
+             index:(NSUInteger)index
+          fragment:(BOOL)fragment
+{
+    id<MTLSamplerState> eff = sampler;
+    if ([(id)sampler isKindOfClass:A840MTLSamplerState.class]) {
+        eff = [(A840MTLSamplerState *)sampler samplerWithLodMinClamp:lodMinClamp
+                                                         lodMaxClamp:lodMaxClamp
+                                                             lodBias:lodBias
+                                                             hasBias:hasBias];
+    }
+    [self setSampler:eff index:index fragment:fragment];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      atIndex:(NSUInteger)index
+{
+    [self setSampler:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp lodBias:0.0f hasBias:NO index:index fragment:NO];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers
+                  lodMinClamps:(const float [])lodMinClamps
+                  lodMaxClamps:(const float [])lodMaxClamps
+                     withRange:(NSRange)range
+{
+    if (!samplers || !lodMinClamps || !lodMaxClamps) return;
+    for (NSUInteger i = 0u; i < range.length; ++i) {
+        [self setVertexSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+    }
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      lodBias:(float)lodBias
+                      atIndex:(NSUInteger)index
+{
+    [self setSampler:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp lodBias:lodBias hasBias:YES index:index fragment:NO];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        atIndex:(NSUInteger)index
+{
+    [self setSampler:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp lodBias:0.0f hasBias:NO index:index fragment:YES];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers
+                    lodMinClamps:(const float [])lodMinClamps
+                    lodMaxClamps:(const float [])lodMaxClamps
+                       withRange:(NSRange)range
+{
+    if (!samplers || !lodMinClamps || !lodMaxClamps) return;
+    for (NSUInteger i = 0u; i < range.length; ++i) {
+        [self setFragmentSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+    }
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        lodBias:(float)lodBias
+                        atIndex:(NSUInteger)index
+{
+    [self setSampler:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp lodBias:lodBias hasBias:YES index:index fragment:YES];
+}
 - (void)emitDraw:(const A840RtDrawDesc &)draw
 {
     A840MTLCommandBuffer *cb = self.command;
@@ -2076,7 +2241,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
         [configuration.fragmentFunction.name containsString:@"fetch"]) {
         _usesFbfetch = YES;
     }
-    @synchronized (cb.owner) {
+    {
         if (_boundPipeline != state) {
             A840RtRenderStateDesc nextBlendState{};
             if (!pipelineBlend(configuration, &nextBlendState)) {
@@ -2169,55 +2334,109 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
             _lastBindVsGen = _vertexBindings->_generation;
             _lastBindFsGen = _fragmentBindings->_generation;
         }
-        /* Adreno 840 Color CCU is not coherent with TPL1/UCHE. Flush Color CCU + clean UCHE
-         * and invalidate CCU/UCHE before FetchedColor ([[color(N)]]) or self-sampling draws
-         * AFTER a prior draw in this pass (_drawCount > 0; pass entry already has clean CCU). */
-        BOOL needsCcuBarrier = NO;
+        /* Adreno 840 Color CCU is not coherent with TPL1/UCHE.
+         * Optimization (sys020):
+         *  1. Pure FetchedColor ([[color(N)]]) only reads gl_FragCoord.xy inside its own scissor:
+         *     skip the CCU barrier completely when disjoint from all dirty rects since last flush!
+         *  2. When no UAV writes occurred since last barrier (!_passHasUavWrite), emit ONLY
+         *     CCU_FLUSH_COLOR | UCHE_INV (keeping Color CCU hot & avoiding full UCHE L2 DRAM flush).
+         *  3. Never omit UCHE_CLEAN before UCHE_INV when _passHasUavWrite is true! */
+        BOOL isFetchedColor = NO;
+        BOOL isSelfSample = NO;
         if ([cb.owner.pipelineProvider respondsToSelector:@selector(planUsesFetchedColor:)] &&
             [cb.owner.pipelineProvider planUsesFetchedColor:state.plan]) {
             _usesFbfetch = YES;
-            if (_drawCount > 0u) needsCcuBarrier = YES;
+            isFetchedColor = YES;
         }
-        if (!needsCcuBarrier && _drawCount > 0u && _colorTextureCount > 0u) {
+        if (_drawCount > 0u && (_dirtyFullPass || _dirtyRectCount > 0u) && _colorTextureCount > 0u) {
             A840MTLBindings *bArr[2] = {_vertexBindings, _fragmentBindings};
-            for (uint32_t ci = 0u; ci < _colorTextureCount && !needsCcuBarrier; ++ci) {
+            for (uint32_t ci = 0u; ci < _colorTextureCount && !isSelfSample; ++ci) {
                 A840RtTexture *ct = nativeTexture(_colorTextures[ci], cb.owner);
                 if (!ct) continue;
                 const uint64_t targetBo = ct->bo_handle;
-                for (int bi = 0; bi < 2 && !needsCcuBarrier; ++bi) {
+                for (int bi = 0; bi < 2 && !isSelfSample; ++bi) {
                     A840MTLBindings *b = bArr[bi];
                     uint64_t lo = b->_texMaskLo;
                     while (lo) {
                         const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(lo));
                         lo &= lo - 1u;
                         A840RtTexture *rt = nativeTexture(b->_texs[idx], cb.owner);
-                        if (rt && rt->bo_handle == targetBo) { needsCcuBarrier = YES; break; }
+                        if (rt && rt->bo_handle == targetBo) { isSelfSample = YES; break; }
                     }
                     uint64_t hi = b->_texMaskHi;
-                    while (hi && !needsCcuBarrier) {
+                    while (hi && !isSelfSample) {
                         const uint32_t idx = 64u + static_cast<uint32_t>(__builtin_ctzll(hi));
                         hi &= hi - 1u;
                         A840RtTexture *rt = nativeTexture(b->_texs[idx], cb.owner);
-                        if (rt && rt->bo_handle == targetBo) { needsCcuBarrier = YES; break; }
+                        if (rt && rt->bo_handle == targetBo) { isSelfSample = YES; break; }
                     }
                 }
             }
         }
+        BOOL needsCcuBarrier = NO;
+        if (_drawCount > 0u && (_dirtyFullPass || _dirtyRectCount > 0u)) {
+            if (isSelfSample) {
+                needsCcuBarrier = YES;
+            } else if (isFetchedColor) {
+                if (_dirtyFullPass || _state.scissor_count != 1u) {
+                    needsCcuBarrier = YES;
+                } else {
+                    const A840Rect2D &cur = _state.scissors[0];
+                    for (uint32_t di = 0u; di < _dirtyRectCount; ++di) {
+                        if (a840RectsOverlap(cur, _dirtyRects[di])) {
+                            needsCcuBarrier = YES;
+                            break;
+                        }
+                    }
+                }
+                [cb.owner recordFbBarrierEmitted:needsCcuBarrier];
+            }
+        } else if (isFetchedColor) {
+            [cb.owner recordFbBarrierEmitted:NO];
+        }
         if (needsCcuBarrier) {
-            const A840RtStatus bst = a840_rt_render_barrier(
-                _native,
-                A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
-                A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV,
-                true, true);
+            const uint32_t mask = _passHasUavWrite
+                ? (A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
+                   A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV)
+                : (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
+            const A840RtStatus bst = a840_rt_render_barrier(_native, mask, true, true);
             if (bst != A840_RT_OK) {
                 [cb recordFailure:bst reason:[NSString stringWithFormat:@"render_ccu_barrier st=%d", (int)bst]];
                 return;
             }
+            _dirtyRectCount = 0u;
+            _dirtyFullPass = NO;
+            _passHasUavWrite = NO;
+        }
+        if (!_passHasUavWrite &&
+            [cb.owner.pipelineProvider respondsToSelector:@selector(planUsesUavWrite:)] &&
+            [cb.owner.pipelineProvider planUsesUavWrite:state.plan]) {
+            _passHasUavWrite = YES;
         }
         const A840RtStatus drawSt = a840_rt_render_draw(_native, &draw);
         if (drawSt != A840_RT_OK) {
             [cb recordFailure:drawSt reason:[NSString stringWithFormat:@"render_draw failed st=%d", (int)drawSt]];
             return;
+        }
+        if (!_dirtyFullPass) {
+            if (_state.scissor_count != 1u || _dirtyRectCount >= 32u) {
+                _dirtyFullPass = YES;
+            } else {
+                const A840Rect2D &s = _state.scissors[0];
+                if ((s.x == 0u && s.y == 0u && s.width >= _passWidth && s.height >= _passHeight) ||
+                    (s.width == 0u || s.height == 0u)) {
+                    if (s.width > 0u && s.height > 0u) _dirtyFullPass = YES;
+                } else {
+                    /* Pad by 16px X / 4px Y so 64B CCU cache-line neighbors stay coherent. */
+                    const uint32_t x0 = (s.x > 16u) ? (s.x - 16u) : 0u;
+                    const uint32_t y0 = (s.y > 4u) ? (s.y - 4u) : 0u;
+                    const uint64_t x1raw = (uint64_t)s.x + s.width + 16u;
+                    const uint64_t y1raw = (uint64_t)s.y + s.height + 4u;
+                    const uint32_t x1 = (x1raw > _passWidth && _passWidth > 0u) ? _passWidth : (uint32_t)x1raw;
+                    const uint32_t y1 = (y1raw > _passHeight && _passHeight > 0u) ? _passHeight : (uint32_t)y1raw;
+                    _dirtyRects[_dirtyRectCount++] = {x0, y0, (x1 > x0) ? (x1 - x0) : 0u, (y1 > y0) ? (y1 - y0) : 0u};
+                }
+            }
         }
         _drawCount++;
     }

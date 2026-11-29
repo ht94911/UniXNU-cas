@@ -45,6 +45,7 @@ static const uint8_t *a840B3a8Xr10Lut()
     MTLPurgeableState _purgeableState;
     int32_t _inFlightCount;
     BOOL _pendingAliasable;
+    os_unfair_lock _allocLock;
 }
 @synthesize label = _label;
 
@@ -54,6 +55,7 @@ static const uint8_t *a840B3a8Xr10Lut()
         _owner = owner;
         _options = options;
         _purgeableState = MTLPurgeableStateNonVolatile;
+        _allocLock = OS_UNFAIR_LOCK_INIT;
     }
     return self;
 }
@@ -73,10 +75,11 @@ static const uint8_t *a840B3a8Xr10Lut()
 - (void)dealloc
 {
     if (_heapSubAlloc) {
-        @synchronized (_owner) {
-            a840_heap_suballoc_release(_heapSubAlloc);
-        }
+        os_unfair_lock_t lock = _owningHeap ? [_owningHeap heapLockPtr] : &_allocLock;
+        os_unfair_lock_lock(lock);
+        a840_heap_suballoc_release(_heapSubAlloc);
         _heapSubAlloc = nullptr;
+        os_unfair_lock_unlock(lock);
     }
 }
 
@@ -99,41 +102,46 @@ static const uint8_t *a840B3a8Xr10Lut()
 - (BOOL)isAliasable
 {
     if (!_heapSubAlloc) return NO;
-    @synchronized (_owner) {
-        return (_pendingAliasable || a840_heap_suballoc_is_aliasable(_heapSubAlloc)) ? YES : NO;
-    }
+    os_unfair_lock_t lock = _owningHeap ? [_owningHeap heapLockPtr] : &_allocLock;
+    os_unfair_lock_lock(lock);
+    const BOOL res = (_pendingAliasable || a840_heap_suballoc_is_aliasable(_heapSubAlloc)) ? YES : NO;
+    os_unfair_lock_unlock(lock);
+    return res;
 }
 
 - (void)retainInFlightUse
 {
     if (!_heapSubAlloc) return;
-    @synchronized (_owner) {
-        _inFlightCount++;
-    }
+    os_unfair_lock_t lock = _owningHeap ? [_owningHeap heapLockPtr] : &_allocLock;
+    os_unfair_lock_lock(lock);
+    _inFlightCount++;
+    os_unfair_lock_unlock(lock);
 }
 
 - (void)releaseInFlightUse
 {
     if (!_heapSubAlloc) return;
-    @synchronized (_owner) {
-        if (_inFlightCount > 0) _inFlightCount--;
-        if (_inFlightCount == 0 && _pendingAliasable) {
-            _pendingAliasable = NO;
-            (void)a840_heap_suballoc_make_aliasable(_heapSubAlloc);
-        }
+    os_unfair_lock_t lock = _owningHeap ? [_owningHeap heapLockPtr] : &_allocLock;
+    os_unfair_lock_lock(lock);
+    if (_inFlightCount > 0) _inFlightCount--;
+    if (_inFlightCount == 0 && _pendingAliasable) {
+        _pendingAliasable = NO;
+        (void)a840_heap_suballoc_make_aliasable(_heapSubAlloc);
     }
+    os_unfair_lock_unlock(lock);
 }
 
 - (void)makeAliasable
 {
     if (!_heapSubAlloc) return;
-    @synchronized (_owner) {
-        if (_inFlightCount > 0) {
-            _pendingAliasable = YES;
-        } else {
-            (void)a840_heap_suballoc_make_aliasable(_heapSubAlloc);
-        }
+    os_unfair_lock_t lock = _owningHeap ? [_owningHeap heapLockPtr] : &_allocLock;
+    os_unfair_lock_lock(lock);
+    if (_inFlightCount > 0) {
+        _pendingAliasable = YES;
+    } else {
+        (void)a840_heap_suballoc_make_aliasable(_heapSubAlloc);
     }
+    os_unfair_lock_unlock(lock);
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
@@ -215,7 +223,7 @@ static const uint8_t *a840B3a8Xr10Lut()
 {
     const NSUInteger len = self.length;
     if (_native) {
-        @synchronized (self.owner) { a840_rt_buffer_release(_native); }
+        a840_rt_buffer_release(_native);
         _native = nullptr;
     }
     if (_deallocator && _noCopyPointer) {
@@ -277,10 +285,8 @@ static const uint8_t *a840B3a8Xr10Lut()
     a840_fill_rt_swizzle_from_mtl(descriptor.swizzle, &rtdesc.custom_swizzle, rtdesc.swizzle);
 
     A840RtTexture *rtTex = nullptr;
-    @synchronized (self.owner) {
-        if (a840_rt_texture_create_on_buffer(self.owner.runtime, _native, (uint64_t)offset, &rtdesc, &rtTex) != A840_RT_OK) {
-            return nil;
-        }
+    if (a840_rt_texture_create_on_buffer(self.owner.runtime, _native, (uint64_t)offset, &rtdesc, &rtTex) != A840_RT_OK) {
+        return nil;
     }
     return [[A840MTLTexture alloc] initWithOwner:self.owner
                                           native:rtTex
@@ -323,6 +329,13 @@ static const uint8_t *a840B3a8Xr10Lut()
     size_t _b3a8Plane1Row;
     uint32_t _lastB3a8Seed;
     BOOL _hasB3a8Seed;
+    BOOL _isRowShadow;
+    size_t _rowShadowPlaneOffset;
+    size_t _rowShadowBytesPerRow;
+    uint32_t _lastRowShadowSeed;
+    BOOL _hasRowShadowSeed;
+    BOOL _rowShadowGpuDirty;
+    os_unfair_lock _shadowLock;
 }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner native:(A840RtTexture *)texture
@@ -351,6 +364,7 @@ static const uint8_t *a840B3a8Xr10Lut()
         _viewLevelRange = NSMakeRange(0u, descriptor.mipmapLevelCount ?: 1u);
         _viewSliceRange = NSMakeRange(0u, descriptor.arrayLength ?: 1u);
         _swizzle = descriptor.swizzle;
+        _shadowLock = OS_UNFAIR_LOCK_INIT;
     }
     return self;
 }
@@ -456,9 +470,8 @@ static uint32_t a840MapTextureType(MTLTextureType t)
 {
     if (!(self = [super initWithOwner:parent.owner options:parent.resourceOptions])) return nil;
     _parentTexture = parent;
-    if (parent.isB3a8Plane0) {
-        [parent syncB3a8CpuContentIfNeeded];
-    }
+    _shadowLock = OS_UNFAIR_LOCK_INIT;
+    [parent syncCpuShadowIfNeeded];
     if (parent.native) {
         const uint32_t backingFmt = a840_canonical_backing_pixel_format((uint32_t)pixelFormat);
         const uint32_t a840Type = a840MapTextureType(textureType);
@@ -471,16 +484,14 @@ static uint32_t a840MapTextureType(MTLTextureType t)
         const bool isDefaultSwz = (swz[0] == A840_SWIZZLE_R && swz[1] == A840_SWIZZLE_G &&
                                    swz[2] == A840_SWIZZLE_B && swz[3] == A840_SWIZZLE_A);
         A840RtTexture *viewTex = nullptr;
-        @synchronized (self.owner) {
-            if (a840_rt_texture_create_view(self.owner.runtime, parent.native, backingFmt, a840Type,
-                                            (uint32_t)levelRange.location, (uint32_t)(levelRange.length ?: 1u),
-                                            (uint32_t)sliceRange.location, (uint32_t)(sliceRange.length ?: 1u),
-                                            !isDefaultSwz, swz, &viewTex) == A840_RT_OK && viewTex) {
-                _native = viewTex;
-            } else {
-                _native = parent.native;
-                a840_rt_texture_retain(_native);
-            }
+        if (a840_rt_texture_create_view(self.owner.runtime, parent.native, backingFmt, a840Type,
+                                        (uint32_t)levelRange.location, (uint32_t)(levelRange.length ?: 1u),
+                                        (uint32_t)sliceRange.location, (uint32_t)(sliceRange.length ?: 1u),
+                                        !isDefaultSwz, swz, &viewTex) == A840_RT_OK && viewTex) {
+            _native = viewTex;
+        } else {
+            _native = parent.native;
+            a840_rt_texture_retain(_native);
         }
     }
     _descriptor = [parent->_descriptor copy];
@@ -517,20 +528,23 @@ static uint32_t a840MapTextureType(MTLTextureType t)
         _surfaceHandle = A840_SYS_INVALID_HANDLE;
     }
     if (_memorylessNative) {
-        @synchronized (self.owner) { a840_ubwc_texture_destroy(_memorylessNative); }
+        a840_ubwc_texture_destroy(_memorylessNative);
         _memorylessNative = nullptr;
     }
     A840RtTexture *orig = _iosurfaceNative ? _iosurfaceNative : _native;
     _native = nullptr;
     _iosurfaceNative = nullptr;
     if (_b3a8Shadow) {
-        @synchronized (self.owner) { a840_rt_texture_release(_b3a8Shadow); }
+        a840_rt_texture_release(_b3a8Shadow);
         _b3a8Shadow = nullptr;
     }
     if (orig) {
-        @synchronized (self.owner) { a840_rt_texture_release(orig); }
+        a840_rt_texture_release(orig);
     }
-    _surfaceBoBox = nil;
+    if (_surfaceBoBox) {
+        [self.owner releaseSurfaceBoBox:_surfaceBoBox];
+        _surfaceBoBox = nil;
+    }
     if (_iosurface) {
         CFRelease(_iosurface);
         _iosurface = nullptr;
@@ -540,6 +554,7 @@ static uint32_t a840MapTextureType(MTLTextureType t)
 - (IOSurfaceRef)iosurface { return _iosurface; }
 - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
 - (BOOL)isB3a8Plane0 { return _isB3a8Plane0; }
+- (BOOL)isRowShadow { return _isRowShadow; }
 
 - (void)configureB3a8Plane0Offset:(size_t)plane0Offset
                         plane0Row:(size_t)plane0Row
@@ -555,23 +570,129 @@ static uint32_t a840MapTextureType(MTLTextureType t)
     [self syncB3a8CpuContentIfNeeded];
 }
 
+- (void)configureRowShadowPlaneOffset:(size_t)planeOffset rowBytes:(size_t)rowBytes
+{
+    _isRowShadow = YES;
+    _rowShadowPlaneOffset = planeOffset;
+    _rowShadowBytesPerRow = rowBytes;
+    _hasRowShadowSeed = NO;
+    _rowShadowGpuDirty = NO;
+    [self syncRowShadowIfNeeded];
+}
+
+- (void)syncRowShadowIfNeeded
+{
+    if (!_isRowShadow || !_iosurface || !_native || !_native->cpu_ptr || !_native->format_caps) return;
+    const uint32_t seed = IOSurfaceGetSeed(_iosurface);
+    os_unfair_lock_lock(&_shadowLock);
+    if (_rowShadowGpuDirty || (_hasRowShadowSeed && seed == _lastRowShadowSeed)) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
+    }
+    void *basePtr = IOSurfaceGetBaseAddress(_iosurface);
+    const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
+    const uint32_t w = _native->width;
+    const uint32_t h = _native->height;
+    const uint32_t bw = _native->format_caps->block_width ? _native->format_caps->block_width : 1u;
+    const uint32_t bh = _native->format_caps->block_height ? _native->format_caps->block_height : 1u;
+    const size_t blockBytes = _native->format_caps->block_bits / 8u;
+    const size_t blocksX = ((size_t)w + bw - 1u) / bw;
+    const size_t blocksY = ((size_t)h + bh - 1u) / bh;
+    const size_t copyBytes = blocksX * blockBytes;
+    const size_t srcRow = _rowShadowBytesPerRow ? _rowShadowBytesPerRow : copyBytes;
+    const size_t dstRow = _native->pitch_bytes;
+    if (basePtr && copyBytes > 0u && copyBytes <= srcRow && copyBytes <= dstRow &&
+        blocksY > 0u &&
+        _rowShadowPlaneOffset + (blocksY - 1u) * srcRow + copyBytes <= allocSize &&
+        (blocksY - 1u) * dstRow + copyBytes <= _native->alloc_bytes) {
+        const auto *src = static_cast<const uint8_t *>(basePtr) + _rowShadowPlaneOffset;
+        auto *dst = static_cast<uint8_t *>(_native->cpu_ptr);
+        for (size_t row = 0u; row < blocksY; ++row) {
+            std::memcpy(dst + row * dstRow, src + row * srcRow, copyBytes);
+        }
+        _lastRowShadowSeed = seed;
+        _hasRowShadowSeed = YES;
+    }
+    os_unfair_lock_unlock(&_shadowLock);
+}
+
+- (void)flushRowShadowToSurfaceIfNeeded
+{
+    if (_parentTexture) [_parentTexture flushRowShadowToSurfaceIfNeeded];
+    if (!_isRowShadow || !_iosurface || !_native || !_native->cpu_ptr || !_native->format_caps) return;
+    os_unfair_lock_lock(&_shadowLock);
+    if (!_rowShadowGpuDirty) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
+    }
+    void *basePtr = IOSurfaceGetBaseAddress(_iosurface);
+    const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
+    const uint32_t w = _native->width;
+    const uint32_t h = _native->height;
+    const uint32_t bw = _native->format_caps->block_width ? _native->format_caps->block_width : 1u;
+    const uint32_t bh = _native->format_caps->block_height ? _native->format_caps->block_height : 1u;
+    const size_t blockBytes = _native->format_caps->block_bits / 8u;
+    const size_t blocksX = ((size_t)w + bw - 1u) / bw;
+    const size_t blocksY = ((size_t)h + bh - 1u) / bh;
+    const size_t copyBytes = blocksX * blockBytes;
+    const size_t dstRow = _rowShadowBytesPerRow ? _rowShadowBytesPerRow : copyBytes;
+    const size_t srcRow = _native->pitch_bytes;
+    if (basePtr && copyBytes > 0u && copyBytes <= dstRow && copyBytes <= srcRow &&
+        blocksY > 0u &&
+        _rowShadowPlaneOffset + (blocksY - 1u) * dstRow + copyBytes <= allocSize &&
+        (blocksY - 1u) * srcRow + copyBytes <= _native->alloc_bytes) {
+        const auto *src = static_cast<const uint8_t *>(_native->cpu_ptr);
+        auto *dst = static_cast<uint8_t *>(basePtr) + _rowShadowPlaneOffset;
+        for (size_t row = 0u; row < blocksY; ++row) {
+            std::memcpy(dst + row * dstRow, src + row * srcRow, copyBytes);
+        }
+        _lastRowShadowSeed = IOSurfaceGetSeed(_iosurface);
+        _hasRowShadowSeed = YES;
+    }
+    _rowShadowGpuDirty = NO;
+    os_unfair_lock_unlock(&_shadowLock);
+}
+
 - (void)markB3a8GpuWriteTarget
 {
     if (!_isB3a8Plane0 || !_iosurfaceNative) return;
-    @synchronized (self.owner) {
-        _native = _iosurfaceNative;
-        if (_iosurface) {
-            _lastB3a8Seed = IOSurfaceGetSeed(_iosurface);
-            _hasB3a8Seed = YES;
-        }
+    os_unfair_lock_lock(&_shadowLock);
+    _native = _iosurfaceNative;
+    if (_iosurface) {
+        _lastB3a8Seed = IOSurfaceGetSeed(_iosurface);
+        _hasB3a8Seed = YES;
     }
+    os_unfair_lock_unlock(&_shadowLock);
+}
+
+- (void)markGpuWriteTarget
+{
+    if (_parentTexture) [_parentTexture markGpuWriteTarget];
+    if (_isB3a8Plane0) [self markB3a8GpuWriteTarget];
+    if (_isRowShadow) {
+        os_unfair_lock_lock(&_shadowLock);
+        _rowShadowGpuDirty = YES;
+        os_unfair_lock_unlock(&_shadowLock);
+    }
+}
+
+- (void)syncCpuShadowIfNeeded
+{
+    if (_parentTexture) [_parentTexture syncCpuShadowIfNeeded];
+    if (_isB3a8Plane0) [self syncB3a8CpuContentIfNeeded];
+    if (_isRowShadow) [self syncRowShadowIfNeeded];
 }
 
 - (void)syncB3a8CpuContentIfNeeded
 {
     if (!_isB3a8Plane0 || !_iosurface || !_iosurfaceNative) return;
     const uint32_t seed = IOSurfaceGetSeed(_iosurface);
-    if (_hasB3a8Seed && seed == _lastB3a8Seed) return;
+    os_unfair_lock_lock(&_shadowLock);
+    if (_hasB3a8Seed && seed == _lastB3a8Seed) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
+    }
+    os_unfair_lock_unlock(&_shadowLock);
     void *basePtr = IOSurfaceGetBaseAddress(_iosurface);
     const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
     const uint32_t w = _iosurfaceNative->width;
@@ -598,51 +719,53 @@ static uint32_t a840MapTextureType(MTLTextureType t)
             if ((row0[x] & 0xc0000000u) != 0u) p0HighBits++;
         }
     }
-    @synchronized (self.owner) {
-        if (p1NonZero == 0u || p0HighBits > 0u) {
-            _native = _iosurfaceNative;
-            _lastB3a8Seed = seed;
-            _hasB3a8Seed = YES;
-            return;
-        }
-        if (!_b3a8Shadow) {
-            A840RtTextureDesc sdesc{};
-            sdesc.mtl_pixel_format = _iosurfaceNative->mtl_pixel_format;
-            sdesc.tex_type = A840_TEX_2D;
-            sdesc.width = w;
-            sdesc.height = h;
-            sdesc.depth = 1u;
-            sdesc.array_layers = 1u;
-            sdesc.mip_levels = 1u;
-            sdesc.samples = 1u;
-            sdesc.tile_mode = A840_TILE_LINEAR;
-            sdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_CPU_VISIBLE;
-            if (a840_rt_texture_create(self.owner.runtime, &sdesc, &_b3a8Shadow) != A840_RT_OK ||
-                !_b3a8Shadow || !_b3a8Shadow->cpu_ptr) {
-                if (_b3a8Shadow) { a840_rt_texture_release(_b3a8Shadow); _b3a8Shadow = nullptr; }
-                return;
-            }
-        }
-        const uint8_t *lut = a840B3a8Xr10Lut();
-        auto *dstBase = static_cast<uint8_t *>(_b3a8Shadow->cpu_ptr);
-        const uint32_t dstPitch = _b3a8Shadow->pitch_bytes;
-        for (uint32_t y = 0u; y < h; ++y) {
-            const auto *src0 = reinterpret_cast<const uint32_t *>(p0Base + (size_t)y * _b3a8Plane0Row);
-            const uint8_t *src1 = p1Base + (size_t)y * _b3a8Plane1Row;
-            auto *dst = reinterpret_cast<uint32_t *>(dstBase + (size_t)y * dstPitch);
-            for (uint32_t x = 0u; x < w; ++x) {
-                const uint32_t p = src0[x];
-                const uint32_t b = lut[p & 0x3ffu];
-                const uint32_t g = lut[(p >> 10u) & 0x3ffu];
-                const uint32_t r = lut[(p >> 20u) & 0x3ffu];
-                const uint32_t a = src1[x];
-                dst[x] = b | (g << 8u) | (r << 16u) | (a << 24u);
-            }
-        }
-        _native = _b3a8Shadow;
+    os_unfair_lock_lock(&_shadowLock);
+    if (p1NonZero == 0u || p0HighBits > 0u) {
+        _native = _iosurfaceNative;
         _lastB3a8Seed = seed;
         _hasB3a8Seed = YES;
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
     }
+    if (!_b3a8Shadow) {
+        A840RtTextureDesc sdesc{};
+        sdesc.mtl_pixel_format = _iosurfaceNative->mtl_pixel_format;
+        sdesc.tex_type = A840_TEX_2D;
+        sdesc.width = w;
+        sdesc.height = h;
+        sdesc.depth = 1u;
+        sdesc.array_layers = 1u;
+        sdesc.mip_levels = 1u;
+        sdesc.samples = 1u;
+        sdesc.tile_mode = A840_TILE_LINEAR;
+        sdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_CPU_VISIBLE;
+        if (a840_rt_texture_create(self.owner.runtime, &sdesc, &_b3a8Shadow) != A840_RT_OK ||
+            !_b3a8Shadow || !_b3a8Shadow->cpu_ptr) {
+            if (_b3a8Shadow) { a840_rt_texture_release(_b3a8Shadow); _b3a8Shadow = nullptr; }
+            os_unfair_lock_unlock(&_shadowLock);
+            return;
+        }
+    }
+    const uint8_t *lut = a840B3a8Xr10Lut();
+    auto *dstBase = static_cast<uint8_t *>(_b3a8Shadow->cpu_ptr);
+    const uint32_t dstPitch = _b3a8Shadow->pitch_bytes;
+    for (uint32_t y = 0u; y < h; ++y) {
+        const auto *src0 = reinterpret_cast<const uint32_t *>(p0Base + (size_t)y * _b3a8Plane0Row);
+        const uint8_t *src1 = p1Base + (size_t)y * _b3a8Plane1Row;
+        auto *dst = reinterpret_cast<uint32_t *>(dstBase + (size_t)y * dstPitch);
+        for (uint32_t x = 0u; x < w; ++x) {
+            const uint32_t p = src0[x];
+            const uint32_t b = lut[p & 0x3ffu];
+            const uint32_t g = lut[(p >> 10u) & 0x3ffu];
+            const uint32_t r = lut[(p >> 20u) & 0x3ffu];
+            const uint32_t a = src1[x];
+            dst[x] = b | (g << 8u) | (r << 16u) | (a << 24u);
+        }
+    }
+    _native = _b3a8Shadow;
+    _lastB3a8Seed = seed;
+    _hasB3a8Seed = YES;
+    os_unfair_lock_unlock(&_shadowLock);
 }
 - (MTLTextureType)textureType { return _viewTextureType; }
 - (MTLPixelFormat)pixelFormat { return _viewPixelFormat; }
@@ -737,6 +860,7 @@ static uint32_t a840MapTextureType(MTLTextureType t)
           bytes:(void *)bytes rowBytes:(NSUInteger)rowBytes
           write:(BOOL)write
 {
+    if (!write) [self syncCpuShadowIfNeeded];
     const auto x = region.origin.x, y = region.origin.y;
     const auto width = region.size.width, height = region.size.height;
     if (!_native || !_native->format_caps)
@@ -770,7 +894,14 @@ static uint32_t a840MapTextureType(MTLTextureType t)
         user += rowBytes;
     }
     if (write && _iosurface) {
-        sys_dcache_flush(surfaceStart, blocksY * (size_t)subPitch);
+        if (_isRowShadow) {
+            os_unfair_lock_lock(&_shadowLock);
+            _rowShadowGpuDirty = YES;
+            os_unfair_lock_unlock(&_shadowLock);
+            [self flushRowShadowToSurfaceIfNeeded];
+        } else {
+            sys_dcache_flush(surfaceStart, blocksY * (size_t)subPitch);
+        }
     }
 }
 
@@ -820,10 +951,23 @@ static uint32_t clampAnisoPow2(NSUInteger raw)
     return p;
 }
 
+typedef struct A840SamplerLodKey {
+    float lodMin;
+    float lodMax;
+    float lodBias;
+    bool valid;
+} A840SamplerLodKey;
+
 @implementation A840MTLSamplerState {
     A840MTLDevice *_owner;
     MTLSamplerDescriptor *_descriptor;
     uint32_t _words[A840_SAMP_CONST_DWORDS];
+    A840SampDescInput _packInput;
+    uint32_t _fastBorder;
+    os_unfair_lock _overrideLock;
+    A840SamplerLodKey _overrideKeys[4];
+    A840MTLSamplerState *_overrideSamplers[4];
+    uint32_t _overrideNext;
 }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner descriptor:(MTLSamplerDescriptor *)descriptor
@@ -883,6 +1027,11 @@ static uint32_t clampAnisoPow2(NSUInteger raw)
     if (a840_encode_samp_const(&input, _words) != A840_EMIT_OK) return nil;
     /* A8XX_TEX_SAMP_2: bit 0 = FASTBORDERCOLOREN, bits 1..2 = FASTBORDERCOLOR. */
     _words[2] |= 1u | ((fastBorder & 3u) << 1u);
+    _packInput = input;
+    _fastBorder = fastBorder;
+    _overrideLock = OS_UNFAIR_LOCK_INIT;
+    std::memset(_overrideKeys, 0, sizeof(_overrideKeys));
+    _overrideNext = 0u;
     _owner = owner;
     MTLSamplerDescriptor *stored = [descriptor copy];
     if (stored) {
@@ -891,6 +1040,77 @@ static uint32_t clampAnisoPow2(NSUInteger raw)
     }
     _descriptor = stored;
     return self;
+}
+
+- (instancetype)initDerivedFrom:(A840MTLSamplerState *)base
+                         minLod:(float)minLod
+                         maxLod:(float)maxLod
+                        lodBias:(float)lodBias
+{
+    if (!(self = [super init])) return nil;
+    A840SampDescInput input = base->_packInput;
+    input.min_lod = minLod;
+    input.max_lod = maxLod;
+    input.lod_bias = lodBias;
+    if (a840_encode_samp_const(&input, _words) != A840_EMIT_OK) return nil;
+    _words[2] |= 1u | ((base->_fastBorder & 3u) << 1u);
+    _packInput = input;
+    _fastBorder = base->_fastBorder;
+    _overrideLock = OS_UNFAIR_LOCK_INIT;
+    std::memset(_overrideKeys, 0, sizeof(_overrideKeys));
+    _overrideNext = 0u;
+    _owner = base->_owner;
+    _descriptor = base->_descriptor;
+    return self;
+}
+
+- (A840MTLSamplerState *)samplerWithLodMinClamp:(float)lodMinClamp
+                                   lodMaxClamp:(float)lodMaxClamp
+                                       lodBias:(float)lodBias
+                                       hasBias:(BOOL)hasBias
+{
+    const BOOL norm = _descriptor ? _descriptor.normalizedCoordinates : YES;
+    const float kMaxLod = 4095.0f / 256.0f;
+    float minLod = norm ? lodMinClamp : 0.0f;
+    float maxLod = norm ? lodMaxClamp : 0.0f;
+    if (!(minLod >= 0.0f)) minLod = 0.0f;
+    if (minLod > kMaxLod) minLod = kMaxLod;
+    if (!(maxLod >= minLod)) maxLod = minLod;
+    if (maxLod > kMaxLod) maxLod = kMaxLod;
+    float bias = (norm && hasBias) ? lodBias : _packInput.lod_bias;
+    if (!std::isfinite(bias)) bias = 0.0f;
+    if (bias < -16.0f) bias = -16.0f;
+    if (bias > 15.996f) bias = 15.996f;
+
+    if (minLod == _packInput.min_lod && maxLod == _packInput.max_lod && bias == _packInput.lod_bias) {
+        return self;
+    }
+    os_unfair_lock_lock(&_overrideLock);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (_overrideKeys[i].valid &&
+            _overrideKeys[i].lodMin == minLod &&
+            _overrideKeys[i].lodMax == maxLod &&
+            _overrideKeys[i].lodBias == bias &&
+            _overrideSamplers[i]) {
+            A840MTLSamplerState *hit = _overrideSamplers[i];
+            os_unfair_lock_unlock(&_overrideLock);
+            return hit;
+        }
+    }
+    os_unfair_lock_unlock(&_overrideLock);
+
+    A840MTLSamplerState *derived = [[A840MTLSamplerState alloc] initDerivedFrom:self
+                                                                         minLod:minLod
+                                                                         maxLod:maxLod
+                                                                        lodBias:bias];
+    if (!derived) return self;
+    os_unfair_lock_lock(&_overrideLock);
+    const uint32_t slot = _overrideNext & 3u;
+    _overrideNext = (slot + 1u) & 3u;
+    _overrideKeys[slot] = {minLod, maxLod, bias, true};
+    _overrideSamplers[slot] = derived;
+    os_unfair_lock_unlock(&_overrideLock);
+    return derived;
 }
 - (id<MTLDevice>)device { return _owner; }
 - (NSString *)label { return _descriptor.label; }

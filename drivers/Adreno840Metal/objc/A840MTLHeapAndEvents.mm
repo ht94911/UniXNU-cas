@@ -58,6 +58,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
 
 @implementation A840MTLHeap {
     MTLHeapDescriptor *_descriptor;
+    os_unfair_lock _heapLock;
 }
 @synthesize label = _label;
 
@@ -68,6 +69,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
     }
     _owner = owner;
     _descriptor = [descriptor copy];
+    _heapLock = OS_UNFAIR_LOCK_INIT;
 
     A840HeapDesc hdesc{};
     hdesc.type = (descriptor.type == MTLHeapTypePlacement) ? A840_HEAP_TYPE_PLACEMENT : A840_HEAP_TYPE_AUTOMATIC;
@@ -96,6 +98,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
 {
     return (_owner && _owner.systemFrontend) ? a840_sys_heap_resolve(_owner.systemFrontend, _heapHandle) : nullptr;
 }
+- (os_unfair_lock_t)heapLockPtr { return &_heapLock; }
 
 - (id<MTLDevice>)device { return _owner; }
 - (MTLStorageMode)storageMode { return _descriptor.storageMode; }
@@ -146,13 +149,16 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
     bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE | A840_BUF_USAGE_SHADER;
     A840HeapSubAlloc *sub = nullptr;
     A840RtBuffer *subBuf = nullptr;
-    @synchronized (_owner) {
-        if (a840_heap_alloc_buffer(h, &bdesc, &sub) != A840_RT_OK || !sub) return nil;
-        if (a840_rt_buffer_create_subview(_owner.runtime, h->backing_bo, sub->offset,
-                                          (uint64_t)length, &subBuf) != A840_RT_OK || !subBuf) {
-            a840_heap_suballoc_release(sub);
-            return nil;
-        }
+    os_unfair_lock_lock(&_heapLock);
+    const A840RtStatus allocSt = a840_heap_alloc_buffer(h, &bdesc, &sub);
+    os_unfair_lock_unlock(&_heapLock);
+    if (allocSt != A840_RT_OK || !sub) return nil;
+    if (a840_rt_buffer_create_subview(_owner.runtime, h->backing_bo, sub->offset,
+                                      (uint64_t)length, &subBuf) != A840_RT_OK || !subBuf) {
+        os_unfair_lock_lock(&_heapLock);
+        a840_heap_suballoc_release(sub);
+        os_unfair_lock_unlock(&_heapLock);
+        return nil;
     }
     return [[A840MTLBuffer alloc] initWithOwner:_owner heap:self subAlloc:sub native:subBuf options:options];
 }
@@ -212,13 +218,16 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
     a840_fill_rt_swizzle_from_mtl(desc.swizzle, &rtdesc.custom_swizzle, rtdesc.swizzle);
     A840HeapSubAlloc *sub = nullptr;
     A840RtTexture *rtTex = nullptr;
-    @synchronized (_owner) {
-        if (a840_heap_alloc_texture(h, &tdesc, &sub) != A840_RT_OK || !sub) return nil;
-        if (a840_rt_texture_create_on_buffer(_owner.runtime, h->backing_bo, sub->offset,
-                                             &rtdesc, &rtTex) != A840_RT_OK || !rtTex) {
-            a840_heap_suballoc_release(sub);
-            return nil;
-        }
+    os_unfair_lock_lock(&_heapLock);
+    const A840RtStatus allocSt = a840_heap_alloc_texture(h, &tdesc, &sub);
+    os_unfair_lock_unlock(&_heapLock);
+    if (allocSt != A840_RT_OK || !sub) return nil;
+    if (a840_rt_texture_create_on_buffer(_owner.runtime, h->backing_bo, sub->offset,
+                                         &rtdesc, &rtTex) != A840_RT_OK || !rtTex) {
+        os_unfair_lock_lock(&_heapLock);
+        a840_heap_suballoc_release(sub);
+        os_unfair_lock_unlock(&_heapLock);
+        return nil;
     }
     return [[A840MTLTexture alloc] initWithOwner:_owner heap:self subAlloc:sub native:rtTex descriptor:desc];
 }

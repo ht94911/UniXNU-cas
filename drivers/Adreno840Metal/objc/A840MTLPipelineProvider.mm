@@ -22,6 +22,7 @@
 #include <pthread.h>
 #include <cstdio>
 #include <cstdlib>
+#include <stdlib.h>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -875,14 +876,17 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
             a840_compile_stage_free(&stages[i]);
         }
     };
-    A840MTLDevice *dev = ownerDevice;
-    if (dev) {
-        @synchronized (dev) { releaseAll(); }
-    } else {
-        releaseAll();
-    }
+    (void)ownerDevice;
+    releaseAll();
 }
 @end
+
+static inline uint64_t a840PipeNowUs(void)
+{
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000) + static_cast<uint64_t>(ts.tv_nsec) / 1000u;
+}
 
 @implementation A840MTLNativePipelineProvider {
     NmbDevice *_translator;
@@ -890,6 +894,8 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     BOOL _compileLockInit;
     NSMutableDictionary<NSData *, A840MTLCompiledPlan *> *_renderCache;
     NSMutableDictionary<NSData *, A840MTLCompiledPlan *> *_computeCache;
+    std::atomic<uint64_t> _compileCount;
+    std::atomic<uint64_t> _compileTotalUs;
 }
 
 - (instancetype)init
@@ -905,7 +911,36 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     }
     _renderCache = [NSMutableDictionary new];
     _computeCache = [NSMutableDictionary new];
+    _compileCount.store(0u, std::memory_order_relaxed);
+    _compileTotalUs.store(0u, std::memory_order_relaxed);
     return self;
+}
+
+- (void)recordCompileDurationUs:(uint64_t)us forDevice:(A840MTLDevice *)device
+{
+    const uint64_t n = _compileCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint64_t totUs = _compileTotalUs.fetch_add(us, std::memory_order_relaxed) + us;
+    if (device && device.processRole != A840_SYS_ROLE_RENDER_SERVER &&
+        (n == 10u || n == 50u || n == 100u || n == 250u)) {
+        char msg[96] = {};
+        snprintf(msg, sizeof(msg), "A840COMP %s n=%llu t=%llums",
+                 getprogname() ?: "?", (unsigned long long)n, (unsigned long long)(totUs / 1000u));
+        a840diag::reportText(msg);
+    }
+}
+
+- (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs
+{
+    if (count) *count = _compileCount.load(std::memory_order_relaxed);
+    if (totalUs) *totalUs = _compileTotalUs.load(std::memory_order_relaxed);
+}
+
+- (BOOL)planUsesUavWrite:(id)planObj
+{
+    if (![planObj isKindOfClass:[A840MTLCompiledPlan class]]) return NO;
+    auto *plan = static_cast<A840MTLCompiledPlan *>(planObj);
+    return (plan->ioInfo[0].bindless_uav != 0u ||
+            (plan->stageCount > 1u && plan->ioInfo[1].bindless_uav != 0u)) ? YES : NO;
 }
 
 - (void)invalidateCachesForDevice:(A840MTLDevice *)device
@@ -1720,6 +1755,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         *descriptor = hit->computeDesc;
         return hit;
     }
+    const uint64_t tCompStartUs = a840PipeNowUs();
     NmbSpirvResult *spv = nmb_compile_compute_spirv_v3(
         _translator, lib, entry,
         ffiConsts.empty() ? nullptr : ffiConsts.data(), ffiConsts.size(),
@@ -1866,6 +1902,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     descriptor->linear_dispatch = true;
     plan->computeDesc = *descriptor;
     if (_computeCache.count < 512u) _computeCache[cacheKey] = plan;
+    [self recordCompileDurationUs:(a840PipeNowUs() - tCompStartUs) forDevice:device];
     return plan;
 }
 
@@ -2155,8 +2192,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
             colorMask |= (1u << i);
             NmbColorAttachmentDesc &cs = rdescV3.color_states[i];
             cs.pixel_format = fmt;
-            cs.write_mask = static_cast<uint32_t>(att.writeMask) & 0xfu;
-            cs.blending_enabled = att.isBlendingEnabled ? 1u : 0u;
+            cs.write_mask = hasFs ? (static_cast<uint32_t>(att.writeMask) & 0xfu) : 0u;
+            cs.blending_enabled = (hasFs && att.isBlendingEnabled) ? 1u : 0u;
             cs.src_rgb_factor = static_cast<uint32_t>(att.sourceRGBBlendFactor);
             cs.dst_rgb_factor = static_cast<uint32_t>(att.destinationRGBBlendFactor);
             cs.rgb_blend_op = static_cast<uint32_t>(att.rgbBlendOperation);
@@ -2171,7 +2208,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         rdesc.color_attachment_count = 1u;
         rdesc.color_mtl_formats[0] = static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm);
         rdescV3.color_states[0].pixel_format = static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm);
-        rdescV3.color_states[0].write_mask = 0xfu;
+        rdescV3.color_states[0].write_mask = hasFs ? 0xfu : 0u;
         colorMask = 1u;
     }
 
@@ -2260,6 +2297,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         return hit;
     }
 
+    const uint64_t tRpStartUs = a840PipeNowUs();
     NmbSpirvResult *spv = nmb_compile_render_spirv_v3(
         _translator,
         vsLib, vsName, vsConsts.empty() ? nullptr : vsConsts.data(), vsConsts.size(),
@@ -2521,6 +2559,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     descriptor->fs_private_offset = 0u;
     plan->graphicsDesc = *descriptor;
     if (_renderCache.count < 512u) _renderCache[cacheKey] = plan;
+    [self recordCompileDurationUs:(a840PipeNowUs() - tRpStartUs) forDevice:device];
     return plan;
 }
 
@@ -2722,15 +2761,32 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
         }
         const uint32_t metalBufIdx = refVi ? refVi->metal_buffer_index : (attr ? attr->buffer_index : 0u);
         const uint32_t attrOffset = refVi ? refVi->offset : (attr ? attr->offset : 0u);
-        const bool isConstStep = refVi ? (refVi->stride == 0u || (refVi->input_rate == 1u && refVi->divisor == 0u))
-                                       : (layout && layout->step_function == 0u);
+        const NmbVertexLayout *dynLayout = layout;
+        if (!dynLayout) {
+            for (uint32_t l = 0u; l < plan->vertexLayoutCount; ++l) {
+                if (plan->vertexLayouts[l].buffer_index == metalBufIdx) {
+                    dynLayout = &plan->vertexLayouts[l];
+                    break;
+                }
+            }
+        }
+        const bool isDynamicStride =
+            (refVi && refVi->stride == UINT32_MAX) ||
+            (dynLayout && dynLayout->stride == UINT32_MAX);
+        const bool hasDynBound = vertex && metalBufIdx < A840_BIND_MAX_BUFFERS &&
+            ((vertex->_bufStrideSetMask & (UINT32_C(1) << metalBufIdx)) != 0u);
+        const bool isConstStep = !isDynamicStride &&
+            (refVi ? (refVi->stride == 0u || (refVi->input_rate == 1u && refVi->divisor == 0u))
+                   : (layout && layout->step_function == 0u));
         const bool isInstanced = refVi ? (refVi->input_rate == 1u)
                                        : (layout && layout->step_function == 2u);
         const uint32_t stepRate = refVi ? (isInstanced ? refVi->divisor : 0u)
                                         : (isInstanced ? (layout->step_rate ? layout->step_rate : 1u) : 0u);
         uint32_t resolvedStride = 0u;
         if (!isConstStep) {
-            if (refVi) {
+            if (hasDynBound) {
+                resolvedStride = vertex->_bufStrides[metalBufIdx];
+            } else if (refVi) {
                 resolvedStride = (refVi->stride != UINT32_MAX) ? refVi->stride : 0u;
             } else if (layout && layout->stride != UINT32_MAX) {
                 resolvedStride = layout->stride;

@@ -19,57 +19,7 @@
 #pragma clang diagnostic ignored "-Wobjc-protocol-property-synthesis"
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 
-@interface A840MTLSurfaceBoBox : NSObject
-@property(nonatomic, readonly) A840RtBuffer *native;
-@property(nonatomic, readonly) BOOL writable;
-- (instancetype)initWithOwner:(A840MTLDevice *)owner
-                       native:(A840RtBuffer *)buffer
-                    iosurface:(IOSurfaceRef)iosurface
-                     writable:(BOOL)writable;
-@end
-
-@implementation A840MTLSurfaceBoBox {
-    A840MTLDevice *_owner;
-    A840RtBuffer *_native;
-    IOSurfaceRef _iosurface;
-    BOOL _writable;
-}
-- (instancetype)initWithOwner:(A840MTLDevice *)owner
-                       native:(A840RtBuffer *)buffer
-                    iosurface:(IOSurfaceRef)iosurface
-                     writable:(BOOL)writable
-{
-    if ((self = [super init])) {
-        _owner = owner;
-        _native = buffer;
-        _iosurface = iosurface ? (IOSurfaceRef)CFRetain(iosurface) : nullptr;
-        _writable = writable;
-    }
-    return self;
-}
-- (void)dealloc
-{
-    if (_native) {
-        A840MTLDevice *dev = _owner;
-        if (dev) {
-            @synchronized (dev) { a840_rt_buffer_release(_native); }
-        } else {
-            a840_rt_buffer_release(_native);
-        }
-        _native = nullptr;
-    }
-    if (_iosurface) {
-        CFRelease(_iosurface);
-        _iosurface = nullptr;
-    }
-}
-@end
-
-typedef struct A840SurfaceBoKey {
-    uint64_t surfaceId;
-    uint64_t baseAddr;
-    uint64_t alignedAlloc;
-} A840SurfaceBoKey;
+/* A840MTLSurfaceBoBox and bounded coherent RO IOSurface idle LRU live on A840MTLDevice. */
 
 static bool isB3a8Surface(IOSurfaceRef surface)
 {
@@ -204,6 +154,7 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 - (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return A840_LIMIT_THREADSIZE_BASE * A840_LIMIT_MAX_WAVES; }
 - (NSUInteger)maxViewportCount { return 16u; }
 - (BOOL)isFramebufferReadSupported { return YES; }
+- (BOOL)supportsProgrammableBlending { return YES; }
 - (BOOL)isLargeMRTSupported { return YES; }
 - (BOOL)isRGB10A2GammaSupported { return NO; }
 - (BOOL)supportsBufferWithAddressRanges { return NO; }
@@ -211,7 +162,7 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 - (BOOL)supportsCommandBufferJump { return NO; }
 - (BOOL)supportsComputeCompressedTextureWrite { return NO; }
 - (BOOL)supportsConditionalLoadStore { return NO; }
-- (BOOL)supportsDynamicAttributeStride { return NO; }
+- (BOOL)supportsDynamicAttributeStride { return YES; }
 - (BOOL)supportsExtendedXR10Formats { return NO; }
 - (BOOL)supportsYCBCRFormats12 { return NO; }
 - (BOOL)supportsYCBCRPackedFormats12 { return NO; }
@@ -256,16 +207,21 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 
 - (NSUInteger)currentAllocatedSize
 {
-    @synchronized (self) {
-        return self.runtime ? (NSUInteger)a840_va_allocator_used_bytes(&self.runtime->va_alloc) : 0u;
-    }
+    if (!self.runtime) return 0u;
+    a840_rt_device_lock(self.runtime);
+    const NSUInteger used = (NSUInteger)a840_va_allocator_used_bytes(&self.runtime->va_alloc);
+    a840_rt_device_unlock(self.runtime);
+    return used;
 }
 
 - (NSUInteger)maxThreadgroupMemoryLength { return (NSUInteger)self.systemCaps.max_threadgroup_memory_bytes; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 16u; }
 - (NSUInteger)sparseTileSizeInBytes { return (NSUInteger)self.systemCaps.sparse_tile_bytes; }
-- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return (NSUInteger)self.systemCaps.iosurface_readonly_align_bytes; }
-- (NSUInteger)iosurfaceTextureAlignmentBytes { return (NSUInteger)self.systemCaps.iosurface_readonly_align_bytes; }
+/* Advertise 16-byte IOSurface alignment (matching AdrenoMetal PR #74 / NativeMetal 8fb1a7ef)
+ * so CoreImage and IconFoundation SF Symbols (160B/288B strides) bind cleanly; surfaces whose
+ * stride or plane offset is not 64-byte aligned use a transparent 64B-pitched GPU shadow texture. */
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 16u; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 16u; }
 - (uint64_t)dedicatedMemorySize { return 0u; }
 - (uint64_t)sharedMemorySize { return self.systemCaps.recommended_max_working_set_bytes; }
 - (NSUInteger)maxColorAttachments { return (NSUInteger)self.systemCaps.max_color_attachments; }
@@ -341,14 +297,19 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     if (hasB3a8Layout && plane < 2u && (planePtr < baseAddr || (planePtr - baseAddr) >= allocSize)) {
         planePtr = baseAddr + b3a8Layout[plane == 0u ? 0u : 2u];
     }
-    const bool canImportZeroCopy =
+    const size_t planeOffset = (basePtr && planePtr >= baseAddr && (planePtr - baseAddr) < allocSize)
+        ? static_cast<size_t>(planePtr - baseAddr) : 0u;
+    const bool hasValidCpuSurface =
         basePtr != nullptr &&
-        (baseAddr & (pageBytes - 1u)) == 0u &&
         allocSize > 0u &&
         planePtr >= baseAddr &&
-        (planePtr - baseAddr) < allocSize &&
-        ((planePtr - baseAddr) % 64u) == 0u;
-    sdesc.external_backing = canImportZeroCopy;
+        planeOffset < allocSize;
+    const bool canImportZeroCopy =
+        hasValidCpuSurface &&
+        (baseAddr & (pageBytes - 1u)) == 0u &&
+        (planeOffset % 64u) == 0u &&
+        (sdesc.bytes_per_row % 64u) == 0u;
+    sdesc.external_backing = hasValidCpuSurface;
 
     A840SysSurfaceHandle surfHandle = A840_SYS_INVALID_HANDLE;
     A840SysSurfaceInfo surfInfo{};
@@ -379,89 +340,52 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     A840RtTexture *rtTex = nullptr;
     A840MTLSurfaceBoBox *surfBoBox = nil;
 
-    @synchronized (self) {
-        A840RtStatus importBoSt = A840_RT_UNSUPPORTED;
-        A840RtStatus importTexSt = A840_RT_UNSUPPORTED;
-        if (canImportZeroCopy) {
-            const uint64_t alignedAlloc = ((uint64_t)allocSize + pageBytes - 1u) & ~(uint64_t)(pageBytes - 1u);
-            const MTLTextureUsage texUsage = descriptor.usage;
-            const BOOL explicitGpuWrite =
-                ((texUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
-            const BOOL gpuWritable = (texUsage == MTLTextureUsageUnknown) || explicitGpuWrite;
-            const uint32_t surfId = IOSurfaceGetID(iosurface);
-            NSValue *cacheKey = nil;
-            if (surfId != 0u && self.surfaceBoCache) {
-                const A840SurfaceBoKey k{(uint64_t)surfId, (uint64_t)baseAddr, alignedAlloc};
-                cacheKey = [NSValue valueWithBytes:&k objCType:@encode(A840SurfaceBoKey)];
-                A840MTLSurfaceBoBox *cached = [self.surfaceBoCache objectForKey:cacheKey];
-                if (cached && cached.native && (cached.writable || !explicitGpuWrite)) {
-                    surfBoBox = cached;
-                    importBoSt = A840_RT_OK;
-                }
-            }
-            if (!surfBoBox) {
-                /* Kernel NativeAdrenoUserClient::mapBo maps imported BOs hardware IO-coherent
-                 * (IOMMU_CACHE WB inner-shareable) ONLY when !(permissions & 2) (read-only).
-                 * Keep pure CPU-drawn RO IOSurfaces read-only to eliminate 64B cache-line streaks.
-                 * However, NativeAdrenoVm::map rejects physical-page aliasClass mismatches
-                 * (0xe00002c2) across RO coherent vs RW non-coherent mappings of the same
-                 * IOSurface pages (e.g. RenderBox f=115 icon/widget targets): retry with
-                 * WRITE when RO fails, or without WRITE when MTLTextureUsageUnknown fails. */
-                A840RtBufferDesc bdesc{};
-                bdesc.size_bytes = alignedAlloc;
-                bdesc.alignment = pageBytes;
-                BOOL actualWritable = gpuWritable;
-                bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE |
-                    (actualWritable ? A840_BUF_USAGE_WRITE : 0u);
-                bdesc.host_import = true;
-                bdesc.host_ptr = basePtr;
-                A840RtBuffer *surfBo = nullptr;
-                importBoSt = a840_rt_buffer_create(self.runtime, &bdesc, &surfBo);
-                if (importBoSt != A840_RT_OK && !actualWritable) {
-                    actualWritable = YES;
-                    bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE |
-                        A840_BUF_USAGE_WRITE;
-                    importBoSt = a840_rt_buffer_create(self.runtime, &bdesc, &surfBo);
-                } else if (importBoSt != A840_RT_OK && actualWritable && !explicitGpuWrite) {
-                    actualWritable = NO;
-                    bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
-                    importBoSt = a840_rt_buffer_create(self.runtime, &bdesc, &surfBo);
-                }
-                if (importBoSt == A840_RT_OK && surfBo) {
-                    surfBoBox = [[A840MTLSurfaceBoBox alloc] initWithOwner:self
-                                                                    native:surfBo
-                                                                 iosurface:iosurface
-                                                                  writable:actualWritable];
-                    if (cacheKey && self.surfaceBoCache) {
-                        [self.surfaceBoCache setObject:surfBoBox forKey:cacheKey];
-                    }
-                }
-            }
-            if (surfBoBox && surfBoBox.native) {
-                const uint64_t planeOff = (uint64_t)(planePtr - baseAddr);
-                importTexSt = a840_rt_texture_create_on_buffer(self.runtime, surfBoBox.native, planeOff, &rtdesc, &rtTex);
-                if (importTexSt != A840_RT_OK) {
-                    rtTex = nullptr;
-                    surfBoBox = nil;
-                }
+    A840RtStatus importBoSt = A840_RT_UNSUPPORTED;
+    A840RtStatus importTexSt = A840_RT_UNSUPPORTED;
+    BOOL needsRowShadow = NO;
+    if (canImportZeroCopy) {
+        const uint64_t alignedAlloc = ((uint64_t)allocSize + pageBytes - 1u) & ~(uint64_t)(pageBytes - 1u);
+        const MTLTextureUsage texUsage = descriptor.usage;
+        const BOOL explicitGpuWrite =
+            ((texUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
+        const BOOL gpuWritable = (texUsage == MTLTextureUsageUnknown) || explicitGpuWrite;
+        surfBoBox = [self acquireOrImportSurfaceBoForIOSurface:iosurface
+                                                       basePtr:basePtr
+                                                  alignedAlloc:alignedAlloc
+                                                   gpuWritable:gpuWritable
+                                              explicitGpuWrite:explicitGpuWrite
+                                                     outStatus:&importBoSt];
+        if (surfBoBox && surfBoBox.native) {
+            importTexSt = a840_rt_texture_create_on_buffer(
+                self.runtime, surfBoBox.native, (uint64_t)planeOffset, &rtdesc, &rtTex);
+            if (importTexSt != A840_RT_OK) {
+                rtTex = nullptr;
+                [self releaseSurfaceBoBox:surfBoBox];
+                surfBoBox = nil;
             }
         }
-        if (!rtTex) {
+    }
+    if (!rtTex) {
+        if (canImportZeroCopy) {
             char nmsg[128] = {};
-            snprintf(nmsg, sizeof(nmsg), "A840SURF nocopy c=%d bo=%d tx=%d f=%u %ux%u r=%u",
-                     canImportZeroCopy ? 1 : 0, (int)importBoSt, (int)importTexSt,
+            snprintf(nmsg, sizeof(nmsg), "A840SURF nocopy c=1 bo=%d tx=%d f=%u %ux%u r=%u",
+                     (int)importBoSt, (int)importTexSt,
                      rtdesc.mtl_pixel_format, rtdesc.width, rtdesc.height, rtdesc.pitch_bytes);
             a840diag::reportText(nmsg);
-            const A840RtStatus texSt = a840_rt_texture_create(self.runtime, &rtdesc, &rtTex);
-            if (texSt != A840_RT_OK) {
-                char msg[128] = {};
-                snprintf(msg, sizeof(msg), "A840SURF tex st=%d f=%u %ux%u r=%u",
-                         (int)texSt, rtdesc.mtl_pixel_format, rtdesc.width, rtdesc.height, rtdesc.pitch_bytes);
-                a840diag::reportText(msg);
-                (void)a840_sys_unbind_iosurface(self.systemFrontend, surfHandle);
-                return nil;
-            }
         }
+        /* Let runtime compute 64B-aligned GPU pitch for shadow backing (handles 16B/32B IOSurface rows). */
+        rtdesc.pitch_bytes = 0u;
+        rtdesc.usage_flags |= A840_TEX_USAGE_CPU_VISIBLE;
+        const A840RtStatus texSt = a840_rt_texture_create(self.runtime, &rtdesc, &rtTex);
+        if (texSt != A840_RT_OK) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840SURF tex st=%d f=%u %ux%u r=%u",
+                     (int)texSt, rtdesc.mtl_pixel_format, rtdesc.width, rtdesc.height, sdesc.bytes_per_row);
+            a840diag::reportText(msg);
+            (void)a840_sys_unbind_iosurface(self.systemFrontend, surfHandle);
+            return nil;
+        }
+        needsRowShadow = hasValidCpuSurface ? YES : NO;
     }
 
     A840MTLTexture *tex = [[A840MTLTexture alloc] initWithOwner:self
@@ -472,6 +396,11 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
                                                   surfaceHandle:surfHandle];
     if (tex && surfBoBox) {
         tex.surfaceBoBox = surfBoBox;
+    } else if (surfBoBox) {
+        [self releaseSurfaceBoBox:surfBoBox];
+    }
+    if (tex && needsRowShadow) {
+        [tex configureRowShadowPlaneOffset:planeOffset rowBytes:sdesc.bytes_per_row];
     }
     if (tex && plane == 0u && isB3a8Surface(iosurface) &&
         (sdesc.mtl_pixel_format == 550u || sdesc.mtl_pixel_format == 551u) &&
@@ -690,24 +619,60 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
                                   options:(MTLResourceOptions)options
                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator
 {
+    /* NativeMetal PR #3: accept arbitrary non-4KiB-aligned pointers and lengths via enclosing-page
+     * host_import + linear subview (fixes iconservicesagent blank icons / silent zero buffers). */
     if (!pointer || !length) return nil;
-    A840RtBufferDesc desc{};
-    desc.size_bytes = length;
-    desc.alignment = A840_RT_PAGE_BYTES;
-    desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE | A840_BUF_USAGE_CPU_VISIBLE;
-    desc.host_import = (((uintptr_t)pointer & (A840_RT_PAGE_BYTES - 1u)) == 0u);
-    desc.host_ptr = desc.host_import ? pointer : nullptr;
+    const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(pointer);
+    const uintptr_t pageMask = static_cast<uintptr_t>(A840_RT_PAGE_BYTES) - 1u;
+    const uintptr_t pageBase = rawAddr & ~pageMask;
+    const uint64_t headSlack = static_cast<uint64_t>(rawAddr - pageBase);
+    if (headSlack > UINT64_MAX - static_cast<uint64_t>(length)) return nil;
+    const uint64_t span = headSlack + static_cast<uint64_t>(length);
+    if (span > UINT64_MAX - static_cast<uint64_t>(pageMask)) return nil;
+    const uint64_t pinBytes = (span + static_cast<uint64_t>(pageMask)) & ~static_cast<uint64_t>(pageMask);
+
+    A840RtBufferDesc rootDesc{};
+    rootDesc.size_bytes = (headSlack == 0u) ? static_cast<uint64_t>(length) : pinBytes;
+    rootDesc.alignment = A840_RT_PAGE_BYTES;
+    rootDesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE | A840_BUF_USAGE_CPU_VISIBLE;
+    rootDesc.host_import = true;
+    rootDesc.host_ptr = reinterpret_cast<void *>(pageBase);
+
+    A840RtBuffer *rootBo = nullptr;
+    A840RtStatus st = a840_rt_buffer_create(self.runtime, &rootDesc, &rootBo);
+    if (st != A840_RT_OK) {
+        [self purgeIdleSurfaceBoCache];
+        st = a840_rt_buffer_create(self.runtime, &rootDesc, &rootBo);
+    }
+    if (st != A840_RT_OK) {
+        /* Retry read-only import if enclosing pages are mapped read-only (e.g. mmap RO asset). */
+        rootDesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+        st = a840_rt_buffer_create(self.runtime, &rootDesc, &rootBo);
+    }
 
     A840RtBuffer *buffer = nullptr;
-    @synchronized (self) {
-        if (a840_rt_buffer_create(self.runtime, &desc, &buffer) != A840_RT_OK) {
-            desc.host_import = false;
-            desc.host_ptr = nullptr;
-            if (a840_rt_buffer_create(self.runtime, &desc, &buffer) != A840_RT_OK) {
-                return nil;
+    if (st == A840_RT_OK && rootBo) {
+        if (headSlack == 0u) {
+            buffer = rootBo;
+        } else {
+            if (a840_rt_buffer_create_subview(self.runtime, rootBo, headSlack,
+                                              static_cast<uint64_t>(length), &buffer) != A840_RT_OK) {
+                buffer = nullptr;
             }
-            (void)a840_rt_buffer_write(buffer, 0u, pointer, length);
+            a840_rt_buffer_release(rootBo);
         }
+    }
+    if (!buffer) {
+        A840RtBufferDesc fbDesc{};
+        fbDesc.size_bytes = length;
+        fbDesc.alignment = A840_RT_PAGE_BYTES;
+        fbDesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE | A840_BUF_USAGE_CPU_VISIBLE;
+        fbDesc.host_import = false;
+        fbDesc.host_ptr = nullptr;
+        if (a840_rt_buffer_create(self.runtime, &fbDesc, &buffer) != A840_RT_OK || !buffer) {
+            return nil;
+        }
+        (void)a840_rt_buffer_write(buffer, 0u, pointer, length);
     }
     return [[A840MTLBuffer alloc] initWithOwner:self
                                          native:buffer

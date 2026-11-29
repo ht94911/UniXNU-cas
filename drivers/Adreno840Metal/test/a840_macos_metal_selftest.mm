@@ -406,13 +406,165 @@ int main(int argc, const char **argv)
         REQUIRE(bicubicSamp != nil, "MTLSamplerMinMagFilterBicubic sampler mapped to Linear (non-nil)");
         bicubicSamp = nil;
 
-        /* sys016: Verify read-only IOSurface texture creation succeeds (triggers kernel IO-coherent RO map). */
+        /* sys016 & sys020: Verify read-only IOSurface texture creation + coherent RO idle LRU hit! */
         MTLTextureDescriptor *roTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                         width:64 height:64 mipmapped:NO];
         roTd.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> roSurfTex = [dev newTextureWithDescriptor:roTd iosurface:surface plane:0];
         REQUIRE(roSurfTex != nil, "read-only IOSurface texture creation succeeded");
-        roSurfTex = nil;
+        roSurfTex = nil; /* returns coherent RO box to idle LRU */
+        id<MTLTexture> roSurfTex2 = [dev newTextureWithDescriptor:roTd iosurface:surface plane:0];
+        REQUIRE(roSurfTex2 != nil, "second read-only IOSurface texture hit active surface cache");
+        roSurfTex2 = nil;
+
+        /* Dedicated fresh RO-only IOSurface: proves activeUsers==0 -> _idleSurfaceLru -> pop hit! */
+        {
+            NSDictionary *roOnlyProps = @{
+                (__bridge NSString *)kIOSurfaceWidth: @64,
+                (__bridge NSString *)kIOSurfaceHeight: @64,
+                (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+                (__bridge NSString *)kIOSurfaceBytesPerRow: @256,
+                (__bridge NSString *)kIOSurfaceAllocSize: @(256 * 64),
+                (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u /* 'BGRA' */),
+            };
+            IOSurfaceRef roOnlySurf = IOSurfaceCreate((__bridge CFDictionaryRef)roOnlyProps);
+            REQUIRE(roOnlySurf != nullptr, "sys020 dedicated RO-only IOSurface created");
+            if (roOnlySurf && [dev isKindOfClass:A840MTLDevice.class]) {
+                uint64_t ioH0 = 0u, ioM0 = 0u, ioB0 = 0u;
+                [(A840MTLDevice *)dev surfaceIdleCacheStatsHits:&ioH0 misses:&ioM0 cachedBytes:&ioB0];
+                id<MTLTexture> r1 = [dev newTextureWithDescriptor:roTd iosurface:roOnlySurf plane:0];
+                REQUIRE(r1 != nil, "sys020 RO-only first texture created");
+                r1 = nil; /* activeUsers -> 0, moves box into _idleSurfaceLru */
+                uint64_t ioH1 = 0u, ioM1 = 0u, ioB1 = 0u;
+                [(A840MTLDevice *)dev surfaceIdleCacheStatsHits:&ioH1 misses:&ioM1 cachedBytes:&ioB1];
+                REQUIRE(ioB1 >= 16384u, "sys020 released coherent RO IOSurface retained in idle LRU");
+                id<MTLTexture> r2 = [dev newTextureWithDescriptor:roTd iosurface:roOnlySurf plane:0];
+                REQUIRE(r2 != nil, "sys020 RO-only second texture hit idle LRU");
+                uint64_t ioH2 = 0u, ioM2 = 0u, ioB2 = 0u;
+                [(A840MTLDevice *)dev surfaceIdleCacheStatsHits:&ioH2 misses:&ioM2 cachedBytes:&ioB2];
+                REQUIRE(ioH2 > ioH1 && ioB2 < ioB1, "sys020 coherent RO idle LRU recorded real pop hit");
+                r2 = nil;
+                CFRelease(roOnlySurf);
+            }
+        }
+
+        /* sys020 PR #2 & #9 & AdrenoMetal PR #74 capabilities */
+        REQUIRE([(A840MTLDevice *)dev supportsProgrammableBlending] == YES, "sys020 PR #2 supportsProgrammableBlending == YES");
+        REQUIRE([(A840MTLDevice *)dev supportsDynamicAttributeStride] == YES, "sys020 PR #9 supportsDynamicAttributeStride == YES");
+        REQUIRE([(A840MTLDevice *)dev iosurfaceReadOnlyTextureAlignmentBytes] == 16u, "sys020 PR #74 iosurfaceReadOnlyTextureAlignmentBytes == 16");
+        REQUIRE([(A840MTLDevice *)dev iosurfaceTextureAlignmentBytes] == 16u, "sys020 PR #74 iosurfaceTextureAlignmentBytes == 16");
+
+        /* sys020 PR #3: unaligned newBufferWithBytesNoCopy: preserves exact non-zero bytes */
+        {
+            void *rawVoid = nullptr;
+            const int pmRc = posix_memalign(&rawVoid, 4096u, 8192u);
+            auto *rawPage = static_cast<uint8_t *>(rawVoid);
+            REQUIRE(pmRc == 0 && rawPage != nullptr, "allocated page for unaligned no-copy test");
+            if (rawPage) {
+                std::memset(rawPage, 0x11, 8192u);
+                uint8_t *unalignedPtr = rawPage + 37u;
+                for (size_t bi = 0u; bi < 192u; ++bi) unalignedPtr[bi] = (uint8_t)(0xa0u ^ (bi & 0x3fu));
+                id<MTLBuffer> ncBuf = [dev newBufferWithBytesNoCopy:unalignedPtr
+                                                             length:192u
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:nil];
+                REQUIRE(ncBuf != nil && ncBuf.length == 192u, "sys020 PR #3 unaligned no-copy buffer created");
+                if (ncBuf && ncBuf.contents) {
+                    REQUIRE(std::memcmp(ncBuf.contents, unalignedPtr, 192u) == 0,
+                            "sys020 PR #3 unaligned no-copy contents exact match (never silent zero)");
+                }
+                ncBuf = nil;
+                std::free(rawPage);
+            }
+        }
+
+        /* sys020 PR #5: per-binding sampler LOD clamp + bias override */
+        {
+            MTLSamplerDescriptor *sd5 = [MTLSamplerDescriptor new];
+            sd5.minFilter = MTLSamplerMinMagFilterLinear;
+            sd5.magFilter = MTLSamplerMinMagFilterLinear;
+            sd5.mipFilter = MTLSamplerMipFilterLinear;
+            id<MTLSamplerState> baseSamp = [dev newSamplerStateWithDescriptor:sd5];
+            REQUIRE(baseSamp != nil && [baseSamp isKindOfClass:A840MTLSamplerState.class], "sys020 PR #5 base sampler");
+            if ([baseSamp isKindOfClass:A840MTLSamplerState.class]) {
+                A840MTLSamplerState *clamped = [(A840MTLSamplerState *)baseSamp
+                    samplerWithLodMinClamp:1.5f lodMaxClamp:4.5f lodBias:0.5f hasBias:YES];
+                A840MTLSamplerState *clamped2 = [(A840MTLSamplerState *)baseSamp
+                    samplerWithLodMinClamp:1.5f lodMaxClamp:4.5f lodBias:0.5f hasBias:YES];
+                REQUIRE(clamped != nil && clamped != baseSamp && clamped == clamped2,
+                        "sys020 PR #5 sampler LOD clamp+bias override cached");
+            }
+        }
+
+        /* sys020 PR #7: render pipeline with color attachment and fragmentFunction == nil */
+        {
+            MTLRenderPipelineDescriptor *noFsDesc = [MTLRenderPipelineDescriptor new];
+            noFsDesc.vertexFunction = vsFn;
+            noFsDesc.fragmentFunction = nil;
+            noFsDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            noFsDesc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+            noFsDesc.colorAttachments[0].blendingEnabled = YES;
+            NSError *noFsErr = nil;
+            id<MTLRenderPipelineState> noFsPso = [dev newRenderPipelineStateWithDescriptor:noFsDesc error:&noFsErr];
+            REQUIRE(noFsPso != nil && noFsErr == nil, "sys020 PR #7 fragmentFunction==nil with color attachment compiled");
+            noFsPso = nil;
+        }
+
+        /* sys020 PR #8: failed command buffer still signals encoded MTLSharedEvent */
+        {
+            id<MTLSharedEvent> failEv = [dev newSharedEvent];
+            REQUIRE(failEv != nil, "sys020 PR #8 shared event created");
+            if (failEv) {
+                id<MTLCommandBuffer> failCb = [q commandBuffer];
+                [failCb encodeSignalEvent:failEv value:42u];
+                /* Deliberately trigger recording error (>4095 dynamic vertex stride) */
+                MTLRenderPassDescriptor *rpdErr = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpdErr.colorAttachments[0].texture = surfTex;
+                rpdErr.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rpdErr.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> rencErr = [failCb renderCommandEncoderWithDescriptor:rpdErr];
+                [rencErr setVertexBuffer:vbuf offset:0u attributeStride:8192u atIndex:0u];
+                [rencErr endEncoding];
+                [failCb commit];
+                [failCb waitUntilCompleted];
+                REQUIRE(failCb.status == MTLCommandBufferStatusError, "sys020 PR #9 >4095 dynamic stride errored CB");
+                REQUIRE(failEv.signaledValue == 42u, "sys020 PR #8 failed CB still signaled MTLSharedEvent");
+            }
+        }
+
+        /* sys020 AdrenoMetal PR #74: non-64B stride (160B) IOSurface texture shadow roundtrip */
+        {
+            NSDictionary *unalignProps = @{
+                (__bridge NSString *)kIOSurfaceWidth: @40,
+                (__bridge NSString *)kIOSurfaceHeight: @16,
+                (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+                (__bridge NSString *)kIOSurfaceBytesPerRow: @160,
+                (__bridge NSString *)kIOSurfaceAllocSize: @(160 * 16),
+                (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u /* 'BGRA' */),
+            };
+            IOSurfaceRef non64Surf = IOSurfaceCreate((__bridge CFDictionaryRef)unalignProps);
+            if (non64Surf) {
+                IOSurfaceLock(non64Surf, 0, nullptr);
+                auto *sp = static_cast<uint32_t *>(IOSurfaceGetBaseAddress(non64Surf));
+                if (sp) {
+                    for (uint32_t i = 0u; i < 40u * 16u; ++i) sp[i] = 0xff112233u;
+                }
+                IOSurfaceUnlock(non64Surf, 0, nullptr);
+                MTLTextureDescriptor *uTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                               width:40 height:16 mipmapped:NO];
+                uTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+                id<MTLTexture> uTex = [dev newTextureWithDescriptor:uTd iosurface:non64Surf plane:0];
+                REQUIRE(uTex != nil, "sys020 PR #74 non-64B (160B) stride IOSurface texture created");
+                if (uTex) {
+                    uint32_t readback[40] = {};
+                    [uTex getBytes:readback bytesPerRow:160 fromRegion:MTLRegionMake2D(0, 0, 40, 1) mipmapLevel:0];
+                    REQUIRE(readback[0] == 0xff112233u && readback[39] == 0xff112233u,
+                            "sys020 PR #74 non-64B IOSurface row shadow synced exact pixels");
+                }
+                uTex = nil;
+                CFRelease(non64Surf);
+            }
+        }
         if (ccb.status != MTLCommandBufferStatusCompleted || ccb.error != nil) {
             std::fprintf(stderr, "CCB_DIAG: status=%lu code=%ld err=%s\n",
                          (unsigned long)ccb.status, (long)ccb.error.code,

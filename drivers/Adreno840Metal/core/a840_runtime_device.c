@@ -872,6 +872,19 @@ static void drain_bo_pools(A840RtDevice *device)
     device->bo_pool_enabled = prev_enabled;
 }
 
+void a840_rt_device_drain_bo_cache(A840RtDevice *device)
+{
+    if (!device) {
+        return;
+    }
+    rt_dev_lock(device);
+    while (device->bo_cache_count > 0u) {
+        bo_cache_free_entry_locked(device, device->bo_cache_count - 1u);
+    }
+    device->bo_cache_bytes = 0u;
+    rt_dev_unlock(device);
+}
+
 void a840_rt_device_set_bo_pool_enabled(A840RtDevice *device, bool enabled)
 {
     if (!device) {
