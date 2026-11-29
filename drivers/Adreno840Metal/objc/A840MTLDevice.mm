@@ -263,6 +263,7 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     std::atomic<uint64_t> _surfaceIdleMisses;
     std::atomic<uint64_t> _fbBarriersEmitted;
     std::atomic<uint64_t> _fbBarriersSkipped;
+    std::atomic<uint64_t> _fusedRenderPasses;
 }
 
 + (void)initialize
@@ -328,6 +329,7 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     _surfaceIdleMisses.store(0u, std::memory_order_relaxed);
     _fbBarriersEmitted.store(0u, std::memory_order_relaxed);
     _fbBarriersSkipped.store(0u, std::memory_order_relaxed);
+    _fusedRenderPasses.store(0u, std::memory_order_relaxed);
 
     dispatch_queue_attr_t maintAttr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
@@ -671,6 +673,16 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
 {
     if (emitted) *emitted = _fbBarriersEmitted.load(std::memory_order_relaxed);
     if (skipped) *skipped = _fbBarriersSkipped.load(std::memory_order_relaxed);
+}
+
+- (void)recordFusedRenderPass
+{
+    _fusedRenderPasses.fetch_add(1u, std::memory_order_relaxed);
+}
+
+- (uint64_t)fusedRenderPassCount
+{
+    return _fusedRenderPasses.load(std::memory_order_relaxed);
 }
 
 - (A840IokitWire *)wire { return _transport.wire; }

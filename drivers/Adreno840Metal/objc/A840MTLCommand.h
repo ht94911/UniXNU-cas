@@ -29,6 +29,9 @@
 - (BOOL)beginEncoder;
 - (void)finishEncoder;
 - (void)abandonEncoder;
+- (void)parkRenderEncoder:(id)encoder;
+- (id)takeParkedRenderEncoder;
+- (void)flushParkedRenderEncoder;
 - (void)useResource:(id<MTLResource>)resource;
 - (void)useWrittenResource:(id<MTLResource>)resource;
 - (void)useHeap:(id<MTLHeap>)heap;

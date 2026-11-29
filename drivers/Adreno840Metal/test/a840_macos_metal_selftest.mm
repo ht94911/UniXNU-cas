@@ -718,9 +718,80 @@ int main(int argc, const char **argv)
             uint64_t gmP = 0u, smP = 0u, mtP = 0u;
             a840_rt_device_gmem_stats(((A840MTLDevice *)dev).runtime, &gmP, &smP, &mtP);
             REQUIRE(gmP >= 1u, "sys021 GMEM pass counter >= 1");
-            std::printf("SYS021_SELFTEST PASS: diskHits=%llu diskCompiles=%llu gmemPasses=%llu sysmemPasses=%llu multiTile=%llu\n",
+            /* sys025: verify intra-CB adjacent render-pass fusion (STORE -> LOAD on same target -> 1 fused pass!) */
+            const uint64_t fuBefore = [(A840MTLDevice *)dev fusedRenderPassCount];
+            const uint64_t gmBeforeFu = gmP;
+            id<MTLCommandBuffer> fcb = [q commandBuffer];
+            MTLRenderPassDescriptor *frp1 = [MTLRenderPassDescriptor new];
+            frp1.colorAttachments[0].texture = gTex1;
+            frp1.colorAttachments[0].loadAction = MTLLoadActionClear;
+            frp1.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> fe1 = [fcb renderCommandEncoderWithDescriptor:frp1];
+            [fe1 setRenderPipelineState:rpso];
+            [fe1 setVertexBuffer:vbuf offset:0 atIndex:0];
+            [fe1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [fe1 endEncoding];
+            MTLRenderPassDescriptor *frp2 = [MTLRenderPassDescriptor new];
+            frp2.colorAttachments[0].texture = gTex1;
+            frp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            frp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> fe2 = [fcb renderCommandEncoderWithDescriptor:frp2];
+            [fe2 setRenderPipelineState:rpso];
+            [fe2 setVertexBuffer:vbuf offset:0 atIndex:0];
+            [fe2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [fe2 endEncoding];
+            [fcb commit];
+            [fcb waitUntilCompleted];
+            REQUIRE(fcb.status == MTLCommandBufferStatusCompleted, "sys025 fused CB completed");
+            const uint64_t fuAfter = [(A840MTLDevice *)dev fusedRenderPassCount];
+            uint64_t gmAfterFu = 0u, smAfterFu = 0u, mtAfterFu = 0u;
+            a840_rt_device_gmem_stats(((A840MTLDevice *)dev).runtime, &gmAfterFu, &smAfterFu, &mtAfterFu);
+            REQUIRE(fuAfter == fuBefore + 1u, "sys025 adjacent STORE->LOAD passes fused");
+            REQUIRE(gmAfterFu == gmBeforeFu + 1u, "sys025 fused pair emitted exactly 1 GMEM pass");
+
+            /* sys025: verify partial-scissor LOAD+STORE autotunes to SYSMEM (no idle GMEM regression!) */
+            id<MTLCommandBuffer> pcb = [q commandBuffer];
+            MTLRenderPassDescriptor *prp = [MTLRenderPassDescriptor new];
+            prp.colorAttachments[0].texture = gTex1;
+            prp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            prp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> pe = [pcb renderCommandEncoderWithDescriptor:prp];
+            MTLScissorRect smallSc = {0u, 0u, 8u, 8u};
+            [pe setScissorRect:smallSc];
+            [pe setRenderPipelineState:rpso];
+            [pe setVertexBuffer:vbuf offset:0 atIndex:0];
+            [pe drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [pe endEncoding];
+            [pcb commit];
+            [pcb waitUntilCompleted];
+            REQUIRE(pcb.status == MTLCommandBufferStatusCompleted, "sys025 partial scissor CB completed");
+            uint64_t gmAfterPart = 0u, smAfterPart = 0u, mtAfterPart = 0u;
+            a840_rt_device_gmem_stats(((A840MTLDevice *)dev).runtime, &gmAfterPart, &smAfterPart, &mtAfterPart);
+            REQUIRE(smAfterPart == smAfterFu + 1u && gmAfterPart == gmAfterFu,
+                    "sys025 partial LOAD+STORE autotuned to SYSMEM");
+
+            /* sys025: verify per-stage RAM IR3 cache hits when compiling a blend-variant render pipeline! */
+            MTLRenderPipelineDescriptor *rpBlend = [MTLRenderPipelineDescriptor new];
+            rpBlend.vertexFunction = vsFn;
+            rpBlend.fragmentFunction = fsFn;
+            rpBlend.vertexDescriptor = vd;
+            rpBlend.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            rpBlend.colorAttachments[0].blendingEnabled = YES;
+            rpBlend.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            rpBlend.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            NSError *bErr = nil;
+            id<MTLRenderPipelineState> rpsoBlend = [dev newRenderPipelineStateWithDescriptor:rpBlend error:&bErr];
+            REQUIRE(rpsoBlend != nil && bErr == nil, "sys025 blend-variant pipeline compiled");
+            uint64_t cN = 0u, cUs = 0u, dH = 0u, dM = 0u, sH = 0u, srH = 0u;
+            [(A840MTLNativePipelineProvider *)((A840MTLDevice *)dev).pipelineProvider
+                compileStatsCount:&cN totalUs:&cUs diskHits:&dH diskMisses:&dM seedHits:&sH stageRamHits:&srH];
+            REQUIRE(srH >= 2u, "sys025 stage RAM IR3 cache hit both VS & FS for blend variant");
+            rpsoBlend = nil;
+
+            std::printf("SYS021_SELFTEST PASS: diskHits=%llu diskCompiles=%llu gmemPasses=%llu sysmemPasses=%llu multiTile=%llu fused=%llu stageRamHits=%llu\n",
                         (unsigned long long)diskH2, (unsigned long long)diskC2,
-                        (unsigned long long)gmP, (unsigned long long)smP, (unsigned long long)mtP);
+                        (unsigned long long)gmAfterPart, (unsigned long long)smAfterPart, (unsigned long long)mtAfterPart,
+                        (unsigned long long)fuAfter, (unsigned long long)srH);
             gTex1 = nil;
         }
 

@@ -29,6 +29,7 @@ enum {
 static bool g_a840_allow_gmem = true;
 static bool g_a840_allow_gmem_multitile = true;
 static bool g_a840_allow_gmem_fbfetch = true;
+static bool g_a840_gmem_fb_lite = true;
 
 void a840_rt_set_gmem_caps(bool allow_gmem, bool allow_multitile, bool allow_fbfetch)
 {
@@ -42,6 +43,16 @@ void a840_rt_get_gmem_caps(bool *out_gmem, bool *out_multitile, bool *out_fbfetc
     if (out_gmem) *out_gmem = __atomic_load_n(&g_a840_allow_gmem, __ATOMIC_RELAXED);
     if (out_multitile) *out_multitile = __atomic_load_n(&g_a840_allow_gmem_multitile, __ATOMIC_RELAXED);
     if (out_fbfetch) *out_fbfetch = __atomic_load_n(&g_a840_allow_gmem_fbfetch, __ATOMIC_RELAXED);
+}
+
+void a840_rt_set_gmem_fb_lite(bool allow_fb_lite)
+{
+    __atomic_store_n(&g_a840_gmem_fb_lite, allow_fb_lite, __ATOMIC_RELAXED);
+}
+
+bool a840_rt_get_gmem_fb_lite(void)
+{
+    return __atomic_load_n(&g_a840_gmem_fb_lite, __ATOMIC_RELAXED);
 }
 
 typedef struct CmdCallbackEntry {
@@ -469,6 +480,18 @@ static A840RtStatus emit_barrier_tx(A840CmdStream *cs,
             est = emit_rt_cache_events(cs, inv_bits);
             if (est == A840_EMIT_OK) {
                 est = emit_rt_cache_events(cs, flush_bits);
+            }
+            if (est == A840_EMIT_OK && wfi) {
+                est = a840_emit_wfi(cs);
+            }
+        } else if (!wait_mem_writes &&
+                   flush_bits == A840_CACHE_CCU_FLUSH_COLOR &&
+                   inv_bits == A840_CACHE_UCHE_INV) {
+            /* Mesa 85fda3b36405 tu_cmd_buffer.cc:371-411 tu6_emit_flushes:
+             * CCU_CLEAN_COLOR -> CACHE_INVALIDATE -> single WFI (no double WFI). */
+            est = emit_rt_cache_events(cs, flush_bits);
+            if (est == A840_EMIT_OK) {
+                est = emit_rt_cache_events(cs, inv_bits);
             }
             if (est == A840_EMIT_OK && wfi) {
                 est = a840_emit_wfi(cs);
@@ -2944,7 +2967,8 @@ static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
     bool any_att = false;
     bool any_lc = false;
 
-    if (!pass || !pass->allow_gmem || !__atomic_load_n(&g_a840_allow_gmem, __ATOMIC_RELAXED)) {
+    if (!pass || !pass->allow_gmem || pass->prefer_sysmem ||
+        !__atomic_load_n(&g_a840_allow_gmem, __ATOMIC_RELAXED)) {
         return false;
     }
     if ((pass->uses_fbfetch || pass->uses_programmable_blend) &&
@@ -4503,6 +4527,11 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
                         uint64_t ib_va = enc->gmem_draw_ib_bo->gpu_va;
                         uint32_t ib_pkt[3];
                         size_t reloc_at;
+                        if (tx > 0u || ty > 0u) {
+                            /* NativeMetal 9a5ddbd: clear any residual SDS groups before replaying IB2 on tiles k >= 1. */
+                            const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u }; est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
+                            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        }
                         if (enc->gmem_has_fbfetch && enc->gmem_any_load_or_clear) {
                             st = emit_barrier_tx(&cb->cs,
                                                  A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
@@ -4633,6 +4662,15 @@ bool a840_rt_render_is_gmem(const A840RtRenderEncoder *enc)
 bool a840_rt_render_is_gmem_multitile(const A840RtRenderEncoder *enc)
 {
     return enc ? (enc->using_gmem && enc->gmem_multitile) : false;
+}
+
+bool a840_rt_render_has_ib2_headroom(const A840RtRenderEncoder *enc)
+{
+    if (!enc || !enc->using_gmem || !enc->gmem_multitile) {
+        return true;
+    }
+    return enc->draw_cs.capacity_dwords > 0u &&
+           (enc->draw_cs.used_dwords * 4u) < (enc->draw_cs.capacity_dwords * 3u);
 }
 
 bool a840_rt_render_get_gmem_plan_dims(const A840RtRenderEncoder *enc,

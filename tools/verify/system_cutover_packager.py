@@ -44,6 +44,8 @@ DAEMON_ADDON_PLIST = f"daemons/{DAEMON_LABEL}.plist"
 PACK_PATH = "/System/Library/Extensions/NativeAdrenoMetal.pack.bin"
 SOURCE_PACK_PATH = "/usr/share/nezha/adreno840-system-pack.bin"
 PACK_MEMBER = "addons/NativeAdrenoMetal.pack.bin"
+IR3_SEED_PATH = "/System/Library/Extensions/NativeAdrenoMetal.ir3seed.bin"
+IR3_SEED_MEMBER = "addons/NativeAdrenoMetal.ir3seed.bin"
 LAUNCHD_CACHE = "xpc/launchd.plist"
 LAUNCHD_SIGNATURE = LAUNCHD_CACHE + ".sig"
 ADDON_OUTPUT = "kernel.macho.gpuaddon"
@@ -64,6 +66,7 @@ ARTIFACTS = {
     "shader_compiler": ("bluetooth-bin/NezhaShaderCompiler", 0o755),
     "launch_daemon": (DAEMON_ADDON_PLIST, 0o644),
     "pack": (PACK_MEMBER, 0o444),
+    "ir3_seed": (IR3_SEED_MEMBER, 0o444),
     "gpu_test": ("bluetooth-bin/NezhaGpuTest", 0o755),
     "gpu_test_metallib": ("bluetooth-bin/NezhaGpuTest.metallib", 0o644),
 }
@@ -511,6 +514,18 @@ def verify_pack(data: bytes) -> None:
             "pack.bin size or integrity hash mismatch")
 
 
+def verify_ir3_seed(data: bytes) -> None:
+    require(64 <= len(data) <= 64 * 1024 * 1024, "invalid ir3seed.bin size")
+    magic, ver, count, _flags, chip, abi, _res, tbl_off, pay_off, tot_bytes, pay_crc, hdr_crc = struct.unpack_from(
+        "<4sIIIQIIQQQII", data)
+    require(magic == b"8SED" and ver == 1 and 0 < count <= 65536 and chip == 0x44050A31 and abi == 1,
+            "invalid Adreno 840 ir3seed.bin header")
+    require(tot_bytes == len(data) and tbl_off >= 64 and pay_off >= tbl_off + count * 48 and pay_off <= tot_bytes,
+            "invalid Adreno 840 ir3seed.bin bounds")
+    require((zlib.crc32(data[:60]) & 0xFFFFFFFF) == hdr_crc, "ir3seed.bin header CRC32 mismatch")
+    require((zlib.crc32(data[pay_off:]) & 0xFFFFFFFF) == pay_crc, "ir3seed.bin payload CRC32 mismatch")
+
+
 def replaced_member(name: str) -> bool:
     folded = name.casefold()
     return (LEGACY_NAME.search(name) is not None
@@ -537,7 +552,7 @@ def audit_plan(plan: dict, base: Path) -> tuple[dict, dict[str, bytes]]:
     require(f"{BUNDLE}/Info.plist" in original and LAUNCHD_CACHE in original and LAUNCHD_SIGNATURE in original,
             "base gpuaddon is missing the discovered bundle or signed launchd cache")
     refs = fields(plan["native_artifacts"], "native_artifacts",
-                  ARTIFACTS.keys() - {"gpu_test_metallib"}, ("gpu_test_metallib",))
+                  ARTIFACTS.keys() - {"gpu_test_metallib", "ir3_seed"}, ("gpu_test_metallib", "ir3_seed"))
     inputs = {name: read_pinned(ref, base, name) for name, ref in refs.items()}
     info = plist_dict(inputs["bundle_info"], "bundle Info.plist")
     for key, value in BUNDLE_INFO.items():
@@ -552,6 +567,8 @@ def audit_plan(plan: dict, base: Path) -> tuple[dict, dict[str, bytes]]:
         args[pack_arg] = PACK_PATH
         inputs["launch_daemon"] = plistlib.dumps(job, sort_keys=False)
     verify_pack(inputs["pack"])
+    if "ir3_seed" in inputs:
+        verify_ir3_seed(inputs["ir3_seed"])
     if "gpu_test_metallib" in inputs:
         require(inputs["gpu_test_metallib"].startswith(b"MTLB"), "invalid NezhaGpuTest.metallib")
 

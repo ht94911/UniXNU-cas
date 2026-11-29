@@ -66,6 +66,10 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (pthread_mutex_t *)submitLockPtr;
 @end
 
+@protocol A840ParkableRenderEncoder <NSObject>
+- (void)finalizeParkedNativePass;
+@end
+
 @interface A840MTLCommandBuffer ()
 - (BOOL)hasWaitOps;
 - (void)executePipelinedOnRetireQueue:(dispatch_queue_t)retireQueue
@@ -287,6 +291,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     NSMutableArray<A840PendingSignalOp *> *_signalOps;
     NSMutableArray<id<MTLDrawable>> *_drawables;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers, *_completedHandlers;
+    id<A840ParkableRenderEncoder> _parkedRenderEncoder;
     A840Phase3Evidence _phase3Evidence;
     BOOL _hasPhase3Evidence;
     uint64_t _protectionOptions;
@@ -303,14 +308,15 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     _queue = queue;
     _owner = queue.owner;
     _changed = [NSCondition new];
+    /* sys025 (Switch 2f29f78f/59017bfa): keep rarely-used CB collections lazy (nil until first use). */
     _resources = [NSMutableOrderedSet new];
-    _writtenResources = [NSMutableOrderedSet new];
-    _heaps = [NSMutableOrderedSet new];
-    _waitOps = [NSMutableArray new];
-    _signalOps = [NSMutableArray new];
-    _drawables = [NSMutableArray new];
-    _scheduledHandlers = [NSMutableArray new];
-    _completedHandlers = [NSMutableArray new];
+    _writtenResources = nil;
+    _heaps = nil;
+    _waitOps = nil;
+    _signalOps = nil;
+    _drawables = nil;
+    _scheduledHandlers = nil;
+    _completedHandlers = nil;
     std::memset(&_phase3Evidence, 0, sizeof(_phase3Evidence));
     _phase3Evidence.bytes = sizeof(_phase3Evidence);
     _phase3Evidence.version = A840_HWTEST_PHASE3_EVIDENCE_VERSION;
@@ -322,6 +328,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (void)dealloc
 {
+    [self flushParkedRenderEncoder];
     if (_status == MTLCommandBufferStatusEnqueued) [_queue discardReservation:(__bridge void *)self];
     [self releaseCommandSurfaces];
     a840_hwtest_forget_command_buffer((__bridge void *)self);
@@ -372,12 +379,45 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 }
 - (void)abandonEncoder
 {
+    [self flushParkedRenderEncoder];
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted && _activeEncoder) {
         _recordingError = a840_metal_error(A840_RT_STATE_ERROR, @"Command encoder was not ended");
         _activeEncoder = NO;
     }
     [_changed unlock];
+}
+
+- (void)parkRenderEncoder:(id)encoder
+{
+    id<A840ParkableRenderEncoder> old = nil;
+    [_changed lock];
+    if (_status < MTLCommandBufferStatusCommitted && !_recordingError) {
+        old = _parkedRenderEncoder;
+        _parkedRenderEncoder = encoder;
+    } else {
+        old = encoder;
+    }
+    [_changed unlock];
+    if (old) [old finalizeParkedNativePass];
+}
+
+- (id)takeParkedRenderEncoder
+{
+    [_changed lock];
+    id<A840ParkableRenderEncoder> parked = _parkedRenderEncoder;
+    _parkedRenderEncoder = nil;
+    [_changed unlock];
+    return parked;
+}
+
+- (void)flushParkedRenderEncoder
+{
+    [_changed lock];
+    id<A840ParkableRenderEncoder> parked = _parkedRenderEncoder;
+    _parkedRenderEncoder = nil;
+    [_changed unlock];
+    if (parked) [parked finalizeParkedNativePass];
 }
 
 - (void)useResource:(id<MTLResource>)resource
@@ -415,6 +455,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [self useResource:resource];
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {
+        if (!_writtenResources) _writtenResources = [NSMutableOrderedSet new];
         [_writtenResources addObject:resource];
     }
     [_changed unlock];
@@ -428,7 +469,10 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         return;
     }
     [_changed lock];
-    if (_status < MTLCommandBufferStatusCommitted) [_heaps addObject:heap];
+    if (_status < MTLCommandBufferStatusCommitted) {
+        if (!_heaps) _heaps = [NSMutableOrderedSet new];
+        [_heaps addObject:heap];
+    }
     [_changed unlock];
 }
 
@@ -450,6 +494,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
 {
+    [self flushParkedRenderEncoder];
     const BOOL isNative = event && [(id)event isKindOfClass:A840MTLEvent.class];
     const BOOL isExternalShared = event && !isNative && [(id)event respondsToSelector:@selector(setSignaledValue:)];
     if (!isNative && !isExternalShared) {
@@ -461,6 +506,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     op.value = value;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {
+        if (!_signalOps) _signalOps = [NSMutableArray new];
         [_signalOps addObject:op];
     }
     [_changed unlock];
@@ -472,6 +518,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
 {
+    [self flushParkedRenderEncoder];
     const BOOL isNative = event && [(id)event isKindOfClass:A840MTLEvent.class];
     const BOOL isExternalShared = event && !isNative && [(id)event respondsToSelector:@selector(signaledValue)];
     if (!isNative && !isExternalShared) {
@@ -483,6 +530,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     op.value = value;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {
+        if (!_waitOps) _waitOps = [NSMutableArray new];
         [_waitOps addObject:op];
     }
     [_changed unlock];
@@ -496,6 +544,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     if (!drawable) return;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {
+        if (!_drawables) _drawables = [NSMutableArray new];
         [_drawables addObject:drawable];
     }
     [_changed unlock];
@@ -560,6 +609,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
 {
+    [self flushParkedRenderEncoder];
     return [[A840MTLBlitEncoder alloc] initWithCommand:self];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
@@ -568,6 +618,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
 {
+    [self flushParkedRenderEncoder];
     return [[A840MTLComputeEncoder alloc] initWithCommand:self dispatchType:dispatchType];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
@@ -576,7 +627,8 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
-    return descriptor ? [[A840MTLRenderEncoder alloc] initWithCommand:self pass:descriptor] : nil;
+    if (!descriptor) { [self flushParkedRenderEncoder]; return nil; }
+    return [[A840MTLRenderEncoder alloc] initWithCommand:self pass:descriptor];
 }
 
 - (void)enqueue
@@ -592,6 +644,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 }
 - (void)commit
 {
+    [self flushParkedRenderEncoder];
     BOOL shouldSubmit = NO;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {
@@ -698,8 +751,8 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         _kernelEndTime = now;
         _gpuEndTime = now;
     }
-    NSArray<MTLCommandBufferHandler> *scheduled = _scheduled ? @[] : [_scheduledHandlers copy];
-    NSArray<MTLCommandBufferHandler> *completed = [_completedHandlers copy];
+    NSArray<MTLCommandBufferHandler> *scheduled = (_scheduled || !_scheduledHandlers.count) ? nil : [_scheduledHandlers copy];
+    NSArray<MTLCommandBufferHandler> *completed = _completedHandlers.count ? [_completedHandlers copy] : nil;
     [_scheduledHandlers removeAllObjects];
     [_completedHandlers removeAllObjects];
     _scheduled = YES;
@@ -737,7 +790,10 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     if (!handler) return;
     [_changed lock];
     if (_scheduled) { dispatch_queue_t tq = _queue.completionQueue ?: _owner.callbackQueue; dispatch_async(tq, ^{ const bool p = gInCompletionCallback; gInCompletionCallback = true; @try { handler(self); } @finally { gInCompletionCallback = p; } }); }
-    else if (_status < MTLCommandBufferStatusCompleted) [_scheduledHandlers addObject:[handler copy]];
+    else if (_status < MTLCommandBufferStatusCompleted) {
+        if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new];
+        [_scheduledHandlers addObject:[handler copy]];
+    }
     [_changed unlock];
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler
@@ -748,8 +804,10 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         dispatch_queue_t tq = _queue.completionQueue ?: _owner.callbackQueue;
         dispatch_async(tq, ^{ const bool p = gInCompletionCallback; gInCompletionCallback = true; @try { handler(self); } @finally { gInCompletionCallback = p; } });
     }
-    else
+    else {
+        if (!_completedHandlers) _completedHandlers = [NSMutableArray new];
         [_completedHandlers addObject:[handler copy]];
+    }
     [_changed unlock];
 }
 - (void)waitUntilScheduled
@@ -1034,6 +1092,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (void)commitAndWaitSync
 {
+    [self flushParkedRenderEncoder];
     BOOL shouldSubmit = NO;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {

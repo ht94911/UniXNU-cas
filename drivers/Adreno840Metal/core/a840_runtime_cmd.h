@@ -136,6 +136,8 @@ typedef struct A840RtRenderPassDesc {
     uint8_t stencil_load_action;
     uint8_t stencil_store_action;
     bool stencil_memoryless;
+    /* sys025: autotune hint (partial LOAD+STORE / 0-draw clear / heavy non-fbfetch LOAD+STORE). */
+    bool prefer_sysmem;
 } A840RtRenderPassDesc;
 
 typedef struct A840RtGraphicsProgramDesc {
@@ -387,9 +389,12 @@ bool a840_rt_render_get_gmem_color_slice(const A840RtRenderEncoder *enc,
 void a840_rt_render_note_gmem_fbfetch(A840RtRenderEncoder *enc);
 bool a840_rt_render_consume_gmem_blit_clean(A840RtRenderEncoder *enc);
 A840RtStatus a840_rt_render_gmem_flush_to_sysmem(A840RtRenderEncoder *enc);
-/* Runtime silicon-verified GMEM capability gates (sys023; all enabled by default). */
+/* Runtime silicon-verified GMEM capability gates (sys023/sys025; all enabled by default). */
 void a840_rt_set_gmem_caps(bool allow_gmem, bool allow_multitile, bool allow_fbfetch);
 void a840_rt_get_gmem_caps(bool *out_gmem, bool *out_multitile, bool *out_fbfetch);
+void a840_rt_set_gmem_fb_lite(bool allow_fb_lite);
+bool a840_rt_get_gmem_fb_lite(void);
+bool a840_rt_render_has_ib2_headroom(const A840RtRenderEncoder *enc);
 
 #ifdef __cplusplus
 }

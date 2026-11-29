@@ -35,6 +35,9 @@
 @interface A840MTLNativePipelineProvider : NSObject <A840MTLPipelineProvider>
 - (instancetype)init;
 - (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses;
+- (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs
+                 diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses
+                 seedHits:(uint64_t *)seedHits stageRamHits:(uint64_t *)stageRamHits;
 @end
 
 #ifdef __cplusplus

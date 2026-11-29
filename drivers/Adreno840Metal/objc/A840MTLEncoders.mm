@@ -1439,6 +1439,12 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     }
 }
 
+@interface A840MTLRenderEncoder ()
+- (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next;
+- (BOOL)ensureNativePassStartedForDraw:(BOOL)forDraw isFetchedColor:(BOOL)isFetchedColor;
+- (void)finalizeParkedNativePass;
+@end
+
 @implementation A840MTLRenderEncoder {
     A840RtRenderEncoder *_native;
     id<MTLRenderPipelineState> _pipeline, _boundPipeline;
@@ -1447,8 +1453,16 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     id<MTLTexture> _colorTextures[A840_MAX_COLOR_TARGETS];
     A840RtTexture *_colorTargetNatives[A840_MAX_COLOR_TARGETS];
     uint32_t _colorTextureCount;
+    id<MTLTexture> _depthTextureObj;
+    id<MTLTexture> _stencilTextureObj;
     A840RtTexture *_transientAttachmentViews[2u * A840_MAX_COLOR_TARGETS + 4u];
     uint32_t _transientAttachmentViewCount;
+    A840RtRenderPassDesc _pendingPassDesc;
+    BOOL _pendingPassValid;
+    BOOL _anyHeapAttachment;
+    BOOL _canParkForFusion;
+    BOOL _usedFenceOrBarrier;
+    BOOL _finalized;
     A840RtRenderStateDesc _state;
     BOOL _stateEmitted;
     BOOL _stateDirty;
@@ -1598,6 +1612,8 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
             descriptor.sample_count = (uint32_t)attachment.texture.sampleCount;
         if (!attachmentShape(attachment)) { nativeAttachments = NO; naFlags |= 8u; badLvl = (uint32_t)attachment.level; badSlc = (uint32_t)attachment.slice; }
     }
+    _depthTextureObj = depth.texture;
+    _stencilTextureObj = stencil.texture;
     descriptor.depth_target = (depth && attachmentShape(depth)) ? resolveAttachmentTarget(depth, nativeTexture(depth.texture, command.owner)) : nullptr;
     descriptor.stencil_target = (stencil && attachmentShape(stencil)) ? resolveAttachmentTarget(stencil, nativeTexture(stencil.texture, command.owner)) : nullptr;
     _hasDepthTarget = (descriptor.depth_target != nullptr);
@@ -1687,57 +1703,264 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
             A840RtRenderPassDesc passDesc = descriptor;
             passDesc.has_memoryless_attachment = false;
             passDesc.allow_gmem = true;
-            const A840RtStatus st = a840_rt_cb_begin_render_pass(command.native, &passDesc, &_native);
-            if (st == A840_RT_OK && _native) {
-                BOOL anyHeapAttachment = NO;
-                for (uint32_t hi = 0u; hi < _colorTextureCount; ++hi) {
-                    if ([(id)_colorTextures[hi] isKindOfClass:A840MTLAllocation.class] &&
-                        ((A840MTLAllocation *)_colorTextures[hi]).heapSubAlloc != nullptr) {
-                        anyHeapAttachment = YES;
-                        break;
-                    }
-                }
-                if (!anyHeapAttachment && depth.texture &&
-                    [(id)depth.texture isKindOfClass:A840MTLAllocation.class] &&
-                    ((A840MTLAllocation *)depth.texture).heapSubAlloc != nullptr) {
-                    anyHeapAttachment = YES;
-                }
-                if (anyHeapAttachment && !a840_rt_render_is_gmem(_native)) {
-                    (void)a840_rt_render_barrier(_native,
-                        A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_CCU_FLUSH_DEPTH |
-                        A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_CCU_INV_COLOR |
-                        A840_RT_CACHE_CCU_INV_DEPTH | A840_CACHE_UCHE_INV, true, true);
+            _pendingPassDesc = passDesc;
+            _pendingPassValid = YES;
+            for (uint32_t hi = 0u; hi < _colorTextureCount; ++hi) {
+                if ([(id)_colorTextures[hi] isKindOfClass:A840MTLAllocation.class] &&
+                    ((A840MTLAllocation *)_colorTextures[hi]).heapSubAlloc != nullptr) {
+                    _anyHeapAttachment = YES;
+                    break;
                 }
             }
-            if (st != A840_RT_OK) {
-                A840RtTexture *c0 = passDesc.color_count ? passDesc.color_targets[0] : nullptr;
-                [command recordFailure:(st == A840_RT_FALLBACK_REQUIRED ? A840_RT_UNSUPPORTED : st)
-                                reason:[NSString stringWithFormat:@"begin_render_pass st=%d cf0=%u/%u df=%u/%u sf=%u/%u sc=%u res=%d",
-                                        (int)st,
-                                        c0 ? c0->mtl_pixel_format : 0u, c0 ? c0->tile_mode : 0u,
-                                        passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u,
-                                        passDesc.depth_target ? passDesc.depth_target->tile_mode : 0u,
-                                        passDesc.stencil_target ? passDesc.stencil_target->mtl_pixel_format : 0u,
-                                        passDesc.stencil_target ? passDesc.stencil_target->tile_mode : 0u,
-                                        passDesc.sample_count, passDesc.has_msaa_resolve ? 1 : 0]];
+            if (!_anyHeapAttachment && depth.texture &&
+                [(id)depth.texture isKindOfClass:A840MTLAllocation.class] &&
+                ((A840MTLAllocation *)depth.texture).heapSubAlloc != nullptr) {
+                _anyHeapAttachment = YES;
+            }
+            _canParkForFusion = (!_useGmemScope &&
+                                 !passDesc.has_msaa_resolve &&
+                                 passDesc.sample_count == 1u &&
+                                 passDesc.color_count > 0u &&
+                                 original.visibilityResultBuffer == nil);
+
+            /* sys025 (AdrenoMetal 1e18f81 OPT-PF Part A + NativeMetal 9a5ddbd):
+             * Attempt safe same-CB adjacent render-encoder fusion with any parked pass. */
+            A840MTLRenderEncoder *parked = [command takeParkedRenderEncoder];
+            if (parked) {
+                if (_canParkForFusion && [parked canFuseWithNextDesc:&passDesc]) {
+                    if (parked->_native != nullptr) {
+                        _native = parked->_native;
+                        parked->_native = nullptr;
+                        _drawCount = parked->_drawCount;
+                        _usesFbfetch = parked->_usesFbfetch;
+                        _passHasUavWrite = parked->_passHasUavWrite;
+                        _hasMemorylessDepth = _hasMemorylessDepth || parked->_hasMemorylessDepth;
+                        _dirtyFullPass = (_drawCount > 0u);
+                        _dirtyRectCount = 0u;
+                        for (uint32_t vi = 0u; vi < parked->_transientAttachmentViewCount; ++vi) {
+                            if (parked->_transientAttachmentViews[vi] &&
+                                _transientAttachmentViewCount < 2u * A840_MAX_COLOR_TARGETS + 4u) {
+                                _transientAttachmentViews[_transientAttachmentViewCount++] =
+                                    parked->_transientAttachmentViews[vi];
+                                parked->_transientAttachmentViews[vi] = nullptr;
+                            }
+                        }
+                        parked->_transientAttachmentViewCount = 0u;
+                        parked->_finalized = YES;
+                        /* Reset dynamic state at fused seam per NativeMetal 9a5ddbd:
+                         * _state already holds Metal defaults (FRONT_CW=true, full viewport/scissor,
+                         * depth/stencil disabled, blendColor=0); _stateEmitted=NO forces full emit! */
+                        [command.owner recordFusedRenderPass];
+                    } else if (parked->_pendingPassValid) {
+                        /* Both passes are lazy (parked had 0 draws, e.g. clear-only -> draw):
+                         * fold parked pass's load/clear actions into this encoder! */
+                        for (uint32_t ci = 0u; ci < _pendingPassDesc.color_count; ++ci) {
+                            if (_pendingPassDesc.color_load_action[ci] == A840_RT_LOAD_LOAD &&
+                                parked->_pendingPassDesc.color_load_action[ci] == A840_RT_LOAD_CLEAR) {
+                                _pendingPassDesc.color_load_action[ci] = A840_RT_LOAD_CLEAR;
+                                _pendingPassDesc.color_clear[ci] = parked->_pendingPassDesc.color_clear[ci];
+                                _pendingPassDesc.color_clear_is_f32[ci] = parked->_pendingPassDesc.color_clear_is_f32[ci];
+                                std::memcpy(_pendingPassDesc.color_clear_values[ci],
+                                            parked->_pendingPassDesc.color_clear_values[ci],
+                                            sizeof(_pendingPassDesc.color_clear_values[ci]));
+                                std::memcpy(_pendingPassDesc.color_clear_rgba_f32[ci],
+                                            parked->_pendingPassDesc.color_clear_rgba_f32[ci],
+                                            sizeof(_pendingPassDesc.color_clear_rgba_f32[ci]));
+                            }
+                        }
+                        if (_pendingPassDesc.depth_target &&
+                            _pendingPassDesc.depth_load_action == A840_RT_LOAD_LOAD &&
+                            parked->_pendingPassDesc.depth_load_action == A840_RT_LOAD_CLEAR) {
+                            _pendingPassDesc.depth_load_action = A840_RT_LOAD_CLEAR;
+                            _pendingPassDesc.depth_clear = parked->_pendingPassDesc.depth_clear;
+                            _pendingPassDesc.depth_clear_value = parked->_pendingPassDesc.depth_clear_value;
+                        }
+                        if (_pendingPassDesc.stencil_target &&
+                            _pendingPassDesc.stencil_load_action == A840_RT_LOAD_LOAD &&
+                            parked->_pendingPassDesc.stencil_load_action == A840_RT_LOAD_CLEAR) {
+                            _pendingPassDesc.stencil_load_action = A840_RT_LOAD_CLEAR;
+                            _pendingPassDesc.stencil_clear = parked->_pendingPassDesc.stencil_clear;
+                            _pendingPassDesc.stencil_clear_value = parked->_pendingPassDesc.stencil_clear_value;
+                        }
+                        _anyHeapAttachment = _anyHeapAttachment || parked->_anyHeapAttachment;
+                        parked->_finalized = YES;
+                        [command.owner recordFusedRenderPass];
+                    } else {
+                        [parked finalizeParkedNativePass];
+                    }
+                } else {
+                    [parked finalizeParkedNativePass];
+                }
+            }
+            if (_useGmemScope) {
+                /* Hwtest scope: start immediately without deferring. */
+                (void)[self ensureNativePassStartedForDraw:YES isFetchedColor:NO];
             }
         }
     }
     return self;
 }
-- (void)dealloc
+
+static bool a840RtTargetsMatch(const A840RtTexture *a, const A840RtTexture *b)
 {
-    a840_rt_render_destroy(_native);
-    for (uint32_t i = 0u; i < _transientAttachmentViewCount; ++i) {
-        if (_transientAttachmentViews[i]) {
-            a840_rt_texture_release(_transientAttachmentViews[i]);
-            _transientAttachmentViews[i] = nullptr;
+    if (a == b) return true;
+    if (!a || !b) return false;
+    return a->bo_handle == b->bo_handle &&
+           a->gpu_va == b->gpu_va &&
+           a->mtl_pixel_format == b->mtl_pixel_format &&
+           a->width == b->width &&
+           a->height == b->height &&
+           a->tile_mode == b->tile_mode &&
+           a->samples == b->samples;
+}
+
+static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uint8_t nextStore)
+{
+    if (nextLoad == A840_RT_LOAD_CLEAR) return false;
+    if (prevStore == A840_RT_STORE_RESOLVE || prevStore == A840_RT_STORE_STORE_AND_RESOLVE ||
+        nextStore == A840_RT_STORE_RESOLVE || nextStore == A840_RT_STORE_STORE_AND_RESOLVE) {
+        return false;
+    }
+    if (prevStore == A840_RT_STORE_DONT_CARE && nextLoad == A840_RT_LOAD_LOAD) return false;
+    if (prevStore == A840_RT_STORE_DONT_CARE && nextStore == A840_RT_STORE_STORE) return false;
+    return true;
+}
+
+- (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next
+{
+    if (!next || !_pendingPassValid || !_canParkForFusion || _usedFenceOrBarrier || _finalized) return NO;
+    if (_native && !a840_rt_render_has_ib2_headroom(_native)) return NO;
+    const A840RtRenderPassDesc &prev = _pendingPassDesc;
+    if (prev.color_count != next->color_count || prev.color_count == 0u ||
+        prev.sample_count != 1u || next->sample_count != 1u ||
+        prev.has_msaa_resolve || next->has_msaa_resolve) {
+        return NO;
+    }
+    for (uint32_t i = 0u; i < prev.color_count; ++i) {
+        if (!a840RtTargetsMatch(prev.color_targets[i], next->color_targets[i])) return NO;
+        if (prev.color_targets[i] &&
+            !a840FusionActionsCompatible(prev.color_store_action[i],
+                                         next->color_load_action[i],
+                                         next->color_store_action[i])) {
+            return NO;
         }
     }
-    _transientAttachmentViewCount = 0u;
+    if (!a840RtTargetsMatch(prev.depth_target, next->depth_target)) return NO;
+    if (prev.depth_target &&
+        !a840FusionActionsCompatible(prev.depth_store_action,
+                                     next->depth_load_action,
+                                     next->depth_store_action)) {
+        return NO;
+    }
+    if (!a840RtTargetsMatch(prev.stencil_target, next->stencil_target)) return NO;
+    if (prev.stencil_target &&
+        !a840FusionActionsCompatible(prev.stencil_store_action,
+                                     next->stencil_load_action,
+                                     next->stencil_store_action)) {
+        return NO;
+    }
+    return YES;
 }
-- (void)endNative
+
+- (BOOL)ensureNativePassStartedForDraw:(BOOL)forDraw isFetchedColor:(BOOL)isFetchedColor
 {
+    if (_native) return YES;
+    if (!_pendingPassValid || !self.command.wantsRaw) return NO;
+
+    A840RtRenderPassDesc passDesc = _pendingPassDesc;
+    if (!_useGmemScope) {
+        /* Mesa 85fda3b36405 tu_autotune.cc:1780-1810 smart GMEM vs SYSMEM policy:
+         *  - 0-draw clear-only passes -> SYSMEM (fast A2D BLIT_EVENT_CLEAR, ~0.15ms vs 1.5ms GMEM).
+         *  - All-LOAD+STORE passes (no CLEAR, no DONT_CARE, no memoryless, no depth discard):
+         *      * Partial dirty scissor (<25% area, or <50% area without FetchedColor) -> SYSMEM
+         *        (eliminates sys024 1.24ms -> 3.39ms idle/partial-update GMEM regression!).
+         *      * Large >=64bpp (RGBA16F) multi-tile LOAD+STORE without FetchedColor -> SYSMEM
+         *        (avoids 50 MB DRAM LOAD_GMEM + STORE_GMEM round-trip!).
+         *  - Passes with CLEAR / DONT_CARE / memoryless / depth-discard / large FetchedColor -> GMEM! */
+        bool allLoadAndStore = (passDesc.color_count > 0u);
+        for (uint32_t i = 0u; i < passDesc.color_count; ++i) {
+            if (!passDesc.color_targets[i]) continue;
+            if (passDesc.color_memoryless[i] ||
+                passDesc.color_load_action[i] == A840_RT_LOAD_CLEAR ||
+                passDesc.color_load_action[i] == A840_RT_LOAD_DONT_CARE ||
+                passDesc.color_store_action[i] == A840_RT_STORE_DONT_CARE) {
+                allLoadAndStore = false;
+                break;
+            }
+        }
+        if (allLoadAndStore && passDesc.depth_target) {
+            if (passDesc.depth_memoryless ||
+                passDesc.depth_load_action == A840_RT_LOAD_CLEAR ||
+                passDesc.depth_load_action == A840_RT_LOAD_DONT_CARE ||
+                passDesc.depth_store_action == A840_RT_STORE_DONT_CARE) {
+                allLoadAndStore = false;
+            }
+        }
+        if (allLoadAndStore && passDesc.stencil_target) {
+            if (passDesc.stencil_memoryless ||
+                passDesc.stencil_load_action == A840_RT_LOAD_CLEAR ||
+                passDesc.stencil_load_action == A840_RT_LOAD_DONT_CARE ||
+                passDesc.stencil_store_action == A840_RT_STORE_DONT_CARE) {
+                allLoadAndStore = false;
+            }
+        }
+        if (!forDraw) {
+            passDesc.prefer_sysmem = true;
+        } else if (allLoadAndStore) {
+            const uint64_t surfArea = (uint64_t)_passWidth * (uint64_t)_passHeight;
+            bool isSmallDirty = false;
+            bool isHalfDirty = false;
+            if (_state.scissor_count == 1u && surfArea > 0u) {
+                const uint64_t scArea = (uint64_t)_state.scissors[0].width * (uint64_t)_state.scissors[0].height;
+                isSmallDirty = (scArea * 4u < surfArea);
+                isHalfDirty = (scArea * 2u < surfArea);
+            }
+            const bool isLargeWide = (surfArea >= UINT64_C(512) * 512u) &&
+                passDesc.color_targets[0] && passDesc.color_targets[0]->format_caps &&
+                passDesc.color_targets[0]->format_caps->block_bits >= 64u;
+            if (isSmallDirty || (isHalfDirty && !isFetchedColor) || (isLargeWide && !isFetchedColor)) {
+                passDesc.prefer_sysmem = true;
+            }
+        }
+    }
+
+    const A840RtStatus st = a840_rt_cb_begin_render_pass(self.command.native, &passDesc, &_native);
+    if (st == A840_RT_OK && _native) {
+        if (_anyHeapAttachment && !a840_rt_render_is_gmem(_native)) {
+            (void)a840_rt_render_barrier(_native,
+                A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_CCU_FLUSH_DEPTH |
+                A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_CCU_INV_COLOR |
+                A840_RT_CACHE_CCU_INV_DEPTH | A840_CACHE_UCHE_INV, true, true);
+        }
+        return YES;
+    }
+    A840RtTexture *c0 = passDesc.color_count ? passDesc.color_targets[0] : nullptr;
+    [self.command recordFailure:(st == A840_RT_FALLBACK_REQUIRED ? A840_RT_UNSUPPORTED : st)
+                         reason:[NSString stringWithFormat:@"begin_render_pass st=%d cf0=%u/%u df=%u/%u sf=%u/%u sc=%u res=%d",
+                                 (int)st,
+                                 c0 ? c0->mtl_pixel_format : 0u, c0 ? c0->tile_mode : 0u,
+                                 passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u,
+                                 passDesc.depth_target ? passDesc.depth_target->tile_mode : 0u,
+                                 passDesc.stencil_target ? passDesc.stencil_target->mtl_pixel_format : 0u,
+                                 passDesc.stencil_target ? passDesc.stencil_target->tile_mode : 0u,
+                                 passDesc.sample_count, passDesc.has_msaa_resolve ? 1 : 0]];
+    return NO;
+}
+
+- (void)finalizeParkedNativePass
+{
+    if (_finalized) return;
+    _finalized = YES;
+    if (!_native && _pendingPassValid && self.command.wantsRaw) {
+        /* 0-draw render pass: emit clear only if any attachment actually has MTLLoadActionClear. */
+        bool hasAnyClear = _pendingPassDesc.depth_clear || _pendingPassDesc.stencil_clear;
+        for (uint32_t i = 0u; i < _pendingPassDesc.color_count && !hasAnyClear; ++i) {
+            if (_pendingPassDesc.color_clear[i]) hasAnyClear = true;
+        }
+        if (hasAnyClear) {
+            (void)[self ensureNativePassStartedForDraw:NO isFetchedColor:NO];
+        }
+    }
     uint32_t realTw = 0u, realTh = 0u, realTx = 0u, realTy = 0u;
     const BOOL realGmem = (_native != nullptr) &&
         a840_rt_render_get_gmem_plan_dims(_native, &realTw, &realTh, &realTx, &realTy);
@@ -1760,6 +1983,28 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                               fbfetchDraws:_usesFbfetch ? _drawCount : 0u
                                      tileW:tw tileH:th tilesX:tx tilesY:ty];
     }
+}
+
+- (void)dealloc
+{
+    a840_rt_render_destroy(_native);
+    _native = nullptr;
+    for (uint32_t i = 0u; i < _transientAttachmentViewCount; ++i) {
+        if (_transientAttachmentViews[i]) {
+            a840_rt_texture_release(_transientAttachmentViews[i]);
+            _transientAttachmentViews[i] = nullptr;
+        }
+    }
+    _transientAttachmentViewCount = 0u;
+}
+- (void)endNative
+{
+    if (_canParkForFusion && !_usedFenceOrBarrier && self.command.wantsRaw &&
+        (_native == nullptr || a840_rt_render_has_ib2_headroom(_native))) {
+        [self.command parkRenderEncoder:self];
+        return;
+    }
+    [self finalizeParkedNativePass];
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline
 {
@@ -1991,7 +2236,8 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
     (void)after;
     (void)before;
     if (![self checkActive]) return;
-    if (self.command.wantsRaw && _native) {
+    _usedFenceOrBarrier = YES;
+    if (self.command.wantsRaw && [self ensureNativePassStartedForDraw:YES isFetchedColor:NO] && _native) {
         const A840RtStatus st = a840_rt_render_barrier(_native,
             A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
             A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
@@ -2006,7 +2252,8 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
     (void)fence;
     (void)stages;
     if (![self checkActive]) return;
-    if (self.command.wantsRaw && _native) {
+    _usedFenceOrBarrier = YES;
+    if (self.command.wantsRaw && [self ensureNativePassStartedForDraw:YES isFetchedColor:NO] && _native) {
         (void)a840_rt_render_barrier(_native,
             A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
             A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
@@ -2020,7 +2267,8 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
     (void)fence;
     (void)stages;
     if (![self checkActive]) return;
-    if (self.command.wantsRaw && _native) {
+    _usedFenceOrBarrier = YES;
+    if (self.command.wantsRaw && [self ensureNativePassStartedForDraw:YES isFetchedColor:NO] && _native) {
         (void)a840_rt_render_barrier(_native,
             A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV, true, true);
     }
@@ -2290,10 +2538,19 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
         [cb recordFailure:A840_RT_UNSUPPORTED reason:@"rp_draw_cfg"];
         return;
     }
+    BOOL drawUsesFbfetch = NO;
     if (configuration.fragmentFunction.name &&
         [configuration.fragmentFunction.name containsString:@"fetch"]) {
         _usesFbfetch = YES;
+        drawUsesFbfetch = YES;
     }
+    if (!drawUsesFbfetch &&
+        [cb.owner.pipelineProvider respondsToSelector:@selector(planUsesFetchedColor:)] &&
+        [cb.owner.pipelineProvider planUsesFetchedColor:state.plan]) {
+        _usesFbfetch = YES;
+        drawUsesFbfetch = YES;
+    }
+    if (![self ensureNativePassStartedForDraw:YES isFetchedColor:drawUsesFbfetch]) return;
     {
         if (_boundPipeline != state) {
             A840RtRenderStateDesc nextBlendState{};
@@ -2470,12 +2727,24 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
             _passHasUavWrite = NO;
         }
         if (needsCcuBarrier) {
-            const uint32_t mask = _passHasUavWrite
-                ? (A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
-                   A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV)
-                : (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
-            /* On-chip GMEM FetchedColor flushes CCU -> GMEM SRAM without LPDDR5X wait_mem_writes! */
-            const bool waitMem = (!isGmem || _passHasUavWrite);
+            uint32_t mask;
+            bool waitMem;
+            if (isGmem && !_passHasUavWrite) {
+                /* sys025 (Mesa tu_cmd_buffer.cc:371-411 + NativeMetal emitter.cpp:758):
+                 * On-chip GMEM FetchedColor uses silicon-calibrated fb_lite (UCHE_INV+WFI only,
+                 * ZERO CCU_FLUSH_COLOR!) or Mesa single-WFI CCU_FLUSH_COLOR+UCHE_INV fallback. */
+                mask = a840_rt_get_gmem_fb_lite()
+                    ? A840_CACHE_UCHE_INV
+                    : (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
+                waitMem = false;
+            } else if (_passHasUavWrite) {
+                mask = A840_CACHE_CCU_FLUSH_COLOR | A840_RT_CACHE_UCHE_CLEAN |
+                       A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV;
+                waitMem = true;
+            } else {
+                mask = A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV;
+                waitMem = true;
+            }
             const A840RtStatus bst = a840_rt_render_barrier(_native, mask, waitMem, true);
             if (bst != A840_RT_OK) {
                 [cb recordFailure:bst reason:[NSString stringWithFormat:@"render_ccu_barrier st=%d", (int)bst]];

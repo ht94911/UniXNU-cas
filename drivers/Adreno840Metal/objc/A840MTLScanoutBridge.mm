@@ -499,23 +499,28 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                     static uint32_t pfReportCount = 0u;
                     if (ok && frames > 50u && ((pfReportCount++ % 5u) == 0u)) {
                         uint64_t ioH = 0u, ioM = 0u, ioB = 0u, fbE = 0u, fbS = 0u, cpN = 0u, cpUs = 0u;
-                        uint64_t dcH = 0u, dcM = 0u, gmP = 0u, smP = 0u, mtP = 0u;
+                        uint64_t dcH = 0u, dcM = 0u, sdH = 0u, srH = 0u, gmP = 0u, smP = 0u, mtP = 0u;
+                        const uint64_t fuP = [device fusedRenderPassCount];
                         [device surfaceIdleCacheStatsHits:&ioH misses:&ioM cachedBytes:&ioB];
                         [device fbBarrierStatsEmitted:&fbE skipped:&fbS];
                         a840_rt_device_gmem_stats(device.runtime, &gmP, &smP, &mtP);
-                        if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:diskHits:diskMisses:)]) {
+                        if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:diskHits:diskMisses:seedHits:stageRamHits:)]) {
+                            [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs diskHits:&dcH diskMisses:&dcM seedHits:&sdH stageRamHits:&srH];
+                        } else if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:diskHits:diskMisses:)]) {
                             [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs diskHits:&dcH diskMisses:&dcM];
                         } else if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:)]) {
                             [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs];
                         }
-                        char msg2[128] = {};
-                        snprintf(msg2, sizeof(msg2), "PF2 gm=%llu/%llu/%llu io=%llu/%llu/%lluM fb=%llu/%llu cp=%llu/%llums dc=%llu/%llu",
+                        char msg2[160] = {};
+                        snprintf(msg2, sizeof(msg2), "PF2 gm=%llu/%llu/%llu fu=%llu io=%llu/%llu/%lluM fb=%llu/%llu cp=%llu/%llums dc=%llu/%llu sd=%llu/%llu",
                                  (unsigned long long)gmP, (unsigned long long)smP, (unsigned long long)mtP,
+                                 (unsigned long long)fuP,
                                  (unsigned long long)ioH, (unsigned long long)ioM,
                                  (unsigned long long)(ioB >> 20u),
                                  (unsigned long long)fbE, (unsigned long long)fbS,
                                  (unsigned long long)cpN, (unsigned long long)(cpUs / 1000u),
-                                 (unsigned long long)dcH, (unsigned long long)dcM);
+                                 (unsigned long long)dcH, (unsigned long long)dcM,
+                                 (unsigned long long)sdH, (unsigned long long)srH);
                         a840diag::reportText(msg2);
                     }
                     lastReportUs = tEndUs;

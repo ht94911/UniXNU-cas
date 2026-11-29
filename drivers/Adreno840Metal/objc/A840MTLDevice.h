@@ -71,6 +71,9 @@
 - (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs;
 - (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs
                  diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses;
+- (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs
+                 diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses
+                 seedHits:(uint64_t *)seedHits stageRamHits:(uint64_t *)stageRamHits;
 @end
 
 @interface A840MTLSurfaceBoBox : NSObject
@@ -132,6 +135,8 @@
                       cachedBytes:(uint64_t *)cachedBytes;
 - (void)recordFbBarrierEmitted:(BOOL)emitted;
 - (void)fbBarrierStatsEmitted:(uint64_t *)emitted skipped:(uint64_t *)skipped;
+- (void)recordFusedRenderPass;
+- (uint64_t)fusedRenderPassCount;
 - (BOOL)isCallbackThread;
 @end
 

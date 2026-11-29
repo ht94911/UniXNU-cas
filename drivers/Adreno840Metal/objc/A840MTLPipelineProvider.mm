@@ -14,7 +14,11 @@
 #include "a840_binding_plan.h"
 #include "a840_gfx_bind_sds.h"
 #include "a840_ir3_io_info.h"
+#include "../core/a840_ir3_seed_format.h"
 #include "gen/a840_bitfields.h"
+#include <array>
+#include <sys/mman.h>
+#include <unordered_map>
 
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -314,6 +318,107 @@ static bool a840ReadCachedBytes(const std::string &hexKey, std::vector<uint8_t> 
         out.clear();
     }
     return false;
+}
+
+/* ---------- Wave 15 / sys025: Read-Only mmap Prewarmed IR3 Seed Pack + Per-Stage RAM Cache ---------- */
+struct A840SeedKey32 {
+    uint8_t bytes[32];
+    bool operator==(const A840SeedKey32 &o) const { return std::memcmp(bytes, o.bytes, 32u) == 0; }
+};
+struct A840SeedKey32Hash {
+    size_t operator()(const A840SeedKey32 &k) const noexcept {
+        uint64_t v = 0u;
+        std::memcpy(&v, k.bytes, sizeof(v));
+        return static_cast<size_t>(v ^ (v >> 33u));
+    }
+};
+
+struct A840CachedStageEntry {
+    A840CompiledStage stage;
+    A840Ir3StageIoInfo io;
+    std::vector<uint32_t> isaWords;
+    std::vector<uint32_t> constWords;
+    std::vector<uint32_t> sdsWords;
+};
+
+static A840SeedView gA840SeedView{};
+static bool gA840SeedReady = false;
+
+static const A840SeedView *a840GetGlobalSeedView(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *envPath = std::getenv("A840_IR3_SEED_PATH");
+        const char *candidates[4] = {
+            (envPath && envPath[0]) ? envPath : nullptr,
+            "/System/Library/Extensions/NativeAdrenoMetal.ir3seed.bin",
+            "/usr/share/nezha/NativeAdrenoMetal.ir3seed.bin",
+            nullptr
+        };
+        const char *openedPath = "";
+        size_t mappedBytes = 0u;
+        for (int i = 0; i < 3; ++i) {
+            const char *path = candidates[i];
+            if (!path) continue;
+            const int fd = open(path, O_RDONLY);
+            if (fd < 0) continue;
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                st.st_size >= (off_t)A840_SEED_HEADER_BYTES &&
+                (uint64_t)st.st_size <= (uint64_t)A840_SEED_MAX_FILE_BYTES) {
+                const size_t sz = static_cast<size_t>(st.st_size);
+                void *ptr = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+                (void)close(fd);
+                if (ptr != MAP_FAILED) {
+                    A840SeedView view{};
+                    if (a840_seed_open_view(ptr, sz, &view)) {
+                        gA840SeedView = view;
+                        gA840SeedReady = true;
+                        openedPath = path;
+                        mappedBytes = sz;
+                        break;
+                    }
+                    (void)munmap(ptr, sz);
+                }
+            } else {
+                (void)close(fd);
+            }
+        }
+        char msg[160] = {};
+        std::snprintf(msg, sizeof(msg), "A840SEED pid=%lu ok=%d n=%u b=%zu %.64s",
+                      static_cast<unsigned long>(getpid()),
+                      gA840SeedReady ? 1 : 0,
+                      gA840SeedReady ? gA840SeedView.entry_count : 0u,
+                      mappedBytes, openedPath);
+        a840diag::reportText(msg);
+    });
+    return gA840SeedReady ? &gA840SeedView : nullptr;
+}
+
+static bool a840HexToRaw32(const std::string &hex, uint8_t out[32])
+{
+    if (hex.size() != 64u) return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0u; i < 32u; ++i) {
+        const int hi = nibble(hex[i * 2u]);
+        const int lo = nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+static void a840CopyLeWords(const uint8_t *src, uint32_t count, std::vector<uint32_t> &dst)
+{
+    dst.resize(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        dst[i] = a840_seed_rd_u32(src + static_cast<size_t>(i) * 4u);
+    }
 }
 
 constexpr uint32_t kDescTypeSampler = 0u;
@@ -1273,21 +1378,20 @@ static bool a840SerializePlanToDisk(const std::string &hexKey, A840MTLCompiledPl
     return true;
 }
 
-static A840MTLCompiledPlan *a840LoadPlanFromDisk(const std::string &hexKey,
-                                                 BOOL expectCompute,
-                                                 A840MTLDevice *device)
+static A840MTLCompiledPlan *a840LoadPlanFromBytes(const uint8_t *rawData,
+                                                  size_t rawLen,
+                                                  BOOL expectCompute,
+                                                  A840MTLDevice *device)
 {
-    if (!device || !device.runtime) return nil;
-    std::vector<uint8_t> fileBytes;
-    if (!a840ReadCachedBytes(hexKey, fileBytes) || fileBytes.size() <= 16u) return nil;
+    if (!device || !device.runtime || !rawData || rawLen <= 16u) return nil;
     uint32_t hdr[4] = {};
-    std::memcpy(hdr, fileBytes.data(), sizeof(hdr));
+    std::memcpy(hdr, rawData, sizeof(hdr));
     if (hdr[0] != kA840DiskCacheMagic || hdr[1] != kA840DiskCacheVersion) return nil;
-    const size_t payloadLen = fileBytes.size() - 16u;
+    const size_t payloadLen = rawLen - 16u;
     if (hdr[2] != payloadLen) return nil;
-    if (a840Crc32(fileBytes.data() + 16u, payloadLen) != hdr[3]) return nil;
+    if (a840Crc32(rawData + 16u, payloadLen) != hdr[3]) return nil;
 
-    A840BinReader r(fileBytes.data() + 16u, payloadLen);
+    A840BinReader r(rawData + 16u, payloadLen);
     uint32_t isCompU = 0u, stCount = 0u;
     if (!r.readU32(isCompU) || !r.readU32(stCount)) return nil;
     if ((isCompU != 0u) != (expectCompute ? true : false)) return nil;
@@ -1409,6 +1513,29 @@ static A840MTLCompiledPlan *a840LoadPlanFromDisk(const std::string &hexKey,
     return plan;
 }
 
+static A840MTLCompiledPlan *a840LoadPlanFromDisk(const std::string &hexKey,
+                                                 BOOL expectCompute,
+                                                 A840MTLDevice *device,
+                                                 bool *outFromSeed = nullptr)
+{
+    if (outFromSeed) *outFromSeed = false;
+    uint8_t rawKey[32] = {};
+    if (a840HexToRaw32(hexKey, rawKey)) {
+        const A840SeedView *seed = a840GetGlobalSeedView();
+        const uint8_t *payload = nullptr;
+        size_t payloadLen = 0u;
+        if (seed && a840_seed_lookup(seed, A840_SEED_KIND_FULL_PLAN, rawKey, &payload, &payloadLen)) {
+            if (A840MTLCompiledPlan *sp = a840LoadPlanFromBytes(payload, payloadLen, expectCompute, device)) {
+                if (outFromSeed) *outFromSeed = true;
+                return sp;
+            }
+        }
+    }
+    std::vector<uint8_t> fileBytes;
+    if (!a840ReadCachedBytes(hexKey, fileBytes)) return nil;
+    return a840LoadPlanFromBytes(fileBytes.data(), fileBytes.size(), expectCompute, device);
+}
+
 static inline uint64_t a840PipeNowUs(void)
 {
     struct timespec ts{};
@@ -1426,6 +1553,9 @@ static inline uint64_t a840PipeNowUs(void)
     std::atomic<uint64_t> _compileTotalUs;
     std::atomic<uint64_t> _diskCacheHits;
     std::atomic<uint64_t> _diskCacheMisses;
+    std::atomic<uint64_t> _seedHits;
+    std::atomic<uint64_t> _stageRamHits;
+    std::unordered_map<A840SeedKey32, A840CachedStageEntry, A840SeedKey32Hash> _stageIr3Cache;
 }
 
 - (instancetype)init
@@ -1445,7 +1575,97 @@ static inline uint64_t a840PipeNowUs(void)
     _compileTotalUs.store(0u, std::memory_order_relaxed);
     _diskCacheHits.store(0u, std::memory_order_relaxed);
     _diskCacheMisses.store(0u, std::memory_order_relaxed);
+    _seedHits.store(0u, std::memory_order_relaxed);
+    _stageRamHits.store(0u, std::memory_order_relaxed);
+    (void)a840GetGlobalSeedView();
     return self;
+}
+
+/* Compile a single SPIR-V stage with 2-tier IR3 caching (under _compileLock):
+ *   Tier 0: in-memory per-stage IR3 cache (_stageIr3Cache) -> <0.02 ms
+ *   Tier 1: read-only mmapped prewarmed seed pack (NativeAdrenoMetal.ir3seed.bin) -> <0.03 ms
+ *   Tier 2: live Mesa ir3 compilation -> stored into _stageIr3Cache for all future variants! */
+- (A840CompileStatus)compileStageCached:(const A840CompileTarget *)target
+                                  input:(const A840StageInput *)stageIn
+                               intoPlan:(A840MTLCompiledPlan *)plan
+                             stageIndex:(uint32_t)slot
+                                 errBuf:(char *)errBuf
+                                 errCap:(size_t)errCap
+{
+    A840SeedKey32 key{};
+    a840_seed_compute_stage_key(target, stageIn, key.bytes);
+
+    auto bindEntry = [&](const A840CachedStageEntry &ent) {
+        plan->loadedFromDisk = YES;
+        plan->cachedIsaWords[slot] = ent.isaWords;
+        plan->cachedConstWords[slot] = ent.constWords;
+        plan->cachedSdsWords[slot] = ent.sdsWords;
+        plan->stages[slot] = ent.stage;
+        plan->stages[slot].isa_words = plan->cachedIsaWords[slot].empty() ? nullptr : plan->cachedIsaWords[slot].data();
+        plan->stages[slot].const_data_words = plan->cachedConstWords[slot].empty() ? nullptr : plan->cachedConstWords[slot].data();
+        plan->stages[slot].sds_state_words = plan->cachedSdsWords[slot].empty() ? nullptr : plan->cachedSdsWords[slot].data();
+        plan->stages[slot].owner = nullptr;
+        plan->ioInfo[slot] = ent.io;
+    };
+
+    auto it = _stageIr3Cache.find(key);
+    if (it != _stageIr3Cache.end()) {
+        bindEntry(it->second);
+        _stageRamHits.fetch_add(1u, std::memory_order_relaxed);
+        return A840_COMPILE_OK;
+    }
+
+    const A840SeedView *seed = a840GetGlobalSeedView();
+    const uint8_t *payload = nullptr;
+    size_t payloadLen = 0u;
+    if (seed && a840_seed_lookup(seed, A840_SEED_KIND_STAGE_IR3, key.bytes, &payload, &payloadLen)) {
+        A840CachedStageEntry ent{};
+        const uint8_t *isaLe = nullptr, *constLe = nullptr, *sdsLe = nullptr;
+        if (a840_seed_decode_stage(payload, payloadLen, &ent.stage, &ent.io, &isaLe, &constLe, &sdsLe)) {
+            a840CopyLeWords(isaLe, ent.stage.isa_dwords, ent.isaWords);
+            a840CopyLeWords(constLe, ent.stage.const_data_dwords, ent.constWords);
+            a840CopyLeWords(sdsLe, ent.stage.sds_state_dwords, ent.sdsWords);
+            bindEntry(ent);
+            if (_stageIr3Cache.size() < 4096u) {
+                _stageIr3Cache.emplace(key, std::move(ent));
+            }
+            _seedHits.fetch_add(1u, std::memory_order_relaxed);
+            return A840_COMPILE_OK;
+        }
+    }
+
+    A840CompiledStage tmpStage{};
+    A840Ir3StageIoInfo tmpIo{};
+    const auto cst = a840_compile_stage(target, stageIn, &tmpStage, errBuf, errCap);
+    if (cst != A840_COMPILE_OK) {
+        return cst;
+    }
+    if (!a840_ir3_get_stage_io_info(&tmpStage, &tmpIo)) {
+        a840_compile_stage_free(&tmpStage);
+        return A840_COMPILE_IR3_ERROR;
+    }
+    A840CachedStageEntry ent{};
+    ent.stage = tmpStage;
+    ent.stage.isa_words = nullptr;
+    ent.stage.const_data_words = nullptr;
+    ent.stage.sds_state_words = nullptr;
+    ent.stage.owner = nullptr;
+    ent.io = tmpIo;
+    if (tmpStage.isa_words && tmpStage.isa_dwords > 0u) {
+        ent.isaWords.assign(tmpStage.isa_words, tmpStage.isa_words + tmpStage.isa_dwords);
+    }
+    if (tmpStage.const_data_words && tmpStage.const_data_dwords > 0u) {
+        ent.constWords.assign(tmpStage.const_data_words, tmpStage.const_data_words + tmpStage.const_data_dwords);
+    }
+    if (tmpStage.sds_state_words && tmpStage.sds_state_dwords > 0u) {
+        ent.sdsWords.assign(tmpStage.sds_state_words, tmpStage.sds_state_words + tmpStage.sds_state_dwords);
+    }
+    a840_compile_stage_free(&tmpStage);
+    bindEntry(ent);
+    if (_stageIr3Cache.size() < 4096u) {
+        _stageIr3Cache.emplace(key, std::move(ent));
+    }
+    return A840_COMPILE_OK;
 }
 
 - (void)recordCompileDurationUs:(uint64_t)us forDevice:(A840MTLDevice *)device
@@ -1454,11 +1674,13 @@ static inline uint64_t a840PipeNowUs(void)
     const uint64_t totUs = _compileTotalUs.fetch_add(us, std::memory_order_relaxed) + us;
     if (device && device.processRole != A840_SYS_ROLE_RENDER_SERVER &&
         (n == 10u || n == 50u || n == 100u || n == 250u)) {
-        char msg[112] = {};
-        snprintf(msg, sizeof(msg), "A840COMP %s n=%llu t=%llums dc=%llu/%llu",
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840COMP %s n=%llu t=%llums dc=%llu/%llu sd=%llu/%llu",
                  getprogname() ?: "?", (unsigned long long)n, (unsigned long long)(totUs / 1000u),
                  (unsigned long long)_diskCacheHits.load(std::memory_order_relaxed),
-                 (unsigned long long)_diskCacheMisses.load(std::memory_order_relaxed));
+                 (unsigned long long)_diskCacheMisses.load(std::memory_order_relaxed),
+                 (unsigned long long)_seedHits.load(std::memory_order_relaxed),
+                 (unsigned long long)_stageRamHits.load(std::memory_order_relaxed));
         a840diag::reportText(msg);
     }
 }
@@ -1478,6 +1700,21 @@ static inline uint64_t a840PipeNowUs(void)
     if (totalUs) *totalUs = _compileTotalUs.load(std::memory_order_relaxed);
     if (diskHits) *diskHits = _diskCacheHits.load(std::memory_order_relaxed);
     if (diskMisses) *diskMisses = _diskCacheMisses.load(std::memory_order_relaxed);
+}
+
+- (void)compileStatsCount:(uint64_t *)count
+                  totalUs:(uint64_t *)totalUs
+                 diskHits:(uint64_t *)diskHits
+               diskMisses:(uint64_t *)diskMisses
+                 seedHits:(uint64_t *)seedHits
+             stageRamHits:(uint64_t *)stageRamHits
+{
+    if (count) *count = _compileCount.load(std::memory_order_relaxed);
+    if (totalUs) *totalUs = _compileTotalUs.load(std::memory_order_relaxed);
+    if (diskHits) *diskHits = _diskCacheHits.load(std::memory_order_relaxed);
+    if (diskMisses) *diskMisses = _diskCacheMisses.load(std::memory_order_relaxed);
+    if (seedHits) *seedHits = _seedHits.load(std::memory_order_relaxed);
+    if (stageRamHits) *stageRamHits = _stageRamHits.load(std::memory_order_relaxed);
 }
 
 - (BOOL)planUsesUavWrite:(id)planObj
@@ -2354,12 +2591,14 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     a840AppendCacheConsts(diskKeyBytes, ffiConsts);
     a840AppendDiskLinked(diskKeyBytes, linkedFunctions);
     const std::string diskHexKey = a840Sha256Hex(diskKeyBytes.data(), diskKeyBytes.size());
-    if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(diskHexKey, YES, device)) {
+    bool csFromSeed = false;
+    if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(diskHexKey, YES, device, &csFromSeed)) {
         diskPlan->computeFunction = fn;
         diskPlan->computeLinkedFunctions = [linkedFunctions copy];
         *descriptor = diskPlan->computeDesc;
         if (_computeCache.count < 2048u) _computeCache[cacheKey] = diskPlan;
-        _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
+        if (csFromSeed) _seedHits.fetch_add(1u, std::memory_order_relaxed);
+        else _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
         return diskPlan;
     }
     _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
@@ -2412,8 +2651,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     stageIn.flags = target.flags;
 
     char errBuf[256] = {};
-    const auto cst = a840_compile_stage(&target, &stageIn, &plan->stages[0], errBuf, sizeof(errBuf));
-    if (cst != A840_COMPILE_OK || !a840_ir3_get_stage_io_info(&plan->stages[0], &plan->ioInfo[0])) {
+    const auto cst = [self compileStageCached:&target input:&stageIn intoPlan:plan stageIndex:0u errBuf:errBuf errCap:sizeof(errBuf)];
+    if (cst != A840_COMPILE_OK) {
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840PIPE cs-ir3 %.28s st=%d %.36s", entry, (int)cst, errBuf[0] ? errBuf : "io");
         a840diag::reportText(msg);
@@ -2667,12 +2906,14 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         a840AppendCacheConsts(vk, baseConsts);
         a840AppendDiskLinked(vk, base->computeLinkedFunctions);
         varDiskHexKey = a840Sha256Hex(vk.data(), vk.size());
-        if (A840MTLCompiledPlan *diskVar = a840LoadPlanFromDisk(varDiskHexKey, YES, device)) {
+        bool varFromSeed = false;
+        if (A840MTLCompiledPlan *diskVar = a840LoadPlanFromDisk(varDiskHexKey, YES, device, &varFromSeed)) {
             diskVar->computeFunction = base->computeFunction;
             diskVar->computeLinkedFunctions = base->computeLinkedFunctions;
             *descriptor = diskVar->computeDesc;
             base->computeVariants[key] = diskVar;
-            _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
+            if (varFromSeed) _seedHits.fetch_add(1u, std::memory_order_relaxed);
+            else _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
             return diskVar;
         }
         _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
@@ -2729,8 +2970,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             stageIn.flags = target.flags;
 
             char errBuf[256] = {};
-            const auto cst = a840_compile_stage(&target, &stageIn, &variant->stages[0], errBuf, sizeof(errBuf));
-            if (cst == A840_COMPILE_OK && a840_ir3_get_stage_io_info(&variant->stages[0], &variant->ioInfo[0])) {
+            const auto cst = [self compileStageCached:&target input:&stageIn intoPlan:variant stageIndex:0u errBuf:errBuf errCap:sizeof(errBuf)];
+            if (cst == A840_COMPILE_OK) {
                 variant->stages[0].constlen_vec4 =
                     a840AlignConstlenForPush(variant->stages[0].constlen_vec4, variant->pushRanges[0], variant->ioInfo[0]);
                 const auto bpst = a840_binding_plan_build(
@@ -2966,10 +3207,12 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     a840AppendDiskLinked(rpDiskKeyBytes, pipeline.vertexLinkedFunctions);
     if (hasFs) a840AppendDiskLinked(rpDiskKeyBytes, pipeline.fragmentLinkedFunctions);
     const std::string rpDiskHexKey = a840Sha256Hex(rpDiskKeyBytes.data(), rpDiskKeyBytes.size());
-    if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(rpDiskHexKey, NO, device)) {
+    bool rpFromSeed = false;
+    if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(rpDiskHexKey, NO, device, &rpFromSeed)) {
         *descriptor = diskPlan->graphicsDesc;
         if (_renderCache.count < 2048u) _renderCache[cacheKey] = diskPlan;
-        _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
+        if (rpFromSeed) _seedHits.fetch_add(1u, std::memory_order_relaxed);
+        else _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
         return diskPlan;
     }
     _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
@@ -3030,8 +3273,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         stageIn.flags = target.flags;
 
         char errBuf[256] = {};
-        const auto cst = a840_compile_stage(&target, &stageIn, &plan->stages[s], errBuf, sizeof(errBuf));
-        if (cst != A840_COMPILE_OK || !a840_ir3_get_stage_io_info(&plan->stages[s], &plan->ioInfo[s])) {
+        const auto cst = [self compileStageCached:&target input:&stageIn intoPlan:plan stageIndex:s errBuf:errBuf errCap:sizeof(errBuf)];
+        if (cst != A840_COMPILE_OK) {
             char msg[128] = {};
             snprintf(msg, sizeof(msg), "A840PIPE ir3 s=%u %.18s/%.18s st=%d %.36s",
                      s, vsName, fsLabel, (int)cst, errBuf[0] ? errBuf : "io");

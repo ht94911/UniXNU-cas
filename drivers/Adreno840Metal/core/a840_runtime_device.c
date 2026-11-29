@@ -799,6 +799,23 @@ static bool bo_cache_acquire_locked(A840RtDevice *device,
     return true;
 }
 
+static size_t bo_cache_pick_victim_locked(const A840RtDevice *device, bool small_only)
+{
+    size_t victim = (size_t)-1;
+    uint64_t oldest = UINT64_MAX;
+    size_t i;
+    for (i = 0u; i < device->bo_cache_count; ++i) {
+        if (small_only && device->bo_cache[i].alloc_bytes >= A840_RT_BO_CACHE_LARGE_THRESHOLD) {
+            continue;
+        }
+        if (device->bo_cache[i].last_used_seq < oldest) {
+            oldest = device->bo_cache[i].last_used_seq;
+            victim = i;
+        }
+    }
+    return victim;
+}
+
 static bool bo_cache_recycle_locked(A840RtDevice *device,
                                     uint64_t bo_handle,
                                     uint64_t gpu_va,
@@ -810,26 +827,57 @@ static bool bo_cache_recycle_locked(A840RtDevice *device,
                                     bool writable)
 {
     size_t idx;
+    bool is_small;
     if (!device || !device->bo_pool_enabled || bo_handle == 0u || gpu_va == 0u ||
         alloc_bytes < A840_RT_PAGE_BYTES || alloc_bytes > A840_RT_BO_CACHE_MAX_ENTRY_BYTES) {
         return false;
     }
-    while (device->bo_cache_count >= A840_RT_BO_CACHE_MAX ||
-           (device->bo_cache_count > 0u &&
-            device->bo_cache_bytes + alloc_bytes > A840_RT_BO_CACHE_MAX_BYTES)) {
-        size_t victim = 0u;
-        uint64_t oldest = device->bo_cache[0].last_used_seq;
-        size_t i;
-        for (i = 1u; i < device->bo_cache_count; ++i) {
-            if (device->bo_cache[i].last_used_seq < oldest) {
-                oldest = device->bo_cache[i].last_used_seq;
-                victim = i;
+    is_small = (alloc_bytes < A840_RT_BO_CACHE_LARGE_THRESHOLD);
+    if (is_small) {
+        /* Small textures (<4 MiB) may ONLY evict older small BOs; never kick out
+         * 12-25 MiB full-screen framebuffers (fixes sys024 255M->17M pool wipe). */
+        for (;;) {
+            size_t small_slots = 0u;
+            uint64_t small_bytes = 0u;
+            size_t i;
+            for (i = 0u; i < device->bo_cache_count; ++i) {
+                if (device->bo_cache[i].alloc_bytes < A840_RT_BO_CACHE_LARGE_THRESHOLD) {
+                    small_slots++;
+                    small_bytes += device->bo_cache[i].alloc_bytes;
+                }
+            }
+            if (device->bo_cache_count < A840_RT_BO_CACHE_MAX &&
+                small_slots < A840_RT_BO_CACHE_SMALL_MAX_SLOTS &&
+                small_bytes + alloc_bytes <= A840_RT_BO_CACHE_SMALL_MAX_BYTES &&
+                device->bo_cache_bytes + alloc_bytes <= A840_RT_BO_CACHE_MAX_BYTES) {
+                break;
+            }
+            {
+                const size_t victim = bo_cache_pick_victim_locked(device, true);
+                if (victim == (size_t)-1) {
+                    return false;
+                }
+                bo_cache_free_entry_locked(device, victim);
+                device->bo_cache_evictions++;
             }
         }
-        bo_cache_free_entry_locked(device, victim);
-        device->bo_cache_evictions++;
+    } else {
+        while (device->bo_cache_count >= A840_RT_BO_CACHE_MAX ||
+               (device->bo_cache_count > 0u &&
+                device->bo_cache_bytes + alloc_bytes > A840_RT_BO_CACHE_MAX_BYTES)) {
+            size_t victim = bo_cache_pick_victim_locked(device, true);
+            if (victim == (size_t)-1) {
+                victim = bo_cache_pick_victim_locked(device, false);
+            }
+            if (victim == (size_t)-1) {
+                break;
+            }
+            bo_cache_free_entry_locked(device, victim);
+            device->bo_cache_evictions++;
+        }
     }
-    if (device->bo_cache_bytes + alloc_bytes > A840_RT_BO_CACHE_MAX_BYTES) {
+    if (device->bo_cache_count >= A840_RT_BO_CACHE_MAX ||
+        device->bo_cache_bytes + alloc_bytes > A840_RT_BO_CACHE_MAX_BYTES) {
         return false;
     }
     idx = device->bo_cache_count++;
@@ -892,12 +940,12 @@ void a840_rt_device_trim_bo_cache(A840RtDevice *device, uint64_t target_max_byte
     }
     rt_dev_lock(device);
     while (device->bo_cache_count > 0u && device->bo_cache_bytes > target_max_bytes) {
-        size_t victim = 0u;
-        size_t i;
-        for (i = 1u; i < device->bo_cache_count; ++i) {
-            if (device->bo_cache[i].last_used_seq < device->bo_cache[victim].last_used_seq) {
-                victim = i;
-            }
+        size_t victim = bo_cache_pick_victim_locked(device, true);
+        if (victim == (size_t)-1) {
+            victim = bo_cache_pick_victim_locked(device, false);
+        }
+        if (victim == (size_t)-1) {
+            break;
         }
         bo_cache_free_entry_locked(device, victim);
     }

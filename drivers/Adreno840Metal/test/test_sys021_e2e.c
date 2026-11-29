@@ -15,6 +15,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "a840_backend_transport.h"
+#include "a840_ir3_seed_format.h"
 #include "a840_runtime_cmd.h"
 #include "a840_runtime_device.h"
 #include "a840_emit_3d.h"
@@ -681,11 +682,162 @@ int main(int argc, char **argv)
                (unsigned long long)gm, (unsigned long long)sm, (unsigned long long)mt);
     }
 
+    /* ---- Test 7 (sys025): Split-tier 256-slot BO cache protects >=4 MiB framebuffers ---- */
+    {
+        A840RtBuffer *big[4] = {0};
+        A840RtBuffer *smalls[96] = {0};
+        A840RtBufferDesc big_d = {UINT64_C(16) << 20, 4096u, A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE, false, NULL};
+        A840RtBufferDesc sm_d = {UINT64_C(64) << 10, 4096u, A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE, false, NULL};
+        a840_rt_device_drain_bo_cache(dev);
+        for (int i = 0; i < 4; ++i) assert(a840_rt_buffer_create(dev, &big_d, &big[i]) == A840_RT_OK);
+        for (int i = 0; i < 4; ++i) a840_rt_buffer_release(big[i]);
+        /* Flood with 96 small 64 KiB icon textures (> old 64-slot limit!): large 16 MiB BOs MUST survive! */
+        for (int i = 0; i < 96; ++i) assert(a840_rt_buffer_create(dev, &sm_d, &smalls[i]) == A840_RT_OK);
+        for (int i = 0; i < 96; ++i) a840_rt_buffer_release(smalls[i]);
+        uint64_t h0 = 0u, m0 = 0u, e0 = 0u, cb0 = 0u;
+        a840_rt_device_bo_cache_stats(dev, &h0, &m0, &e0, &cb0);
+        assert(cb0 >= (UINT64_C(64) << 20));
+        for (int i = 0; i < 4; ++i) assert(a840_rt_buffer_create(dev, &big_d, &big[i]) == A840_RT_OK);
+        uint64_t h1 = 0u, m1 = 0u, e1 = 0u, cb1 = 0u;
+        a840_rt_device_bo_cache_stats(dev, &h1, &m1, &e1, &cb1);
+        assert(h1 - h0 == 4u && m1 == m0);
+        for (int i = 0; i < 4; ++i) a840_rt_buffer_release(big[i]);
+        printf("  [OK] Test 7 (sys025 split-tier 256-slot BO cache: 96 small BOs preserved 4/4 16 MiB surfaces!)\n");
+    }
+
+    /* ---- Test 8 (sys025): prefer_sysmem + fb_lite gate + single-WFI Mesa barrier ---- */
+    {
+        A840RtTextureDesc td = {0};
+        td.mtl_pixel_format = 80u;
+        td.tex_type = A840_TEX_2D;
+        td.width = 64u; td.height = 64u; td.depth = 1u; td.array_layers = 1u; td.mip_levels = 1u; td.samples = 1u;
+        td.tile_mode = A840_TILE_TILED;
+        td.usage_flags = A840_TEX_USAGE_RENDER_TARGET;
+        A840RtTexture *tex = NULL;
+        assert(a840_rt_texture_create(dev, &td, &tex) == A840_RT_OK);
+        A840RtCmdBuffer *cb = NULL;
+        assert(a840_rt_cb_create(q, NULL, &cb) == A840_RT_OK);
+        A840RtRenderPassDesc rp = {0};
+        rp.color_count = 1u; rp.color_targets[0] = tex; rp.sample_count = 1u;
+        rp.allow_gmem = true; rp.prefer_sysmem = true;
+        rp.color_load_action[0] = A840_RT_LOAD_LOAD;
+        rp.color_store_action[0] = A840_RT_STORE_STORE;
+        A840RtRenderEncoder *re = NULL;
+        assert(a840_rt_cb_begin_render_pass(cb, &rp, &re) == A840_RT_OK);
+        assert(!a840_rt_render_is_gmem(re));
+        assert(a840_rt_render_has_ib2_headroom(re));
+        assert(a840_rt_render_end_pass(re) == A840_RT_OK);
+        a840_rt_render_destroy(re);
+        /* Verify single-WFI CCU_FLUSH_COLOR+UCHE_INV & fb_lite UCHE_INV+WFI in GMEM */
+        rp.prefer_sysmem = false;
+        rp.color_load_action[0] = A840_RT_LOAD_CLEAR;
+        assert(a840_rt_cb_begin_render_pass(cb, &rp, &re) == A840_RT_OK);
+        assert(a840_rt_render_is_gmem(re));
+        size_t w0 = a840_rt_cb_used_dwords(cb);
+        assert(a840_rt_render_barrier(re, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, false, true) == A840_RT_OK);
+        size_t w1 = a840_rt_cb_used_dwords(cb);
+        assert(w1 > w0 && (w1 - w0) <= 6u); /* CCU_FLUSH(2) + UCHE_INV(2) + single WFI(1) = 5 dw! */
+        assert(a840_rt_render_barrier(re, A840_CACHE_UCHE_INV, false, true) == A840_RT_OK);
+        size_t w2 = a840_rt_cb_used_dwords(cb);
+        assert(w2 > w1 && (w2 - w1) <= 4u); /* UCHE_INV(2) + single WFI(1) = 3 dw! */
+        assert(a840_rt_render_end_pass(re) == A840_RT_OK);
+        a840_rt_render_destroy(re);
+        assert(a840_rt_cb_commit(cb) == A840_RT_OK);
+        assert(a840_rt_cb_wait_until_completed(cb, UINT64_C(5000000000)) == A840_RT_OK);
+        a840_rt_cb_release(cb);
+        a840_rt_texture_release(tex);
+        a840_rt_set_gmem_fb_lite(false);
+        assert(!a840_rt_get_gmem_fb_lite());
+        a840_rt_set_gmem_fb_lite(true);
+        assert(a840_rt_get_gmem_fb_lite());
+        printf("  [OK] Test 8 (sys025 prefer_sysmem + single-WFI CCU=%zu dw + fb_lite=%zu dw)\n", w1 - w0, w2 - w1);
+    }
+
+    /* ---- Test 9 (sys025): Arch-independent IR3 seed format round-trip + binary search ---- */
+    {
+        A840CompileTarget tgt = {ADRENO_COMPILE_ABI_VERSION, 0u, UINT64_C(0x44050a31), 3u, 6u, 16u, 6u, 1u, 0u};
+        uint32_t fake_spv[4] = {0x07230203u, 0x00010500u, 0u, 1u};
+        A840StageInput sin = {0};
+        sin.abi_version = ADRENO_COMPILE_ABI_VERSION;
+        sin.stage = A840_STAGE_FRAGMENT;
+        sin.spirv_words = fake_spv;
+        sin.spirv_bytes = sizeof(fake_spv);
+        sin.entry_point = "main";
+        sin.color_rt_mask = 1u;
+        sin.sample_count = 1u;
+        uint8_t k1[32] = {0}, k2[32] = {0};
+        a840_seed_compute_stage_key(&tgt, &sin, k1);
+        sin.color_rt_mask = 3u;
+        a840_seed_compute_stage_key(&tgt, &sin, k2);
+        assert(memcmp(k1, k2, 32u) != 0);
+
+        uint32_t isa_d[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        uint32_t c_d[2] = {0x55555555u, 0x66666666u};
+        A840CompiledStage st_in = vs;
+        st_in.abi_version = ADRENO_COMPILE_ABI_VERSION;
+        st_in.stage = A840_STAGE_FRAGMENT;
+        st_in.isa_words = isa_d; st_in.isa_dwords = 4u;
+        st_in.const_data_words = c_d; st_in.const_data_dwords = 2u;
+        st_in.sds_state_words = NULL; st_in.sds_state_dwords = 0u;
+        A840Ir3StageIoInfo io_in = {0};
+        io_in.stage = A840_STAGE_FRAGMENT;
+        io_in.bindless_tex = 1u;
+        io_in.consts_ubo_idx = 0;
+        io_in.driver_params_ubo_idx = -1;
+        io_in.subgroup_size = 64u;
+        io_in.fs_colors[0].regid = 4u;
+        io_in.fs_colors[0].compmask = 0xfu;
+        io_in.fs_colors[0].aliased_components = 0xfu;
+
+        size_t pay_len = a840_seed_stage_payload_size(&st_in);
+        size_t tbl_off = A840_SEED_HEADER_BYTES;
+        size_t pay_off = tbl_off + A840_SEED_ENTRY_BYTES;
+        size_t total = pay_off + pay_len;
+        uint8_t *blob = (uint8_t *)calloc(1u, total);
+        assert(blob != NULL);
+        size_t written = 0u;
+        assert(a840_seed_encode_stage(&st_in, &io_in, blob + pay_off, pay_len, &written));
+        assert(written == pay_len);
+        memcpy(blob + tbl_off, k1, 32u);
+        a840_seed_wr_u32(blob + tbl_off + 32u, A840_SEED_KIND_STAGE_IR3);
+        a840_seed_wr_u32(blob + tbl_off + 36u, (uint32_t)pay_len);
+        a840_seed_wr_u64(blob + tbl_off + 40u, (uint64_t)pay_off);
+        a840_seed_wr_u32(blob + 0u, A840_SEED_MAGIC);
+        a840_seed_wr_u32(blob + 4u, A840_SEED_VERSION);
+        a840_seed_wr_u32(blob + 8u, 1u);
+        a840_seed_wr_u32(blob + 12u, 0u);
+        a840_seed_wr_u64(blob + 16u, UINT64_C(0x44050a31));
+        a840_seed_wr_u32(blob + 24u, ADRENO_COMPILE_ABI_VERSION);
+        a840_seed_wr_u32(blob + 28u, 0u);
+        a840_seed_wr_u64(blob + 32u, (uint64_t)tbl_off);
+        a840_seed_wr_u64(blob + 40u, (uint64_t)pay_off);
+        a840_seed_wr_u64(blob + 48u, (uint64_t)total);
+        a840_seed_wr_u32(blob + 56u, a840_seed_crc32(blob + pay_off, pay_len));
+        a840_seed_wr_u32(blob + 60u, a840_seed_crc32(blob, 60u));
+
+        A840SeedView view = {0};
+        assert(a840_seed_open_view(blob, total, &view));
+        const uint8_t *hit_p = NULL;
+        size_t hit_n = 0u;
+        assert(a840_seed_lookup(&view, A840_SEED_KIND_STAGE_IR3, k1, &hit_p, &hit_n));
+        assert(!a840_seed_lookup(&view, A840_SEED_KIND_STAGE_IR3, k2, &hit_p, &hit_n));
+        A840CompiledStage st_out = {0};
+        A840Ir3StageIoInfo io_out = {0};
+        const uint8_t *isa_le = NULL, *c_le = NULL, *s_le = NULL;
+        assert(a840_seed_decode_stage(hit_p, hit_n, &st_out, &io_out, &isa_le, &c_le, &s_le));
+        assert(st_out.isa_dwords == 4u && a840_seed_rd_u32(isa_le + 12u) == 0x44444444u);
+        assert(st_out.const_data_dwords == 2u && a840_seed_rd_u32(c_le + 4u) == 0x66666666u);
+        assert(io_out.bindless_tex == 1u && io_out.consts_ubo_idx == 0 && io_out.driver_params_ubo_idx == -1);
+        assert(io_out.fs_colors[0].aliased_components == 0xfu);
+        free(blob);
+        printf("  [OK] Test 9 (sys025 arch-independent IR3 seed encode/open/lookup/decode PASS!)\n");
+    }
+
     a840_rt_buffer_release(vs_bo);
     a840_rt_buffer_release(fs_bo);
     a840_rt_queue_destroy(q);
     a840_rt_device_destroy(dev);
     a840_mock_transport_destroy(mock);
-    printf("PASS: test_sys021_e2e (all 6 suites green)\n");
+    printf("PASS: test_sys021_e2e (all 9 suites green)\n");
     return 0;
 }
