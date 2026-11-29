@@ -504,7 +504,7 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                         [device fbBarrierStatsEmitted:&fbE skipped:&fbS];
                         a840_rt_device_gmem_stats(device.runtime, &gmP, &smP, &mtP);
                         if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:diskHits:diskMisses:)]) {
-                            [(id)device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs diskHits:&dcH diskMisses:&dcM];
+                            [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs diskHits:&dcH diskMisses:&dcM];
                         } else if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:)]) {
                             [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs];
                         }

@@ -1706,16 +1706,16 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                 }
             }
             if (st != A840_RT_OK) {
-                A840RtTexture *c0 = sysmemDesc.color_count ? sysmemDesc.color_targets[0] : nullptr;
+                A840RtTexture *c0 = passDesc.color_count ? passDesc.color_targets[0] : nullptr;
                 [command recordFailure:(st == A840_RT_FALLBACK_REQUIRED ? A840_RT_UNSUPPORTED : st)
                                 reason:[NSString stringWithFormat:@"begin_render_pass st=%d cf0=%u/%u df=%u/%u sf=%u/%u sc=%u res=%d",
                                         (int)st,
                                         c0 ? c0->mtl_pixel_format : 0u, c0 ? c0->tile_mode : 0u,
-                                        sysmemDesc.depth_target ? sysmemDesc.depth_target->mtl_pixel_format : 0u,
-                                        sysmemDesc.depth_target ? sysmemDesc.depth_target->tile_mode : 0u,
-                                        sysmemDesc.stencil_target ? sysmemDesc.stencil_target->mtl_pixel_format : 0u,
-                                        sysmemDesc.stencil_target ? sysmemDesc.stencil_target->tile_mode : 0u,
-                                        sysmemDesc.sample_count, sysmemDesc.has_msaa_resolve ? 1 : 0]];
+                                        passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u,
+                                        passDesc.depth_target ? passDesc.depth_target->tile_mode : 0u,
+                                        passDesc.stencil_target ? passDesc.stencil_target->mtl_pixel_format : 0u,
+                                        passDesc.stencil_target ? passDesc.stencil_target->tile_mode : 0u,
+                                        passDesc.sample_count, passDesc.has_msaa_resolve ? 1 : 0]];
             }
         }
     }

@@ -1113,6 +1113,9 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 @end
 
 
+static void a840AppendCacheBytes(std::vector<uint8_t> &buf, const void *ptr, size_t len);
+static void a840AppendCacheStr(std::vector<uint8_t> &buf, const char *str);
+
 static void a840AppendDiskLinked(std::vector<uint8_t> &buf, MTLLinkedFunctions *linked)
 {
     NSArray<id<MTLFunction>> *fns = linked ? linked.functions : nil;
@@ -1122,7 +1125,7 @@ static void a840AppendDiskLinked(std::vector<uint8_t> &buf, MTLLinkedFunctions *
     a840AppendCacheBytes(buf, &n1, sizeof(n1));
     for (id<MTLFunction> f in fns) {
         if ([f isKindOfClass:[A840MTLFunction class]]) {
-            auto *af = static_cast<A840MTLFunction *>(f);
+            A840MTLFunction *af = (A840MTLFunction *)f;
             a840AppendCacheBytes(buf, [af bitCodeHash], 32u);
             a840AppendCacheStr(buf, (af.sourceName ?: af.name).UTF8String);
         }
@@ -1130,7 +1133,7 @@ static void a840AppendDiskLinked(std::vector<uint8_t> &buf, MTLLinkedFunctions *
     a840AppendCacheBytes(buf, &n2, sizeof(n2));
     for (id<MTLFunction> f in priv) {
         if ([f isKindOfClass:[A840MTLFunction class]]) {
-            auto *af = static_cast<A840MTLFunction *>(f);
+            A840MTLFunction *af = (A840MTLFunction *)f;
             a840AppendCacheBytes(buf, [af bitCodeHash], 32u);
             a840AppendCacheStr(buf, (af.sourceName ?: af.name).UTF8String);
         }
@@ -1847,7 +1850,7 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
                                        (1u << A840_TEX_1_DEPTH_SHIFT);
                         sampWords[3] = (sampWords[3] & ~(UINT32_C(3) << A840_TEX_3_SWAP_SHIFT)) |
                                        (A840_WZYX << A840_TEX_3_SWAP_SHIFT);
-                        sampWords[4] = (sampWords[4] & A840_TEX_4_SRGB) | A840_TILE6_2;
+                        sampWords[4] = (sampWords[4] & A840_TEX_4_SRGB) | UINT32_C(2) /* TILE6_2 */;
                         sampWords[5] = 0u;
                         sampWords[6] = gPitch * 8u;
                         sampWords[7] = 0u;
@@ -2575,7 +2578,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4, const NmbSpir
     }
 
     std::string varDiskHexKey;
-    {
+    if (base->computeFunction) {
         std::vector<uint8_t> vk;
         vk.reserve(192u);
         a840AppendCacheStr(vk, "A840PC01-CSV");

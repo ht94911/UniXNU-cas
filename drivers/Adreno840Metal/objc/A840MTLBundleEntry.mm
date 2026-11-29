@@ -11,6 +11,7 @@
 #import "A840MTLPipelineProvider.h"
 #import "A840MTLScanoutBridge.h"
 #import "A840MTLSystemSPI.h"
+#include "Adreno840Regs.h"
 #include "AdrenoCompileABI.h"
 #include "a840_emit_ops.h"
 #include "a840_gfx_bind_sds.h"
@@ -1038,7 +1039,7 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                 tw[1] = (A840_TEX_2D << A840_TEX_1_TYPE_SHIFT) | (1u << A840_TEX_1_DEPTH_SHIFT);
                 tw[3] = (tw[3] & ~(UINT32_C(3) << A840_TEX_3_SWAP_SHIFT)) |
                         (A840_WZYX << A840_TEX_3_SWAP_SHIFT);
-                tw[4] = (tw[4] & A840_TEX_4_SRGB) | A840_TILE6_2;
+                tw[4] = (tw[4] & A840_TEX_4_SRGB) | UINT32_C(2) /* TILE6_2 */;
                 tw[5] = 0u;
                 tw[6] = gPitch * 8u;
                 tw[7] = 0u;

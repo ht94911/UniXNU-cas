@@ -69,6 +69,8 @@
 - (BOOL)planUsesFetchedColor:(id)plan;
 - (BOOL)planUsesUavWrite:(id)plan;
 - (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs;
+- (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs
+                 diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses;
 @end
 
 @interface A840MTLSurfaceBoBox : NSObject
