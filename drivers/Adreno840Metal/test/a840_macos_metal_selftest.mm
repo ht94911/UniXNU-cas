@@ -823,6 +823,7 @@ int main(int argc, const char **argv)
 
                 uint64_t fOk = 0u, fTgt = 0u, fAct = 0u, fOth = 0u;
                 [(A840MTLDevice *)dev fusedRenderStatsOk:&fOk rejectTarget:&fTgt rejectAction:&fAct rejectFlush:&fOth];
+                (void)fTgt; (void)fAct; (void)fOth;
                 REQUIRE(fOk >= 1u, "sys026 fusedRenderStatsOk reports fused passes");
                 rt300 = nil;
                 a8Tex = nil;

@@ -3358,7 +3358,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                           idx, vsName, fsLabel, rdesc.color_attachment_count, rdesc.sample_count,
                           rdesc.depth_mtl_format, rdesc.vertex_attribute_count,
                           plan->usesFetchedColor ? 1 : 0,
-                          plan->identityPushFields[0].size(), plan->identityPushFields[1].size(),
+                          plan->pushFields[0].size(), plan->pushFields[1].size(),
                           plan->stages[0].constlen_vec4, plan->stages[1].constlen_vec4);
             a840diag::reportText(msg);
         }
@@ -4123,7 +4123,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                 if (io.push_const_size_vec4 > 0u) {
                     const uint32_t winBase = io.push_const_base_bytes;
                     const uint32_t winEnd = winBase + pushCountVec4 * 16u;
-                    for (const auto &pf : plan->identityPushFields[s]) {
+                    for (const auto &pf : plan->pushFields[s]) {
                         if (pf.in_arg_table == 0u &&
                             (pf.kind == NMB_PUSH_BUFFER_ADDRESS || pf.kind == NMB_PUSH_ARGUMENT_TABLE_ADDRESS)) {
                             const uint32_t fEnd = pf.offset_bytes + (pf.size_bytes ? pf.size_bytes : 8u);
