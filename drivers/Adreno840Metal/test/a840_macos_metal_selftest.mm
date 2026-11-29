@@ -501,6 +501,7 @@ int main(int argc, const char **argv)
             MTLRenderPipelineDescriptor *noFsDesc = [MTLRenderPipelineDescriptor new];
             noFsDesc.vertexFunction = vsFn;
             noFsDesc.fragmentFunction = nil;
+            noFsDesc.vertexDescriptor = vd;
             noFsDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
             noFsDesc.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
             noFsDesc.colorAttachments[0].blendingEnabled = YES;
