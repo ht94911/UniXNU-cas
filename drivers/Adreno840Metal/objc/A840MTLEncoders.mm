@@ -1698,7 +1698,7 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                     ((A840MTLAllocation *)depth.texture).heapSubAlloc != nullptr) {
                     anyHeapAttachment = YES;
                 }
-                if (anyHeapAttachment) {
+                if (anyHeapAttachment && !a840_rt_render_is_gmem(_native)) {
                     (void)a840_rt_render_barrier(_native,
                         A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_CCU_FLUSH_DEPTH |
                         A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_CCU_INV_COLOR |

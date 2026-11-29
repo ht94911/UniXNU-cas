@@ -212,9 +212,14 @@ static void a840LogDiskCacheWriteOnce(bool ok, int errVal, const std::string &ro
     a840diag::reportText(msg);
 }
 
+static std::atomic<bool> sDiskCacheWriteDenied{false};
+
 static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<uint8_t> &fileBytes)
 {
     if (hexKey.size() < 4u || fileBytes.empty() || fileBytes.size() > kA840DiskCacheMaxFileBytes) return;
+    const char *envDir = std::getenv("A840_PIPE_CACHE_DIR");
+    const bool usingDefaultDirs = (!envDir || !envDir[0]);
+    if (usingDefaultDirs && sDiskCacheWriteDenied.load(std::memory_order_relaxed)) return;
     const std::string shard = hexKey.substr(0u, 2u);
     static std::atomic<uint64_t> tmpSeq{0u};
     const uint64_t seq = tmpSeq.fetch_add(1u, std::memory_order_relaxed);
@@ -269,6 +274,9 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
             lastErr = errno;
         }
         (void)unlink(tmpPath.c_str());
+    }
+    if (usingDefaultDirs && (lastErr == EPERM || lastErr == EACCES)) {
+        sDiskCacheWriteDenied.store(true, std::memory_order_relaxed);
     }
     a840LogDiskCacheWriteOnce(false, lastErr, lastRoot);
 }

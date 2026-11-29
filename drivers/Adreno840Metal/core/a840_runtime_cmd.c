@@ -23,6 +23,27 @@ enum {
 #include "a840_emit_msaa_tess_vis.h"
 #include "a840_emit_gmem.h"
 
+/* Silicon-verified runtime GMEM capability gates (sys023). Default all true
+ * so offline unit tests & macOS selftest exercise full GMEM; live iOS
+ * backboardd probe updates these based on silicon readback results. */
+static bool g_a840_allow_gmem = true;
+static bool g_a840_allow_gmem_multitile = true;
+static bool g_a840_allow_gmem_fbfetch = true;
+
+void a840_rt_set_gmem_caps(bool allow_gmem, bool allow_multitile, bool allow_fbfetch)
+{
+    __atomic_store_n(&g_a840_allow_gmem, allow_gmem, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_a840_allow_gmem_multitile, allow_multitile, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_a840_allow_gmem_fbfetch, allow_fbfetch, __ATOMIC_RELAXED);
+}
+
+void a840_rt_get_gmem_caps(bool *out_gmem, bool *out_multitile, bool *out_fbfetch)
+{
+    if (out_gmem) *out_gmem = __atomic_load_n(&g_a840_allow_gmem, __ATOMIC_RELAXED);
+    if (out_multitile) *out_multitile = __atomic_load_n(&g_a840_allow_gmem_multitile, __ATOMIC_RELAXED);
+    if (out_fbfetch) *out_fbfetch = __atomic_load_n(&g_a840_allow_gmem_fbfetch, __ATOMIC_RELAXED);
+}
+
 typedef struct CmdCallbackEntry {
     A840RtCmdCallback fn;
     void *user_data;
@@ -229,10 +250,19 @@ static void release_all_retained(A840RtCmdBuffer *cb)
         a840_rt_texture_release(cb->retained_textures[i]);
     }
     cb->retained_texture_count = 0u;
-    /* Recycle transient slabs AFTER retained_buffers releases any secondary refs. */
-    for (i = 0; i < cb->transient_slab_count; ++i) {
-        a840_rt_device_recycle_pooled_bo(cb->device, cb->transient_slabs[i], true);
-        cb->transient_slabs[i] = NULL;
+    /* Recycle transient slabs ONLY if the CB never ran or actually completed
+     * (never recycle in-flight/timed-out BOs back into the userspace pool). */
+    {
+        const bool safe_to_recycle =
+            (cb->state == A840_CB_COMPLETED || cb->state == A840_CB_RECORDING);
+        for (i = 0; i < cb->transient_slab_count; ++i) {
+            if (safe_to_recycle) {
+                a840_rt_device_recycle_pooled_bo(cb->device, cb->transient_slabs[i], true);
+            } else {
+                a840_rt_buffer_release(cb->transient_slabs[i]);
+            }
+            cb->transient_slabs[i] = NULL;
+        }
     }
     cb->transient_slab_count = 0u;
     cb->transient_cursor = 0u;
@@ -792,7 +822,11 @@ void a840_rt_cb_release(A840RtCmdBuffer *cb)
     free(cb->transient_slabs);
     free(cb->scheduled_handlers);
     free(cb->completed_handlers);
-    a840_rt_device_recycle_pooled_bo(dev, cb->ib_buffer, false);
+    if (cb->state == A840_CB_COMPLETED || cb->state == A840_CB_RECORDING) {
+        a840_rt_device_recycle_pooled_bo(dev, cb->ib_buffer, false);
+    } else {
+        a840_rt_buffer_release(cb->ib_buffer);
+    }
     free(cb->relocs);
     free(cb);
     a840_rt_device_unlock(dev);
@@ -2902,7 +2936,11 @@ static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
     bool any_att = false;
     bool any_lc = false;
 
-    if (!pass || !pass->allow_gmem) {
+    if (!pass || !pass->allow_gmem || !__atomic_load_n(&g_a840_allow_gmem, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    if ((pass->uses_fbfetch || pass->uses_programmable_blend) &&
+        !__atomic_load_n(&g_a840_allow_gmem_fbfetch, __ATOMIC_RELAXED)) {
         return false;
     }
     if (pass->uses_tessellation || pass->uses_vertex_amplification ||
@@ -3200,9 +3238,163 @@ static bool a840_rt_try_build_gmem_plan(const A840RtRenderPassDesc *pass,
         (uint64_t)out_plan->tiles_x * (uint64_t)out_plan->tiles_y > 8u) {
         return false;
     }
+    if ((uint64_t)out_plan->tiles_x * (uint64_t)out_plan->tiles_y > 1u &&
+        !__atomic_load_n(&g_a840_allow_gmem_multitile, __ATOMIC_RELAXED)) {
+        return false;
+    }
     memcpy(out_bindings, gbind, sizeof(gbind));
     if (out_any_load_or_clear) *out_any_load_or_clear = any_lc;
     return true;
+}
+
+/* Overwrite a 2-dword PKT7 CP_SET_MARKER(expected_marker) at cs->words[at]
+ * in-place with PKT7 CP_NOP(n=1, 0), preserving all relocation offsets. */
+static void nop_leading_pkt7_marker(A840CmdStream *cs, size_t at, uint32_t expected_marker)
+{
+    uint32_t exp_w[2] = {0u, 0u};
+    uint32_t nop_w[2] = {0u, 0u};
+    uint32_t zero = 0u;
+    A840CmdStream tmp;
+    if (!cs || !cs->words || at + 2u > cs->used_dwords) {
+        return;
+    }
+    if (a840_cs_init(&tmp, exp_w, 2u, NULL, 0u) != A840_EMIT_OK ||
+        a840_cs_emit_pkt7(&tmp, A840_CP_SET_MARKER, &expected_marker, 1u) != A840_EMIT_OK) {
+        return;
+    }
+    if (cs->words[at] != exp_w[0] || cs->words[at + 1u] != exp_w[1]) {
+        return;
+    }
+    if (a840_cs_init(&tmp, nop_w, 2u, NULL, 0u) != A840_EMIT_OK ||
+        a840_cs_emit_pkt7(&tmp, A840_CP_NOP, &zero, 1u) != A840_EMIT_OK) {
+        return;
+    }
+    cs->words[at] = nop_w[0];
+    cs->words[at + 1u] = nop_w[1];
+}
+
+/* Mesa 85fda3b36405 tu_cmd_buffer.cc:598-751 + a840_context_init.c:62-71 exact
+ * A8XX (Kaanapali gen80200, 18 MiB GMEM, 6 CCU) cache/VPC GMEM<->SYSMEM switch.
+ * Always flushes CCU before invalidating CCU (tu_cmd_buffer.cc:369-383). */
+static A840EmitStatus emit_gmem_cache_mode(A840CmdStream *cs, bool gmem)
+{
+    const uint32_t th_br = 1u | (1u << 27); /* CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE */
+    const uint32_t th_both = 3u;            /* CP_SET_THREAD_BOTH */
+    const uint32_t ev_fl_c = A840_EVENT_CCU_FLUSH_COLOR;
+    const uint32_t ev_fl_d = A840_EVENT_CCU_FLUSH_DEPTH;
+    const uint32_t ev_inv_c = A840_EVENT_CCU_INVALIDATE_COLOR;
+    const uint32_t ev_inv_d = A840_RT_EVENT_CCU_INVALIDATE_DEPTH;
+    const uint32_t ccu_cntl = gmem ? UINT32_C(0x0fccd14c) : UINT32_C(0xced00ff0);
+    const uint32_t attr_sz = gmem ? UINT32_C(49152) : UINT32_C(131072);
+    const uint32_t attr_base = gmem ? UINT32_C(18382848) : UINT32_C(17891328);
+    const uint32_t pos_sz = gmem ? UINT32_C(24576) : UINT32_C(65536);
+    const uint32_t pos_base = gmem ? UINT32_C(18235392) : UINT32_C(17498112);
+    const uint32_t bv_base = UINT32_C(18677760);
+    const uint32_t bv_sz = UINT32_C(32768);
+    A840EmitStatus est;
+
+    est = a840_cs_emit_pkt7(cs, A840_CP_THREAD_CONTROL, &th_br, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_fl_c, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_fl_d, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_inv_c, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_inv_d, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_CCU_CACHE_CNTL, &ccu_cntl, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_THREAD_CONTROL, &th_both, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_VPC_ATTR_BUF_GMEM_SIZE, &attr_sz, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_VPC_ATTR_BUF_GMEM_BASE, &attr_base, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_PC_ATTR_BUF_GMEM_SIZE, &attr_sz, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_VPC_POS_BUF_GMEM_SIZE, &pos_sz, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_VPC_POS_BUF_GMEM_BASE, &pos_base, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_PC_POS_BUF_GMEM_SIZE, &pos_sz, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_VPC_BV_POS_BUF_GMEM_BASE, &bv_base, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_VPC_BV_POS_BUF_GMEM_SIZE, &bv_sz, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_PC_BV_POS_BUF_GMEM_SIZE, &bv_sz, 1u);
+    if (est != A840_EMIT_OK) return est;
+    return a840_cs_emit_pkt7(cs, A840_CP_THREAD_CONTROL, &th_br, 1u);
+}
+
+/* Mesa 85fda3b36405 tu6_tile_render_begin<A8XX> for !use_hw_binning
+ * (tu_cmd_buffer.cc:3527-3555): NO RM6_BIN_VISIBILITY, NO BINNING_PASS,
+ * NO VSC_PIPE_CONFIG, NO BV-only RM7_BIN_VISIBILITY_END on BR thread! */
+static A840EmitStatus emit_gmem_nonbinning_begin(A840CmdStream *cs)
+{
+    const uint32_t zero = 0u;
+    const uint32_t one = 1u;
+    A840EmitStatus est;
+
+    est = emit_gmem_cache_mode(cs, true);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_BUFFER_CNTL, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_CLEAR_TARGET, &one, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_GRAS_BIN_FOVEAT, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    return a840_cs_emit_pkt4(cs, A840_REG_RB_BIN_FOVEAT, &zero, 1u);
+}
+
+/* Mesa 85fda3b36405 tu_cmd_buffer.cc:3732: RM6_BIN_END_OF_DRAWS (0x85) is ONLY
+ * emitted when use_hw_binning is true. Wrap frozen a840_emit_gmem_tile_store()
+ * and NOP its leading 0x85 marker while keeping RM6_BIN_RESOLVE|USES_GMEM (0x86). */
+static A840EmitStatus emit_gmem_nonbinning_tile_store(A840CmdStream *cs,
+                                                      const A840GmemPlan *plan,
+                                                      const A840GmemBinding *bindings)
+{
+    const size_t store_start = cs->used_dwords;
+    A840EmitStatus est = a840_emit_gmem_tile_store(cs, plan, bindings);
+    if (est == A840_EMIT_OK) {
+        nop_leading_pkt7_marker(cs, store_start, UINT32_C(0x85));
+    }
+    return est;
+}
+
+/* Clean non-binning GMEM pass epilogue: WFI -> RM6_BIN_RENDER_END ->
+ * CCU_RESOLVE_CLEAN -> SYSMEM CCU/VPC restore -> RB_CLEAR_TARGET=0 /
+ * RB_BUFFER_CNTL=0x3ff -> reset tile window offsets to (0,0) for any
+ * subsequent 2D blit in the same CB. */
+static A840EmitStatus emit_gmem_nonbinning_pass_end(A840CmdStream *cs)
+{
+    const uint32_t ev_rc = A840_RT_EVENT_CCU_RESOLVE_CLEAN;
+    const uint32_t zero = 0u;
+    const uint32_t sysmem_bufs = UINT32_C(0x3ff);
+    A840EmitStatus est;
+
+    est = a840_emit_gmem_tile_end(cs);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_rc, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = emit_gmem_cache_mode(cs, false);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_CLEAR_TARGET, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_BUFFER_CNTL, &sysmem_bufs, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_WINDOW_OFFSET, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_RESOLVE_WINDOW_OFFSET, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_SP_WINDOW_OFFSET, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_TPL1_WINDOW_OFFSET, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    return a840_cs_emit_pkt4(cs, A840_REG_TPL1_A2D_WINDOW_OFFSET, &zero, 1u);
 }
 
 A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
@@ -3317,12 +3509,7 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
         if (tile_count == 1u) {
             st = ensure_cb_headroom(cb, 768u, 32u);
             if (st == A840_RT_OK) {
-                uint32_t skip_ib2_zero = 0u;
-                A840EmitStatus est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
-                if (est == A840_EMIT_OK) est = a840_emit_gmem_binning_end(&cb->cs, NULL);
-                if (est == A840_EMIT_OK) {
-                    est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_zero, 1u);
-                }
+                A840EmitStatus est = emit_gmem_nonbinning_begin(&cb->cs);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, 0u, 0u, NULL);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_load(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_clear(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
@@ -3821,10 +4008,19 @@ A840RtStatus a840_rt_render_set_state(A840RtRenderEncoder *enc,
     if (st != A840_RT_OK) {
         return st;
     }
-    rcs = render_target_cs(enc);
-    est = a840_emit_3d_render_state(rcs, &emit_desc);
-    if (est != A840_EMIT_OK) {
-        return a840_rt_status_from_emit(est);
+    {
+        const size_t state_start = render_target_cs(enc)->used_dwords;
+        rcs = render_target_cs(enc);
+        est = a840_emit_3d_render_state(rcs, &emit_desc);
+        if (est != A840_EMIT_OK) {
+            return a840_rt_status_from_emit(est);
+        }
+        if (enc->using_gmem) {
+            /* kits/a840_emit_3d.c:720 unconditionally prepends
+             * CP_SET_MARKER(RM6_DIRECT_RENDER=1), which corrupts the SQE
+             * GMEM render-mode state machine mid-tile and inside IB2! */
+            nop_leading_pkt7_marker(rcs, state_start, UINT32_C(1));
+        }
     }
     if (enc->using_gmem) {
         static const uint32_t kGmemBases[A840_GMEM_PLANES] = {
@@ -4246,9 +4442,9 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
             if (st != A840_RT_OK) {
                 return st;
             }
-            est = a840_emit_gmem_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+            est = emit_gmem_nonbinning_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            est = a840_emit_gmem_pass_end(&cb->cs);
+            est = emit_gmem_nonbinning_pass_end(&cb->cs);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
             st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
             if (st != A840_RT_OK) return st;
@@ -4259,15 +4455,8 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
             if (st != A840_RT_OK) {
                 return st;
             }
-            {
-                uint32_t skip_ib2_zero = 0u;
-                est = a840_emit_gmem_binning_begin(&cb->cs, &enc->gmem_plan, NULL);
-                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                est = a840_emit_gmem_binning_end(&cb->cs, NULL);
-                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_zero, 1u);
-                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            }
+            est = emit_gmem_nonbinning_begin(&cb->cs);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
             for (ty = 0u; ty < enc->gmem_plan.tiles_y; ++ty) {
                 for (tx = 0u; tx < enc->gmem_plan.tiles_x; ++tx) {
                     est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, tx, ty, NULL);
@@ -4300,7 +4489,7 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
                             r->gpu_va = ib_va;
                         }
                     }
-                    est = a840_emit_gmem_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                    est = emit_gmem_nonbinning_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
                     if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
                     if (tx + 1u < enc->gmem_plan.tiles_x || ty + 1u < enc->gmem_plan.tiles_y) {
                         est = a840_emit_gmem_tile_end(&cb->cs);
@@ -4308,7 +4497,7 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
                     }
                 }
             }
-            est = a840_emit_gmem_pass_end(&cb->cs);
+            est = emit_gmem_nonbinning_pass_end(&cb->cs);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
             st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
             if (st != A840_RT_OK) return st;
@@ -4451,13 +4640,17 @@ A840RtStatus a840_rt_render_gmem_flush_to_sysmem(A840RtRenderEncoder *enc)
 {
     A840RtStatus st = check_render_active(enc);
     A840EmitStatus est;
+    const uint32_t gmem_render_marker = UINT32_C(0x84); /* RM6_BIN_RENDER_START | USES_GMEM */
     if (st != A840_RT_OK) return st;
     if (!enc->using_gmem || enc->gmem_multitile) return A840_RT_OK;
     st = ensure_cb_headroom(enc->cb, 384u, 20u);
     if (st != A840_RT_OK) return st;
-    est = a840_emit_gmem_tile_store(&enc->cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+    est = emit_gmem_nonbinning_tile_store(&enc->cb->cs, &enc->gmem_plan, enc->gmem_bindings);
     if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-    return emit_barrier_tx(&enc->cb->cs,
-                           A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
-                           true, true);
+    st = emit_barrier_tx(&enc->cb->cs,
+                         A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
+                         false, true);
+    if (st != A840_RT_OK) return st;
+    est = a840_cs_emit_pkt7(&enc->cb->cs, A840_CP_SET_MARKER, &gmem_render_marker, 1u);
+    return a840_rt_status_from_emit(est);
 }

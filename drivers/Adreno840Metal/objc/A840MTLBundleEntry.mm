@@ -914,12 +914,19 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         if (csOk) a840_compile_stage_free(&csSt);
     }
 
-    /* ---- T5_GMEM: 1-tile Adreno 840 on-chip GMEM clear + 3D draw + BGRA8 store ---- */
-    {
+    /* Enable all GMEM paths for silicon probing; gates will be finalized from real readbacks. */
+    a840_rt_set_gmem_caps(true, true, true);
+    bool t5aOk = false, t5bOk = false, t7Ok = false, t6aOk = false, t6bOk = false;
+    bool gmemChainOk = true;
+
+    /* ---- T5a_GMEM & T5b_GMEM: two back-to-back 1-tile GMEM passes (proves clean PC/SQE handoff!) ---- */
+    for (int t5Idx = 0; t5Idx < 2; ++t5Idx) {
+        if (t5Idx == 1 && !gmemChainOk) break;
         A840CompiledStage fsSt{};
         A840Ir3StageIoInfo fsIo{};
         A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
-        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x22u);
+        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET,
+                                                      t5Idx == 0 ? 0x22u : 0x55u);
         A840RtCmdBuffer *cb = nullptr;
         const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeAliasFsSpv,
                                                    sizeof(kProbeAliasFsSpv) / sizeof(uint32_t),
@@ -986,9 +993,13 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                 }
             }
         }
+        const bool passOk = (st == A840_RT_OK && wasGmem && matched == kDim * kDim);
+        if (t5Idx == 0) t5aOk = passOk;
+        else t5bOk = passOk;
+        gmemChainOk = (st == A840_RT_OK);
         char msg[128] = {};
-        snprintf(msg, sizeof(msg), "A840PROBE T5_GMEM ok=%d m=%u/%u gm=%d px=%08x/%08x st=%d",
-                 (st == A840_RT_OK && wasGmem && matched == kDim * kDim) ? 1 : 0,
+        snprintf(msg, sizeof(msg), "A840PROBE %s ok=%d m=%u/%u gm=%d px=%08x/%08x st=%d",
+                 t5Idx == 0 ? "T5a_GMEM" : "T5b_GMEM", passOk ? 1 : 0,
                  matched, kDim * kDim, wasGmem ? 1 : 0, px0, pxm, static_cast<int>(st));
         a840diag::reportText(msg);
         if (cb) a840_rt_cb_release(cb);
@@ -999,8 +1010,7 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
     }
 
     /* ---- T7_GMEM_2T: 2-tile 1200x2608 RGBA16F HDR GMEM replay via CP_INDIRECT_BUFFER ---- */
-    bool gmemChainOk = true;
-    {
+    if (gmemChainOk) {
         A840CompiledStage fsSt{};
         A840Ir3StageIoInfo fsIo{};
         A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
@@ -1072,10 +1082,11 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                 }
             }
         }
+        t7Ok = (st == A840_RT_OK && wasMulti && matched == 32u);
         gmemChainOk = (st == A840_RT_OK);
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840PROBE T7_GMEM_2T ok=%d m=%u/32 t=%ux%u mt=%d r=%04x/%04x st=%d",
-                 (st == A840_RT_OK && wasMulti && matched == 32u) ? 1 : 0,
+                 t7Ok ? 1 : 0,
                  matched, tx, ty, wasMulti ? 1 : 0, t0r, t1r, static_cast<int>(st));
         a840diag::reportText(msg);
         if (cb) a840_rt_cb_release(cb);
@@ -1204,10 +1215,11 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                 }
             }
         }
+        t6aOk = (st == A840_RT_OK && wasGmem && matched == kDim * kDim);
         gmemChainOk = (st == A840_RT_OK);
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840PROBE T6a_GMEM_TEX ok=%d m=%u/%u gm=%d px=%08x/%08x st=%d",
-                 (st == A840_RT_OK && wasGmem && matched == kDim * kDim) ? 1 : 0,
+                 t6aOk ? 1 : 0,
                  matched, kDim * kDim, wasGmem ? 1 : 0, px0, px1, static_cast<int>(st));
         a840diag::reportText(msg);
         if (cb) a840_rt_cb_release(cb);
@@ -1333,9 +1345,10 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                 }
             }
         }
+        t6bOk = (st == A840_RT_OK && wasGmem && matched == kDim * kDim);
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840PROBE T6b_GMEM_FETCH ok=%d m=%u/%u gm=%d px=%08x/%08x st=%d",
-                 (st == A840_RT_OK && wasGmem && matched == kDim * kDim) ? 1 : 0,
+                 t6bOk ? 1 : 0,
                  matched, kDim * kDim, wasGmem ? 1 : 0, px0, pxm, static_cast<int>(st));
         a840diag::reportText(msg);
         if (cb) a840_rt_cb_release(cb);
@@ -1345,6 +1358,17 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         if (fsConst) a840_rt_buffer_release(fsConst);
         if (fsBo) a840_rt_buffer_release(fsBo);
         if (fsOk) a840_compile_stage_free(&fsSt);
+    }
+
+    {
+        const bool allowGmem = t5aOk && t5bOk && t6aOk;
+        const bool allowMulti = allowGmem && t7Ok;
+        const bool allowFetch = allowGmem && t6bOk;
+        a840_rt_set_gmem_caps(allowGmem, allowMulti, allowFetch);
+        char gmsg[128] = {};
+        snprintf(gmsg, sizeof(gmsg), "A840GMEM_GATES gm=%d mt=%d fb=%d",
+                 allowGmem ? 1 : 0, allowMulti ? 1 : 0, allowFetch ? 1 : 0);
+        a840diag::reportText(gmsg);
     }
 
     if (vsConst) a840_rt_buffer_release(vsConst);

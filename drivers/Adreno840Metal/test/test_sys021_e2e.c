@@ -130,6 +130,24 @@ static unsigned count_pkt7_op(const uint32_t *words, size_t dwords, uint32_t op)
     return n;
 }
 
+static unsigned count_pkt7_marker(const uint32_t *words, size_t dwords, uint32_t marker_val)
+{
+    A840PM4Packet *pkts = (A840PM4Packet *)calloc(dwords ? dwords : 1u, sizeof(*pkts));
+    size_t count = 0u;
+    unsigned n = 0u;
+    assert(pkts != NULL);
+    assert(a840_pm4_decode(words, dwords, pkts, dwords, &count) == A840_EMIT_OK);
+    for (size_t i = 0u; i < count; ++i) {
+        if (pkts[i].type == 7 && pkts[i].identifier == A840_CP_SET_MARKER &&
+            pkts[i].payload_words >= 1u &&
+            words[pkts[i].header_word + 1u] == marker_val) {
+            ++n;
+        }
+    }
+    free(pkts);
+    return n;
+}
+
 typedef struct ThreadArg {
     A840RtDevice *dev;
     A840RtQueue *q;
@@ -315,11 +333,19 @@ int main(int argc, char **argv)
             size_t cap_n = 0u;
             const uint32_t *cap_w = a840_mock_transport_captured_words(mock, &cap_n);
             assert(cap_w != NULL && cap_n > 0u);
-            /* Verify CP_INDIRECT_BUFFER was emitted once per tile in primary IB! */
-            unsigned wmw = count_pkt7_op(cap_w, cap_n, A840_CP_WAIT_MEM_WRITES);
+            /* Verify CP_INDIRECT_BUFFER was emitted once per tile + Mesa A8XX non-binning marker invariants! */
+            uint32_t last_win_off = 0xffffffffu;
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_INDIRECT_BUFFER) == tx * ty);
-            assert(wmw <= 4u); /* Only pass-entry cache_mode + CB completion, NOT per-tile/per-draw! */
-            (void)wmw;
+            assert(count_pkt7_op(cap_w, cap_n, A840_CP_WAIT_MEM_WRITES) == 0u);
+            assert(count_pkt7_marker(cap_w, cap_n, 0x01u) == 0u); /* NO RM6_DIRECT_RENDER in GMEM */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x02u) == 0u); /* NO RM6_BIN_VISIBILITY without HW binning */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x0fu) == 0u); /* NO BV-only RM7_BIN_VISIBILITY_END on BR */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x85u) == 0u); /* NO RM6_BIN_END_OF_DRAWS without HW binning */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x84u) == tx * ty);
+            assert(count_pkt7_marker(cap_w, cap_n, 0x86u) == tx * ty);
+            assert(count_pkt7_marker(cap_w, cap_n, 0x07u) == tx * ty);
+            assert(has_pkt4_reg_value(cap_w, cap_n, A840_REG_RB_WINDOW_OFFSET, &last_win_off));
+            assert(last_win_off == 0u);
             write_pm4_dump(pm4_2t_path, cap_w, cap_n);
         }
         a840_rt_cb_release(cb);
@@ -421,6 +447,13 @@ int main(int argc, char **argv)
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_WAIT_MEM_WRITES) == 0u);
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_SKIP_IB2_ENABLE_GLOBAL) >= 1u);
             assert(count_pkt7_op(cap_w, cap_n, A840_CP_SET_DRAW_STATE) == 0u);
+            assert(count_pkt7_marker(cap_w, cap_n, 0x01u) == 0u); /* NO RM6_DIRECT_RENDER in GMEM */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x02u) == 0u); /* NO RM6_BIN_VISIBILITY */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x0fu) == 0u); /* NO RM7_BIN_VISIBILITY_END */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x85u) == 0u); /* NO RM6_BIN_END_OF_DRAWS */
+            assert(count_pkt7_marker(cap_w, cap_n, 0x84u) == 1u);
+            assert(count_pkt7_marker(cap_w, cap_n, 0x86u) == 1u);
+            assert(count_pkt7_marker(cap_w, cap_n, 0x07u) == 1u);
             assert(has_pkt4_reg_value(cap_w, cap_n, A840_REG_A6XX_SP_GFX_BINDLESS_BASE_0_DESCRIPTOR, &last_bindless_lo));
             assert(last_bindless_lo == ((uint32_t)vs_bo->gpu_va | 3u));
             write_pm4_dump(pm4_1t_path, cap_w, cap_n);
@@ -464,6 +497,30 @@ int main(int argc, char **argv)
         a840_rt_cb_release(cb);
         a840_rt_texture_release(hdr);
         printf("  [OK] Test 3 (1200x2608 RGBA16F HDR Liquid Glass = %ux%u tiles, tile=%ux%u)\n", tx, ty, tw, th);
+
+        /* Test 3b: verify runtime GMEM capability gates (disable multitile -> SYSMEM fallback, restore) */
+        {
+            bool gm = false, mt = false, fb = false;
+            A840RtTexture *hdr2 = NULL;
+            A840RtCmdBuffer *cb2 = NULL;
+            A840RtRenderEncoder *re2 = NULL;
+            a840_rt_set_gmem_caps(true, false, true);
+            a840_rt_get_gmem_caps(&gm, &mt, &fb);
+            assert(gm && !mt && fb);
+            assert(a840_rt_texture_create(dev, &ctd, &hdr2) == A840_RT_OK);
+            assert(a840_rt_cb_create(q, NULL, &cb2) == A840_RT_OK);
+            rp.color_targets[0] = hdr2;
+            assert(a840_rt_cb_begin_render_pass(cb2, &rp, &re2) == A840_RT_OK);
+            assert(!a840_rt_render_is_gmem(re2));
+            assert(a840_rt_render_end_pass(re2) == A840_RT_OK);
+            a840_rt_render_destroy(re2);
+            assert(a840_rt_cb_commit(cb2) == A840_RT_OK);
+            assert(a840_rt_cb_wait_until_completed(cb2, UINT64_C(1000000000)) == A840_RT_OK);
+            a840_rt_cb_release(cb2);
+            a840_rt_texture_release(hdr2);
+            a840_rt_set_gmem_caps(true, true, true);
+            printf("  [OK] Test 3b (runtime GMEM capability gates verified)\n");
+        }
     }
 
     /* ---- Test 4: Verify zero A840_WIRE_GET_TIMESTAMP (out_ticks == NULL always!) ---- */
