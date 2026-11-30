@@ -641,8 +641,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 static int a840MkForceSmmuCheck(A840RtDevice *rt)
 {
     if (!rt || !rt->transport.ops || !rt->transport.ops->bo_alloc ||
-        !rt->transport.ops->bo_map || !rt->transport.ops->bo_unmap ||
-        !rt->transport.ops->bo_free) {
+        !rt->transport.ops->bo_map || !rt->transport.ops->bo_free) {
         return 0;
     }
     a840_rt_device_lock(rt);
@@ -651,20 +650,20 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
         a840_rt_device_unlock(rt);
         return -91;
     }
-    A840BoAllocDesc ad{};
-    ad.bytes = 4096u;
-    ad.align_log2 = 12u;
-    uint64_t h = 0u;
-    A840TransportStatus tst = rt->transport.ops->bo_alloc(rt->transport.ctx, &ad, &h);
-    if (tst != A840_TRANSPORT_OK || !h) {
-        a840_va_allocator_free(&rt->va_alloc, probeVa, 4096u);
-        a840_rt_device_unlock(rt);
-        return (int)tst * 10 + 9;
-    }
     int faultSt = 0;
     /* XNU NativeAdrenoVm::observeCheap() polls SMMU CB_FSR every 64 map/unmap ops.
-     * 33 map+unmap pairs = 66 ops -> guaranteed immediate fault observation! */
+     * In ABI v2, GPU unmap runs in bo_free (method 4). 33x (bo_alloc + bo_map + bo_free)
+     * = 66 observeCheap() ops -> guaranteed immediate SMMU fault observation with zero BUSY! */
     for (uint32_t k = 0u; k < 33u; ++k) {
+        A840BoAllocDesc ad{};
+        ad.bytes = 4096u;
+        ad.align_log2 = 12u;
+        uint64_t h = 0u;
+        A840TransportStatus tst = rt->transport.ops->bo_alloc(rt->transport.ctx, &ad, &h);
+        if (tst != A840_TRANSPORT_OK || !h) {
+            faultSt = (int)tst * 10 + 9;
+            break;
+        }
         A840BoMapDesc md{};
         md.handle = h;
         md.gpu_va = probeVa;
@@ -674,19 +673,16 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
         A840BoMapReply mr{};
         tst = rt->transport.ops->bo_map(rt->transport.ctx, &md, &mr);
         if (tst != A840_TRANSPORT_OK) {
+            (void)rt->transport.ops->bo_free(rt->transport.ctx, h);
             faultSt = (int)tst * 10 + 1;
             break;
         }
-        A840BoUnmapDesc ud{};
-        ud.handle = h;
-        ud.flags = A840_BO_UNMAP_GPU;
-        tst = rt->transport.ops->bo_unmap(rt->transport.ctx, &ud);
+        tst = rt->transport.ops->bo_free(rt->transport.ctx, h);
         if (tst != A840_TRANSPORT_OK) {
             faultSt = (int)tst * 10 + 2;
             break;
         }
     }
-    (void)rt->transport.ops->bo_free(rt->transport.ctx, h);
     a840_va_allocator_free(&rt->va_alloc, probeVa, 4096u);
     a840_rt_device_unlock(rt);
     return faultSt;
