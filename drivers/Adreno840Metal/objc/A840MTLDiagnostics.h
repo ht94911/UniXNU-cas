@@ -84,35 +84,38 @@ inline std::atomic<uint32_t> gMkGmemRp{0u};
 inline std::atomic<uint32_t> gMkDrawWarnCount{0u};
 inline std::atomic<uint32_t> gMkPackLines{0u};
 
+inline std::atomic<bool> gMkFaultCaught{false};
+inline std::atomic<uint32_t> gMkRpGlobal{0u};
+
 struct MkBindSnapshot {
-    char label[24];
+    char label[28];
     uint64_t minBufVa;
     uint64_t minVfdVa;
     uint64_t minTexVa;
+    uint64_t zeroVa;
     uint32_t ub0;
     uint32_t ub1;
     uint32_t zeroAddrCnt;
+    uint32_t pushBase[2];
+    uint32_t pushDst[2];
+    uint32_t pushCnt[2];
+    uint32_t constlen[2];
+    uint32_t pushWords[2][32];
+    uint32_t argBytes[2];
+    uint64_t argHead[2][4];
+    uint64_t setVas[4];
+    uint32_t vfdCount;
+    uint64_t vfdVas[4];
 };
 inline std::mutex gMkSnapLock;
-inline MkBindSnapshot gMkLastBind{"-", UINT64_MAX, UINT64_MAX, UINT64_MAX, 0u, 0u, 0u};
+inline MkBindSnapshot gMkLastBind{"-", UINT64_MAX, UINT64_MAX, UINT64_MAX, 0u, 0u, 0u, 0u, {}, {}, {}, {}, {}, {}, {}, {}, 0u, {}};
 inline char gMkPackBuf[96] = {};
 inline uint32_t gMkPackCnt = 0u;
 
-inline void mkRecordBindSnapshot(const char *debugLabel,
-                                 uint64_t minBufVa, uint64_t minVfdVa, uint64_t minTexVa,
-                                 uint32_t ub0, uint32_t ub1, uint32_t zeroAddrCnt)
+inline void mkRecordBindSnapshot(const MkBindSnapshot &snap)
 {
     std::lock_guard<std::mutex> hold(gMkSnapLock);
-    const char *lbl = (debugLabel && debugLabel[0]) ? debugLabel : "-";
-    const char *colon = strrchr(lbl, ':');
-    const char *shortName = colon ? (colon + 1) : lbl;
-    snprintf(gMkLastBind.label, sizeof(gMkLastBind.label), "%.23s", shortName);
-    gMkLastBind.minBufVa = minBufVa;
-    gMkLastBind.minVfdVa = minVfdVa;
-    gMkLastBind.minTexVa = minTexVa;
-    gMkLastBind.ub0 = ub0;
-    gMkLastBind.ub1 = ub1;
-    gMkLastBind.zeroAddrCnt = zeroAddrCnt;
+    gMkLastBind = snap;
 }
 
 inline MkBindSnapshot mkGetBindSnapshot()
@@ -214,6 +217,72 @@ inline void reportText(const char *text)
     }
     const unsigned row = gTextRow.fetch_add(1u, std::memory_order_relaxed) % 32u;
     reportTableRow(port, row, text);
+}
+
+inline void mkBisectDumpFault(uint32_t cbIdx, uint32_t rpIdx, uint32_t drawIdx,
+                              const char *phase, int chk,
+                              uint64_t idxVa, uint32_t idxType,
+                              uint32_t cnt, int32_t bv, uint32_t inst, uint32_t bi)
+{
+    const MkBindSnapshot s = mkGetBindSnapshot();
+    char line[96] = {};
+    snprintf(line, sizeof(line), "A840BS FAULT %s cb#%u rp#%u d#%u chk=%d %.24s",
+             phase ? phase : "?", cbIdx, rpIdx, drawIdx, chk, s.label);
+    reportText(line);
+    snprintf(line, sizeof(line), "A840BS DRAW it=%u cnt=%u bv=%d in=%u bi=%u iv=%llx zv=%llx",
+             idxType, cnt, bv, inst, bi,
+             (unsigned long long)(idxVa == UINT64_MAX ? 0u : idxVa),
+             (unsigned long long)s.zeroVa);
+    reportText(line);
+    snprintf(line, sizeof(line), "A840BS META ub=%x/%x za=%u pb=%u/%u pd=%u/%u pc=%u/%u cl=%u/%u",
+             s.ub0, s.ub1, s.zeroAddrCnt,
+             s.pushBase[0], s.pushBase[1], s.pushDst[0], s.pushDst[1],
+             s.pushCnt[0], s.pushCnt[1], s.constlen[0], s.constlen[1]);
+    reportText(line);
+    snprintf(line, sizeof(line), "A840BS VP0 %08x %08x %08x %08x %08x %08x %08x %08x",
+             s.pushWords[0][0], s.pushWords[0][1], s.pushWords[0][2], s.pushWords[0][3],
+             s.pushWords[0][4], s.pushWords[0][5], s.pushWords[0][6], s.pushWords[0][7]);
+    reportText(line);
+    if (s.pushCnt[0] > 2u) {
+        snprintf(line, sizeof(line), "A840BS VP1 %08x %08x %08x %08x %08x %08x %08x %08x",
+                 s.pushWords[0][8], s.pushWords[0][9], s.pushWords[0][10], s.pushWords[0][11],
+                 s.pushWords[0][12], s.pushWords[0][13], s.pushWords[0][14], s.pushWords[0][15]);
+        reportText(line);
+    }
+    if (s.pushCnt[0] > 4u) {
+        snprintf(line, sizeof(line), "A840BS VP2 %08x %08x %08x %08x %08x %08x %08x %08x",
+                 s.pushWords[0][16], s.pushWords[0][17], s.pushWords[0][18], s.pushWords[0][19],
+                 s.pushWords[0][20], s.pushWords[0][21], s.pushWords[0][22], s.pushWords[0][23]);
+        reportText(line);
+    }
+    snprintf(line, sizeof(line), "A840BS FP0 %08x %08x %08x %08x %08x %08x %08x %08x",
+             s.pushWords[1][0], s.pushWords[1][1], s.pushWords[1][2], s.pushWords[1][3],
+             s.pushWords[1][4], s.pushWords[1][5], s.pushWords[1][6], s.pushWords[1][7]);
+    reportText(line);
+    if (s.pushCnt[1] > 2u) {
+        snprintf(line, sizeof(line), "A840BS FP1 %08x %08x %08x %08x %08x %08x %08x %08x",
+                 s.pushWords[1][8], s.pushWords[1][9], s.pushWords[1][10], s.pushWords[1][11],
+                 s.pushWords[1][12], s.pushWords[1][13], s.pushWords[1][14], s.pushWords[1][15]);
+        reportText(line);
+    }
+    if (s.argBytes[0] > 0u || s.argBytes[1] > 0u) {
+        snprintf(line, sizeof(line), "A840BS ARG0 %u %llx %llx %llx %llx",
+                 s.argBytes[0],
+                 (unsigned long long)s.argHead[0][0], (unsigned long long)s.argHead[0][1],
+                 (unsigned long long)s.argHead[0][2], (unsigned long long)s.argHead[0][3]);
+        reportText(line);
+        snprintf(line, sizeof(line), "A840BS ARG1 %u %llx %llx %llx %llx",
+                 s.argBytes[1],
+                 (unsigned long long)s.argHead[1][0], (unsigned long long)s.argHead[1][1],
+                 (unsigned long long)s.argHead[1][2], (unsigned long long)s.argHead[1][3]);
+        reportText(line);
+    }
+    snprintf(line, sizeof(line), "A840BS VFD%u %llx %llx %llx %llx S=%llx,%llx",
+             s.vfdCount,
+             (unsigned long long)s.vfdVas[0], (unsigned long long)s.vfdVas[1],
+             (unsigned long long)s.vfdVas[2], (unsigned long long)s.vfdVas[3],
+             (unsigned long long)s.setVas[0], (unsigned long long)s.setVas[1]);
+    reportText(line);
 }
 
 inline void recordMissingSelector(const char *clsName, const char *selName)

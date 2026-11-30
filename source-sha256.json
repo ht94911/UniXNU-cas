@@ -752,12 +752,12 @@
       "sha256": "3069dcbe590e4d3a2c6cb269fff96a70c70407b7e6a6508805b8576ad1e47702"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.h": {
-      "bytes": 2458,
-      "sha256": "1d552088e649d50fa7ef5aa16552ed301e531d4cc07f2847485eb9690598737a"
+      "bytes": 2488,
+      "sha256": "dd7ad6505c843b4765c9c41a63a72c37f113f5afaa071327ddbc28893d352134"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.mm": {
-      "bytes": 47626,
-      "sha256": "4e45a508062f405808f8fbfe88e442089aa442b659936ae45f0b072fc2661343"
+      "bytes": 50178,
+      "sha256": "f194ba92062ff25f513db29486f98c98ce5fb6d72cf4fe56660bd1926188e236"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.h": {
       "bytes": 8755,
@@ -768,16 +768,16 @@
       "sha256": "5c092df44448d8cc8e1231a6ebfe06507a78f771c6f5db057fbd6d090154f5c9"
     },
     "drivers/Adreno840Metal/objc/A840MTLDiagnostics.h": {
-      "bytes": 9281,
-      "sha256": "b002beaa5fbc0792d05b9db62f9baa400a8d73004bebceb4a6f9101bff2979f2"
+      "bytes": 12883,
+      "sha256": "af714e9eead30ac381264b663ae4c7f96ba9b172a7dab06797c5ea76f2ee8a7e"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.h": {
       "bytes": 3266,
       "sha256": "54c7b5fae81d140e34a706303be59dbed70648de8ac544241368b5efe1346159"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.mm": {
-      "bytes": 151909,
-      "sha256": "437513ddc60d04ffc8f63f2c1b2f21782214e9027680bb31071aa7de94f423a3"
+      "bytes": 154814,
+      "sha256": "ca77efa6b234e39c04b991153e0dbdd7512015713663fff5a027733bc3394d21"
     },
     "drivers/Adreno840Metal/objc/A840MTLHeapAndEvents.h": {
       "bytes": 2198,
@@ -800,8 +800,8 @@
       "sha256": "341a80e59c43dcaee259a8f34be2d31ce49505d8cd03471d6084711a438c4b62"
     },
     "drivers/Adreno840Metal/objc/A840MTLPipelineProvider.mm": {
-      "bytes": 209542,
-      "sha256": "c45bb09d55194b1990078a811dc5a1c2fea647dffa2ed5b5801047f58516b0bd"
+      "bytes": 211227,
+      "sha256": "4a3f34c9506c87e2695caea35e900a6271f7dbb5d5c75e701c987fb3d32e2ba9"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.h": {
       "bytes": 6393,
@@ -1269,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "dc3d9127dbdf7253bed18d85fc9781111982b3d95568e56851943cc60c30d687",
+  "manifest_sha256": "65ac7883c8f08a81d90c2354317d574d300b04ca1d5ea623212d51e72334ba96",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8360584,
+  "total_bytes": 8371358,
   "zero_turnip_verified": true
 }

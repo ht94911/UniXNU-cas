@@ -518,7 +518,7 @@ struct A840IdentityBindState {
     uint64_t vertexInlineVa[32] = {};
     uint32_t vertexInlineLen[32] = {};
     uint32_t unboundBufMask[2] = {};
-    uint64_t argHead[2][2] = {};
+    uint64_t argHead[2][4] = {};
     uint64_t minBufVa = UINT64_MAX;
     uint64_t minTexVa = UINT64_MAX;
     uint32_t zeroAddrCnt = 0u;
@@ -2485,8 +2485,9 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
             }
         }
         if (argCpu && argCap >= 8u) {
-            std::memcpy(&outRes->argHead[s][0], argCpu, 8u);
-            if (argCap >= 16u) std::memcpy(&outRes->argHead[s][1], argCpu + 8u, 8u);
+            for (uint32_t q = 0u; q < 4u && (q + 1u) * 8u <= argCap; ++q) {
+                std::memcpy(&outRes->argHead[s][q], argCpu + q * 8u, 8u);
+            }
         }
         if (maxEndBytes > 0u && plan->stages[s].constlen_vec4 > 0u) {
             if (maxEndBytes > kIdentityMaxPushBytes) maxEndBytes = static_cast<uint32_t>(kIdentityMaxPushBytes);
@@ -4155,6 +4156,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                                       nonuniform:NO outRes:&idRes]) {
             return A840_RT_OOM;
         }
+        uint64_t mkSetVas[4] = {};
+        uint32_t mkPushDst[2] = {}, mkPushCnt[2] = {}, mkPushWords[2][32] = {};
         if (idRes.activeSetCount > 0u) {
             uint64_t setVas[ADRENO_COMPILE_MAX_BIND_SETS] = {};
             const uint64_t zeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u) ? plan->rtDevice->zero_page_va : 0u;
@@ -4162,6 +4165,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                 if (idRes.setActive[s]) {
                     setVas[s] = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "set_va", s,
                                                idRes.descBo->gpu_va + idRes.setOffsets[s], zeroVa);
+                    if (s < 4u) mkSetVas[s] = setVas[s];
                 }
             }
             const auto est = a840_gfx_sds_emit_bindless(&sdsCs, idRes.activeSetCount, setVas);
@@ -4208,6 +4212,12 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                 up.count_vec4 = pushCountVec4;
                 up.constlen_vec4 = stage.constlen_vec4;
                 up.words = pushWords;
+                if (__builtin_expect(a840IsMapKitProcess(), 0)) {
+                    mkPushDst[s] = pushDstVec4;
+                    mkPushCnt[s] = pushCountVec4;
+                    const uint32_t nDw = pushCountVec4 * 4u < 32u ? pushCountVec4 * 4u : 32u;
+                    std::memcpy(mkPushWords[s], pushWords, nDw * sizeof(uint32_t));
+                }
                 const auto est = a840_gfx_sds_emit_consts(&sdsCs, &up);
                 if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
             }
@@ -4239,8 +4249,29 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             if (uboSt != A840_RT_OK) return uboSt;
         }
         if (__builtin_expect(a840IsMapKitProcess(), 0)) {
+            a840diag::MkBindSnapshot snap{};
+            const char *lbl = !plan->debugLabel.empty() ? plan->debugLabel.c_str() : "-";
+            const char *colon = std::strrchr(lbl, ':');
+            std::snprintf(snap.label, sizeof(snap.label), "%.27s", colon ? (colon + 1) : lbl);
+            snap.minBufVa = idRes.minBufVa;
+            snap.minTexVa = idRes.minTexVa;
+            snap.zeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u) ? plan->rtDevice->zero_page_va : 0u;
+            snap.ub0 = idRes.unboundBufMask[0];
+            snap.ub1 = idRes.unboundBufMask[1];
+            snap.zeroAddrCnt = idRes.zeroAddrCnt;
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                snap.pushBase[s] = plan->ioInfo[s].push_const_base_bytes;
+                snap.pushDst[s] = mkPushDst[s];
+                snap.pushCnt[s] = mkPushCnt[s];
+                snap.constlen[s] = plan->stages[s].constlen_vec4;
+                std::memcpy(snap.pushWords[s], mkPushWords[s], sizeof(snap.pushWords[s]));
+                snap.argBytes[s] = static_cast<uint32_t>(plan->argTableBytes[s]);
+                std::memcpy(snap.argHead[s], idRes.argHead[s], sizeof(snap.argHead[s]));
+            }
+            std::memcpy(snap.setVas, mkSetVas, sizeof(snap.setVas));
             uint64_t minVfd = UINT64_MAX;
             if (plan->vfdInputCount > 0u && vertex) {
+                snap.vfdCount = plan->vfdInputCount;
                 for (uint32_t vi = 0u; vi < plan->vfdInputCount; ++vi) {
                     const uint32_t loc = plan->vfdInputAttrLocations[vi];
                     uint32_t mbi = 0u;
@@ -4253,21 +4284,21 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                             if (plan->vertexAttributes[ai].attribute_index == loc) { mbi = plan->vertexAttributes[ai].buffer_index; break; }
                         }
                     }
+                    uint64_t v = 0u;
                     if (mbi < A840_BIND_MAX_BUFFERS) {
                         id<MTLBuffer> rb = vertex->_bufs[mbi];
                         if ([(id)rb isKindOfClass:[A840MTLBuffer class]] && ((A840MTLBuffer *)rb).native) {
-                            const uint64_t v = ((A840MTLBuffer *)rb).native->gpu_va + vertex->_bufOffsets[mbi];
-                            if (v < minVfd) minVfd = v;
-                        } else if (mbi < 32u && idRes.vertexInlineVa[mbi] != 0u && idRes.vertexInlineVa[mbi] < minVfd) {
-                            minVfd = idRes.vertexInlineVa[mbi];
+                            v = ((A840MTLBuffer *)rb).native->gpu_va + vertex->_bufOffsets[mbi];
+                        } else if (mbi < 32u && idRes.vertexInlineVa[mbi] != 0u) {
+                            v = idRes.vertexInlineVa[mbi];
                         }
                     }
+                    if (v != 0u && v < minVfd) minVfd = v;
+                    if (vi < 4u) snap.vfdVas[vi] = v;
                 }
             }
-            a840diag::mkRecordBindSnapshot(plan->debugLabel.c_str(),
-                                           idRes.minBufVa, minVfd, idRes.minTexVa,
-                                           idRes.unboundBufMask[0], idRes.unboundBufMask[1],
-                                           idRes.zeroAddrCnt);
+            snap.minVfdVa = minVfd;
+            a840diag::mkRecordBindSnapshot(snap);
         }
         if (sdsCs.used_dwords == 0u) return A840_RT_OK;
         /* sys026: Emit SDS packets directly inline into IB1 (BOTH SYSMEM and GMEM) —

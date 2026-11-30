@@ -638,6 +638,60 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [_changed unlock];
 }
 
+static int a840MkForceSmmuCheck(A840RtDevice *rt)
+{
+    if (!rt || !rt->transport.ops || !rt->transport.ops->bo_alloc ||
+        !rt->transport.ops->bo_map || !rt->transport.ops->bo_unmap ||
+        !rt->transport.ops->bo_free) {
+        return 0;
+    }
+    a840_rt_device_lock(rt);
+    uint64_t probeVa = 0u;
+    if (a840_va_allocator_alloc(&rt->va_alloc, 4096u, 4096u, &probeVa) != A840_RT_OK) {
+        a840_rt_device_unlock(rt);
+        return -91;
+    }
+    A840BoAllocDesc ad{};
+    ad.bytes = 4096u;
+    ad.align_log2 = 12u;
+    uint64_t h = 0u;
+    A840TransportStatus tst = rt->transport.ops->bo_alloc(rt->transport.ctx, &ad, &h);
+    if (tst != A840_TRANSPORT_OK || !h) {
+        a840_va_allocator_free(&rt->va_alloc, probeVa, 4096u);
+        a840_rt_device_unlock(rt);
+        return (int)tst * 10 + 9;
+    }
+    int faultSt = 0;
+    /* XNU NativeAdrenoVm::observeCheap() polls SMMU CB_FSR every 64 map/unmap ops.
+     * 33 map+unmap pairs = 66 ops -> guaranteed immediate fault observation! */
+    for (uint32_t k = 0u; k < 33u; ++k) {
+        A840BoMapDesc md{};
+        md.handle = h;
+        md.gpu_va = probeVa;
+        md.flags = A840_BO_MAP_GPU;
+        md.permissions = A840_BO_PERM_READ;
+        md.shareability = A840_BO_SHARE_INNER;
+        A840BoMapReply mr{};
+        tst = rt->transport.ops->bo_map(rt->transport.ctx, &md, &mr);
+        if (tst != A840_TRANSPORT_OK) {
+            faultSt = (int)tst * 10 + 1;
+            break;
+        }
+        A840BoUnmapDesc ud{};
+        ud.handle = h;
+        ud.flags = A840_BO_UNMAP_GPU;
+        tst = rt->transport.ops->bo_unmap(rt->transport.ctx, &ud);
+        if (tst != A840_TRANSPORT_OK) {
+            faultSt = (int)tst * 10 + 2;
+            break;
+        }
+    }
+    (void)rt->transport.ops->bo_free(rt->transport.ctx, h);
+    a840_va_allocator_free(&rt->va_alloc, probeVa, 4096u);
+    a840_rt_device_unlock(rt);
+    return faultSt;
+}
+
 - (void)noteMkDrawIndexed:(BOOL)indexed label:(const char *)label
 {
     if (indexed) _mkIdxDrawCount++;
@@ -645,6 +699,42 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     if (label && label[0]) {
         snprintf(_mkLastPipe, sizeof(_mkLastPipe), "%.23s", label);
     }
+}
+
+- (int)mkBisectFlushAndCheck
+{
+    if (!_native || !_queue || !_queue.native || !_owner || !_owner.runtime) return -81;
+    [self flushImportedHostMemoryWrittenOnly:NO];
+    A840RtStatus st = A840_RT_OK;
+    A840RtWaitInfo waitInfo{};
+    pthread_mutex_t *sLock = [_queue submitLockPtr];
+    if (sLock) (void)pthread_mutex_lock(sLock);
+    st = a840_rt_cb_used_dwords(_native) ? A840_RT_OK
+                                         : a840_rt_cb_encode_barrier(_native, 0, false, true);
+    if (st == A840_RT_OK) st = a840_rt_cb_commit(_native);
+    if (st == A840_RT_OK) st = a840_rt_cb_get_wait_info(_native, &waitInfo);
+    if (sLock) (void)pthread_mutex_unlock(sLock);
+    if (st != A840_RT_OK) {
+        return -(100 + (int)st);
+    }
+    if (!waitInfo.already_completed) {
+        uint64_t ticks = 0u;
+        const A840TransportStatus tst = waitInfo.transport.ops->fence_wait(
+            waitInfo.transport.ctx, waitInfo.queue_handle, waitInfo.submit_fence,
+            fenceWaitNanoseconds, &ticks);
+        if (tst == A840_TRANSPORT_OK) {
+            (void)a840_rt_cb_complete_waited(_native);
+        } else {
+            return -(200 + (int)tst);
+        }
+    }
+    const int smmuChk = a840MkForceSmmuCheck(_owner.runtime);
+    a840_rt_cb_release(_native);
+    _native = nullptr;
+    if (a840_rt_cb_create(_queue.native, nullptr, &_native) != A840_RT_OK) {
+        return smmuChk ? smmuChk : -82;
+    }
+    return smmuChk;
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
@@ -1163,21 +1253,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         if (!effectiveRetireQ) {
             [self finishRetireWithWaitInfo:waitInfo];
             if (mkSync) {
-                int probeSt = 0;
-                if (_owner && _owner.runtime && _owner.runtime->transport.ops &&
-                    _owner.runtime->transport.ops->bo_alloc) {
-                    /* Direct unpooled KMD BoAlloc+BoFree forces XNU observeCheap() immediately. */
-                    A840BoAllocDesc ad{};
-                    ad.bytes = 4096u;
-                    ad.align_log2 = 12u;
-                    uint64_t h = 0u;
-                    const A840TransportStatus tst = _owner.runtime->transport.ops->bo_alloc(
-                        _owner.runtime->transport.ctx, &ad, &h);
-                    probeSt = static_cast<int>(tst);
-                    if (tst == A840_TRANSPORT_OK && h && _owner.runtime->transport.ops->bo_free) {
-                        (void)_owner.runtime->transport.ops->bo_free(_owner.runtime->transport.ctx, h);
-                    }
-                }
+                const int probeSt = a840MkForceSmmuCheck(_owner ? _owner.runtime : nullptr);
                 const uint32_t idx = _mkCommitIdx;
                 if (idx < 6u || probeSt != 0) {
                     char msg[96] = {};

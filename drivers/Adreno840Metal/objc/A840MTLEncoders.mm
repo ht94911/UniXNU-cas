@@ -1511,6 +1511,9 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     uint32_t _dirtyRectCount;
     BOOL _dirtyFullPass;
     BOOL _passHasUavWrite;
+    uint32_t _mkRpId;
+    BOOL _mkOrigHasResolve;
+    uint8_t _mkOrigColorStore[A840_MAX_COLOR_TARGETS];
 }
 
 static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
@@ -1730,6 +1733,11 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
             passDesc.allow_gmem = true;
             _pendingPassDesc = passDesc;
             _pendingPassValid = YES;
+            if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
+                _mkRpId = a840diag::gMkRpGlobal.fetch_add(1u, std::memory_order_relaxed);
+                _mkOrigHasResolve = passDesc.has_msaa_resolve ? YES : NO;
+                std::memcpy(_mkOrigColorStore, passDesc.color_store_action, sizeof(_mkOrigColorStore));
+            }
             for (uint32_t hi = 0u; hi < _colorTextureCount; ++hi) {
                 if ([(id)_colorTextures[hi] isKindOfClass:A840MTLAllocation.class] &&
                     ((A840MTLAllocation *)_colorTextures[hi]).heapSubAlloc != nullptr) {
@@ -2014,7 +2022,7 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
             static std::atomic<uint32_t> sMkRpSeq{0u};
             static std::atomic<uint32_t> sMkRpEmit{0u};
             const uint32_t ridx = sMkRpSeq.fetch_add(1u, std::memory_order_relaxed);
-            if (a840diag::gMkCbSeq.load(std::memory_order_relaxed) >= 2u &&
+            if (_drawCount == 0u && a840diag::gMkCbSeq.load(std::memory_order_relaxed) >= 2u &&
                 sMkRpEmit.fetch_add(1u, std::memory_order_relaxed) < 6u) {
                 const A840RtTexture *ct = passDesc.color_count > 0u ? passDesc.color_targets[0] : nullptr;
                 const uint32_t df = passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u;
@@ -2075,6 +2083,33 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
         a840_rt_render_destroy(_native);
         _native = nullptr;
     }
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0) && self.command.wantsRaw &&
+        !a840diag::gMkFaultCaught.load(std::memory_order_relaxed)) {
+        if (_mkOrigHasResolve && _drawCount > 0u) {
+            _pendingPassDesc.has_msaa_resolve = true;
+            std::memcpy(_pendingPassDesc.color_store_action, _mkOrigColorStore, sizeof(_mkOrigColorStore));
+            if ([self ensureNativePassStartedForDraw:NO isFetchedColor:NO] && _native) {
+                (void)a840_rt_render_end_pass(_native);
+                a840_rt_render_destroy(_native);
+                _native = nullptr;
+                const int chk = [self.command mkBisectFlushAndCheck];
+                if (chk != 0) {
+                    a840diag::gMkFaultCaught.store(true, std::memory_order_relaxed);
+                    char msg[96] = {};
+                    snprintf(msg, sizeof(msg), "A840BS FAULT_RESOLVE cb#%u rp#%u d=%u chk=%d",
+                             a840diag::gMkCbSeq.load(std::memory_order_relaxed), _mkRpId, _drawCount, chk);
+                    a840diag::reportText(msg);
+                }
+            }
+        }
+        if (!a840diag::gMkFaultCaught.load(std::memory_order_relaxed)) {
+            char msg[96] = {};
+            snprintf(msg, sizeof(msg), "A840BS PASS_OK cb#%u rp#%u d=%u r=%d",
+                     a840diag::gMkCbSeq.load(std::memory_order_relaxed), _mkRpId,
+                     _drawCount, _mkOrigHasResolve ? 1 : 0);
+            a840diag::reportText(msg);
+        }
+    }
     if (_passWidth && _passHeight) {
         const BOOL gmemFlag = _useGmemScope || realGmem;
         const uint32_t tw = realGmem ? realTw : (_useGmemScope ? 96u : 0u);
@@ -2102,7 +2137,7 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 }
 - (void)endNative
 {
-    if (_canParkForFusion && !_usedFenceOrBarrier && self.command.wantsRaw &&
+    if (!a840diag::isMapKitProcess() && _canParkForFusion && !_usedFenceOrBarrier && self.command.wantsRaw &&
         (_native == nullptr || a840_rt_render_has_ib2_headroom(_native))) {
         [self.command parkRenderEncoder:self];
         return;
@@ -2706,6 +2741,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
         _usesFbfetch = YES;
         drawUsesFbfetch = YES;
     }
+    if (__builtin_expect(a840diag::isMapKitProcess() && a840diag::gMkFaultCaught.load(std::memory_order_relaxed), 0)) return;
     if (![self ensureNativePassStartedForDraw:YES isFetchedColor:drawUsesFbfetch]) return;
     {
         if (_boundPipeline != state) {
@@ -2954,26 +2990,44 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
             const uint64_t idxVa = (draw.index_type != A840_INDEX_NONE && draw.index_buffer)
                                        ? (draw.index_buffer->gpu_va + draw.index_offset)
                                        : UINT64_MAX;
-            const bool badVa = (snap.minBufVa < UINT64_C(0x100000000)) ||
-                               (snap.minVfdVa < UINT64_C(0x100000000)) ||
-                               (snap.minTexVa < UINT64_C(0x100000000)) ||
-                               (idxVa < UINT64_C(0x100000000)) ||
-                               ((snap.ub0 | snap.ub1) != 0u);
-            if (badVa && a840diag::gMkDrawWarnCount.fetch_add(1u, std::memory_order_relaxed) < 6u) {
-                char msg[96] = {};
-                snprintf(msg, sizeof(msg),
-                         "A840MK2 WARN cb%u d%u %.9s u%x/%x b%llx v%llx t%llx i%llx",
-                         curCb, _drawCount, snap.label, snap.ub0, snap.ub1,
-                         static_cast<unsigned long long>(snap.minBufVa == UINT64_MAX ? 0u : snap.minBufVa),
-                         static_cast<unsigned long long>(snap.minVfdVa == UINT64_MAX ? 0u : snap.minVfdVa),
-                         static_cast<unsigned long long>(snap.minTexVa == UINT64_MAX ? 0u : snap.minTexVa),
-                         static_cast<unsigned long long>(idxVa == UINT64_MAX ? 0u : idxVa));
-                a840diag::reportText(msg);
+            /* sys028-bisect: isolate EVERY MapKit draw into its own submit + fence_wait +
+             * 66-op observeCheap() SMMU check to catch the EXACT faulting draw & constants! */
+            const bool wasGmem = a840_rt_render_is_gmem(_native);
+            if (!wasGmem && _mkOrigHasResolve) {
+                for (uint32_t ci = 0u; ci < _colorTextureCount && ci < A840_MAX_COLOR_TARGETS; ++ci) {
+                    (void)a840_rt_render_set_color_store_action(_native, ci, A840_RT_STORE_STORE);
+                }
             }
-            if (curCb >= 2u) {
-                a840diag::mkAppendPackedDraw(_drawCount, snap.label, needBind ? true : false,
-                                             draw.count, draw.base_vertex, draw.instance_count,
-                                             a840diag::reportText);
+            (void)a840_rt_render_end_pass(_native);
+            a840_rt_render_destroy(_native);
+            _native = nullptr;
+            const int chk = [self.command mkBisectFlushAndCheck];
+            if (chk != 0) {
+                a840diag::gMkFaultCaught.store(true, std::memory_order_relaxed);
+                a840diag::mkBisectDumpFault(curCb, _mkRpId, _drawCount,
+                                            wasGmem ? "gmem" : "sys", chk,
+                                            idxVa, static_cast<uint32_t>(draw.index_type),
+                                            draw.count, draw.base_vertex, draw.instance_count,
+                                            draw.first_instance);
+            } else {
+                _boundPipeline = nil;
+                _lastBindPlan = nil;
+                _stateEmitted = NO;
+                _stateDirty = YES;
+                _dirtyRectCount = 0u;
+                _dirtyFullPass = NO;
+                _passHasUavWrite = NO;
+                for (uint32_t ci = 0u; ci < A840_MAX_COLOR_TARGETS; ++ci) {
+                    _pendingPassDesc.color_clear[ci] = false;
+                    if (_pendingPassDesc.color_targets[ci]) {
+                        _pendingPassDesc.color_load_action[ci] = A840_RT_LOAD_LOAD;
+                    }
+                }
+                _pendingPassDesc.depth_clear = false;
+                if (_pendingPassDesc.depth_target) _pendingPassDesc.depth_load_action = A840_RT_LOAD_LOAD;
+                _pendingPassDesc.stencil_clear = false;
+                if (_pendingPassDesc.stencil_target) _pendingPassDesc.stencil_load_action = A840_RT_LOAD_LOAD;
+                _pendingPassDesc.has_msaa_resolve = false;
             }
         }
         _drawCount++;
