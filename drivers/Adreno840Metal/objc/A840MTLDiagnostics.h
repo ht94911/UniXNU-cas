@@ -69,6 +69,114 @@ inline bool isBackboardProcess()
     return sIsBb;
 }
 
+/* sys028-xray: zero-blind-spot MapKit cb#2 forensics (zero overhead on non-MapKit). */
+inline std::atomic<uint32_t> gMkCbSeq{0u};
+inline std::atomic<uint32_t> gMkNoCopy{0u};
+inline std::atomic<uint32_t> gMkNoCopySub{0u};
+inline std::atomic<uint32_t> gMkHeapBuf{0u};
+inline std::atomic<uint32_t> gMkTexOnBuf{0u};
+inline std::atomic<uint32_t> gMkIndDraw{0u};
+inline std::atomic<uint32_t> gMkBufOff{0u};
+inline std::atomic<uint32_t> gMkDynStride{0u};
+inline std::atomic<uint32_t> gMkZeroAddr{0u};
+inline std::atomic<uint32_t> gMkUboEmit{0u};
+inline std::atomic<uint32_t> gMkGmemRp{0u};
+inline std::atomic<uint32_t> gMkDrawWarnCount{0u};
+inline std::atomic<uint32_t> gMkPackLines{0u};
+
+struct MkBindSnapshot {
+    char label[24];
+    uint64_t minBufVa;
+    uint64_t minVfdVa;
+    uint64_t minTexVa;
+    uint32_t ub0;
+    uint32_t ub1;
+    uint32_t zeroAddrCnt;
+};
+inline std::mutex gMkSnapLock;
+inline MkBindSnapshot gMkLastBind{"-", UINT64_MAX, UINT64_MAX, UINT64_MAX, 0u, 0u, 0u};
+inline char gMkPackBuf[96] = {};
+inline uint32_t gMkPackCnt = 0u;
+
+inline void mkRecordBindSnapshot(const char *debugLabel,
+                                 uint64_t minBufVa, uint64_t minVfdVa, uint64_t minTexVa,
+                                 uint32_t ub0, uint32_t ub1, uint32_t zeroAddrCnt)
+{
+    std::lock_guard<std::mutex> hold(gMkSnapLock);
+    const char *lbl = (debugLabel && debugLabel[0]) ? debugLabel : "-";
+    const char *colon = strrchr(lbl, ':');
+    const char *shortName = colon ? (colon + 1) : lbl;
+    snprintf(gMkLastBind.label, sizeof(gMkLastBind.label), "%.23s", shortName);
+    gMkLastBind.minBufVa = minBufVa;
+    gMkLastBind.minVfdVa = minVfdVa;
+    gMkLastBind.minTexVa = minTexVa;
+    gMkLastBind.ub0 = ub0;
+    gMkLastBind.ub1 = ub1;
+    gMkLastBind.zeroAddrCnt = zeroAddrCnt;
+}
+
+inline MkBindSnapshot mkGetBindSnapshot()
+{
+    std::lock_guard<std::mutex> hold(gMkSnapLock);
+    return gMkLastBind;
+}
+
+inline void mkFlushPackedDraws(void (*emitFn)(const char *))
+{
+    char line[96] = {};
+    {
+        std::lock_guard<std::mutex> hold(gMkSnapLock);
+        if (gMkPackCnt == 0u || !gMkPackBuf[0]) return;
+        snprintf(line, sizeof(line), "%.88s", gMkPackBuf);
+        gMkPackBuf[0] = '\0';
+        gMkPackCnt = 0u;
+    }
+    if (emitFn && line[0] && gMkPackLines.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+        emitFn(line);
+    }
+}
+
+inline void mkAppendPackedDraw(uint32_t drawIdx, const char *shortName, bool needBind,
+                               uint32_t cnt, int32_t bv, uint32_t inst,
+                               void (*emitFn)(const char *))
+{
+    char item[32] = {};
+    if (bv != 0 || inst > 1u) {
+        snprintf(item, sizeof(item), "%u:%.6s(%d,%u,%d,%u)",
+                 drawIdx, shortName ? shortName : "?", needBind ? 1 : 0, cnt, bv, inst);
+    } else {
+        snprintf(item, sizeof(item), "%u:%.7s(%d,%u)",
+                 drawIdx, shortName ? shortName : "?", needBind ? 1 : 0, cnt);
+    }
+    char flushLine[96] = {};
+    {
+        std::lock_guard<std::mutex> hold(gMkSnapLock);
+        if (gMkPackCnt == 0u) {
+            snprintf(gMkPackBuf, sizeof(gMkPackBuf), "A840MK2 %s", item);
+            gMkPackCnt = 1u;
+        } else {
+            const size_t curLen = strlen(gMkPackBuf);
+            const size_t addLen = strlen(item) + 1u;
+            if (curLen + addLen > 86u) {
+                snprintf(flushLine, sizeof(flushLine), "%.88s", gMkPackBuf);
+                snprintf(gMkPackBuf, sizeof(gMkPackBuf), "A840MK2 %s", item);
+                gMkPackCnt = 1u;
+            } else {
+                snprintf(gMkPackBuf + curLen, sizeof(gMkPackBuf) - curLen, " %s", item);
+                gMkPackCnt++;
+                if (gMkPackCnt >= 3u) {
+                    snprintf(flushLine, sizeof(flushLine), "%.88s", gMkPackBuf);
+                    gMkPackBuf[0] = '\0';
+                    gMkPackCnt = 0u;
+                }
+            }
+        }
+    }
+    if (emitFn && flushLine[0] && gMkPackLines.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+        emitFn(flushLine);
+    }
+}
+
 inline void setAcceleratorPort(unsigned port)
 {
     if (port) gAccelPort.store(port, std::memory_order_release);

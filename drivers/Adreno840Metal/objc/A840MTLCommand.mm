@@ -302,6 +302,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     double _kernelEndTime;
     double _gpuStartTime;
     double _gpuEndTime;
+    uint32_t _mkCommitIdx;
     uint32_t _mkRpCount;
     uint32_t _mkDrawCount;
     uint32_t _mkIdxDrawCount;
@@ -697,6 +698,9 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     }
     [_changed unlock];
     if (shouldSubmit) {
+        if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
+            _mkCommitIdx = a840diag::gMkCbSeq.fetch_add(1u, std::memory_order_relaxed);
+        }
         a840InitInFlightTracking();
         [gInFlightLock lock];
         [gInFlightBuffers addObject:self];
@@ -1087,6 +1091,26 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         A840RtWaitInfo waitInfo{};
         const bool mkSync = __builtin_expect(a840diag::isMapKitProcess(), 0);
         const uint32_t mkUsedDw = mkSync ? static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)) : 0u;
+        if (mkSync && _mkCommitIdx >= 2u) {
+            a840diag::mkFlushPackedDraws(a840diag::reportText);
+            static std::atomic<uint32_t> sMkCtxLog{0u};
+            if (sMkCtxLog.fetch_add(1u, std::memory_order_relaxed) < 2u) {
+                char msg[96] = {};
+                snprintf(msg, sizeof(msg),
+                         "A840MK2 ctx nc=%u/%u hp=%u tb=%u ind=%u bo=%u ds=%u za=%u ubo=%u gm=%u",
+                         static_cast<unsigned>(a840diag::gMkNoCopy.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkNoCopySub.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkHeapBuf.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkTexOnBuf.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkIndDraw.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkBufOff.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkDynStride.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkZeroAddr.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkUboEmit.load(std::memory_order_relaxed)),
+                         static_cast<unsigned>(a840diag::gMkGmemRp.load(std::memory_order_relaxed)));
+                a840diag::reportText(msg);
+            }
+        }
         dispatch_queue_t effectiveRetireQ = mkSync ? nil : retireQueue;
         if (submitLock) (void)pthread_mutex_lock(submitLock);
         status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
@@ -1140,23 +1164,28 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
             [self finishRetireWithWaitInfo:waitInfo];
             if (mkSync) {
                 int probeSt = 0;
-                if (_owner && _owner.runtime) {
-                    A840RtBufferDesc pd{};
-                    pd.size_bytes = 4096u;
-                    pd.alignment = 4096u;
-                    pd.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
-                    A840RtBuffer *pb = nullptr;
-                    const A840RtStatus pst = a840_rt_buffer_create(_owner.runtime, &pd, &pb);
-                    probeSt = static_cast<int>(pst);
-                    if (pb) a840_rt_buffer_release(pb);
+                if (_owner && _owner.runtime && _owner.runtime->transport.ops &&
+                    _owner.runtime->transport.ops->bo_alloc) {
+                    /* Direct unpooled KMD BoAlloc+BoFree forces XNU observeCheap() immediately. */
+                    A840BoAllocDesc ad{};
+                    ad.bytes = 4096u;
+                    ad.align_log2 = 12u;
+                    uint64_t h = 0u;
+                    const A840TransportStatus tst = _owner.runtime->transport.ops->bo_alloc(
+                        _owner.runtime->transport.ctx, &ad, &h);
+                    probeSt = static_cast<int>(tst);
+                    if (tst == A840_TRANSPORT_OK && h && _owner.runtime->transport.ops->bo_free) {
+                        (void)_owner.runtime->transport.ops->bo_free(_owner.runtime->transport.ctx, h);
+                    }
                 }
-                static std::atomic<uint32_t> sMkCbLog{0u};
-                const uint32_t idx = sMkCbLog.fetch_add(1u, std::memory_order_relaxed);
-                if (idx < 5u || probeSt != 0) {
+                const uint32_t idx = _mkCommitIdx;
+                if (idx < 6u || probeSt != 0) {
                     char msg[96] = {};
-                    snprintf(msg, sizeof(msg), "A840MK cb#%u dw=%u r%u d%u/%u b%u c%u p=%d %.12s",
-                             idx, mkUsedDw, _mkRpCount, _mkDrawCount, _mkIdxDrawCount,
-                             _mkBlitCount, _mkCompCount, probeSt,
+                    snprintf(msg, sizeof(msg), "A840MK cb#%u dw=%u r%u d%u/%u b%u c%u p=%d %.14s",
+                             static_cast<unsigned>(idx), static_cast<unsigned>(mkUsedDw),
+                             static_cast<unsigned>(_mkRpCount), static_cast<unsigned>(_mkDrawCount),
+                             static_cast<unsigned>(_mkIdxDrawCount), static_cast<unsigned>(_mkBlitCount),
+                             static_cast<unsigned>(_mkCompCount), probeSt,
                              _mkLastPipe[0] ? _mkLastPipe : "-");
                     a840diag::reportText(msg);
                 }

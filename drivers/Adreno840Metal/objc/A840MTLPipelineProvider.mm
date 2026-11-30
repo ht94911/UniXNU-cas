@@ -519,6 +519,9 @@ struct A840IdentityBindState {
     uint32_t vertexInlineLen[32] = {};
     uint32_t unboundBufMask[2] = {};
     uint64_t argHead[2][2] = {};
+    uint64_t minBufVa = UINT64_MAX;
+    uint64_t minTexVa = UINT64_MAX;
+    uint32_t zeroAddrCnt = 0u;
 };
 
 static void encodeDefaultConstexprSampler(uint32_t outWords[A840_SAMP_CONST_DWORDS])
@@ -2189,6 +2192,9 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
                     }
                 } else {
                     (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), i + 1u, sampWords);
+                    const uint64_t tva = (static_cast<uint64_t>(sampWords[1] & UINT32_C(0x1ffff)) << 32u) |
+                                         static_cast<uint64_t>(sampWords[0] & ~UINT32_C(0x3f));
+                    if (tva != 0u && tva < outRes->minTexVa) outRes->minTexVa = tva;
                 }
                 std::memcpy(baseCpu + outRes->setOffsets[setIdx] + slotOff, sampWords, sizeof(sampWords));
             }
@@ -2315,6 +2321,7 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
                     outRes->unboundBufMask[s] |= (1u << pf.metal_slot);
                 }
                 va = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "buf_va", pf.metal_slot, va, zeroVa);
+                if (va < outRes->minBufVa) outRes->minBufVa = va;
                 const uint64_t biased = va - kIdentityAddressBias;
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &biased, sizeof(biased));
                 break;
@@ -2339,6 +2346,10 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
                 break;
             }
             case NMB_PUSH_ZERO_ADDRESS: {
+                outRes->zeroAddrCnt++;
+                if (__builtin_expect(a840IsMapKitProcess(), 0)) {
+                    a840diag::gMkZeroAddr.fetch_add(1u, std::memory_order_relaxed);
+                }
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &zeroVa, sizeof(zeroVa));
                 break;
             }
@@ -2430,6 +2441,7 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
             case NMB_PUSH_ARGUMENT_TABLE_ADDRESS: {
                 uint64_t argVa = plan->argTableBytes[s] > 0u ? (baseVa + argTableOff[s]) : zeroVa;
                 argVa = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "arg_va", s, argVa, zeroVa);
+                if (argVa < outRes->minBufVa) outRes->minBufVa = argVa;
                 writeFieldBytes(outRes->pushBuf[s], kIdentityMaxPushBytes, argCpu, argCap, pf, &argVa, sizeof(argVa));
                 break;
             }
@@ -3379,21 +3391,33 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         }
     }
     if (__builtin_expect(a840IsMapKitProcess(), 0)) {
-        static std::atomic<uint32_t> sMkPipeLog{0u};
-        const uint32_t idx = sMkPipeLog.fetch_add(1u, std::memory_order_relaxed);
-        if (idx < 12u) {
-            const char *vShort = std::strrchr(vsName, ':');
-            const char *fShort = std::strrchr(fsLabel, ':');
-            vShort = vShort ? (vShort + 1) : vsName;
-            fShort = fShort ? (fShort + 1) : fsLabel;
+        static std::atomic<uint32_t> sMkPipeSeq{0u};
+        static std::atomic<uint32_t> sMkPipeEmit{0u};
+        const uint32_t idx = sMkPipeSeq.fetch_add(1u, std::memory_order_relaxed);
+        const char *vShort = std::strrchr(vsName, ':');
+        const char *fShort = std::strrchr(fsLabel, ':');
+        vShort = vShort ? (vShort + 1) : vsName;
+        fShort = fShort ? (fShort + 1) : fsLabel;
+        const bool isKnownCb0 =
+            (std::strncmp(vShort, "clear_vert", 10) == 0 ||
+             std::strncmp(vShort, "grid_verte", 10) == 0 ||
+             std::strncmp(vShort, "ground_bas", 10) == 0 ||
+             std::strncmp(vShort, "solidRibbo", 10) == 0 ||
+             std::strncmp(vShort, "patternedR", 10) == 0 ||
+             std::strncmp(vShort, "imageCopy_", 10) == 0);
+        const bool inTargetCb = (a840diag::gMkCbSeq.load(std::memory_order_relaxed) >= 2u);
+        if ((!isKnownCb0 || inTargetCb) && sMkPipeEmit.fetch_add(1u, std::memory_order_relaxed) < 16u) {
             char msg[96] = {};
             std::snprintf(msg, sizeof(msg),
-                          "A840MK p#%u %.10s/%.9s s%u d%u v%u f%d a%u/%u b%u/%u c%u/%u",
-                          idx, vShort, fShort, rdesc.sample_count, rdesc.depth_mtl_format,
-                          rdesc.vertex_attribute_count, plan->usesFetchedColor ? 1 : 0,
+                          "A840MK2 p#%u %.9s/%.8s f%u s%u d%u v%u a%u/%u b%u/%u p%u/%u u%d/%d",
+                          idx, vShort, fShort,
+                          rdesc.color_attachment_count ? rdesc.color_mtl_formats[0] : 0u,
+                          rdesc.sample_count, rdesc.depth_mtl_format,
+                          rdesc.vertex_attribute_count,
                           plan->argTableBytes[0], plan->argTableBytes[1],
                           plan->ioInfo[0].push_const_base_bytes, plan->ioInfo[1].push_const_base_bytes,
-                          plan->stages[0].constlen_vec4, plan->stages[1].constlen_vec4);
+                          plan->ioInfo[0].push_const_size_vec4, plan->ioInfo[1].push_const_size_vec4,
+                          plan->ioInfo[0].consts_ubo_idx, plan->ioInfo[1].consts_ubo_idx);
             a840diag::reportText(msg);
         }
     }
@@ -3940,6 +3964,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             const uint64_t uboVa = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "c_ubo",
                                                   static_cast<uint32_t>(io.consts_ubo_idx),
                                                   plan->constDataBuffers[s]->gpu_va, zeroVa);
+            if (__builtin_expect(a840IsMapKitProcess(), 0)) {
+                a840diag::gMkUboEmit.fetch_add(1u, std::memory_order_relaxed);
+            }
             const auto est = a840_gfx_sds_emit_ubo(sdsCs, stageKind, static_cast<uint32_t>(io.consts_ubo_idx),
                                                    uboVa, sizeVec4);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
@@ -4212,51 +4239,35 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             if (uboSt != A840_RT_OK) return uboSt;
         }
         if (__builtin_expect(a840IsMapKitProcess(), 0)) {
-            static std::mutex sMkSeenLock;
-            static uintptr_t sMkSeenPlans[16] = {};
-            static uint32_t sMkSeenCount = 0u;
-            static uint32_t sMkUbExtra = 0u;
-            static std::atomic<uint32_t> sMkDrawSeq{0u};
-            const uint32_t seq = sMkDrawSeq.fetch_add(1u, std::memory_order_relaxed);
-            const bool hasUb = (idRes.unboundBufMask[0] | idRes.unboundBufMask[1]) != 0u;
-            bool shouldLog = false;
-            {
-                std::lock_guard<std::mutex> hold(sMkSeenLock);
-                const uintptr_t key = reinterpret_cast<uintptr_t>(plan);
-                bool seen = false;
-                for (uint32_t i = 0u; i < sMkSeenCount; ++i) {
-                    if (sMkSeenPlans[i] == key) { seen = true; break; }
-                }
-                if (!seen && sMkSeenCount < 10u) {
-                    sMkSeenPlans[sMkSeenCount++] = key;
-                    shouldLog = true;
-                } else if (hasUb && sMkUbExtra < 2u) {
-                    sMkUbExtra++;
-                    shouldLog = true;
+            uint64_t minVfd = UINT64_MAX;
+            if (plan->vfdInputCount > 0u && vertex) {
+                for (uint32_t vi = 0u; vi < plan->vfdInputCount; ++vi) {
+                    const uint32_t loc = plan->vfdInputAttrLocations[vi];
+                    uint32_t mbi = 0u;
+                    bool found = false;
+                    for (const NmbSpirvVertexInput &rvi : plan->reflectedVertexInputs) {
+                        if (rvi.location == loc) { mbi = rvi.metal_buffer_index; found = true; break; }
+                    }
+                    if (!found) {
+                        for (uint32_t ai = 0u; ai < plan->vertexAttributeCount; ++ai) {
+                            if (plan->vertexAttributes[ai].attribute_index == loc) { mbi = plan->vertexAttributes[ai].buffer_index; break; }
+                        }
+                    }
+                    if (mbi < A840_BIND_MAX_BUFFERS) {
+                        id<MTLBuffer> rb = vertex->_bufs[mbi];
+                        if ([(id)rb isKindOfClass:[A840MTLBuffer class]] && ((A840MTLBuffer *)rb).native) {
+                            const uint64_t v = ((A840MTLBuffer *)rb).native->gpu_va + vertex->_bufOffsets[mbi];
+                            if (v < minVfd) minVfd = v;
+                        } else if (mbi < 32u && idRes.vertexInlineVa[mbi] != 0u && idRes.vertexInlineVa[mbi] < minVfd) {
+                            minVfd = idRes.vertexInlineVa[mbi];
+                        }
+                    }
                 }
             }
-            if (shouldLog) {
-                const uint32_t fOff = plan->ioInfo[1].push_const_base_bytes;
-                uint64_t fsW = 0u;
-                if (plan->ioInfo[1].push_const_size_vec4 > 0u && fOff + 8u <= kIdentityMaxPushBytes) {
-                    std::memcpy(&fsW, idRes.pushBuf[1] + fOff, sizeof(fsW));
-                } else {
-                    std::memcpy(&fsW, idRes.pushBuf[0], sizeof(fsW));
-                }
-                const uint32_t aStage = (plan->argTableBytes[1] > 0u) ? 1u : 0u;
-                const char *lbl = plan->debugLabel.c_str();
-                const char *colon = std::strchr(lbl, ':');
-                const char *shortName = (colon && colon[1] == ':') ? (colon + 2) : lbl;
-                char msg[96] = {};
-                std::snprintf(msg, sizeof(msg),
-                              "A840MK d#%u %.11s f=%llx a=%llx/%llx u=%x/%x",
-                              seq, shortName,
-                              (unsigned long long)fsW,
-                              (unsigned long long)idRes.argHead[aStage][0],
-                              (unsigned long long)idRes.argHead[aStage][1],
-                              idRes.unboundBufMask[0], idRes.unboundBufMask[1]);
-                a840diag::reportText(msg);
-            }
+            a840diag::mkRecordBindSnapshot(plan->debugLabel.c_str(),
+                                           idRes.minBufVa, minVfd, idRes.minTexVa,
+                                           idRes.unboundBufMask[0], idRes.unboundBufMask[1],
+                                           idRes.zeroAddrCnt);
         }
         if (sdsCs.used_dwords == 0u) return A840_RT_OK;
         /* sys026: Emit SDS packets directly inline into IB1 (BOTH SYSMEM and GMEM) —

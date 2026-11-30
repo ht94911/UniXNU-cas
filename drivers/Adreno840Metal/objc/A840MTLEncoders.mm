@@ -1859,23 +1859,7 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                     [parked finalizeParkedNativePass];
                 }
             }
-            if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
-                static std::atomic<uint32_t> sMkRpLog{0u};
-                const uint32_t ridx = sMkRpLog.fetch_add(1u, std::memory_order_relaxed);
-                if (ridx < 4u) {
-                    const A840RtTexture *ct = passDesc.color_count > 0u ? passDesc.color_targets[0] : nullptr;
-                    const uint32_t df = passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u;
-                    char msg[96] = {};
-                    snprintf(msg, sizeof(msg),
-                             "A840MK rp#%u %ux%u f%u s%u d%u cl=%d/%d/%d r%d m%d",
-                             ridx, ct ? ct->width : 0u, ct ? ct->height : 0u,
-                             ct ? ct->mtl_pixel_format : 0u, passDesc.sample_count, df,
-                             passDesc.color_clear[0] ? 1 : 0, passDesc.depth_clear ? 1 : 0,
-                             passDesc.stencil_clear ? 1 : 0, passDesc.has_msaa_resolve ? 1 : 0,
-                             passDesc.has_memoryless_attachment ? 1 : 0);
-                    a840diag::reportText(msg);
-                }
-            }
+            /* MapKit rp# logging moved to ensureNativePassStartedForDraw (captures real gm=0/1). */
             if (_useGmemScope) {
                 /* Hwtest scope: start immediately without deferring. */
                 (void)[self ensureNativePassStartedForDraw:YES isFetchedColor:NO];
@@ -2024,6 +2008,27 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 
     const A840RtStatus st = a840_rt_cb_begin_render_pass(self.command.native, &passDesc, &_native);
     if (st == A840_RT_OK && _native) {
+        if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
+            const bool gm = a840_rt_render_is_gmem(_native);
+            if (gm) a840diag::gMkGmemRp.fetch_add(1u, std::memory_order_relaxed);
+            static std::atomic<uint32_t> sMkRpSeq{0u};
+            static std::atomic<uint32_t> sMkRpEmit{0u};
+            const uint32_t ridx = sMkRpSeq.fetch_add(1u, std::memory_order_relaxed);
+            if (a840diag::gMkCbSeq.load(std::memory_order_relaxed) >= 2u &&
+                sMkRpEmit.fetch_add(1u, std::memory_order_relaxed) < 6u) {
+                const A840RtTexture *ct = passDesc.color_count > 0u ? passDesc.color_targets[0] : nullptr;
+                const uint32_t df = passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u;
+                char msg[96] = {};
+                snprintf(msg, sizeof(msg),
+                         "A840MK2 rp#%u %ux%u f%u s%u d%u cl=%d/%d/%d r%d m%d gm=%d",
+                         ridx, ct ? ct->width : 0u, ct ? ct->height : 0u,
+                         ct ? ct->mtl_pixel_format : 0u, passDesc.sample_count, df,
+                         passDesc.color_clear[0] ? 1 : 0, passDesc.depth_clear ? 1 : 0,
+                         passDesc.stencil_clear ? 1 : 0, passDesc.has_msaa_resolve ? 1 : 0,
+                         passDesc.has_memoryless_attachment ? 1 : 0, gm ? 1 : 0);
+                a840diag::reportText(msg);
+            }
+        }
         if (_anyHeapAttachment && !a840_rt_render_is_gmem(_native)) {
             (void)a840_rt_render_barrier(_native,
                 A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_CCU_FLUSH_DEPTH |
@@ -2453,6 +2458,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (![self checkActive]) return;
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) a840diag::gMkBufOff.fetch_add(1u, std::memory_order_relaxed);
     [_vertexBindings setBufferOffset:offset index:index];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
@@ -2463,6 +2469,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
         [self.command recordFailure:A840_RT_UNSUPPORTED reason:@"vfd_dyn_stride_range"];
         return;
     }
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) a840diag::gMkDynStride.fetch_add(1u, std::memory_order_relaxed);
     [self setBuffer:buffer offset:offset index:index fragment:NO];
     [_vertexBindings setBufferStride:stride index:index];
 }
@@ -2512,6 +2519,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (![self checkActive]) return;
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) a840diag::gMkBufOff.fetch_add(1u, std::memory_order_relaxed);
     [_fragmentBindings setBufferOffset:offset index:index];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index fragment:(BOOL)fragment
@@ -2940,11 +2948,33 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
             }
         }
         if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
-            const char *lbl = ([_pipeline isKindOfClass:A840MTLRenderPipelineState.class] &&
-                               ((A840MTLRenderPipelineState *)_pipeline).label.length)
-                                  ? ((A840MTLRenderPipelineState *)_pipeline).label.UTF8String
-                                  : nullptr;
-            [self.command noteMkDrawIndexed:(draw.index_type != A840_INDEX_NONE) label:lbl];
+            const a840diag::MkBindSnapshot snap = a840diag::mkGetBindSnapshot();
+            [self.command noteMkDrawIndexed:(draw.index_type != A840_INDEX_NONE) label:snap.label];
+            const uint32_t curCb = a840diag::gMkCbSeq.load(std::memory_order_relaxed);
+            const uint64_t idxVa = (draw.index_type != A840_INDEX_NONE && draw.index_buffer)
+                                       ? (draw.index_buffer->gpu_va + draw.index_offset)
+                                       : UINT64_MAX;
+            const bool badVa = (snap.minBufVa < UINT64_C(0x100000000)) ||
+                               (snap.minVfdVa < UINT64_C(0x100000000)) ||
+                               (snap.minTexVa < UINT64_C(0x100000000)) ||
+                               (idxVa < UINT64_C(0x100000000)) ||
+                               ((snap.ub0 | snap.ub1) != 0u);
+            if (badVa && a840diag::gMkDrawWarnCount.fetch_add(1u, std::memory_order_relaxed) < 6u) {
+                char msg[96] = {};
+                snprintf(msg, sizeof(msg),
+                         "A840MK2 WARN cb%u d%u %.9s u%x/%x b%llx v%llx t%llx i%llx",
+                         curCb, _drawCount, snap.label, snap.ub0, snap.ub1,
+                         static_cast<unsigned long long>(snap.minBufVa == UINT64_MAX ? 0u : snap.minBufVa),
+                         static_cast<unsigned long long>(snap.minVfdVa == UINT64_MAX ? 0u : snap.minVfdVa),
+                         static_cast<unsigned long long>(snap.minTexVa == UINT64_MAX ? 0u : snap.minTexVa),
+                         static_cast<unsigned long long>(idxVa == UINT64_MAX ? 0u : idxVa));
+                a840diag::reportText(msg);
+            }
+            if (curCb >= 2u) {
+                a840diag::mkAppendPackedDraw(_drawCount, snap.label, needBind ? true : false,
+                                             draw.count, draw.base_vertex, draw.instance_count,
+                                             a840diag::reportText);
+            }
         }
         _drawCount++;
     }
@@ -3050,6 +3080,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
         [cb recordFailure:A840_RT_RANGE_ERROR];
         return;
     }
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) a840diag::gMkIndDraw.fetch_add(1u, std::memory_order_relaxed);
     uint32_t args[5] = {};
     std::memcpy(args, static_cast<const uint8_t *>(indBuf->cpu_ptr) + indirectBufferOffset, sizeof(args));
     const NSUInteger stride = (indexType == MTLIndexTypeUInt32) ? 4u : 2u;
