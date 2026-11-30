@@ -3371,9 +3371,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             else std::snprintf(fcBuf, sizeof(fcBuf), "-");
             char msg[128] = {};
             std::snprintf(msg, sizeof(msg), "A840BBFC #%u f%u b%u w%x %.10s v=%s f=%s",
-                          bidx, rdescV3.color_states[0].pixel_format,
-                          rdescV3.color_states[0].blending_enabled,
-                          rdescV3.color_states[0].write_mask,
+                          bidx, static_cast<unsigned>(rdescV3.color_states[0].pixel_format),
+                          static_cast<unsigned>(rdescV3.color_states[0].blending_enabled),
+                          static_cast<unsigned>(rdescV3.color_states[0].write_mask),
                           fsLabel, vcBuf, fcBuf);
             a840diag::reportText(msg);
         }

@@ -1839,11 +1839,13 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                                 const A840RtTexture *nt = passDesc.color_count > 0u ? passDesc.color_targets[0] : nullptr;
                                 char msg[96] = {};
                                 snprintf(msg, sizeof(msg),
-                                         "A840FUSEMISS #%u %u:%ux%u/%u->%u:%ux%u/%u c%u/%u d%d/%d",
+                                         "A840FUSEMISS #%u %llu:%ux%u/%u->%llu:%ux%u/%u c%u/%u d%d/%d",
                                          fidx,
-                                         pt ? pt->bo_handle : 0u, pt ? pt->width : 0u, pt ? pt->height : 0u,
+                                         static_cast<unsigned long long>(pt ? pt->bo_handle : 0u),
+                                         pt ? pt->width : 0u, pt ? pt->height : 0u,
                                          pt ? pt->mtl_pixel_format : 0u,
-                                         nt ? nt->bo_handle : 0u, nt ? nt->width : 0u, nt ? nt->height : 0u,
+                                         static_cast<unsigned long long>(nt ? nt->bo_handle : 0u),
+                                         nt ? nt->width : 0u, nt ? nt->height : 0u,
                                          nt ? nt->mtl_pixel_format : 0u,
                                          pv.color_count, passDesc.color_count,
                                          pv.depth_target != nullptr ? 1 : 0,
