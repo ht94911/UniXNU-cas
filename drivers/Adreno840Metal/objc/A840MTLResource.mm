@@ -245,9 +245,20 @@ static const uint8_t *a840B3a8Xr10Lut()
 }
 - (MTLGPUAddress)gpuAddress
 {
-    if (_native) return _native->gpu_va;
-    if (self.heapSubAlloc) return self.heapSubAlloc->gpu_va;
-    return 0u;
+    MTLGPUAddress va = 0u;
+    if (_native) va = _native->gpu_va;
+    else if (self.heapSubAlloc) va = self.heapSubAlloc->gpu_va;
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
+        static std::atomic<uint32_t> sMkGaLog{0u};
+        const uint32_t idx = sMkGaLog.fetch_add(1u, std::memory_order_relaxed);
+        if (idx < 2u) {
+            char msg[96] = {};
+            snprintf(msg, sizeof(msg), "A840MK ga#%u va=%llx len=%lu",
+                     idx, (unsigned long long)va, (unsigned long)self.length);
+            a840diag::reportText(msg);
+        }
+    }
+    return va;
 }
 - (void *)noCopyPointer { return _noCopyPointer; }
 - (void *)contents

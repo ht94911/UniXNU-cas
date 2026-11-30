@@ -189,27 +189,8 @@ static std::vector<std::string> a840SandboxWritableCacheDirs(void)
     return dirs;
 }
 
-static inline bool a840IsMapKitProcess(void)
-{
-    static bool sIsMk = false;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *pn = getprogname();
-        sIsMk = (pn && std::strstr(pn, "MapKit") != nullptr);
-    });
-    return sIsMk;
-}
-
-static inline bool a840IsBackboardProcess(void)
-{
-    static bool sIsBb = false;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *pn = getprogname();
-        sIsBb = (pn && std::strcmp(pn, "backboardd") == 0);
-    });
-    return sIsBb;
-}
+static inline bool a840IsMapKitProcess(void) { return a840diag::isMapKitProcess(); }
+static inline bool a840IsBackboardProcess(void) { return a840diag::isBackboardProcess(); }
 
 static std::vector<std::string> a840DiskCacheReadDirs(void)
 {
@@ -262,6 +243,7 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
     const uint64_t seq = tmpSeq.fetch_add(1u, std::memory_order_relaxed);
     const unsigned long pidVal = static_cast<unsigned long>(getpid());
     int lastErr = 0;
+    bool sawDenied = false;
     std::string lastRoot;
 
     for (const std::string &root : a840DiskCacheWriteDirs()) {
@@ -269,6 +251,7 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
         const std::string sub = root + "/" + shard;
         if (!a840EnsureDir(sub, 0755)) {
             lastErr = errno;
+            if (lastErr == EPERM || lastErr == EACCES) sawDenied = true;
             continue;
         }
         const std::string finalPath = sub + "/" + hexKey + ".a840pc";
@@ -312,7 +295,7 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
         }
         (void)unlink(tmpPath.c_str());
     }
-    if (usingDefaultDirs && (lastErr == EPERM || lastErr == EACCES)) {
+    if (usingDefaultDirs && (sawDenied || lastErr != 0)) {
         sDiskCacheWriteDenied.store(true, std::memory_order_relaxed);
     }
     a840LogDiskCacheWriteOnce(false, lastErr, lastRoot);
@@ -534,6 +517,8 @@ struct A840IdentityBindState {
     uint32_t pushVec4Count[2] = {};
     uint64_t vertexInlineVa[32] = {};
     uint32_t vertexInlineLen[32] = {};
+    uint32_t unboundBufMask[2] = {};
+    uint64_t argHead[2][2] = {};
 };
 
 static void encodeDefaultConstexprSampler(uint32_t outWords[A840_SAMP_CONST_DWORDS])
@@ -2309,6 +2294,7 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
             switch (pf.kind) {
             case NMB_PUSH_BUFFER_ADDRESS: {
                 uint64_t va = zeroVa;
+                bool boundOk = false;
                 if (b && pf.metal_slot < A840_BIND_MAX_BUFFERS) {
                     id<MTLBuffer> rawBuf = b->_bufs[pf.metal_slot];
                     if ([rawBuf isKindOfClass:[A840MTLBuffer class]]) {
@@ -2316,12 +2302,17 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
                         const uint64_t off = b->_bufOffsets[pf.metal_slot];
                         if (nativeBuf && off < nativeBuf->size_bytes) {
                             va = nativeBuf->gpu_va + off;
+                            boundOk = true;
                             if (renderEnc) (void)a840_rt_render_retain_buffer(renderEnc, nativeBuf);
                             else if (computeEnc) (void)a840_rt_compute_retain_buffer(computeEnc, nativeBuf);
                         }
                     } else if (inlineVaMap[s][pf.metal_slot] != 0u) {
                         va = inlineVaMap[s][pf.metal_slot];
+                        boundOk = true;
                     }
+                }
+                if (!boundOk && pf.metal_slot < 32u) {
+                    outRes->unboundBufMask[s] |= (1u << pf.metal_slot);
                 }
                 va = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "buf_va", pf.metal_slot, va, zeroVa);
                 const uint64_t biased = va - kIdentityAddressBias;
@@ -2480,6 +2471,10 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
             default:
                 break;
             }
+        }
+        if (argCpu && argCap >= 8u) {
+            std::memcpy(&outRes->argHead[s][0], argCpu, 8u);
+            if (argCap >= 16u) std::memcpy(&outRes->argHead[s][1], argCpu + 8u, 8u);
         }
         if (maxEndBytes > 0u && plan->stages[s].constlen_vec4 > 0u) {
             if (maxEndBytes > kIdentityMaxPushBytes) maxEndBytes = static_cast<uint32_t>(kIdentityMaxPushBytes);
@@ -3286,6 +3281,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     plan->debugLabel = std::string(vsName) + "/" + std::string(fsLabel);
     plan->stageCount = 2u;
 
+    const uint64_t bbSeedHitsBefore = a840IsBackboardProcess()
+                                          ? _seedHits.load(std::memory_order_relaxed)
+                                          : 0u;
     const A840CompileTarget target = makeKaanapaliTarget();
     const uint32_t stageKinds[2] = {A840_STAGE_VERTEX, A840_STAGE_FRAGMENT};
     for (uint32_t s = 0u; s < 2u; ++s) {
@@ -3348,17 +3346,53 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         return nil;
     }
     nmb_spirv_result_free(spv);
+    if (__builtin_expect(a840IsBackboardProcess(), 0) &&
+        _seedHits.load(std::memory_order_relaxed) < bbSeedHitsBefore + 2u) {
+        static std::atomic<uint32_t> sBbFcLog{0u};
+        const uint32_t bidx = sBbFcLog.fetch_add(1u, std::memory_order_relaxed);
+        if (bidx < 24u) {
+            auto fmtConsts = [](const std::vector<A840OwnedConstant> &cs, char *out, size_t cap) {
+                size_t pos = 0u;
+                pos += static_cast<size_t>(std::snprintf(out, cap, "%zu[", cs.size()));
+                for (size_t i = 0u; i < cs.size() && pos + 8u < cap; ++i) {
+                    uint32_t v = 0u;
+                    const size_t nb = cs[i].bytes.size() < 4u ? cs[i].bytes.size() : 4u;
+                    if (nb > 0u) std::memcpy(&v, cs[i].bytes.data(), nb);
+                    const int n = cs[i].hasName
+                        ? std::snprintf(out + pos, cap - pos, "%s%.6s:%x", i ? "," : "", cs[i].name.c_str(), v)
+                        : std::snprintf(out + pos, cap - pos, "%s%u:%x", i ? "," : "", cs[i].index, v);
+                    if (n > 0) pos += static_cast<size_t>(n);
+                }
+                if (pos + 1u < cap) { out[pos++] = ']'; out[pos] = '\0'; }
+            };
+            char vcBuf[40] = {}, fcBuf[40] = {};
+            fmtConsts([vsFn ownedConstants], vcBuf, sizeof(vcBuf));
+            if (hasFs) fmtConsts([fsFn ownedConstants], fcBuf, sizeof(fcBuf));
+            else std::snprintf(fcBuf, sizeof(fcBuf), "-");
+            char msg[128] = {};
+            std::snprintf(msg, sizeof(msg), "A840BBFC #%u f%u b%u w%x %.10s v=%s f=%s",
+                          bidx, rdescV3.color_states[0].pixel_format,
+                          rdescV3.color_states[0].blending_enabled,
+                          rdescV3.color_states[0].write_mask,
+                          fsLabel, vcBuf, fcBuf);
+            a840diag::reportText(msg);
+        }
+    }
     if (__builtin_expect(a840IsMapKitProcess(), 0)) {
         static std::atomic<uint32_t> sMkPipeLog{0u};
         const uint32_t idx = sMkPipeLog.fetch_add(1u, std::memory_order_relaxed);
-        if (idx < 8u) {
-            char msg[180] = {};
+        if (idx < 12u) {
+            const char *vShort = std::strrchr(vsName, ':');
+            const char *fShort = std::strrchr(fsLabel, ':');
+            vShort = vShort ? (vShort + 1) : vsName;
+            fShort = fShort ? (fShort + 1) : fsLabel;
+            char msg[96] = {};
             std::snprintf(msg, sizeof(msg),
-                          "A840MK p#%u %.24s/%.20s cc=%u sc=%u df=%u va=%u fbf=%d pf=%zu/%zu cl=%u/%u",
-                          idx, vsName, fsLabel, rdesc.color_attachment_count, rdesc.sample_count,
-                          rdesc.depth_mtl_format, rdesc.vertex_attribute_count,
-                          plan->usesFetchedColor ? 1 : 0,
-                          plan->pushFields[0].size(), plan->pushFields[1].size(),
+                          "A840MK p#%u %.10s/%.9s s%u d%u v%u f%d a%u/%u b%u/%u c%u/%u",
+                          idx, vShort, fShort, rdesc.sample_count, rdesc.depth_mtl_format,
+                          rdesc.vertex_attribute_count, plan->usesFetchedColor ? 1 : 0,
+                          plan->argTableBytes[0], plan->argTableBytes[1],
+                          plan->ioInfo[0].push_const_base_bytes, plan->ioInfo[1].push_const_base_bytes,
                           plan->stages[0].constlen_vec4, plan->stages[1].constlen_vec4);
             a840diag::reportText(msg);
         }
@@ -4178,19 +4212,49 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             if (uboSt != A840_RT_OK) return uboSt;
         }
         if (__builtin_expect(a840IsMapKitProcess(), 0)) {
-            static std::atomic<uint32_t> sMkDrawLog{0u};
-            const uint32_t idx = sMkDrawLog.fetch_add(1u, std::memory_order_relaxed);
-            if (idx < 4u) {
-                uint64_t p0 = 0u, p1 = 0u;
-                std::memcpy(&p0, idRes.pushBuf[0], sizeof(p0));
-                std::memcpy(&p1, idRes.pushBuf[1], sizeof(p1));
-                char msg[160] = {};
+            static std::mutex sMkSeenLock;
+            static uintptr_t sMkSeenPlans[16] = {};
+            static uint32_t sMkSeenCount = 0u;
+            static uint32_t sMkUbExtra = 0u;
+            static std::atomic<uint32_t> sMkDrawSeq{0u};
+            const uint32_t seq = sMkDrawSeq.fetch_add(1u, std::memory_order_relaxed);
+            const bool hasUb = (idRes.unboundBufMask[0] | idRes.unboundBufMask[1]) != 0u;
+            bool shouldLog = false;
+            {
+                std::lock_guard<std::mutex> hold(sMkSeenLock);
+                const uintptr_t key = reinterpret_cast<uintptr_t>(plan);
+                bool seen = false;
+                for (uint32_t i = 0u; i < sMkSeenCount; ++i) {
+                    if (sMkSeenPlans[i] == key) { seen = true; break; }
+                }
+                if (!seen && sMkSeenCount < 10u) {
+                    sMkSeenPlans[sMkSeenCount++] = key;
+                    shouldLog = true;
+                } else if (hasUb && sMkUbExtra < 2u) {
+                    sMkUbExtra++;
+                    shouldLog = true;
+                }
+            }
+            if (shouldLog) {
+                const uint32_t fOff = plan->ioInfo[1].push_const_base_bytes;
+                uint64_t fsW = 0u;
+                if (plan->ioInfo[1].push_const_size_vec4 > 0u && fOff + 8u <= kIdentityMaxPushBytes) {
+                    std::memcpy(&fsW, idRes.pushBuf[1] + fOff, sizeof(fsW));
+                } else {
+                    std::memcpy(&fsW, idRes.pushBuf[0], sizeof(fsW));
+                }
+                const uint32_t aStage = (plan->argTableBytes[1] > 0u) ? 1u : 0u;
+                const char *lbl = plan->debugLabel.c_str();
+                const char *colon = std::strchr(lbl, ':');
+                const char *shortName = (colon && colon[1] == ':') ? (colon + 2) : lbl;
+                char msg[96] = {};
                 std::snprintf(msg, sizeof(msg),
-                              "A840MK d#%u gm=%d dw=%zu sets=%u %.24s p0=%llx p1=%llx",
-                              idx, a840_rt_render_is_gmem(encoder) ? 1 : 0,
-                              sdsCs.used_dwords, idRes.activeSetCount,
-                              plan->debugLabel.c_str(),
-                              (unsigned long long)p0, (unsigned long long)p1);
+                              "A840MK d#%u %.11s f=%llx a=%llx/%llx u=%x/%x",
+                              seq, shortName,
+                              (unsigned long long)fsW,
+                              (unsigned long long)idRes.argHead[aStage][0],
+                              (unsigned long long)idRes.argHead[aStage][1],
+                              idRes.unboundBufMask[0], idRes.unboundBufMask[1]);
                 a840diag::reportText(msg);
             }
         }

@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <stdint.h>
@@ -44,6 +45,28 @@ inline void markPort(unsigned port, uint32_t value)
     if (sOpenFn(port, mach_task_self(), 0x41470000u | (value & 0xffffu), &conn) == 0 && conn && sCloseFn) {
         sCloseFn(conn);
     }
+}
+
+inline bool isMapKitProcess()
+{
+    static bool sIsMk = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        sIsMk = (pn && strstr(pn, "MapKit") != nullptr);
+    });
+    return sIsMk;
+}
+
+inline bool isBackboardProcess()
+{
+    static bool sIsBb = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        sIsBb = (pn && strcmp(pn, "backboardd") == 0);
+    });
+    return sIsBb;
 }
 
 inline void setAcceleratorPort(unsigned port)

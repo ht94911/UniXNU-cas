@@ -429,6 +429,37 @@ static bool a840ProbeCompile(A840RtDevice *rt, uint32_t stage, const uint32_t *s
     return true;
 }
 
+/* sys027: Minimal SPIR-V 1.5 PhysicalStorageBuffer64 fragment shader matching MapKit
+ * DaVinci::ground_fragment: push_const offset=64 -> argTableAddr -> *(argTableAddr+8)
+ * (biased -0x80000000) -> +0x80000000 -> load vec4 -> location 0 (verified via Mesa ir3:
+ * cl=12, push_base=64, push_dst=0, push_sz=4, shps/shpe preamble + ldg + alias.rt). */
+static const uint32_t kProbeArgTablePush64FsSpv[] = {
+    0x07230203u, 0x00010500u, 0x00000000u, 0x00000021u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+    0x0000000bu, 0x00020011u, 0x000014e3u, 0x0003000eu, 0x000014e4u, 0x00000001u, 0x0007000fu, 0x00000004u,
+    0x00000016u, 0x6e69616du, 0x00000000u, 0x00000008u, 0x00000012u, 0x00030010u, 0x00000016u, 0x00000007u,
+    0x00040047u, 0x00000008u, 0x0000001eu, 0x00000000u, 0x00030047u, 0x00000009u, 0x00000002u, 0x00050048u,
+    0x00000009u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000009u, 0x00000001u, 0x00000023u,
+    0x00000008u, 0x00030047u, 0x0000000cu, 0x00000002u, 0x00050048u, 0x0000000cu, 0x00000000u, 0x00000023u,
+    0x00000000u, 0x00030047u, 0x0000000fu, 0x00000002u, 0x00050048u, 0x0000000fu, 0x00000000u, 0x00000023u,
+    0x00000040u, 0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u, 0x00000001u, 0x00030016u, 0x00000003u,
+    0x00000020u, 0x00040017u, 0x00000004u, 0x00000003u, 0x00000004u, 0x00040015u, 0x00000005u, 0x00000020u,
+    0x00000000u, 0x00040015u, 0x00000006u, 0x00000040u, 0x00000000u, 0x00040020u, 0x00000007u, 0x00000003u,
+    0x00000004u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000003u, 0x0004001eu, 0x00000009u, 0x00000006u,
+    0x00000006u, 0x00040020u, 0x0000000au, 0x000014e5u, 0x00000009u, 0x00040020u, 0x0000000bu, 0x000014e5u,
+    0x00000006u, 0x0003001eu, 0x0000000cu, 0x00000004u, 0x00040020u, 0x0000000du, 0x000014e5u, 0x0000000cu,
+    0x00040020u, 0x0000000eu, 0x000014e5u, 0x00000004u, 0x0003001eu, 0x0000000fu, 0x00000006u, 0x00040020u,
+    0x00000010u, 0x00000009u, 0x0000000fu, 0x00040020u, 0x00000011u, 0x00000009u, 0x00000006u, 0x0004003bu,
+    0x00000010u, 0x00000012u, 0x00000009u, 0x0004002bu, 0x00000005u, 0x00000013u, 0x00000000u, 0x0004002bu,
+    0x00000005u, 0x00000014u, 0x00000001u, 0x0005002bu, 0x00000006u, 0x00000015u, 0x80000000u, 0x00000000u,
+    0x00050036u, 0x00000001u, 0x00000016u, 0x00000000u, 0x00000002u, 0x000200f8u, 0x00000017u, 0x00050041u,
+    0x00000011u, 0x00000018u, 0x00000012u, 0x00000013u, 0x0004003du, 0x00000006u, 0x00000019u, 0x00000018u,
+    0x00040078u, 0x0000000au, 0x0000001au, 0x00000019u, 0x00050041u, 0x0000000bu, 0x0000001bu, 0x0000001au,
+    0x00000014u, 0x0006003du, 0x00000006u, 0x0000001cu, 0x0000001bu, 0x00000002u, 0x00000008u, 0x00050080u,
+    0x00000006u, 0x0000001du, 0x0000001cu, 0x00000015u, 0x00040078u, 0x0000000du, 0x0000001eu, 0x0000001du,
+    0x00050041u, 0x0000000eu, 0x0000001fu, 0x0000001eu, 0x00000013u, 0x0006003du, 0x00000004u, 0x00000020u,
+    0x0000001fu, 0x00000002u, 0x00000010u, 0x0003003eu, 0x00000008u, 0x00000020u, 0x000100fdu, 0x00010038u,
+};
+
 static A840RtTexture *a840ProbeCreateLinearTex(A840RtDevice *rt, uint32_t mtlFmt, uint32_t w, uint32_t h,
                                                uint32_t usage, uint8_t fillByte)
 {
@@ -1572,6 +1603,250 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         snprintf(gmsg, sizeof(gmsg), "A840GMEM_GATES gm=%d mt=%d fb=%d fl=%d",
                  allowGmem ? 1 : 0, allowMulti ? 1 : 0, allowFetch ? 1 : 0, t6bLiteOk ? 1 : 0);
         a840diag::reportText(gmsg);
+    }
+
+    /* ---- T9a_4XMSAA_D32S8 (sys027): Real-silicon test of MapKit's 4x MSAA + Depth32Float_Stencil8
+     * (260) SYSMEM clear + depth test/write + 2D MSAA resolve to linear BGRA8. ---- */
+    {
+        A840CompiledStage fsSt{};
+        A840Ir3StageIoInfo fsIo{};
+        A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
+        A840RtTexture *msaaColor = nullptr, *msaaDs = nullptr;
+        A840RtTexture *resolveDst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x11u);
+        {
+            A840RtTextureDesc md{};
+            md.mtl_pixel_format = 80u;
+            md.tex_type = A840_TEX_2D;
+            md.width = kDim; md.height = kDim; md.depth = 1u;
+            md.array_layers = 1u; md.mip_levels = 1u; md.samples = 4u;
+            md.tile_mode = A840_TILE_TILED;
+            md.usage_flags = A840_TEX_USAGE_RENDER_TARGET;
+            (void)a840_rt_texture_create(rt, &md, &msaaColor);
+        }
+        {
+            A840RtTextureDesc dd{};
+            dd.mtl_pixel_format = 260u; /* MTLPixelFormatDepth32Float_Stencil8 */
+            dd.tex_type = A840_TEX_2D;
+            dd.width = kDim; dd.height = kDim; dd.depth = 1u;
+            dd.array_layers = 1u; dd.mip_levels = 1u; dd.samples = 4u;
+            dd.tile_mode = A840_TILE_TILED;
+            dd.usage_flags = A840_TEX_USAGE_RENDER_TARGET;
+            (void)a840_rt_texture_create(rt, &dd, &msaaDs);
+        }
+        A840RtCmdBuffer *cb = nullptr;
+        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeAliasFsSpv,
+                                                   sizeof(kProbeAliasFsSpv) / sizeof(uint32_t),
+                                                   &fsSt, &fsIo, &fsBo, &fsConst);
+        A840RtStatus st = (fsOk && msaaColor && msaaDs && resolveDst)
+                              ? a840_rt_cb_create(q, nullptr, &cb)
+                              : A840_RT_STATE_ERROR;
+        if (st == A840_RT_OK) {
+            A840RtRenderPassDesc rp{};
+            rp.color_count = 1u;
+            rp.color_targets[0] = msaaColor;
+            rp.color_resolve_targets[0] = resolveDst;
+            rp.color_load_action[0] = A840_RT_LOAD_CLEAR;
+            rp.color_store_action[0] = A840_RT_STORE_RESOLVE;
+            rp.color_clear[0] = true;
+            rp.color_clear_is_f32[0] = true;
+            rp.color_clear_rgba_f32[0][3] = 1.0f;
+            rp.color_clear_values[0][3] = 0xffu;
+            rp.depth_target = msaaDs;
+            rp.depth_load_action = A840_RT_LOAD_CLEAR;
+            rp.depth_store_action = A840_RT_STORE_DONT_CARE;
+            rp.depth_clear = true;
+            rp.depth_clear_value = 1.0f;
+            rp.stencil_target = msaaDs;
+            rp.stencil_load_action = A840_RT_LOAD_CLEAR;
+            rp.stencil_store_action = A840_RT_STORE_DONT_CARE;
+            rp.stencil_clear = true;
+            rp.stencil_clear_value = 0u;
+            rp.sample_count = 4u;
+            rp.has_msaa_resolve = true;
+            rp.allow_gmem = false;
+            A840RtRenderEncoder *re = nullptr;
+            st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+            if (st == A840_RT_OK) {
+                A840RtGraphicsProgramDesc gp{};
+                a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp);
+                A840RtRenderStateDesc rs{};
+                rs.viewport_count = 1u; rs.scissor_count = 1u;
+                rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                rs.scissors[0] = {0u, 0u, kDim, kDim};
+                rs.line_width = 1.0f;
+                rs.sample_mask = 0xffffu;
+                rs.depth_test = true;
+                rs.depth_write = true;
+                rs.depth_compare = 1u; /* LESS */
+                rs.color_blends[0].write_mask = 0xfu;
+                A840RtDrawDesc dd{};
+                dd.primitive = A840_PRIM_TRIANGLES;
+                dd.index_type = A840_INDEX_NONE;
+                dd.count = 3u; dd.instance_count = 1u;
+                st = a840_rt_render_set_program(re, &gp);
+                if (st == A840_RT_OK) st = a840_rt_render_set_state(re, &rs);
+                if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                if (st == A840_RT_OK) st = a840_rt_render_end_pass(re);
+                a840_rt_render_destroy(re);
+            }
+            if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+            if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+        }
+        int pSt = 0;
+        {
+            A840RtBufferDesc pd{};
+            pd.size_bytes = 4096u;
+            pd.alignment = 4096u;
+            pd.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+            A840RtBuffer *pb = nullptr;
+            pSt = static_cast<int>(a840_rt_buffer_create(rt, &pd, &pb));
+            if (pb) a840_rt_buffer_release(pb);
+        }
+        uint32_t matched = 0u, px0 = 0u, pxm = 0u;
+        if (st == A840_RT_OK && resolveDst && resolveDst->cpu_ptr) {
+            const auto *base = static_cast<const uint8_t *>(resolveDst->cpu_ptr);
+            for (uint32_t y = 0u; y < kDim; ++y) {
+                const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * resolveDst->pitch_bytes);
+                for (uint32_t x = 0u; x < kDim; ++x) {
+                    const uint32_t px = row[x];
+                    if (x == 0u && y == 0u) px0 = px;
+                    if (x == 16u && y == 16u) pxm = px;
+                    if (a840ProbeCloseU8(px & 0xffu, 0xbf, 3) &&
+                        a840ProbeCloseU8((px >> 8) & 0xffu, 0x80, 3) &&
+                        a840ProbeCloseU8((px >> 16) & 0xffu, 0x40, 3) &&
+                        a840ProbeCloseU8((px >> 24) & 0xffu, 0xff, 2)) {
+                        ++matched;
+                    }
+                }
+            }
+        }
+        const bool t9aOk = (st == A840_RT_OK && pSt == 0 && matched == kDim * kDim);
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840PROBE T9a_4XMSAA_D32S8 ok=%d m=%u/%u px=%08x/%08x st=%d p=%d",
+                 t9aOk ? 1 : 0, matched, kDim * kDim, px0, pxm, static_cast<int>(st), pSt);
+        a840diag::reportText(msg);
+        if (cb) a840_rt_cb_release(cb);
+        if (resolveDst) a840_rt_texture_release(resolveDst);
+        if (msaaDs) a840_rt_texture_release(msaaDs);
+        if (msaaColor) a840_rt_texture_release(msaaColor);
+        if (fsConst) a840_rt_buffer_release(fsConst);
+        if (fsBo) a840_rt_buffer_release(fsBo);
+        if (fsOk) a840_compile_stage_free(&fsSt);
+    }
+
+    /* ---- T9b_ARGTABLE_PUSH64 (sys027): Real-silicon test of push_const_base=64 + inline SDS
+     * CP_LOAD_STATE6_FRAG + shps preamble + argTable[+8] -> (+0x80000000) -> ldg vec4. ---- */
+    {
+        A840CompiledStage fsSt{};
+        A840Ir3StageIoInfo fsIo{};
+        A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
+        A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x11u);
+        const float rgba[4] = {0.25f, 0.50f, 0.75f, 1.0f};
+        A840RtBuffer *dataBo = a840ProbeUploadBuf(rt, rgba, sizeof(rgba));
+        A840RtBuffer *argBo = nullptr;
+        if (dataBo) {
+            const uint64_t argWords[4] = {0u, dataBo->gpu_va - UINT64_C(0x80000000), 0u, 0u};
+            argBo = a840ProbeUploadBuf(rt, argWords, sizeof(argWords));
+        }
+        A840RtCmdBuffer *cb = nullptr;
+        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeArgTablePush64FsSpv,
+                                                   sizeof(kProbeArgTablePush64FsSpv) / sizeof(uint32_t),
+                                                   &fsSt, &fsIo, &fsBo, &fsConst);
+        A840RtStatus st = (fsOk && dst && dataBo && argBo && fsIo.push_const_size_vec4 > 0u)
+                              ? a840_rt_cb_create(q, nullptr, &cb)
+                              : A840_RT_STATE_ERROR;
+        if (st == A840_RT_OK) {
+            A840RtRenderPassDesc rp{};
+            rp.color_count = 1u;
+            rp.color_targets[0] = dst;
+            rp.color_load_action[0] = A840_RT_LOAD_CLEAR;
+            rp.color_store_action[0] = A840_RT_STORE_STORE;
+            rp.color_clear[0] = true;
+            rp.sample_count = 1u;
+            rp.allow_gmem = false;
+            A840RtRenderEncoder *re = nullptr;
+            st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+            if (st == A840_RT_OK) {
+                A840RtGraphicsProgramDesc gp{};
+                a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp);
+                A840RtRenderStateDesc rs{};
+                rs.viewport_count = 1u; rs.scissor_count = 1u;
+                rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                rs.scissors[0] = {0u, 0u, kDim, kDim};
+                rs.line_width = 1.0f;
+                rs.sample_mask = 0xffffu;
+                rs.color_blends[0].write_mask = 0xfu;
+                uint32_t pushWords[16] = {};
+                const uint64_t argVa = argBo->gpu_va;
+                memcpy(pushWords, &argVa, sizeof(argVa));
+                uint32_t sdsWords[64] = {};
+                A840CmdStream sdsCs{};
+                if (a840_cs_init(&sdsCs, sdsWords, 64u, nullptr, 0u) == A840_EMIT_OK) {
+                    A840GfxConstUpload up{};
+                    up.stage = A840_STAGE_FRAGMENT;
+                    up.dst_vec4 = fsIo.push_const_dst_vec4;
+                    up.count_vec4 = fsIo.push_const_size_vec4 < 4u ? fsIo.push_const_size_vec4 : 4u;
+                    up.constlen_vec4 = fsSt.constlen_vec4;
+                    up.words = pushWords;
+                    if (a840_gfx_sds_emit_consts(&sdsCs, &up) != A840_EMIT_OK) st = A840_RT_STATE_ERROR;
+                } else {
+                    st = A840_RT_STATE_ERROR;
+                }
+                A840RtDrawDesc dd{};
+                dd.primitive = A840_PRIM_TRIANGLES;
+                dd.index_type = A840_INDEX_NONE;
+                dd.count = 3u; dd.instance_count = 1u;
+                if (st == A840_RT_OK) st = a840_rt_render_set_program(re, &gp);
+                if (st == A840_RT_OK) st = a840_rt_render_set_state(re, &rs);
+                if (st == A840_RT_OK) st = a840_rt_render_retain_buffer(re, dataBo);
+                if (st == A840_RT_OK) st = a840_rt_render_retain_buffer(re, argBo);
+                if (st == A840_RT_OK) st = a840_rt_render_emit_inline_sds(re, sdsWords, sdsCs.used_dwords);
+                if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                if (st == A840_RT_OK) st = a840_rt_render_end_pass(re);
+                a840_rt_render_destroy(re);
+            }
+            if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+            if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+        }
+        int pSt = 0;
+        {
+            A840RtBufferDesc pd{};
+            pd.size_bytes = 4096u;
+            pd.alignment = 4096u;
+            pd.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+            A840RtBuffer *pb = nullptr;
+            pSt = static_cast<int>(a840_rt_buffer_create(rt, &pd, &pb));
+            if (pb) a840_rt_buffer_release(pb);
+        }
+        uint32_t matched = 0u, px0 = 0u;
+        if (st == A840_RT_OK && dst && dst->cpu_ptr) {
+            const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+            for (uint32_t y = 0u; y < kDim; ++y) {
+                const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
+                for (uint32_t x = 0u; x < kDim; ++x) {
+                    const uint32_t px = row[x];
+                    if (x == 0u && y == 0u) px0 = px;
+                    if (a840ProbeCloseU8(px & 0xffu, 0xbf, 3) &&
+                        a840ProbeCloseU8((px >> 8) & 0xffu, 0x80, 3) &&
+                        a840ProbeCloseU8((px >> 16) & 0xffu, 0x40, 3) &&
+                        a840ProbeCloseU8((px >> 24) & 0xffu, 0xff, 2)) {
+                        ++matched;
+                    }
+                }
+            }
+        }
+        const bool t9bOk = (st == A840_RT_OK && pSt == 0 && matched == kDim * kDim);
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840PROBE T9b_ARG_PUSH64 ok=%d m=%u/%u pb=%u px=%08x st=%d p=%d",
+                 t9bOk ? 1 : 0, matched, kDim * kDim, fsIo.push_const_base_bytes, px0, static_cast<int>(st), pSt);
+        a840diag::reportText(msg);
+        if (cb) a840_rt_cb_release(cb);
+        if (argBo) a840_rt_buffer_release(argBo);
+        if (dataBo) a840_rt_buffer_release(dataBo);
+        if (dst) a840_rt_texture_release(dst);
+        if (fsConst) a840_rt_buffer_release(fsConst);
+        if (fsBo) a840_rt_buffer_release(fsBo);
+        if (fsOk) a840_compile_stage_free(&fsSt);
     }
 
     if (vsConst) a840_rt_buffer_release(vsConst);

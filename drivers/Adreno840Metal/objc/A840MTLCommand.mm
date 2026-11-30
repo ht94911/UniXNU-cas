@@ -302,6 +302,12 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     double _kernelEndTime;
     double _gpuStartTime;
     double _gpuEndTime;
+    uint32_t _mkRpCount;
+    uint32_t _mkDrawCount;
+    uint32_t _mkIdxDrawCount;
+    uint32_t _mkBlitCount;
+    uint32_t _mkCompCount;
+    char _mkLastPipe[24];
 }
 @synthesize label = _label;
 
@@ -631,9 +637,19 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [_changed unlock];
 }
 
+- (void)noteMkDrawIndexed:(BOOL)indexed label:(const char *)label
+{
+    if (indexed) _mkIdxDrawCount++;
+    else _mkDrawCount++;
+    if (label && label[0]) {
+        snprintf(_mkLastPipe, sizeof(_mkLastPipe), "%.23s", label);
+    }
+}
+
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
 {
     [self flushParkedRenderEncoder];
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) _mkBlitCount++;
     return [[A840MTLBlitEncoder alloc] initWithCommand:self];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
@@ -643,6 +659,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
 {
     [self flushParkedRenderEncoder];
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) _mkCompCount++;
     return [[A840MTLComputeEncoder alloc] initWithCommand:self dispatchType:dispatchType];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor
@@ -652,6 +669,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
     if (!descriptor) { [self flushParkedRenderEncoder]; return nil; }
+    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) _mkRpCount++;
     return [[A840MTLRenderEncoder alloc] initWithCommand:self pass:descriptor];
 }
 
@@ -1067,6 +1085,9 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         A840RtStatus status = A840_RT_OK;
         uint64_t fence = 0u;
         A840RtWaitInfo waitInfo{};
+        const bool mkSync = __builtin_expect(a840diag::isMapKitProcess(), 0);
+        const uint32_t mkUsedDw = mkSync ? static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)) : 0u;
+        dispatch_queue_t effectiveRetireQ = mkSync ? nil : retireQueue;
         if (submitLock) (void)pthread_mutex_lock(submitLock);
         status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
             a840_rt_cb_encode_barrier(_native, 0, false, true);
@@ -1087,10 +1108,10 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
                                                                fence:fence
                                                         earlyPromise:YES];
             }
-            if (retireQueue) {
+            if (effectiveRetireQ) {
                 /* Enqueue retire BEFORE releasing submitLock so retireQueue strictly matches KMD FIFO order,
                  * and AFTER publishScheduled/hwtest so Scheduled strictly precedes Completed. */
-                dispatch_async(retireQueue, ^{
+                dispatch_async(effectiveRetireQ, ^{
                     @autoreleasepool {
                         [self finishRetireWithWaitInfo:waitInfo];
                     }
@@ -1099,13 +1120,47 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         }
         if (submitLock) (void)pthread_mutex_unlock(submitLock);
         if (status != A840_RT_OK) {
+            if (mkSync) {
+                static std::atomic<uint32_t> sMkCbFail{0u};
+                const uint32_t idx = sMkCbFail.fetch_add(1u, std::memory_order_relaxed);
+                if (idx < 4u) {
+                    char msg[96] = {};
+                    snprintf(msg, sizeof(msg), "A840MK cb#%u SUBFAIL dw=%u r%u d%u/%u st=%d %.14s",
+                             idx, mkUsedDw, _mkRpCount, _mkDrawCount, _mkIdxDrawCount,
+                             static_cast<int>(status), _mkLastPipe[0] ? _mkLastPipe : "-");
+                    a840diag::reportText(msg);
+                }
+            }
             [self signalPendingEvents];
             [self releaseCommandSurfaces];
             [self publishCompletion:a840_metal_error(status, @"Raw command buffer submission failed")];
             return;
         }
-        if (!retireQueue) {
+        if (!effectiveRetireQ) {
             [self finishRetireWithWaitInfo:waitInfo];
+            if (mkSync) {
+                int probeSt = 0;
+                if (_owner && _owner.runtime) {
+                    A840RtBufferDesc pd{};
+                    pd.size_bytes = 4096u;
+                    pd.alignment = 4096u;
+                    pd.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+                    A840RtBuffer *pb = nullptr;
+                    const A840RtStatus pst = a840_rt_buffer_create(_owner.runtime, &pd, &pb);
+                    probeSt = static_cast<int>(pst);
+                    if (pb) a840_rt_buffer_release(pb);
+                }
+                static std::atomic<uint32_t> sMkCbLog{0u};
+                const uint32_t idx = sMkCbLog.fetch_add(1u, std::memory_order_relaxed);
+                if (idx < 5u || probeSt != 0) {
+                    char msg[96] = {};
+                    snprintf(msg, sizeof(msg), "A840MK cb#%u dw=%u r%u d%u/%u b%u c%u p=%d %.12s",
+                             idx, mkUsedDw, _mkRpCount, _mkDrawCount, _mkIdxDrawCount,
+                             _mkBlitCount, _mkCompCount, probeSt,
+                             _mkLastPipe[0] ? _mkLastPipe : "-");
+                    a840diag::reportText(msg);
+                }
+            }
         }
     } @catch (NSException *failure) {
         [self signalPendingEvents];

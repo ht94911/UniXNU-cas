@@ -1828,9 +1828,50 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
                         [parked finalizeParkedNativePass];
                     }
                 } else {
-                    if (rejectKind == 1) [command.owner recordFusedRejectTarget];
-                    else [command.owner recordFusedRejectAction];
+                    if (rejectKind == 1) {
+                        [command.owner recordFusedRejectTarget];
+                        if (__builtin_expect(a840diag::isBackboardProcess(), 0)) {
+                            static std::atomic<uint32_t> sFuseMissLog{0u};
+                            const uint32_t fidx = sFuseMissLog.fetch_add(1u, std::memory_order_relaxed);
+                            if (fidx < 8u) {
+                                const A840RtRenderPassDesc &pv = parked->_pendingPassDesc;
+                                const A840RtTexture *pt = pv.color_count > 0u ? pv.color_targets[0] : nullptr;
+                                const A840RtTexture *nt = passDesc.color_count > 0u ? passDesc.color_targets[0] : nullptr;
+                                char msg[96] = {};
+                                snprintf(msg, sizeof(msg),
+                                         "A840FUSEMISS #%u %u:%ux%u/%u->%u:%ux%u/%u c%u/%u d%d/%d",
+                                         fidx,
+                                         pt ? pt->bo_handle : 0u, pt ? pt->width : 0u, pt ? pt->height : 0u,
+                                         pt ? pt->mtl_pixel_format : 0u,
+                                         nt ? nt->bo_handle : 0u, nt ? nt->width : 0u, nt ? nt->height : 0u,
+                                         nt ? nt->mtl_pixel_format : 0u,
+                                         pv.color_count, passDesc.color_count,
+                                         pv.depth_target != nullptr ? 1 : 0,
+                                         passDesc.depth_target != nullptr ? 1 : 0);
+                                a840diag::reportText(msg);
+                            }
+                        }
+                    } else {
+                        [command.owner recordFusedRejectAction];
+                    }
                     [parked finalizeParkedNativePass];
+                }
+            }
+            if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
+                static std::atomic<uint32_t> sMkRpLog{0u};
+                const uint32_t ridx = sMkRpLog.fetch_add(1u, std::memory_order_relaxed);
+                if (ridx < 4u) {
+                    const A840RtTexture *ct = passDesc.color_count > 0u ? passDesc.color_targets[0] : nullptr;
+                    const uint32_t df = passDesc.depth_target ? passDesc.depth_target->mtl_pixel_format : 0u;
+                    char msg[96] = {};
+                    snprintf(msg, sizeof(msg),
+                             "A840MK rp#%u %ux%u f%u s%u d%u cl=%d/%d/%d r%d m%d",
+                             ridx, ct ? ct->width : 0u, ct ? ct->height : 0u,
+                             ct ? ct->mtl_pixel_format : 0u, passDesc.sample_count, df,
+                             passDesc.color_clear[0] ? 1 : 0, passDesc.depth_clear ? 1 : 0,
+                             passDesc.stencil_clear ? 1 : 0, passDesc.has_msaa_resolve ? 1 : 0,
+                             passDesc.has_memoryless_attachment ? 1 : 0);
+                    a840diag::reportText(msg);
                 }
             }
             if (_useGmemScope) {
@@ -2895,6 +2936,13 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
                     _dirtyRects[_dirtyRectCount++] = {x0, y0, (x1 > x0) ? (x1 - x0) : 0u, (y1 > y0) ? (y1 - y0) : 0u};
                 }
             }
+        }
+        if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
+            const char *lbl = ([_pipeline isKindOfClass:A840MTLRenderPipelineState.class] &&
+                               ((A840MTLRenderPipelineState *)_pipeline).label.length)
+                                  ? ((A840MTLRenderPipelineState *)_pipeline).label.UTF8String
+                                  : nullptr;
+            [self.command noteMkDrawIndexed:(draw.index_type != A840_INDEX_NONE) label:lbl];
         }
         _drawCount++;
     }
