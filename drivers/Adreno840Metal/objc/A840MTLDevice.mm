@@ -987,13 +987,26 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
                                                  error:error];
 }
 
+static inline dispatch_queue_t a840AsyncCompileQueueDev(void)
+{
+    /* NativeMetal PR #57 (bdaa1d5): run async compiles at caller's QoS, capped at USER_INITIATED. */
+    qos_class_t qos = qos_class_self();
+    if (qos == QOS_CLASS_UNSPECIFIED || qos == QOS_CLASS_USER_INTERACTIVE) {
+        qos = QOS_CLASS_USER_INITIATED;
+    }
+    return dispatch_get_global_queue(qos, 0);
+}
+
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
 {
     if (!completionHandler) return;
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
-    completionHandler(pso, err);
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_async(a840AsyncCompileQueueDev(), ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy error:&err];
+        completionHandler(pso, err);
+    });
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -1001,13 +1014,16 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
 {
     if (!completionHandler) return;
-    NSError *err = nil;
-    MTLAutoreleasedComputePipelineReflection refl = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
-                                                                          options:options
-                                                                       reflection:&refl
-                                                                            error:&err];
-    completionHandler(pso, refl, err);
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_async(a840AsyncCompileQueueDev(), ^{
+        NSError *err = nil;
+        MTLAutoreleasedComputePipelineReflection refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy
+                                                                              options:options
+                                                                           reflection:&refl
+                                                                                error:&err];
+        completionHandler(pso, refl, err);
+    });
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)configuration
@@ -1054,9 +1070,11 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
 {
     if (!completionHandler) return;
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:function error:&err];
-    completionHandler(pso, err);
+    dispatch_async(a840AsyncCompileQueueDev(), ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:function error:&err];
+        completionHandler(pso, err);
+    });
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function
@@ -1064,22 +1082,27 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
 {
     if (!completionHandler) return;
-    NSError *err = nil;
-    MTLAutoreleasedComputePipelineReflection refl = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:function
-                                                                        options:options
-                                                                     reflection:&refl
-                                                                          error:&err];
-    completionHandler(pso, refl, err);
+    dispatch_async(a840AsyncCompileQueueDev(), ^{
+        NSError *err = nil;
+        MTLAutoreleasedComputePipelineReflection refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:function
+                                                                            options:options
+                                                                         reflection:&refl
+                                                                              error:&err];
+        completionHandler(pso, refl, err);
+    });
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler
 {
     if (!completionHandler) return;
-    NSError *err = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
-    completionHandler(pso, err);
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_async(a840AsyncCompileQueueDev(), ^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy error:&err];
+        completionHandler(pso, err);
+    });
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -1087,13 +1110,16 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
 {
     if (!completionHandler) return;
-    NSError *err = nil;
-    MTLAutoreleasedRenderPipelineReflection refl = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
-                                                                        options:options
-                                                                     reflection:&refl
-                                                                          error:&err];
-    completionHandler(pso, refl, err);
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    dispatch_async(a840AsyncCompileQueueDev(), ^{
+        NSError *err = nil;
+        MTLAutoreleasedRenderPipelineReflection refl = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy
+                                                                            options:options
+                                                                         reflection:&refl
+                                                                              error:&err];
+        completionHandler(pso, refl, err);
+    });
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor

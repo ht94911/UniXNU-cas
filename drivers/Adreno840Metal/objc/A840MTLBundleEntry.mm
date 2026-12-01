@@ -1841,6 +1841,113 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                  t9bOk ? 1 : 0, matched, kDim * kDim, fsIo.push_const_base_bytes, px0, static_cast<int>(st), pSt);
         a840diag::reportText(msg);
         if (cb) a840_rt_cb_release(cb);
+
+        /* T10_MULTIDRAW_SYSMEM (sys029): 4 back-to-back draws in ONE SYSMEM pass on same
+         * argTable+0x80000000 shader with mid-pass render_set_state + SP_GFX_BINDLESS_INVALIDATE
+         * (0xab08) + SP_UPDATE_CNTL (0xab1f) + changing push constants! */
+        if (t9bOk && dst && fsBo && dataBo && argBo) {
+            A840RtBuffer *dataBo2 = nullptr, *argBo2 = nullptr;
+            A840RtBufferDesc bd2{};
+            bd2.size_bytes = 4096u; bd2.alignment = 4096u;
+            bd2.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+            A840RtStatus st10 = a840_rt_buffer_create(rt, &bd2, &dataBo2);
+            if (st10 == A840_RT_OK) st10 = a840_rt_buffer_create(rt, &bd2, &argBo2);
+            if (st10 == A840_RT_OK && dataBo2 && dataBo2->cpu_ptr && argBo2 && argBo2->cpu_ptr) {
+                const float rgba2[4] = {0.75f, 0.25f, 0.50f, 1.0f}; /* BGRA -> 0xffbf4080 */
+                memcpy(dataBo2->cpu_ptr, rgba2, sizeof(rgba2));
+                const uint64_t biased2 = dataBo2->gpu_va - UINT64_C(0x80000000);
+                memset(argBo2->cpu_ptr, 0, 64u);
+                memcpy(static_cast<uint8_t *>(argBo2->cpu_ptr) + 8u, &biased2, sizeof(biased2));
+            }
+            A840RtCmdBuffer *cb10 = nullptr;
+            if (st10 == A840_RT_OK) st10 = a840_rt_cb_create(q, nullptr, &cb10);
+            if (st10 == A840_RT_OK) {
+                A840RtRenderPassDesc rp10{};
+                rp10.width = kDim; rp10.height = kDim; rp10.color_count = 1u;
+                rp10.color_targets[0] = dst;
+                rp10.color_load_action[0] = A840_RT_LOAD_CLEAR;
+                rp10.color_store_action[0] = A840_RT_STORE_STORE;
+                rp10.color_clear[0] = true;
+                rp10.sample_count = 1u; rp10.allow_gmem = false;
+                A840RtRenderEncoder *re10 = nullptr;
+                st10 = a840_rt_cb_begin_render_pass(cb10, &rp10, &re10);
+                if (st10 == A840_RT_OK) {
+                    A840RtGraphicsProgramDesc gp10{};
+                    a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp10);
+                    A840RtRenderStateDesc rs10{};
+                    rs10.viewport_count = 1u; rs10.scissor_count = 1u;
+                    rs10.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                    rs10.scissors[0] = {0u, 0u, kDim, kDim};
+                    rs10.line_width = 1.0f; rs10.sample_mask = 0xffffu;
+                    rs10.color_blends[0].write_mask = 0xfu;
+                    A840RtDrawDesc dd10{};
+                    dd10.primitive = A840_PRIM_TRIANGLES; dd10.index_type = A840_INDEX_NONE;
+                    dd10.count = 3u; dd10.instance_count = 1u;
+                    if (st10 == A840_RT_OK) st10 = a840_rt_render_set_program(re10, &gp10);
+                    if (st10 == A840_RT_OK) st10 = a840_rt_render_retain_buffer(re10, dataBo);
+                    if (st10 == A840_RT_OK) st10 = a840_rt_render_retain_buffer(re10, argBo);
+                    if (st10 == A840_RT_OK) st10 = a840_rt_render_retain_buffer(re10, dataBo2);
+                    if (st10 == A840_RT_OK) st10 = a840_rt_render_retain_buffer(re10, argBo2);
+                    for (uint32_t d = 0u; d < 4u && st10 == A840_RT_OK; ++d) {
+                        if (d == 0u || d == 1u || d == 3u) {
+                            rs10.cull_back = (d == 1u);
+                            st10 = a840_rt_render_set_state(re10, &rs10);
+                        }
+                        uint32_t pw[16] = {};
+                        const uint64_t av = (d & 1u) ? argBo2->gpu_va : argBo->gpu_va;
+                        memcpy(pw, &av, sizeof(av));
+                        uint32_t sw[64] = {};
+                        A840CmdStream scs{};
+                        if (st10 == A840_RT_OK && a840_cs_init(&scs, sw, 64u, nullptr, 0u) == A840_EMIT_OK) {
+                            const uint32_t blInv = 0xffu;
+                            const uint32_t spUpd = A840_UPDATE_VS | A840_UPDATE_FS;
+                            (void)a840_cs_emit_pkt4(&scs, A840_REG_SP_GFX_BINDLESS_INVALIDATE, &blInv, 1u);
+                            (void)a840_cs_emit_pkt4(&scs, A840_REG_SP_UPDATE_CNTL, &spUpd, 1u);
+                            A840GfxConstUpload up{};
+                            up.stage = A840_STAGE_FRAGMENT;
+                            up.dst_vec4 = fsIo.push_const_dst_vec4;
+                            up.count_vec4 = fsIo.push_const_size_vec4 < 4u ? fsIo.push_const_size_vec4 : 4u;
+                            up.constlen_vec4 = fsSt.constlen_vec4;
+                            up.words = pw;
+                            if (a840_gfx_sds_emit_consts(&scs, &up) != A840_EMIT_OK) st10 = A840_RT_STATE_ERROR;
+                        } else if (st10 == A840_RT_OK) {
+                            st10 = A840_RT_STATE_ERROR;
+                        }
+                        if (st10 == A840_RT_OK) st10 = a840_rt_render_emit_inline_sds(re10, sw, scs.used_dwords);
+                        if (st10 == A840_RT_OK) st10 = a840_rt_render_draw(re10, &dd10);
+                    }
+                    if (st10 == A840_RT_OK) st10 = a840_rt_render_end_pass(re10);
+                    a840_rt_render_destroy(re10);
+                }
+                if (st10 == A840_RT_OK) st10 = a840_rt_cb_commit(cb10);
+                if (st10 == A840_RT_OK) st10 = a840_rt_cb_wait_until_completed(cb10, kTimeoutNs);
+            }
+            uint32_t m10 = 0u, px10 = 0u;
+            if (st10 == A840_RT_OK && dst->cpu_ptr) {
+                const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+                for (uint32_t y = 0u; y < kDim; ++y) {
+                    const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
+                    for (uint32_t x = 0u; x < kDim; ++x) {
+                        const uint32_t px = row[x];
+                        if (x == 0u && y == 0u) px10 = px;
+                        if (a840ProbeCloseU8(px & 0xffu, 0x80, 3) &&
+                            a840ProbeCloseU8((px >> 8) & 0xffu, 0x40, 3) &&
+                            a840ProbeCloseU8((px >> 16) & 0xffu, 0xbf, 3) &&
+                            a840ProbeCloseU8((px >> 24) & 0xffu, 0xff, 2)) {
+                            ++m10;
+                        }
+                    }
+                }
+            }
+            const bool t10Ok = (st10 == A840_RT_OK && m10 == kDim * kDim);
+            char msg10[128] = {};
+            snprintf(msg10, sizeof(msg10), "A840PROBE T10_MULTIDRAW_SYSMEM ok=%d m=%u/%u px=%08x st=%d",
+                     t10Ok ? 1 : 0, m10, kDim * kDim, px10, static_cast<int>(st10));
+            a840diag::reportText(msg10);
+            if (cb10) a840_rt_cb_release(cb10);
+            if (argBo2) a840_rt_buffer_release(argBo2);
+            if (dataBo2) a840_rt_buffer_release(dataBo2);
+        }
         if (argBo) a840_rt_buffer_release(argBo);
         if (dataBo) a840_rt_buffer_release(dataBo);
         if (dst) a840_rt_texture_release(dst);

@@ -678,10 +678,6 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
         }
         (void)a840_rt_buffer_write(buffer, 0u, pointer, length);
     }
-    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
-        a840diag::gMkNoCopy.fetch_add(1u, std::memory_order_relaxed);
-        if (headSlack != 0u) a840diag::gMkNoCopySub.fetch_add(1u, std::memory_order_relaxed);
-    }
     return [[A840MTLBuffer alloc] initWithOwner:self
                                          native:buffer
                                         options:options

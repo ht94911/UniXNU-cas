@@ -160,9 +160,6 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
         os_unfair_lock_unlock(&_heapLock);
         return nil;
     }
-    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
-        a840diag::gMkHeapBuf.fetch_add(1u, std::memory_order_relaxed);
-    }
     return [[A840MTLBuffer alloc] initWithOwner:_owner heap:self subAlloc:sub native:subBuf options:options];
 }
 

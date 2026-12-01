@@ -1765,6 +1765,11 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
                                     want_cpu_map, true,
                                     &bo_handle, &gpu_va, &cached_alloc_bytes,
                                     &map_reply.cpu_ptr, &map_reply.cpu_token)) {
+            /* sys029 (NativeMetal PR #21 ddfac71): re-initialize recycled texture BOs
+             * like fresh kernel BOs so Load passes / partial uploads never see stale pixels. */
+            if (want_cpu_map && map_reply.cpu_ptr) {
+                memset(map_reply.cpu_ptr, 0, (size_t)alloc_bytes);
+            }
             alloc_bytes = cached_alloc_bytes;
         } else {
             st = a840_va_allocator_alloc(&device->va_alloc, alloc_bytes,

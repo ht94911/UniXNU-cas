@@ -299,9 +299,6 @@ static const uint8_t *a840B3a8Xr10Lut()
     if (a840_rt_texture_create_on_buffer(self.owner.runtime, _native, (uint64_t)offset, &rtdesc, &rtTex) != A840_RT_OK) {
         return nil;
     }
-    if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
-        a840diag::gMkTexOnBuf.fetch_add(1u, std::memory_order_relaxed);
-    }
     return [[A840MTLTexture alloc] initWithOwner:self.owner
                                           native:rtTex
                                       descriptor:descriptor

@@ -17,12 +17,257 @@
 #include "../transport/a840_hwtest_hook.h"
 
 #import <IOSurface/IOSurfaceRef.h>
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
+#include <os/lock.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 extern "C" void sys_dcache_flush(void *start, size_t length);
+extern "C" int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout_us);
+extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+
+namespace a840_rt_sync {
+
+/* ChangeWord adapted from drivers/TegraGM20BMetal/word_wait.h of brunostjohn/ios-on-switch-lmao
+ * (commit 2f29f78ff, MIT) & UniXNU/NativeMetal PR #58 (0dab69d, MIT). */
+class ChangeWord {
+public:
+    void changed() noexcept {
+        word_.fetch_add(1u);
+        if (waiters_.load() != 0u) {
+            (void)__ulock_wake(kCompareAndWait | kWakeAll | kNoErrno, &word_, 0);
+        }
+    }
+
+    template <typename Done>
+    void waitFor(Done &&done) noexcept {
+        waiters_.fetch_add(1u);
+        for (;;) {
+            const uint32_t seen = word_.load();
+            if (done()) break;
+            (void)__ulock_wait(kCompareAndWait | kNoErrno, &word_, seen, 0);
+        }
+        waiters_.fetch_sub(1u, std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr uint32_t kCompareAndWait = 1u;
+    static constexpr uint32_t kWakeAll = 0x100u;
+    static constexpr uint32_t kNoErrno = 0x1000000u;
+    std::atomic<uint32_t> word_{0u};
+    std::atomic<uint32_t> waiters_{0u};
+};
+
+struct ThreadRtPolicy {
+    enum Kind : uint32_t { kNone = 0u, kFixed = 1u, kTimeConstraint = 2u };
+    Kind kind = kNone;
+    thread_time_constraint_policy_data_t timeConstraint{};
+    thread_precedence_policy_data_t precedence{};
+};
+
+static ThreadRtPolicy currentThreadRtPolicy() noexcept {
+    ThreadRtPolicy p{};
+    const thread_t self = pthread_mach_thread_np(pthread_self());
+    if (self == MACH_PORT_NULL) return p;
+    thread_time_constraint_policy_data_t tc{};
+    mach_msg_type_number_t count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    boolean_t isDefault = FALSE;
+    if (thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc, &count, &isDefault) ==
+            KERN_SUCCESS &&
+        !isDefault && tc.period != 0u && tc.computation != 0u) {
+        p.kind = ThreadRtPolicy::kTimeConstraint;
+        p.timeConstraint = tc;
+        return p;
+    }
+    thread_extended_policy_data_t ext{};
+    count = THREAD_EXTENDED_POLICY_COUNT;
+    isDefault = FALSE;
+    if (thread_policy_get(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&ext, &count, &isDefault) ==
+            KERN_SUCCESS &&
+        !ext.timeshare) {
+        p.kind = ThreadRtPolicy::kFixed;
+        thread_precedence_policy_data_t prec{};
+        count = THREAD_PRECEDENCE_POLICY_COUNT;
+        isDefault = FALSE;
+        if (thread_policy_get(self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, &count, &isDefault) ==
+            KERN_SUCCESS) {
+            p.precedence = prec;
+        }
+    }
+    return p;
+}
+
+static bool applyToCurrentThread(const ThreadRtPolicy &p) noexcept {
+    const thread_t self = pthread_mach_thread_np(pthread_self());
+    if (self == MACH_PORT_NULL) return false;
+    if (p.kind == ThreadRtPolicy::kTimeConstraint) {
+        thread_time_constraint_policy_data_t tc = p.timeConstraint;
+        return thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
+                                 THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+    }
+    if (p.kind == ThreadRtPolicy::kFixed) {
+        thread_extended_policy_data_t ext{};
+        ext.timeshare = FALSE;
+        if (thread_policy_set(self, THREAD_EXTENDED_POLICY, (thread_policy_t)&ext,
+                              THREAD_EXTENDED_POLICY_COUNT) != KERN_SUCCESS) {
+            return false;
+        }
+        thread_precedence_policy_data_t prec = p.precedence;
+        (void)thread_policy_set(self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec,
+                                THREAD_PRECEDENCE_POLICY_COUNT);
+        return true;
+    }
+    return false;
+}
+
+/* Dedicated FIFO pthread for backboardd / render-server submit, retire, and callbacks:
+ * adopts the compositor caller's strongest Mach real-time policy and sleeps on ChangeWord. */
+class RealtimeExecutor : public std::enable_shared_from_this<RealtimeExecutor> {
+public:
+    static std::shared_ptr<RealtimeExecutor> create(const char *name) {
+        std::shared_ptr<RealtimeExecutor> e(new RealtimeExecutor(name));
+        if (!e->start()) return nullptr;
+        return e;
+    }
+
+    void enqueue(dispatch_block_t block) {
+        if (!block) return;
+        dispatch_block_t copied = [block copy];
+        ThreadRtPolicy callerPolicy{};
+        if (offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
+            callerPolicy = currentThreadRtPolicy();
+        }
+        os_unfair_lock_lock(&lock_);
+        if (stopping_) {
+            os_unfair_lock_unlock(&lock_);
+            return;
+        }
+        if (callerPolicy.kind > offered_.kind) {
+            offered_ = callerPolicy;
+            offeredKind_.store(callerPolicy.kind, std::memory_order_release);
+        }
+        tasks_.push_back(copied);
+        os_unfair_lock_unlock(&lock_);
+        wake_.changed();
+    }
+
+    void barrier() {
+        if (pthread_equal(pthread_self(), thread_) != 0) return;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        bool enqueued = false;
+        os_unfair_lock_lock(&lock_);
+        if (!stopping_) {
+            tasks_.push_back([^{
+                dispatch_semaphore_signal(sem);
+            } copy]);
+            enqueued = true;
+        }
+        os_unfair_lock_unlock(&lock_);
+        if (enqueued) {
+            wake_.changed();
+            (void)dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        }
+    }
+
+    void stop() noexcept {
+        os_unfair_lock_lock(&lock_);
+        stopping_ = true;
+        os_unfair_lock_unlock(&lock_);
+        wake_.changed();
+    }
+
+private:
+    explicit RealtimeExecutor(const char *name)
+        : name_(name ? name : "a840-rt-exec"), lock_(OS_UNFAIR_LOCK_INIT) {}
+
+    bool start() {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) return false;
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        auto *self = new std::shared_ptr<RealtimeExecutor>(shared_from_this());
+        const int rc = pthread_create(&thread_, &attr, &RealtimeExecutor::threadMain, self);
+        (void)pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            delete self;
+            return false;
+        }
+        return true;
+    }
+
+    static void *threadMain(void *arg) {
+        std::shared_ptr<RealtimeExecutor> self =
+            std::move(*static_cast<std::shared_ptr<RealtimeExecutor> *>(arg));
+        delete static_cast<std::shared_ptr<RealtimeExecutor> *>(arg);
+        pthread_setname_np(self->name_.c_str());
+        self->run();
+        return nullptr;
+    }
+
+    void run() {
+        uint32_t attemptedKind = ThreadRtPolicy::kNone;
+        for (;;) {
+            dispatch_block_t task = nil;
+            ThreadRtPolicy toApply{};
+            bool done = false;
+            wake_.waitFor([&]() -> bool {
+                os_unfair_lock_lock(&lock_);
+                const bool ready = !tasks_.empty() || stopping_;
+                os_unfair_lock_unlock(&lock_);
+                return ready;
+            });
+            os_unfair_lock_lock(&lock_);
+            if (!tasks_.empty()) {
+                task = tasks_.front();
+                tasks_.pop_front();
+                if (offered_.kind > attemptedKind) toApply = offered_;
+            } else {
+                done = stopping_;
+            }
+            os_unfair_lock_unlock(&lock_);
+            if (done) break;
+            if (!task) continue;
+            if (toApply.kind > attemptedKind) {
+                attemptedKind = toApply.kind;
+                if (applyToCurrentThread(toApply)) {
+                    adoptedKind_.store(toApply.kind, std::memory_order_release);
+                }
+            }
+            @autoreleasepool {
+                task();
+                task = nil;
+            }
+        }
+    }
+
+    std::string name_;
+    pthread_t thread_{};
+    os_unfair_lock lock_;
+    std::deque<dispatch_block_t> tasks_;
+    bool stopping_ = false;
+    ThreadRtPolicy offered_{};
+    std::atomic<uint32_t> offeredKind_{ThreadRtPolicy::kNone};
+    std::atomic<uint32_t> adoptedKind_{ThreadRtPolicy::kNone};
+    ChangeWord wake_;
+};
+
+static inline bool useRealtimeExecutors(uint32_t procRole) noexcept {
+    if (const char *env = std::getenv("A840_REALTIME_EXECUTORS")) {
+        if (env[0] == '1') return true;
+        if (env[0] == '0') return false;
+    }
+    return procRole == A840_SYS_ROLE_RENDER_SERVER;
+}
+
+}  // namespace a840_rt_sync
 
 static constexpr uint64_t fenceWaitNanoseconds = UINT64_C(15) * 1000000000;
 static thread_local bool gInCompletionCallback = false;
@@ -71,11 +316,16 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (void)finalizeParkedNativePass;
 @end
 
+@interface A840MTLCommandQueue (A840RealtimeExecInternal)
+- (void)dispatchCallbackBlock:(dispatch_block_t)block;
+- (void)dispatchRetireBlock:(dispatch_block_t)block;
+@end
+
 @interface A840MTLCommandBuffer ()
 - (BOOL)hasWaitOps;
-- (void)executePipelinedOnRetireQueue:(dispatch_queue_t)retireQueue
-                           submitLock:(pthread_mutex_t *)submitLock
-                           waitEvents:(BOOL)waitEvents;
+- (void)executePipelinedOnQueue:(A840MTLCommandQueue *)queue
+                     submitLock:(pthread_mutex_t *)submitLock
+                     waitEvents:(BOOL)waitEvents;
 - (void)finishRetireWithWaitInfo:(A840RtWaitInfo)waitInfo;
 @end
 
@@ -95,6 +345,9 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     NSMutableDictionary<NSValue *, A840MTLCommandBuffer *> *_committed;
     dispatch_queue_t _submitQueue;
     dispatch_queue_t _retireQueue;
+    std::shared_ptr<a840_rt_sync::RealtimeExecutor> _submitExec;
+    std::shared_ptr<a840_rt_sync::RealtimeExecutor> _retireExec;
+    std::shared_ptr<a840_rt_sync::RealtimeExecutor> _callbackExec;
     pthread_mutex_t _submitLock;
     BOOL _submitLockInit;
     BOOL _inlineSubmitActive;
@@ -128,6 +381,11 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     _submitQueue = dispatch_queue_create("org.unixnu.adreno840.q.submit", uiAttr);
     _retireQueue = dispatch_queue_create("org.unixnu.adreno840.q.retire", uiAttr);
+    if (a840_rt_sync::useRealtimeExecutors(owner.processRole)) {
+        _submitExec = a840_rt_sync::RealtimeExecutor::create("a840.q.submit");
+        _retireExec = a840_rt_sync::RealtimeExecutor::create("a840.q.retire");
+        _callbackExec = a840_rt_sync::RealtimeExecutor::create("a840.q.callback");
+    }
     if (pthread_mutex_init(&_submitLock, nullptr) == 0) _submitLockInit = YES;
     _gpuPriority = 1u;
     _backgroundGpuPriority = 3u;
@@ -139,6 +397,9 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 
 - (void)dealloc
 {
+    if (_submitExec) { _submitExec->stop(); _submitExec.reset(); }
+    if (_retireExec) { _retireExec->stop(); _retireExec.reset(); }
+    if (_callbackExec) { _callbackExec->stop(); _callbackExec.reset(); }
     if (_native) {
         (void)a840_rt_queue_wait_idle(_native, fenceWaitNanoseconds);
         a840_rt_queue_destroy(_native);
@@ -148,6 +409,25 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         (void)pthread_mutex_destroy(&_submitLock);
         _submitLockInit = NO;
     }
+}
+
+- (void)dispatchSubmitBlock:(dispatch_block_t)block
+{
+    if (_submitExec) _submitExec->enqueue(block);
+    else dispatch_async(_submitQueue, block);
+}
+
+- (void)dispatchRetireBlock:(dispatch_block_t)block
+{
+    if (_retireExec) _retireExec->enqueue(block);
+    else dispatch_async(_retireQueue, block);
+}
+
+- (void)dispatchCallbackBlock:(dispatch_block_t)block
+{
+    if (self.completionQueue) dispatch_async(self.completionQueue, block);
+    else if (_callbackExec) _callbackExec->enqueue(block);
+    else dispatch_async(_owner.callbackQueue, block);
 }
 
 - (pthread_mutex_t *)submitLockPtr { return _submitLockInit ? &_submitLock : nullptr; }
@@ -179,18 +459,17 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
             [_committed removeObjectForKey:key];
             if (_asyncSubmitPending > 0u || [command hasWaitOps]) {
                 _asyncSubmitPending++;
-                dispatch_queue_t retireQ = _retireQueue;
-                dispatch_async(_submitQueue, ^{
+                [self dispatchSubmitBlock:^{
                     @autoreleasepool {
-                        [command executePipelinedOnRetireQueue:retireQ
-                                                    submitLock:self->_submitLockInit ? &self->_submitLock : nullptr
-                                                    waitEvents:YES];
+                        [command executePipelinedOnQueue:self
+                                              submitLock:self->_submitLockInit ? &self->_submitLock : nullptr
+                                              waitEvents:YES];
                     }
                     os_unfair_lock_lock(&self->_queueLock);
                     if (self->_asyncSubmitPending > 0u) self->_asyncSubmitPending--;
                     os_unfair_lock_unlock(&self->_queueLock);
                     [self drainReadyLoop];
-                });
+                }];
             } else {
                 _inlineSubmitActive = YES;
                 nextInline = command;
@@ -199,9 +478,9 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
         }
         os_unfair_lock_unlock(&_queueLock);
         if (!nextInline) return;
-        [nextInline executePipelinedOnRetireQueue:_retireQueue
-                                       submitLock:_submitLockInit ? &_submitLock : nullptr
-                                       waitEvents:NO];
+        [nextInline executePipelinedOnQueue:self
+                                 submitLock:_submitLockInit ? &_submitLock : nullptr
+                                 waitEvents:NO];
         os_unfair_lock_lock(&_queueLock);
         _inlineSubmitActive = NO;
         os_unfair_lock_unlock(&_queueLock);
@@ -256,13 +535,16 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
 - (void)insertDebugCaptureBoundary {}
 - (void)finish
 {
-    if (_submitQueue) dispatch_sync(_submitQueue, ^{});
+    if (_submitExec) _submitExec->barrier();
+    else if (_submitQueue) dispatch_sync(_submitQueue, ^{});
     if (_submitLockInit) {
         (void)pthread_mutex_lock(&_submitLock);
         (void)pthread_mutex_unlock(&_submitLock);
     }
     if (_native) (void)a840_rt_queue_wait_idle(_native, fenceWaitNanoseconds);
-    if (_retireQueue) dispatch_sync(_retireQueue, ^{});
+    if (_retireExec) _retireExec->barrier();
+    else if (_retireQueue) dispatch_sync(_retireQueue, ^{});
+    if (_callbackExec) _callbackExec->barrier();
 }
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
@@ -302,7 +584,6 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     double _kernelEndTime;
     double _gpuStartTime;
     double _gpuEndTime;
-    uint32_t _mkCommitIdx;
     uint32_t _mkRpCount;
     uint32_t _mkDrawCount;
     uint32_t _mkIdxDrawCount;
@@ -638,56 +919,6 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [_changed unlock];
 }
 
-static int a840MkForceSmmuCheck(A840RtDevice *rt)
-{
-    if (!rt || !rt->transport.ops || !rt->transport.ops->bo_alloc ||
-        !rt->transport.ops->bo_map || !rt->transport.ops->bo_free) {
-        return 0;
-    }
-    a840_rt_device_lock(rt);
-    uint64_t probeVa = 0u;
-    if (a840_va_allocator_alloc(&rt->va_alloc, 4096u, 4096u, &probeVa) != A840_RT_OK) {
-        a840_rt_device_unlock(rt);
-        return -91;
-    }
-    int faultSt = 0;
-    /* XNU NativeAdrenoVm::observeCheap() polls SMMU CB_FSR every 64 map/unmap ops.
-     * In ABI v2, GPU unmap runs in bo_free (method 4). 33x (bo_alloc + bo_map + bo_free)
-     * = 66 observeCheap() ops -> guaranteed immediate SMMU fault observation with zero BUSY! */
-    for (uint32_t k = 0u; k < 33u; ++k) {
-        A840BoAllocDesc ad{};
-        ad.bytes = 4096u;
-        ad.align_log2 = 12u;
-        uint64_t h = 0u;
-        A840TransportStatus tst = rt->transport.ops->bo_alloc(rt->transport.ctx, &ad, &h);
-        if (tst != A840_TRANSPORT_OK || !h) {
-            faultSt = (int)tst * 10 + 9;
-            break;
-        }
-        A840BoMapDesc md{};
-        md.handle = h;
-        md.gpu_va = probeVa;
-        md.flags = A840_BO_MAP_GPU;
-        md.permissions = A840_BO_PERM_READ;
-        md.shareability = A840_BO_SHARE_INNER;
-        A840BoMapReply mr{};
-        tst = rt->transport.ops->bo_map(rt->transport.ctx, &md, &mr);
-        if (tst != A840_TRANSPORT_OK) {
-            (void)rt->transport.ops->bo_free(rt->transport.ctx, h);
-            faultSt = (int)tst * 10 + 1;
-            break;
-        }
-        tst = rt->transport.ops->bo_free(rt->transport.ctx, h);
-        if (tst != A840_TRANSPORT_OK) {
-            faultSt = (int)tst * 10 + 2;
-            break;
-        }
-    }
-    a840_va_allocator_free(&rt->va_alloc, probeVa, 4096u);
-    a840_rt_device_unlock(rt);
-    return faultSt;
-}
-
 - (void)noteMkDrawIndexed:(BOOL)indexed label:(const char *)label
 {
     if (indexed) _mkIdxDrawCount++;
@@ -695,42 +926,6 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
     if (label && label[0]) {
         snprintf(_mkLastPipe, sizeof(_mkLastPipe), "%.23s", label);
     }
-}
-
-- (int)mkBisectFlushAndCheck
-{
-    if (!_native || !_queue || !_queue.native || !_owner || !_owner.runtime) return -81;
-    [self flushImportedHostMemoryWrittenOnly:NO];
-    A840RtStatus st = A840_RT_OK;
-    A840RtWaitInfo waitInfo{};
-    pthread_mutex_t *sLock = [_queue submitLockPtr];
-    if (sLock) (void)pthread_mutex_lock(sLock);
-    st = a840_rt_cb_used_dwords(_native) ? A840_RT_OK
-                                         : a840_rt_cb_encode_barrier(_native, 0, false, true);
-    if (st == A840_RT_OK) st = a840_rt_cb_commit(_native);
-    if (st == A840_RT_OK) st = a840_rt_cb_get_wait_info(_native, &waitInfo);
-    if (sLock) (void)pthread_mutex_unlock(sLock);
-    if (st != A840_RT_OK) {
-        return -(100 + (int)st);
-    }
-    if (!waitInfo.already_completed) {
-        uint64_t ticks = 0u;
-        const A840TransportStatus tst = waitInfo.transport.ops->fence_wait(
-            waitInfo.transport.ctx, waitInfo.queue_handle, waitInfo.submit_fence,
-            fenceWaitNanoseconds, &ticks);
-        if (tst == A840_TRANSPORT_OK) {
-            (void)a840_rt_cb_complete_waited(_native);
-        } else {
-            return -(200 + (int)tst);
-        }
-    }
-    const int smmuChk = a840MkForceSmmuCheck(_owner.runtime);
-    a840_rt_cb_release(_native);
-    _native = nullptr;
-    if (a840_rt_cb_create(_queue.native, nullptr, &_native) != A840_RT_OK) {
-        return smmuChk ? smmuChk : -82;
-    }
-    return smmuChk;
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
@@ -784,9 +979,6 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
     }
     [_changed unlock];
     if (shouldSubmit) {
-        if (__builtin_expect(a840diag::isMapKitProcess(), 0)) {
-            _mkCommitIdx = a840diag::gMkCbSeq.fetch_add(1u, std::memory_order_relaxed);
-        }
         a840InitInFlightTracking();
         [gInFlightLock lock];
         [gInFlightBuffers addObject:self];
@@ -858,8 +1050,7 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
     }
     [_changed unlock];
     if (handlers.count) {
-        dispatch_queue_t targetQ = _queue.completionQueue ?: _owner.callbackQueue;
-        dispatch_async(targetQ, ^{
+        [_queue dispatchCallbackBlock:^{
             const bool prev = gInCompletionCallback;
             gInCompletionCallback = true;
             @try {
@@ -867,7 +1058,7 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
             } @finally {
                 gInCompletionCallback = prev;
             }
-        });
+        }];
     }
 }
 - (void)publishCompletion:(NSError *)error
@@ -894,8 +1085,7 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
         [_changed broadcast];
         [_changed unlock];
     } else {
-        dispatch_queue_t targetQ = _queue.completionQueue ?: _owner.callbackQueue;
-        dispatch_async(targetQ, ^{
+        [_queue dispatchCallbackBlock:^{
             const bool prev = gInCompletionCallback;
             gInCompletionCallback = true;
             @try {
@@ -908,7 +1098,7 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
                 [self->_changed broadcast];
                 [self->_changed unlock];
             }
-        });
+        }];
         [_changed broadcast];
         [_changed unlock];
     }
@@ -921,7 +1111,7 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
 {
     if (!handler) return;
     [_changed lock];
-    if (_scheduled) { dispatch_queue_t tq = _queue.completionQueue ?: _owner.callbackQueue; dispatch_async(tq, ^{ const bool p = gInCompletionCallback; gInCompletionCallback = true; @try { handler(self); } @finally { gInCompletionCallback = p; } }); }
+    if (_scheduled) { [_queue dispatchCallbackBlock:^{ const bool p = gInCompletionCallback; gInCompletionCallback = true; @try { handler(self); } @finally { gInCompletionCallback = p; } }]; }
     else if (_status < MTLCommandBufferStatusCompleted) {
         if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new];
         [_scheduledHandlers addObject:[handler copy]];
@@ -933,8 +1123,7 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
     if (!handler) return;
     [_changed lock];
     if (_status >= MTLCommandBufferStatusCompleted) {
-        dispatch_queue_t tq = _queue.completionQueue ?: _owner.callbackQueue;
-        dispatch_async(tq, ^{ const bool p = gInCompletionCallback; gInCompletionCallback = true; @try { handler(self); } @finally { gInCompletionCallback = p; } });
+        [_queue dispatchCallbackBlock:^{ const bool p = gInCompletionCallback; gInCompletionCallback = true; @try { handler(self); } @finally { gInCompletionCallback = p; } }];
     }
     else {
         if (!_completedHandlers) _completedHandlers = [NSMutableArray new];
@@ -1158,9 +1347,9 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
     [self publishCompletion:error];
 }
 
-- (void)executePipelinedOnRetireQueue:(dispatch_queue_t)retireQueue
-                           submitLock:(pthread_mutex_t *)submitLock
-                           waitEvents:(BOOL)waitEvents
+- (void)executePipelinedOnQueue:(A840MTLCommandQueue *)queue
+                     submitLock:(pthread_mutex_t *)submitLock
+                     waitEvents:(BOOL)waitEvents
 {
     NSError *error = _recordingError;
     if (error) {
@@ -1175,29 +1364,8 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
         A840RtStatus status = A840_RT_OK;
         uint64_t fence = 0u;
         A840RtWaitInfo waitInfo{};
-        const bool mkSync = __builtin_expect(a840diag::isMapKitProcess(), 0);
-        const uint32_t mkUsedDw = mkSync ? static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)) : 0u;
-        if (mkSync && _mkCommitIdx >= 2u) {
-            a840diag::mkFlushPackedDraws(a840diag::reportText);
-            static std::atomic<uint32_t> sMkCtxLog{0u};
-            if (sMkCtxLog.fetch_add(1u, std::memory_order_relaxed) < 2u) {
-                char msg[96] = {};
-                snprintf(msg, sizeof(msg),
-                         "A840MK2 ctx nc=%u/%u hp=%u tb=%u ind=%u bo=%u ds=%u za=%u ubo=%u gm=%u",
-                         static_cast<unsigned>(a840diag::gMkNoCopy.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkNoCopySub.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkHeapBuf.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkTexOnBuf.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkIndDraw.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkBufOff.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkDynStride.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkZeroAddr.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkUboEmit.load(std::memory_order_relaxed)),
-                         static_cast<unsigned>(a840diag::gMkGmemRp.load(std::memory_order_relaxed)));
-                a840diag::reportText(msg);
-            }
-        }
-        dispatch_queue_t effectiveRetireQ = mkSync ? nil : retireQueue;
+        const bool isMk = __builtin_expect(a840diag::isMapKitProcess(), 0);
+        const uint32_t mkUsedDw = isMk ? static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)) : 0u;
         if (submitLock) (void)pthread_mutex_lock(submitLock);
         status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
             a840_rt_cb_encode_barrier(_native, 0, false, true);
@@ -1218,50 +1386,36 @@ static int a840MkForceSmmuCheck(A840RtDevice *rt)
                                                                fence:fence
                                                         earlyPromise:YES];
             }
-            if (effectiveRetireQ) {
-                /* Enqueue retire BEFORE releasing submitLock so retireQueue strictly matches KMD FIFO order,
+            if (queue) {
+                /* Enqueue retire BEFORE releasing submitLock so retire order strictly matches KMD FIFO,
                  * and AFTER publishScheduled/hwtest so Scheduled strictly precedes Completed. */
-                dispatch_async(effectiveRetireQ, ^{
+                [queue dispatchRetireBlock:^{
                     @autoreleasepool {
                         [self finishRetireWithWaitInfo:waitInfo];
+                        if (isMk) {
+                            static std::atomic<uint32_t> sMkCbDone{0u};
+                            const uint32_t idx = sMkCbDone.fetch_add(1u, std::memory_order_relaxed);
+                            if (idx < 6u) {
+                                char msg[96] = {};
+                                snprintf(msg, sizeof(msg), "A840MK_OK cb#%u dw=%u r%u d%u/%u %.12s",
+                                         idx, mkUsedDw, self->_mkRpCount, self->_mkDrawCount,
+                                         self->_mkIdxDrawCount, self->_mkLastPipe[0] ? self->_mkLastPipe : "-");
+                                a840diag::reportText(msg);
+                            }
+                        }
                     }
-                });
+                }];
             }
         }
         if (submitLock) (void)pthread_mutex_unlock(submitLock);
         if (status != A840_RT_OK) {
-            if (mkSync) {
-                static std::atomic<uint32_t> sMkCbFail{0u};
-                const uint32_t idx = sMkCbFail.fetch_add(1u, std::memory_order_relaxed);
-                if (idx < 4u) {
-                    char msg[96] = {};
-                    snprintf(msg, sizeof(msg), "A840MK cb#%u SUBFAIL dw=%u r%u d%u/%u st=%d %.14s",
-                             idx, mkUsedDw, _mkRpCount, _mkDrawCount, _mkIdxDrawCount,
-                             static_cast<int>(status), _mkLastPipe[0] ? _mkLastPipe : "-");
-                    a840diag::reportText(msg);
-                }
-            }
             [self signalPendingEvents];
             [self releaseCommandSurfaces];
             [self publishCompletion:a840_metal_error(status, @"Raw command buffer submission failed")];
             return;
         }
-        if (!effectiveRetireQ) {
+        if (!queue) {
             [self finishRetireWithWaitInfo:waitInfo];
-            if (mkSync) {
-                const int probeSt = a840MkForceSmmuCheck(_owner ? _owner.runtime : nullptr);
-                const uint32_t idx = _mkCommitIdx;
-                if (idx < 6u || probeSt != 0) {
-                    char msg[96] = {};
-                    snprintf(msg, sizeof(msg), "A840MK cb#%u dw=%u r%u d%u/%u b%u c%u p=%d %.14s",
-                             static_cast<unsigned>(idx), static_cast<unsigned>(mkUsedDw),
-                             static_cast<unsigned>(_mkRpCount), static_cast<unsigned>(_mkDrawCount),
-                             static_cast<unsigned>(_mkIdxDrawCount), static_cast<unsigned>(_mkBlitCount),
-                             static_cast<unsigned>(_mkCompCount), probeSt,
-                             _mkLastPipe[0] ? _mkLastPipe : "-");
-                    a840diag::reportText(msg);
-                }
-            }
         }
     } @catch (NSException *failure) {
         [self signalPendingEvents];

@@ -4074,12 +4074,11 @@ A840RtStatus a840_rt_render_set_state(A840RtRenderEncoder *enc,
         if (est != A840_EMIT_OK) {
             return a840_rt_status_from_emit(est);
         }
-        if (enc->using_gmem) {
-            /* kits/a840_emit_3d.c:720 unconditionally prepends
-             * CP_SET_MARKER(RM6_DIRECT_RENDER=1), which corrupts the SQE
-             * GMEM render-mode state machine mid-tile and inside IB2! */
-            nop_leading_pkt7_marker(rcs, state_start, UINT32_C(1));
-        }
+        /* sys029: kits/a840_emit_3d.c unconditionally prepends CP_SET_MARKER(RM6_DIRECT_RENDER=1).
+         * Both emit_sysmem_render_begin() and emit_gmem_nonbinning_begin() ALREADY set the pass
+         * render mode once at pass begin (Mesa Turnip never emits CP_SET_MARKER mid-pass).
+         * Emitting it mid-SYSMEM pass on state transitions corrupts SQE multi-draw state! */
+        nop_leading_pkt7_marker(rcs, state_start, UINT32_C(1));
     }
     if (enc->using_gmem) {
         static const uint32_t kGmemBases[A840_GMEM_PLANES] = {

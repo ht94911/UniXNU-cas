@@ -51,7 +51,6 @@
 - (void)notePhase3UbwcExecuted:(BOOL)wroteBlocks;
 - (void)notePhase3ScanoutMode:(unsigned)mode;
 - (void)noteMkDrawIndexed:(BOOL)indexed label:(const char *)label;
-- (int)mkBisectFlushAndCheck;
 + (void)waitForInFlightResource:(id<MTLResource>)resource;
 @end
 
