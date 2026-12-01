@@ -899,6 +899,68 @@ a840_elide_buffer_bounds_cb(nir_builder *b, nir_intrinsic_instr *intr, void *dat
    return progress;
 }
 
+/* sys030 (NativeMetal PR #44 052f9f19): A read-only buffer load may be reordered when
+ * nothing in the shader writes buffer or image memory (a write through another binding
+ * could alias it). ACCESS_CAN_REORDER lets Mesa ir3 hoist uniform loads into the shps
+ * preamble (stc) and emit fast cached isam.v instead of per-pixel ldib/ldg. */
+static void
+a840_promote_readonly_ssbo_can_reorder(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_store_ssbo_ir3:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_ssbo_atomic_ir3:
+            case nir_intrinsic_ssbo_atomic_swap_ir3:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_store_global_ir3:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+               return;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ssbo &&
+                intr->intrinsic != nir_intrinsic_load_ssbo_ir3 &&
+                intr->intrinsic != nir_intrinsic_load_global &&
+                intr->intrinsic != nir_intrinsic_load_global_ir3) {
+               continue;
+            }
+            const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+            if (!(acc & ACCESS_CAN_REORDER)) {
+               nir_intrinsic_set_access(
+                  intr,
+                  (enum gl_access_qualifier)(acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+            }
+         }
+      }
+   }
+}
+
 static bool
 lower_frag_coord_gmem_ir3_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -1042,15 +1104,28 @@ a840_ir3_spirv_to_lowered_nir(struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_lower_is_helper_invocation);
 
+   /* sys030 (NativeMetal PR #44 052f9f19): promote read-only buffer loads to ACCESS_CAN_REORDER
+    * BEFORE ir3_optimize_loop / nir_opt_access so ir3 preamble hoisting can preload them via stc. */
+   a840_promote_readonly_ssbo_can_reorder(nir);
+
+   /* sys030 (NativeMetal 3f4984c): expand Mesa NIR frontend optimization passes matching Turnip/ir3. */
+   const nir_opt_peephole_select_options peephole_opts = {
+      .limit = 16,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = true,
+      .discard_ok = true,
+   };
+   NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_opts);
+   NIR_PASS(_, nir, nir_opt_intrinsics);
+   NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
+
    struct ir3_optimize_options opt_opts;
    memset(&opt_opts, 0, sizeof(opt_opts));
    ir3_optimize_loop(compiler, &opt_opts, nir);
 
-   const nir_opt_peephole_select_options peephole_opts = {
-      .limit = 0,
-      .discard_ok = true,
-   };
    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_opts);
+   NIR_PASS(_, nir, nir_opt_sink,
+            (nir_move_options)(nir_move_const_undef | nir_move_copies | nir_move_load_ubo));
 
    const nir_opt_access_options access_opts = {
       .is_vulkan = true,

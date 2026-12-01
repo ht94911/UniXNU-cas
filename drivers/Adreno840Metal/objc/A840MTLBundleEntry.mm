@@ -1263,25 +1263,22 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         if (fsOk) a840_compile_stage_free(&fsSt);
     }
 
-    /* ---- T6b_GMEM_FETCH: 2-draw GMEM FetchedColor probe calibrating UCHE_INV+WFI (fb_lite) vs single-WFI CCU ---- */
+    /* ---- T6b_GMEM_FETCH_192: real icon-scale (192x192 = 36,864 px) 2-draw GMEM FetchedColor probe ----
+     * sys030: sys029 proved 32x32 fb_lite (UCHE_INV only) missed dirty RB CCU cachelines on 180x180
+     * multi-layer desktop icons (32px x 8px black-dot artifact). Test 192x192 directly with Mesa
+     * single-WFI CCU_FLUSH_COLOR | UCHE_INV (zero WAIT_MEM_WRITES) and keep fb_lite=false! */
     bool t6bLiteOk = false;
     if (gmemChainOk) {
+        const uint32_t kDim6b = 192u;
         A840CompiledStage fsSt{};
         A840Ir3StageIoInfo fsIo{};
         A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
         const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeGmemFetchFsSpv,
                                                    sizeof(kProbeGmemFetchFsSpv) / sizeof(uint32_t),
                                                    &fsSt, &fsIo, &fsBo, &fsConst);
-        /* Run two draws in the SAME GMEM pass:
-         *   Draw 0 (after clear (0.25,0.50,0.75,1.0) + CCU_RESOLVE_CLEAN): TILE6_2 fetch + (+0.25,+0.25,0,0) = (0.50,0.75,0.75,1.0)
-         *   Barrier: test ONLY UCHE_INV+WFI (pass 0 = fb_lite), or single-WFI CCU_FLUSH_COLOR|UCHE_INV (pass 1 fallback)
-         *   Draw 1: TILE6_2 fetch + (+0.25,+0.25,0,0) = (0.75,1.00,0.75,1.0) -> BGRA 0xffbf_ffbf!
-         * This directly tests 3D-draw -> GMEM TILE6_2 FetchedColor coherency on real Adreno 840 silicon! */
-        for (int mode = 0; mode < 2 && fsOk; ++mode) {
-            const uint32_t interMask = (mode == 0)
-                ? A840_CACHE_UCHE_INV
-                : (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
-            A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim, kDim, A840_TEX_USAGE_RENDER_TARGET, 0x11u);
+        for (int mode = 1; mode < 2 && fsOk; ++mode) {
+            const uint32_t interMask = (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
+            A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim6b, kDim6b, A840_TEX_USAGE_RENDER_TARGET, 0x11u);
             A840RtBuffer *descBo = nullptr, *sdsBo = nullptr;
             A840RtCmdBuffer *cb = nullptr;
             A840RtStatus st = dst ? a840_rt_cb_create(q, nullptr, &cb) : A840_RT_STATE_ERROR;
@@ -1339,9 +1336,9 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                         a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp);
                         A840RtRenderStateDesc rs{};
                         rs.viewport_count = 1u;
-                        rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                        rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim6b), static_cast<float>(kDim6b), 0.0f, 1.0f};
                         rs.scissor_count = 1u;
-                        rs.scissors[0] = {0u, 0u, kDim, kDim};
+                        rs.scissors[0] = {0u, 0u, kDim6b, kDim6b};
                         rs.line_width = 1.0f;
                         rs.sample_mask = 0xffffu;
                         rs.color_blends[0].write_mask = 0xfu;
@@ -1372,12 +1369,12 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
             uint32_t matched = 0u, px0 = 0u, pxm = 0u;
             if (st == A840_RT_OK && dst && dst->cpu_ptr) {
                 const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
-                for (uint32_t y = 0u; y < kDim; ++y) {
+                for (uint32_t y = 0u; y < kDim6b; ++y) {
                     const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * dst->pitch_bytes);
-                    for (uint32_t x = 0u; x < kDim; ++x) {
+                    for (uint32_t x = 0u; x < kDim6b; ++x) {
                         const uint32_t px = row[x];
                         if (x == 0u && y == 0u) px0 = px;
-                        if (x == 16u && y == 16u) pxm = px;
+                        if (x == 96u && y == 96u) pxm = px;
                         /* 2x (+0.25,+0.25,0,0) on (0.25,0.50,0.75,1.0) = (0.75,1.00,0.75,1.0) -> BGRA 0xffbfffbf */
                         if (a840ProbeCloseU8(px & 0xffu, 0xbf, 3) &&
                             a840ProbeCloseU8((px >> 8) & 0xffu, 0xff, 3) &&
@@ -1388,11 +1385,10 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                     }
                 }
             }
-            const bool passOk = (st == A840_RT_OK && wasGmem && matched == kDim * kDim);
+            const bool passOk = (st == A840_RT_OK && wasGmem && matched == kDim6b * kDim6b);
             char msg[128] = {};
-            snprintf(msg, sizeof(msg), "A840PROBE %s ok=%d m=%u/%u gm=%d px=%08x/%08x st=%d",
-                     mode == 0 ? "T6b_GMEM_FETCH_LITE" : "T6b_GMEM_FETCH_CCU",
-                     passOk ? 1 : 0, matched, kDim * kDim, wasGmem ? 1 : 0, px0, pxm, static_cast<int>(st));
+            snprintf(msg, sizeof(msg), "A840PROBE T6b_GMEM_FETCH_192 ok=%d m=%u/%u gm=%d px=%08x/%08x st=%d",
+                     passOk ? 1 : 0, matched, kDim6b * kDim6b, wasGmem ? 1 : 0, px0, pxm, static_cast<int>(st));
             a840diag::reportText(msg);
             if (cb) a840_rt_cb_release(cb);
             if (sdsBo) a840_rt_buffer_release(sdsBo);

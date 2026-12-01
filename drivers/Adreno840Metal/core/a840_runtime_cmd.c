@@ -29,7 +29,10 @@ enum {
 static bool g_a840_allow_gmem = true;
 static bool g_a840_allow_gmem_multitile = true;
 static bool g_a840_allow_gmem_fbfetch = true;
-static bool g_a840_gmem_fb_lite = true;
+/* sys030: Disabled by default — sys029 desktop screenshot proved omitting CCU_FLUSH_COLOR
+ * leaves dirty RB CCU cachelines unflushed to GMEM SRAM (32px x 8px black-dot artifact on
+ * multi-layer FetchedColor icons). Mesa single-WFI CCU_FLUSH_COLOR|UCHE_INV is coherent. */
+static bool g_a840_gmem_fb_lite = false;
 
 void a840_rt_set_gmem_caps(bool allow_gmem, bool allow_multitile, bool allow_fbfetch)
 {
@@ -166,6 +169,19 @@ struct A840RtRenderEncoder {
     A840GmemBinding gmem_bindings[A840_GMEM_PLANES];
     A840RtBuffer *gmem_draw_ib_bo;
     A840CmdStream draw_cs;
+    /* sys030 (NativeMetal PR #37 bd1636b): per-pass scissor union for GMEM load/store clipping & tile skipping. */
+    bool gmem_cur_sc_valid;
+    bool gmem_scissor_valid;
+    bool gmem_scissor_disqualified;
+    uint32_t gmem_cur_sc_x0;
+    uint32_t gmem_cur_sc_y0;
+    uint32_t gmem_cur_sc_x1;
+    uint32_t gmem_cur_sc_y1;
+    uint32_t gmem_clip_x0;
+    uint32_t gmem_clip_y0;
+    uint32_t gmem_clip_x1;
+    uint32_t gmem_clip_y1;
+    uint32_t gmem_draw_count;
 };
 
 /* ---------- Internal Helpers ---------- */
@@ -4131,6 +4147,19 @@ A840RtStatus a840_rt_render_set_state(A840RtRenderEncoder *enc,
         if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
     }
     }
+    if (enc->using_gmem) {
+        if (desc->scissor_count == 1u && desc->viewport_count <= 1u) {
+            const A840Rect2D *sr = &desc->scissors[0];
+            enc->gmem_cur_sc_valid = true;
+            enc->gmem_cur_sc_x0 = sr->x;
+            enc->gmem_cur_sc_y0 = sr->y;
+            enc->gmem_cur_sc_x1 = sr->x + sr->width;
+            enc->gmem_cur_sc_y1 = sr->y + sr->height;
+        } else {
+            enc->gmem_cur_sc_valid = false;
+            enc->gmem_scissor_disqualified = true;
+        }
+    }
     enc->has_state = true;
     return A840_RT_OK;
 }
@@ -4175,6 +4204,18 @@ A840RtStatus a840_rt_render_set_scissors(A840RtRenderEncoder *enc,
         return st;
     }
     est = a840_cs_emit_pkt4(render_target_cs(enc), A840_REG_GRAS_SC_SCREEN_SCISSOR_0_TL, regs, 2u * count);
+    if (est == A840_EMIT_OK && enc->using_gmem) {
+        if (count == 1u) {
+            enc->gmem_cur_sc_valid = true;
+            enc->gmem_cur_sc_x0 = scissors[0].x;
+            enc->gmem_cur_sc_y0 = scissors[0].y;
+            enc->gmem_cur_sc_x1 = scissors[0].x + scissors[0].width;
+            enc->gmem_cur_sc_y1 = scissors[0].y + scissors[0].height;
+        } else {
+            enc->gmem_cur_sc_valid = false;
+            enc->gmem_scissor_disqualified = true;
+        }
+    }
     return a840_rt_status_from_emit(est);
 }
 
@@ -4242,6 +4283,10 @@ A840RtStatus a840_rt_render_barrier(A840RtRenderEncoder *enc,
     A840RtStatus st = check_render_active(enc);
     if (st != A840_RT_OK) {
         return st;
+    }
+    if (enc->using_gmem && (cache_mask & A840_RT_CACHE_UCHE_CLEAN) != 0u) {
+        /* UAV/storage writes can have side effects outside the scissor rect; disqualify clip. */
+        enc->gmem_scissor_disqualified = true;
     }
     st = ensure_render_headroom(enc, 24u, 0u);
     if (st != A840_RT_OK) {
@@ -4592,6 +4637,28 @@ A840RtStatus a840_rt_render_draw(A840RtRenderEncoder *enc,
     if (desc->index_type != A840_INDEX_NONE) {
         retain_buffer_reserved(cb, desc->index_buffer);
     }
+    if (enc->using_gmem) {
+        enc->gmem_draw_count++;
+        if (!enc->gmem_scissor_disqualified) {
+            if (!enc->gmem_cur_sc_valid) {
+                enc->gmem_scissor_disqualified = true;
+            } else if (enc->gmem_cur_sc_x1 > enc->gmem_cur_sc_x0 &&
+                       enc->gmem_cur_sc_y1 > enc->gmem_cur_sc_y0) {
+                if (!enc->gmem_scissor_valid) {
+                    enc->gmem_clip_x0 = enc->gmem_cur_sc_x0;
+                    enc->gmem_clip_y0 = enc->gmem_cur_sc_y0;
+                    enc->gmem_clip_x1 = enc->gmem_cur_sc_x1;
+                    enc->gmem_clip_y1 = enc->gmem_cur_sc_y1;
+                    enc->gmem_scissor_valid = true;
+                } else {
+                    if (enc->gmem_cur_sc_x0 < enc->gmem_clip_x0) enc->gmem_clip_x0 = enc->gmem_cur_sc_x0;
+                    if (enc->gmem_cur_sc_y0 < enc->gmem_clip_y0) enc->gmem_clip_y0 = enc->gmem_cur_sc_y0;
+                    if (enc->gmem_cur_sc_x1 > enc->gmem_clip_x1) enc->gmem_clip_x1 = enc->gmem_cur_sc_x1;
+                    if (enc->gmem_cur_sc_y1 > enc->gmem_clip_y1) enc->gmem_clip_y1 = enc->gmem_cur_sc_y1;
+                }
+            }
+        }
+    }
     return A840_RT_OK;
 }
 
@@ -4609,75 +4676,196 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
     if (enc->using_gmem) {
         A840RtCmdBuffer *cb = enc->cb;
         A840EmitStatus est;
+        /* sys030 (NativeMetal PR #37 bd1636b): derive 16x4-aligned scissor clip rect when every
+         * stored non-memoryless attachment is Load+Store, no MSAA resolve, and no UBWC. */
+        bool clip_active = false;
+        uint32_t clip_x0 = 0u, clip_y0 = 0u, clip_x1 = 0u, clip_y1 = 0u;
+        const uint32_t pass_w = enc->gmem_plan.pass.width;
+        const uint32_t pass_h = enc->gmem_plan.pass.height;
+        const uint32_t aligned_pass_w = (pass_w + A840_LIMIT_GMEM_ALIGN_W - 1u) & ~(A840_LIMIT_GMEM_ALIGN_W - 1u);
+        const uint32_t aligned_pass_h = (pass_h + A840_LIMIT_GMEM_ALIGN_H - 1u) & ~(A840_LIMIT_GMEM_ALIGN_H - 1u);
+        if (!enc->gmem_scissor_disqualified && enc->gmem_draw_count > 0u &&
+            !enc->gmem_plan.pass.has_msaa_resolve) {
+            bool all_stored_loaded = true;
+            for (i = 0u; i < A840_GMEM_PLANES; ++i) {
+                const A840GmemAttachment *att = &enc->gmem_plan.pass.attachments[i];
+                if (!att->cpp) continue;
+                if (att->ubwc) { all_stored_loaded = false; break; }
+                if (!att->memoryless && att->store != A840_STORE_DONT_CARE &&
+                    att->load != A840_LOAD_LOAD) {
+                    all_stored_loaded = false;
+                    break;
+                }
+            }
+            if (all_stored_loaded) {
+                if (!enc->gmem_scissor_valid) {
+                    /* All draws had empty scissor -> empty clip skips all load/store work! */
+                    clip_active = true;
+                    clip_x0 = clip_x1 = 0u;
+                    clip_y0 = clip_y1 = 0u;
+                } else {
+                    uint32_t sx0 = enc->gmem_clip_x0 < pass_w ? enc->gmem_clip_x0 : pass_w;
+                    uint32_t sy0 = enc->gmem_clip_y0 < pass_h ? enc->gmem_clip_y0 : pass_h;
+                    uint32_t sx1 = enc->gmem_clip_x1 < pass_w ? enc->gmem_clip_x1 : pass_w;
+                    uint32_t sy1 = enc->gmem_clip_y1 < pass_h ? enc->gmem_clip_y1 : pass_h;
+                    if (sx0 >= sx1 || sy0 >= sy1) {
+                        clip_active = true;
+                        clip_x0 = clip_x1 = 0u;
+                        clip_y0 = clip_y1 = 0u;
+                    } else {
+                        clip_x0 = sx0 & ~(A840_LIMIT_GMEM_ALIGN_W - 1u);
+                        clip_y0 = sy0 & ~(A840_LIMIT_GMEM_ALIGN_H - 1u);
+                        clip_x1 = (sx1 + A840_LIMIT_GMEM_ALIGN_W - 1u) & ~(A840_LIMIT_GMEM_ALIGN_W - 1u);
+                        clip_y1 = (sy1 + A840_LIMIT_GMEM_ALIGN_H - 1u) & ~(A840_LIMIT_GMEM_ALIGN_H - 1u);
+                        if (clip_x1 > aligned_pass_w) clip_x1 = aligned_pass_w;
+                        if (clip_y1 > aligned_pass_h) clip_y1 = aligned_pass_h;
+                        if (clip_x0 > 0u || clip_y0 > 0u ||
+                            clip_x1 < aligned_pass_w || clip_y1 < aligned_pass_h) {
+                            clip_active = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (clip_active) {
+            __atomic_fetch_add(&cb->device->gmem_clipped_pass_count, 1u, __ATOMIC_RELAXED);
+        }
         if (!enc->gmem_multitile) {
             st = ensure_cb_headroom(cb, 512u, 24u);
             if (st != A840_RT_OK) {
                 return st;
             }
-            est = emit_gmem_nonbinning_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
-            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            if (clip_active && clip_x0 < clip_x1 && clip_y0 < clip_y1) {
+                const uint32_t rc[2] = {
+                    (clip_x0 & 0xffffu) | ((clip_y0 & 0xffffu) << 16),
+                    ((clip_x1 - 1u) & 0xffffu) | (((clip_y1 - 1u) & 0xffffu) << 16),
+                };
+                est = a840_cs_emit_pkt4(&cb->cs, A840_REG_RB_RESOLVE_CNTL_1, rc, 2u);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            }
+            if (!clip_active || (clip_x0 < clip_x1 && clip_y0 < clip_y1)) {
+                est = emit_gmem_nonbinning_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            } else {
+                __atomic_fetch_add(&cb->device->gmem_tiles_skipped_count, 1u, __ATOMIC_RELAXED);
+            }
             est = emit_gmem_nonbinning_pass_end(&cb->cs);
             if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
             st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
             if (st != A840_RT_OK) return st;
         } else {
             uint32_t tx, ty;
-            uint32_t tiles = enc->gmem_plan.tiles_x * enc->gmem_plan.tiles_y;
-            st = ensure_cb_headroom(cb, 512u + (size_t)tiles * 768u, 32u + (size_t)tiles * 24u);
-            if (st != A840_RT_OK) {
-                return st;
-            }
-            est = emit_gmem_nonbinning_begin(&cb->cs);
-            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+            uint32_t total_tiles = enc->gmem_plan.tiles_x * enc->gmem_plan.tiles_y;
+            uint32_t replayed_tiles = 0u;
+            uint32_t skipped_tiles = 0u;
             for (ty = 0u; ty < enc->gmem_plan.tiles_y; ++ty) {
                 for (tx = 0u; tx < enc->gmem_plan.tiles_x; ++tx) {
-                    est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, tx, ty, NULL);
-                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                    est = a840_emit_gmem_tile_load(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
-                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                    est = a840_emit_gmem_tile_clear(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
-                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                    if (enc->draw_cs.used_dwords > 0u && enc->gmem_draw_ib_bo) {
-                        uint64_t ib_va = enc->gmem_draw_ib_bo->gpu_va;
-                        uint32_t ib_pkt[3];
-                        size_t reloc_at;
-                        if (tx > 0u || ty > 0u) {
-                            /* NativeMetal 9a5ddbd: clear any residual SDS groups before replaying IB2 on tiles k >= 1. */
-                            const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u }; est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
-                            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                        }
-                        if (enc->gmem_has_fbfetch && enc->gmem_any_load_or_clear) {
-                            st = emit_barrier_tx(&cb->cs,
-                                                 A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
-                                                 false, true);
-                            if (st != A840_RT_OK) return st;
-                        }
-                        ib_pkt[0] = (uint32_t)ib_va;
-                        ib_pkt[1] = (uint32_t)(ib_va >> 32);
-                        ib_pkt[2] = (uint32_t)enc->draw_cs.used_dwords;
-                        reloc_at = cb->cs.used_dwords + 1u;
-                        est = a840_cs_emit_pkt7(&cb->cs, A840_CP_INDIRECT_BUFFER, ib_pkt, 3u);
-                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                        if (cb->cs.relocs && cb->cs.reloc_count < cb->cs.reloc_capacity) {
-                            A840Reloc *r = &cb->cs.relocs[cb->cs.reloc_count++];
-                            r->dword_offset = (uint32_t)reloc_at;
-                            r->flags = A840_RELOC_READ;
-                            r->bo_handle = enc->gmem_draw_ib_bo->bo_handle;
-                            r->gpu_va = ib_va;
+                    A840GmemTile t;
+                    if (a840_gmem_tile(&enc->gmem_plan, tx, ty, &t) != A840_EMIT_OK) continue;
+                    if (clip_active) {
+                        uint32_t t_rx1 = (t.x + t.width + A840_LIMIT_GMEM_ALIGN_W - 1u) & ~(A840_LIMIT_GMEM_ALIGN_W - 1u);
+                        uint32_t t_ry1 = (t.y + t.height + A840_LIMIT_GMEM_ALIGN_H - 1u) & ~(A840_LIMIT_GMEM_ALIGN_H - 1u);
+                        if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1 ||
+                            t.x >= clip_x1 || t_rx1 <= clip_x0 ||
+                            t.y >= clip_y1 || t_ry1 <= clip_y0) {
+                            skipped_tiles++;
+                            continue;
                         }
                     }
-                    est = emit_gmem_nonbinning_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
-                    if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                    if (tx + 1u < enc->gmem_plan.tiles_x || ty + 1u < enc->gmem_plan.tiles_y) {
-                        est = a840_emit_gmem_tile_end(&cb->cs);
-                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-                    }
+                    replayed_tiles++;
                 }
             }
-            est = emit_gmem_nonbinning_pass_end(&cb->cs);
-            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
-            if (st != A840_RT_OK) return st;
+            if (skipped_tiles > 0u) {
+                __atomic_fetch_add(&cb->device->gmem_tiles_skipped_count, skipped_tiles, __ATOMIC_RELAXED);
+            }
+            if (replayed_tiles > 0u) {
+                uint32_t replayed_idx = 0u;
+                st = ensure_cb_headroom(cb, 512u + (size_t)replayed_tiles * 768u, 32u + (size_t)replayed_tiles * 24u);
+                if (st != A840_RT_OK) {
+                    return st;
+                }
+                est = emit_gmem_nonbinning_begin(&cb->cs);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                for (ty = 0u; ty < enc->gmem_plan.tiles_y; ++ty) {
+                    for (tx = 0u; tx < enc->gmem_plan.tiles_x; ++tx) {
+                        A840GmemTile t;
+                        if (a840_gmem_tile(&enc->gmem_plan, tx, ty, &t) != A840_EMIT_OK) {
+                            return A840_RT_STATE_ERROR;
+                        }
+                        uint32_t rx0 = t.x;
+                        uint32_t ry0 = t.y;
+                        uint32_t rx1 = (t.x + t.width + A840_LIMIT_GMEM_ALIGN_W - 1u) & ~(A840_LIMIT_GMEM_ALIGN_W - 1u);
+                        uint32_t ry1 = (t.y + t.height + A840_LIMIT_GMEM_ALIGN_H - 1u) & ~(A840_LIMIT_GMEM_ALIGN_H - 1u);
+                        if (clip_active) {
+                            if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1 ||
+                                rx0 >= clip_x1 || rx1 <= clip_x0 ||
+                                ry0 >= clip_y1 || ry1 <= clip_y0) {
+                                continue;
+                            }
+                            if (clip_x0 > rx0) rx0 = clip_x0;
+                            if (clip_y0 > ry0) ry0 = clip_y0;
+                            if (clip_x1 < rx1) rx1 = clip_x1;
+                            if (clip_y1 < ry1) ry1 = clip_y1;
+                        }
+                        est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, tx, ty, NULL);
+                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        if (clip_active) {
+                            const uint32_t rc[2] = {
+                                (rx0 & 0xffffu) | ((ry0 & 0xffffu) << 16),
+                                ((rx1 - 1u) & 0xffffu) | (((ry1 - 1u) & 0xffffu) << 16),
+                            };
+                            est = a840_cs_emit_pkt4(&cb->cs, A840_REG_RB_RESOLVE_CNTL_1, rc, 2u);
+                            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        }
+                        est = a840_emit_gmem_tile_load(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        est = a840_emit_gmem_tile_clear(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        if (enc->draw_cs.used_dwords > 0u && enc->gmem_draw_ib_bo) {
+                            uint64_t ib_va = enc->gmem_draw_ib_bo->gpu_va;
+                            uint32_t ib_pkt[3];
+                            size_t reloc_at;
+                            if (replayed_idx > 0u) {
+                                /* NativeMetal 9a5ddbd: clear any residual SDS groups before replaying IB2 on tiles k >= 1. */
+                                const uint32_t disable_sds[3] = { UINT32_C(1) << 18, 0u, 0u };
+                                est = a840_cs_emit_pkt7(&cb->cs, A840_CP_SET_DRAW_STATE, disable_sds, 3u);
+                                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                            }
+                            if (enc->gmem_has_fbfetch && enc->gmem_any_load_or_clear) {
+                                st = emit_barrier_tx(&cb->cs,
+                                                     A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV,
+                                                     false, true);
+                                if (st != A840_RT_OK) return st;
+                            }
+                            ib_pkt[0] = (uint32_t)ib_va;
+                            ib_pkt[1] = (uint32_t)(ib_va >> 32);
+                            ib_pkt[2] = (uint32_t)enc->draw_cs.used_dwords;
+                            reloc_at = cb->cs.used_dwords + 1u;
+                            est = a840_cs_emit_pkt7(&cb->cs, A840_CP_INDIRECT_BUFFER, ib_pkt, 3u);
+                            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                            if (cb->cs.relocs && cb->cs.reloc_count < cb->cs.reloc_capacity) {
+                                A840Reloc *r = &cb->cs.relocs[cb->cs.reloc_count++];
+                                r->dword_offset = (uint32_t)reloc_at;
+                                r->flags = A840_RELOC_READ;
+                                r->bo_handle = enc->gmem_draw_ib_bo->bo_handle;
+                                r->gpu_va = ib_va;
+                            }
+                        }
+                        est = emit_gmem_nonbinning_tile_store(&cb->cs, &enc->gmem_plan, enc->gmem_bindings);
+                        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        replayed_idx++;
+                        if (replayed_idx < replayed_tiles) {
+                            est = a840_emit_gmem_tile_end(&cb->cs);
+                            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                        }
+                    }
+                }
+                est = emit_gmem_nonbinning_pass_end(&cb->cs);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                st = emit_barrier_tx(&cb->cs, A840_CACHE_UCHE_INV, false, true);
+                if (st != A840_RT_OK) return st;
+            }
+            (void)total_tiles;
             __atomic_fetch_add(&cb->device->gmem_multitile_count, 1u, __ATOMIC_RELAXED);
         }
         __atomic_fetch_add(&cb->device->gmem_pass_count, 1u, __ATOMIC_RELAXED);

@@ -968,6 +968,19 @@ void a840_rt_device_gmem_stats(A840RtDevice *device,
     if (out_multitile_passes) *out_multitile_passes = __atomic_load_n(&device->gmem_multitile_count, __ATOMIC_RELAXED);
 }
 
+void a840_rt_device_gmem_clip_stats(A840RtDevice *device,
+                                    uint64_t *out_clipped_passes,
+                                    uint64_t *out_tiles_skipped)
+{
+    if (!device) {
+        if (out_clipped_passes) *out_clipped_passes = 0u;
+        if (out_tiles_skipped) *out_tiles_skipped = 0u;
+        return;
+    }
+    if (out_clipped_passes) *out_clipped_passes = __atomic_load_n(&device->gmem_clipped_pass_count, __ATOMIC_RELAXED);
+    if (out_tiles_skipped) *out_tiles_skipped = __atomic_load_n(&device->gmem_tiles_skipped_count, __ATOMIC_RELAXED);
+}
+
 void a840_rt_device_set_bo_pool_enabled(A840RtDevice *device, bool enabled)
 {
     if (!device) {

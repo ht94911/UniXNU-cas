@@ -2016,7 +2016,10 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
             const bool isLargeWide = (surfArea >= UINT64_C(512) * 512u) &&
                 passDesc.color_targets[0] && passDesc.color_targets[0]->format_caps &&
                 passDesc.color_targets[0]->format_caps->block_bits >= 64u;
-            if (isSmallDirty || (isHalfDirty && !isFetchedColor) || (isLargeWide && !isFetchedColor)) {
+            /* sys030 (NativeMetal PR #37): clipped GMEM handles small localized FetchedColor passes
+             * on-chip (loading/storing only the 16x4-aligned scissor rect and skipping outside tiles)
+             * with zero WAIT_MEM_WRITES, while non-FetchedColor partial updates still fast-path SYSMEM. */
+            if ((isSmallDirty && !isFetchedColor) || (isHalfDirty && !isFetchedColor) || (isLargeWide && !isFetchedColor)) {
                 passDesc.prefer_sysmem = true;
             }
         }

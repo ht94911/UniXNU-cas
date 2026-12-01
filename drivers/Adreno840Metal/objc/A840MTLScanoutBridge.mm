@@ -15,6 +15,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -170,6 +172,25 @@ static void *a840GopScanoutThreadMain(void *rawArg)
     delete args;
 
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    /* sys030 (NativeMetal PR #58 / AdrenoMetal PR #84): run dedicated 120Hz scanout presentation
+     * thread with Mach real-time constraints so shader compiles never preempt scanout. */
+    {
+        mach_timebase_info_data_t tb{};
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0u) {
+            auto nsToAbs = [&](uint64_t ns) -> uint32_t {
+                return static_cast<uint32_t>((ns * static_cast<uint64_t>(tb.denom)) / static_cast<uint64_t>(tb.numer));
+            };
+            thread_time_constraint_policy_data_t tc{};
+            tc.period = nsToAbs(UINT64_C(8333333));
+            tc.computation = nsToAbs(UINT64_C(2000000));
+            tc.constraint = nsToAbs(UINT64_C(4000000));
+            tc.preemptible = 1;
+            (void)thread_policy_set(mach_thread_self(),
+                                    THREAD_TIME_CONSTRAINT_POLICY,
+                                    reinterpret_cast<thread_policy_t>(&tc),
+                                    THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+        }
+    }
     sleep(2);
 
     @autoreleasepool {
@@ -499,12 +520,13 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                     static uint32_t pfReportCount = 0u;
                     if (ok && frames > 50u && ((pfReportCount++ % 5u) == 0u)) {
                         uint64_t ioH = 0u, ioM = 0u, ioB = 0u, fbE = 0u, fbS = 0u, cpN = 0u, cpUs = 0u;
-                        uint64_t dcH = 0u, dcM = 0u, sdH = 0u, srH = 0u, gmP = 0u, smP = 0u, mtP = 0u;
+                        uint64_t dcH = 0u, dcM = 0u, sdH = 0u, srH = 0u, gmP = 0u, smP = 0u, mtP = 0u, clP = 0u, clT = 0u;
                         uint64_t fuOk = 0u, fuTgt = 0u, fuAct = 0u, fuOth = 0u;
                         [device fusedRenderStatsOk:&fuOk rejectTarget:&fuTgt rejectAction:&fuAct rejectFlush:&fuOth];
                         [device surfaceIdleCacheStatsHits:&ioH misses:&ioM cachedBytes:&ioB];
                         [device fbBarrierStatsEmitted:&fbE skipped:&fbS];
                         a840_rt_device_gmem_stats(device.runtime, &gmP, &smP, &mtP);
+                        a840_rt_device_gmem_clip_stats(device.runtime, &clP, &clT);
                         if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:diskHits:diskMisses:seedHits:stageRamHits:)]) {
                             [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs diskHits:&dcH diskMisses:&dcM seedHits:&sdH stageRamHits:&srH];
                         } else if ([device.pipelineProvider respondsToSelector:@selector(compileStatsCount:totalUs:diskHits:diskMisses:)]) {
@@ -513,15 +535,14 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                             [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs];
                         }
                         char msg2[192] = {};
-                        snprintf(msg2, sizeof(msg2), "PF2 gm=%llu/%llu/%llu fu=%llu/%llu/%llu/%llu io=%llu/%llu/%lluM fb=%llu/%llu cp=%llu/%llums dc=%llu/%llu sd=%llu/%llu",
+                        snprintf(msg2, sizeof(msg2), "PF2 gm=%llu/%llu/%llu cl=%llu/%llu fb=%llu/%llu cp=%llu/%llums sd=%llu/%llu io=%llu/%llu",
                                  (unsigned long long)gmP, (unsigned long long)smP, (unsigned long long)mtP,
-                                 (unsigned long long)fuOk, (unsigned long long)fuTgt, (unsigned long long)fuAct, (unsigned long long)fuOth,
-                                 (unsigned long long)ioH, (unsigned long long)ioM,
-                                 (unsigned long long)(ioB >> 20u),
+                                 (unsigned long long)clP, (unsigned long long)clT,
                                  (unsigned long long)fbE, (unsigned long long)fbS,
                                  (unsigned long long)cpN, (unsigned long long)(cpUs / 1000u),
-                                 (unsigned long long)dcH, (unsigned long long)dcM,
-                                 (unsigned long long)sdH, (unsigned long long)srH);
+                                 (unsigned long long)sdH, (unsigned long long)srH,
+                                 (unsigned long long)ioH, (unsigned long long)ioM);
+                        (void)fuOk; (void)fuTgt; (void)fuAct; (void)fuOth; (void)ioB; (void)dcH; (void)dcM;
                         a840diag::reportText(msg2);
                     }
                     lastReportUs = tEndUs;
