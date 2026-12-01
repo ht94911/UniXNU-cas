@@ -1863,7 +1863,7 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
             if (st10 == A840_RT_OK) st10 = a840_rt_cb_create(q, nullptr, &cb10);
             if (st10 == A840_RT_OK) {
                 A840RtRenderPassDesc rp10{};
-                rp10.width = kDim; rp10.height = kDim; rp10.color_count = 1u;
+                rp10.color_count = 1u;
                 rp10.color_targets[0] = dst;
                 rp10.color_load_action[0] = A840_RT_LOAD_CLEAR;
                 rp10.color_store_action[0] = A840_RT_STORE_STORE;
