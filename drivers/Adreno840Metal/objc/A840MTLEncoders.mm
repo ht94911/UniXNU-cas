@@ -2016,10 +2016,18 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
             const bool isLargeWide = (surfArea >= UINT64_C(512) * 512u) &&
                 passDesc.color_targets[0] && passDesc.color_targets[0]->format_caps &&
                 passDesc.color_targets[0]->format_caps->block_bits >= 64u;
-            /* sys030 (NativeMetal PR #37): clipped GMEM handles small localized FetchedColor passes
-             * on-chip (loading/storing only the 16x4-aligned scissor rect and skipping outside tiles)
-             * with zero WAIT_MEM_WRITES, while non-FetchedColor partial updates still fast-path SYSMEM. */
-            if ((isSmallDirty && !isFetchedColor) || (isHalfDirty && !isFetchedColor) || (isLargeWide && !isFetchedColor)) {
+            /* sys031 (NativeMetal PR #36 f66b2d2 + PR #37): pure 1x color LOAD+STORE passes with
+             * no FetchedColor and no depth/stencil avoid full-surface GMEM LOAD+STORE DRAM copies
+             * by rendering directly in SYSMEM (hot in SLC/CCU); all CLEAR/DONT_CARE/memoryless/DS/
+             * FetchedColor (Liquid Glass) passes stay on-chip in GMEM with scissor clipping. */
+            const bool isPureColorLoadStore = (!isFetchedColor &&
+                                               passDesc.color_count == 1u &&
+                                               !passDesc.depth_target &&
+                                               !passDesc.stencil_target);
+            if (isPureColorLoadStore ||
+                (isSmallDirty && !isFetchedColor) ||
+                (isHalfDirty && !isFetchedColor) ||
+                (isLargeWide && !isFetchedColor)) {
                 passDesc.prefer_sysmem = true;
             }
         }

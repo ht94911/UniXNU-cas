@@ -24,8 +24,10 @@
 #include "a840_system_cache_store.h"
 #include "../pack/a840_system_pack_builder.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <pthread.h>
@@ -700,6 +702,151 @@ static int create_unix_listener(const char *socket_path)
     return fd;
 }
 
+
+/* sys031 (UniXNU e23dc5a / 471976d): Apple IconServices persists rendered icon bitmaps on
+ * Data27 across boots, so icons rendered by an older GPU build stay corrupted after the
+ * driver is fixed. Once per build stamp, clear ONLY the IconServices render caches (never
+ * user data) and prepare a world-writable persistent disk IR3 cache dir on Data27. */
+#define A840_ICON_CACHE_BUILD_ID "a840-sys031-wfi-ccu-v1"
+
+static void a840_mkdir_p_mode(const char *path, mode_t mode)
+{
+    char buf[PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0u || len >= sizeof(buf)) return;
+    memcpy(buf, path, len + 1u);
+    for (size_t i = 1u; i < len; ++i) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            (void)mkdir(buf, 0755);
+            buf[i] = '/';
+        }
+    }
+    (void)mkdir(buf, mode);
+    (void)chmod(buf, mode);
+}
+
+static uint32_t a840_rm_tree_bounded(const char *path, unsigned depth)
+{
+    struct stat st;
+    if (depth > 8u || lstat(path, &st) != 0) return 0u;
+    if (!S_ISDIR(st.st_mode)) {
+        return (unlink(path) == 0) ? 1u : 0u;
+    }
+    uint32_t removed = 0u;
+    DIR *dir = opendir(path);
+    if (dir) {
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char child[PATH_MAX];
+            int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+            if (n > 0 && (size_t)n < sizeof(child)) {
+                removed += a840_rm_tree_bounded(child, depth + 1u);
+            }
+        }
+        (void)closedir(dir);
+    }
+    if (rmdir(path) == 0) removed++;
+    return removed;
+}
+
+static void a840_refresh_stale_icon_caches_once(void)
+{
+    a840_mkdir_p_mode("/private/var/db/unixnu", 0755);
+    a840_mkdir_p_mode("/private/var/db/unixnu/a840-pipe-v2", 0777);
+
+    const char *stamp_path = "/private/var/db/unixnu/a840-icon-cache-build";
+    char cur[128];
+    memset(cur, 0, sizeof(cur));
+    int fd = open(stamp_path, O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, cur, sizeof(cur) - 1u);
+        (void)close(fd);
+        if (n > 0) {
+            while (n > 0 && (cur[n - 1] == '\n' || cur[n - 1] == '\r')) cur[--n] = '\0';
+            if (strcmp(cur, A840_ICON_CACHE_BUILD_ID) == 0) {
+                fprintf(stderr, "A840ICONCACHE refreshed=0 build=%s\n", A840_ICON_CACHE_BUILD_ID);
+                return;
+            }
+        }
+    }
+
+    uint32_t removed = 0u;
+    static const char *const kFixedStores[] = {
+        "/Library/Caches/com.apple.iconservices.store",
+        "/private/var/mobile/Library/Caches/com.apple.IconsCache",
+        "/private/var/mobile/Library/Caches/com.apple.IconServices",
+        "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
+        "/private/var/mobile/Library/Caches/com.apple.iconservices"
+    };
+    for (size_t i = 0u; i < sizeof(kFixedStores) / sizeof(kFixedStores[0]); ++i) {
+        removed += a840_rm_tree_bounded(kFixedStores[i], 0u);
+    }
+
+    DIR *sg = opendir("/private/var/containers/Shared/SystemGroup");
+    if (sg) {
+        struct dirent *de;
+        while ((de = readdir(sg)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            static const char *const kSgSub[] = {
+                "Library/Caches/com.apple.IconsCache",
+                "Library/Caches/com.apple.IconServices",
+                "Library/Caches/com.apple.iconservices.store"
+            };
+            for (size_t j = 0u; j < sizeof(kSgSub) / sizeof(kSgSub[0]); ++j) {
+                char p[PATH_MAX];
+                int n = snprintf(p, sizeof(p), "/private/var/containers/Shared/SystemGroup/%s/%s",
+                                 de->d_name, kSgSub[j]);
+                if (n > 0 && (size_t)n < sizeof(p)) {
+                    removed += a840_rm_tree_bounded(p, 0u);
+                }
+            }
+        }
+        (void)closedir(sg);
+    }
+
+    DIR *vf = opendir("/private/var/folders");
+    if (vf) {
+        struct dirent *d1;
+        while ((d1 = readdir(vf)) != NULL) {
+            if (d1->d_name[0] == '.') continue;
+            char p1[PATH_MAX];
+            int n1 = snprintf(p1, sizeof(p1), "/private/var/folders/%s", d1->d_name);
+            if (n1 <= 0 || (size_t)n1 >= sizeof(p1)) continue;
+            DIR *sub1 = opendir(p1);
+            if (!sub1) continue;
+            struct dirent *d2;
+            while ((d2 = readdir(sub1)) != NULL) {
+                if (d2->d_name[0] == '.') continue;
+                static const char *const kFSub[] = {
+                    "C/com.apple.iconservices",
+                    "C/com.apple.iconservices.store",
+                    "C/com.apple.IconsCache"
+                };
+                for (size_t k = 0u; k < sizeof(kFSub) / sizeof(kFSub[0]); ++k) {
+                    char p2[PATH_MAX];
+                    int n2 = snprintf(p2, sizeof(p2), "%s/%s/%s", p1, d2->d_name, kFSub[k]);
+                    if (n2 > 0 && (size_t)n2 < sizeof(p2)) {
+                        removed += a840_rm_tree_bounded(p2, 0u);
+                    }
+                }
+            }
+            (void)closedir(sub1);
+        }
+        (void)closedir(vf);
+    }
+
+    int wfd = open(stamp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (wfd >= 0) {
+        const char line[] = A840_ICON_CACHE_BUILD_ID "\n";
+        (void)write(wfd, line, sizeof(line) - 1u);
+        (void)close(wfd);
+    }
+    fprintf(stderr, "A840ICONCACHE refreshed=1 removed=%u build=%s\n",
+            removed, A840_ICON_CACHE_BUILD_ID);
+}
+
 int main(int argc, char **argv)
 {
     DaemonOptions opts;
@@ -769,6 +916,9 @@ int main(int argc, char **argv)
 
     if (opts.selftest_mode)
         return run_selftest(&opts);
+
+    if (!opts.once_mode)
+        a840_refresh_stale_icon_caches_once();
 
     if (!opts.socket_path || !opts.socket_path[0]) {
         fprintf(stderr,

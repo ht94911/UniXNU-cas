@@ -504,19 +504,9 @@ static A840RtStatus emit_barrier_tx(A840CmdStream *cs,
             if (est == A840_EMIT_OK && wfi) {
                 est = a840_emit_wfi(cs);
             }
-        } else if (!wait_mem_writes &&
-                   flush_bits == A840_CACHE_CCU_FLUSH_COLOR &&
-                   inv_bits == A840_CACHE_UCHE_INV) {
-            /* Mesa 85fda3b36405 tu_cmd_buffer.cc:371-411 tu6_emit_flushes:
-             * CCU_CLEAN_COLOR -> CACHE_INVALIDATE -> single WFI (no double WFI). */
-            est = emit_rt_cache_events(cs, flush_bits);
-            if (est == A840_EMIT_OK) {
-                est = emit_rt_cache_events(cs, inv_bits);
-            }
-            if (est == A840_EMIT_OK && wfi) {
-                est = a840_emit_wfi(cs);
-            }
         } else {
+            /* sys031: always drain CCU_FLUSH_COLOR via WFI before UCHE_INV (matches sys024
+             * clean icon coherency; avoids UCHE_INV racing in-flight RB/CCU color drains). */
             est = emit_rt_cache_events(cs, flush_bits);
             if (est == A840_EMIT_OK && wait_mem_writes) {
                 est = a840_emit_wait_mem_writes(cs);

@@ -24,6 +24,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <atomic>
+#include <os/lock.h>
 #include <pthread.h>
 #include <cstdio>
 #include <cstdlib>
@@ -160,7 +161,8 @@ static std::string a840AppendCacheSubdir(std::string base)
 
 static std::vector<std::string> a840SandboxWritableCacheDirs(void)
 {
-    /* sys026 (NativeMetal PR #18): broaden writable cache dir candidates for sandboxed daemons. */
+    /* sys031: prefer persistent cross-reboot dir created by root NezhaShaderCompiler
+     * (falls back immediately and pins first writable Sandbox dir if EPERM). */
     std::vector<std::string> dirs;
     auto pushUnique = [&](std::string d) {
         if (d.empty()) return;
@@ -169,6 +171,12 @@ static std::vector<std::string> a840SandboxWritableCacheDirs(void)
         }
         dirs.push_back(std::move(d));
     };
+    {
+        struct stat pst{};
+        if (stat("/private/var/db/unixnu/a840-pipe-v2", &pst) == 0 && S_ISDIR(pst.st_mode)) {
+            pushUnique(std::string("/private/var/db/unixnu/a840-pipe-v2"));
+        }
+    }
 #ifdef _CS_DARWIN_USER_CACHE_DIR
     char cbuf[1024] = {};
     const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, cbuf, sizeof(cbuf));
@@ -232,6 +240,16 @@ static void a840LogDiskCacheWriteOnce(bool ok, int errVal, const std::string &ro
 }
 
 static std::atomic<bool> sDiskCacheWriteDenied{false};
+static os_unfair_lock sPinnedWriteDirLock = OS_UNFAIR_LOCK_INIT;
+static std::string sPinnedWriteDir;
+
+static void a840PinWorkingWriteDir(const std::string &root, bool usingDefaultDirs)
+{
+    if (!usingDefaultDirs || root.empty()) return;
+    os_unfair_lock_lock(&sPinnedWriteDirLock);
+    if (sPinnedWriteDir.empty()) sPinnedWriteDir = root;
+    os_unfair_lock_unlock(&sPinnedWriteDirLock);
+}
 
 static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<uint8_t> &fileBytes)
 {
@@ -247,7 +265,17 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
     bool sawDenied = false;
     std::string lastRoot;
 
-    for (const std::string &root : a840DiskCacheWriteDirs()) {
+    std::vector<std::string> candidateDirs;
+    if (usingDefaultDirs) {
+        os_unfair_lock_lock(&sPinnedWriteDirLock);
+        if (!sPinnedWriteDir.empty()) candidateDirs.push_back(sPinnedWriteDir);
+        os_unfair_lock_unlock(&sPinnedWriteDirLock);
+    }
+    if (candidateDirs.empty()) {
+        candidateDirs = a840DiskCacheWriteDirs();
+    }
+
+    for (const std::string &root : candidateDirs) {
         lastRoot = root;
         const std::string sub = root + "/" + shard;
         if (!a840EnsureDir(sub, 0755)) {
@@ -258,6 +286,7 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
         const std::string finalPath = sub + "/" + hexKey + ".a840pc";
         struct stat st{};
         if (stat(finalPath.c_str(), &st) == 0 && st.st_size > 16) {
+            a840PinWorkingWriteDir(root, usingDefaultDirs);
             a840LogDiskCacheWriteOnce(true, 0, root);
             return;
         }
@@ -289,6 +318,7 @@ static void a840WriteBytesAtomic(const std::string &hexKey, const std::vector<ui
         if (writeOk) {
             (void)chmod(tmpPath.c_str(), 0644);
             if (rename(tmpPath.c_str(), finalPath.c_str()) == 0) {
+                a840PinWorkingWriteDir(root, usingDefaultDirs);
                 a840LogDiskCacheWriteOnce(true, 0, root);
                 return;
             }
@@ -940,6 +970,11 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     return nil;
 }
 
+@interface A840MTLLibrary (A840HashCacheFwd)
+- (BOOL)copyBitCodeHashForFunctionName:(NSString *)name outHash:(uint8_t[32])outHash;
+- (void)storeBitCodeHash:(const uint8_t[32])hash forFunctionName:(NSString *)name;
+@end
+
 @implementation A840MTLFunction {
     NSString *_sourceName;
     NSString *_specializedName;
@@ -1003,12 +1038,15 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 - (const void *)bitCodeHash
 {
     if (!_bitCodeHashReady) {
-        NSData *bc = [self extractBitcodeData];
-        if (bc && bc.length > 0u) {
-            CC_SHA256(bc.bytes, static_cast<CC_LONG>(bc.length), _bitCodeHash);
-        } else {
-            const char *s = _sourceName.UTF8String ?: "";
-            CC_SHA256(s, static_cast<CC_LONG>(std::strlen(s)), _bitCodeHash);
+        if (![_ownerLibrary copyBitCodeHashForFunctionName:_sourceName outHash:_bitCodeHash]) {
+            NSData *bc = [self extractBitcodeData];
+            if (bc && bc.length > 0u) {
+                CC_SHA256(bc.bytes, static_cast<CC_LONG>(bc.length), _bitCodeHash);
+            } else {
+                const char *s = _sourceName.UTF8String ?: "";
+                CC_SHA256(s, static_cast<CC_LONG>(std::strlen(s)), _bitCodeHash);
+            }
+            [_ownerLibrary storeBitCodeHash:_bitCodeHash forFunctionName:_sourceName];
         }
         _bitCodeHashReady = YES;
     }
@@ -1025,6 +1063,11 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 }
 @end
 
+@interface A840MTLLibrary (A840HashCache)
+- (BOOL)copyBitCodeHashForFunctionName:(NSString *)name outHash:(uint8_t[32])outHash;
+- (void)storeBitCodeHash:(const uint8_t[32])hash forFunctionName:(NSString *)name;
+@end
+
 @implementation A840MTLLibrary {
     __weak A840MTLDevice *_device;
     NSDictionary<NSString *, NSNumber *> *_functions;
@@ -1033,6 +1076,8 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     BOOL _shaderValidationEnabled;
     NmbDevice *_parseDevice;
     NmbLibrary *_parsedLib;
+    os_unfair_lock _hashLock;
+    NSMutableDictionary<NSString *, NSData *> *_bitCodeHashCache;
 }
 @synthesize label = _label;
 
@@ -1085,7 +1130,34 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     }
     _functions = [map copy];
     _externNames = [externs copy];
+    _hashLock = OS_UNFAIR_LOCK_INIT;
+    _bitCodeHashCache = [NSMutableDictionary new];
     return self;
+}
+
+- (BOOL)copyBitCodeHashForFunctionName:(NSString *)name outHash:(uint8_t[32])outHash
+{
+    if (!name || !outHash) return NO;
+    os_unfair_lock_lock(&_hashLock);
+    NSData *d = _bitCodeHashCache[name];
+    if (d && d.length == 32u) {
+        std::memcpy(outHash, d.bytes, 32u);
+        os_unfair_lock_unlock(&_hashLock);
+        return YES;
+    }
+    os_unfair_lock_unlock(&_hashLock);
+    return NO;
+}
+
+- (void)storeBitCodeHash:(const uint8_t[32])hash forFunctionName:(NSString *)name
+{
+    if (!name || !hash) return;
+    NSData *d = [NSData dataWithBytes:hash length:32u];
+    os_unfair_lock_lock(&_hashLock);
+    if (_bitCodeHashCache.count < 1024u) {
+        _bitCodeHashCache[name] = d;
+    }
+    os_unfair_lock_unlock(&_hashLock);
 }
 
 - (void)dealloc
@@ -1576,6 +1648,7 @@ static inline uint64_t a840PipeNowUs(void)
 
 @implementation A840MTLNativePipelineProvider {
     NmbDevice *_translator;
+    os_unfair_lock _cacheLock;
     pthread_mutex_t _compileLock;
     BOOL _compileLockInit;
     NSMutableDictionary<NSData *, A840MTLCompiledPlan *> *_renderCache;
@@ -1600,6 +1673,7 @@ static inline uint64_t a840PipeNowUs(void)
         if (pthread_mutex_init(&_compileLock, &mattr) == 0) _compileLockInit = YES;
         (void)pthread_mutexattr_destroy(&mattr);
     }
+    _cacheLock = OS_UNFAIR_LOCK_INIT;
     _renderCache = [NSMutableDictionary new];
     _computeCache = [NSMutableDictionary new];
     _compileCount.store(0u, std::memory_order_relaxed);
@@ -1772,6 +1846,7 @@ static inline uint64_t a840PipeNowUs(void)
 {
     A840RtDevice *rtDev = device ? device.runtime : nullptr;
     if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
+    os_unfair_lock_lock(&_cacheLock);
     if (!rtDev) {
         [_renderCache removeAllObjects];
         [_computeCache removeAllObjects];
@@ -1789,6 +1864,7 @@ static inline uint64_t a840PipeNowUs(void)
         }
         [_computeCache removeObjectsForKeys:dropC];
     }
+    os_unfair_lock_unlock(&_cacheLock);
     if (_compileLockInit) (void)pthread_mutex_unlock(&_compileLock);
 }
 
@@ -2623,15 +2699,32 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     a840AppendCacheLinked(cacheKeyBytes, ffiLinked);
     NSData *cacheKey = [NSData dataWithBytes:cacheKeyBytes.data() length:cacheKeyBytes.size()];
 
+    /* sys031 (NativeMetal PR #55 7623a07): fast lock-free-of-compile cache hit under _cacheLock
+     * so foreground render threads never stall behind 80-150 ms background async shader compiles. */
+    {
+        os_unfair_lock_lock(&_cacheLock);
+        A840MTLCompiledPlan *hit = _computeCache[cacheKey];
+        os_unfair_lock_unlock(&_cacheLock);
+        if (hit) {
+            *descriptor = hit->computeDesc;
+            return hit;
+        }
+    }
+
     if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
     struct CompileUnlockGuard {
         pthread_mutex_t *m;
         ~CompileUnlockGuard() { if (m) (void)pthread_mutex_unlock(m); }
     } compileGuard{_compileLockInit ? &_compileLock : nullptr};
 
-    if (A840MTLCompiledPlan *hit = _computeCache[cacheKey]) {
-        *descriptor = hit->computeDesc;
-        return hit;
+    {
+        os_unfair_lock_lock(&_cacheLock);
+        A840MTLCompiledPlan *hit = _computeCache[cacheKey];
+        os_unfair_lock_unlock(&_cacheLock);
+        if (hit) {
+            *descriptor = hit->computeDesc;
+            return hit;
+        }
     }
 
     std::vector<uint8_t> diskKeyBytes;
@@ -2649,7 +2742,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         diskPlan->computeFunction = fn;
         diskPlan->computeLinkedFunctions = [linkedFunctions copy];
         *descriptor = diskPlan->computeDesc;
+        os_unfair_lock_lock(&_cacheLock);
         if (_computeCache.count < 2048u) _computeCache[cacheKey] = diskPlan;
+        os_unfair_lock_unlock(&_cacheLock);
         if (csFromSeed) _seedHits.fetch_add(1u, std::memory_order_relaxed);
         else _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
         return diskPlan;
@@ -2802,7 +2897,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     descriptor->wg_id_regid = plan->ioInfo[0].cs_wg_id_regid;
     descriptor->linear_dispatch = true;
     plan->computeDesc = *descriptor;
+    os_unfair_lock_lock(&_cacheLock);
     if (_computeCache.count < 2048u) _computeCache[cacheKey] = plan;
+    os_unfair_lock_unlock(&_cacheLock);
     (void)a840SerializePlanToDisk(diskHexKey, plan);
     [self recordCompileDurationUs:(a840PipeNowUs() - tCompStartUs) forDevice:device];
     return plan;
@@ -3224,15 +3321,32 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     a840AppendCacheLinked(cacheKeyBytes, fsLinked);
     NSData *cacheKey = [NSData dataWithBytes:cacheKeyBytes.data() length:cacheKeyBytes.size()];
 
+    /* sys031 (NativeMetal PR #55 7623a07): fast pipeline cache hit under _cacheLock
+     * without waiting for any concurrent background shader compile holding _compileLock. */
+    {
+        os_unfair_lock_lock(&_cacheLock);
+        A840MTLCompiledPlan *hit = _renderCache[cacheKey];
+        os_unfair_lock_unlock(&_cacheLock);
+        if (hit) {
+            *descriptor = hit->graphicsDesc;
+            return hit;
+        }
+    }
+
     if (_compileLockInit) (void)pthread_mutex_lock(&_compileLock);
     struct RpUnlockGuard {
         pthread_mutex_t *m;
         ~RpUnlockGuard() { if (m) (void)pthread_mutex_unlock(m); }
     } rpGuard{_compileLockInit ? &_compileLock : nullptr};
 
-    if (A840MTLCompiledPlan *hit = _renderCache[cacheKey]) {
-        *descriptor = hit->graphicsDesc;
-        return hit;
+    {
+        os_unfair_lock_lock(&_cacheLock);
+        A840MTLCompiledPlan *hit = _renderCache[cacheKey];
+        os_unfair_lock_unlock(&_cacheLock);
+        if (hit) {
+            *descriptor = hit->graphicsDesc;
+            return hit;
+        }
     }
 
     std::vector<uint8_t> rpDiskKeyBytes;
@@ -3263,7 +3377,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     bool rpFromSeed = false;
     if (A840MTLCompiledPlan *diskPlan = a840LoadPlanFromDisk(rpDiskHexKey, NO, device, &rpFromSeed)) {
         *descriptor = diskPlan->graphicsDesc;
+        os_unfair_lock_lock(&_cacheLock);
         if (_renderCache.count < 2048u) _renderCache[cacheKey] = diskPlan;
+        os_unfair_lock_unlock(&_cacheLock);
         if (rpFromSeed) _seedHits.fetch_add(1u, std::memory_order_relaxed);
         else _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
         return diskPlan;
@@ -3371,14 +3487,15 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                     uint32_t v = 0u;
                     const size_t nb = cs[i].bytes.size() < 4u ? cs[i].bytes.size() : 4u;
                     if (nb > 0u) std::memcpy(&v, cs[i].bytes.data(), nb);
+                    if (v == 0u) continue;
                     const int n = cs[i].hasName
-                        ? std::snprintf(out + pos, cap - pos, "%s%.6s:%x", i ? "," : "", cs[i].name.c_str(), v)
-                        : std::snprintf(out + pos, cap - pos, "%s%u:%x", i ? "," : "", cs[i].index, v);
+                        ? std::snprintf(out + pos, cap - pos, "%s%.5s=%x", (pos > 0u && out[pos - 1u] != '[') ? "," : "", cs[i].name.c_str(), v)
+                        : std::snprintf(out + pos, cap - pos, "%s%u=%x", (pos > 0u && out[pos - 1u] != '[') ? "," : "", cs[i].index, v);
                     if (n > 0) pos += static_cast<size_t>(n);
                 }
                 if (pos + 1u < cap) { out[pos++] = ']'; out[pos] = '\0'; }
             };
-            char vcBuf[40] = {}, fcBuf[40] = {};
+            char vcBuf[40] = {}, fcBuf[64] = {};
             fmtConsts([vsFn ownedConstants], vcBuf, sizeof(vcBuf));
             if (hasFs) fmtConsts([fsFn ownedConstants], fcBuf, sizeof(fcBuf));
             else std::snprintf(fcBuf, sizeof(fcBuf), "-");
@@ -3585,7 +3702,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     descriptor->fs_private_buffer = plan->privateBuffers[1];
     descriptor->fs_private_offset = 0u;
     plan->graphicsDesc = *descriptor;
+    os_unfair_lock_lock(&_cacheLock);
     if (_renderCache.count < 2048u) _renderCache[cacheKey] = plan;
+    os_unfair_lock_unlock(&_cacheLock);
     (void)a840SerializePlanToDisk(rpDiskHexKey, plan);
     [self recordCompileDurationUs:(a840PipeNowUs() - tRpStartUs) forDevice:device];
     return plan;
