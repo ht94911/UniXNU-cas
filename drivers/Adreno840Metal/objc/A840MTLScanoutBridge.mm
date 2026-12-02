@@ -298,6 +298,8 @@ static void *a840GopScanoutThreadMain(void *rawArg)
         uint64_t winWaitSum = 0u, winWaitMax = 0u;
         uint64_t lastIdleHash = 0u, lastIdleAddr = 0u, winIdleSamePix = 0u, winIdleSameAddr = 0u;
         uint32_t idleDiagCount = 0u, lastIdlePassSeq = 0u;
+        uint32_t *idlePrevSnap = nullptr;
+        uint32_t idleSnapW = 0u, idleSnapH = 0u;
 
         for (;;) {
             @autoreleasepool {
@@ -577,23 +579,57 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                         a840diag::reportText(msg2);
                     }
                     if (ok && frames > 50u && winAnimFrames == 0u && winFrames >= 5u && ((idleDiagCount++ % 4u) == 0u)) {
+                        /* sys037: 1/4-strided full-screen pixel diff (once per ~8s at static idle only,
+                         * 0 cost during active frames) to pinpoint exact changing region on 10Hz Home Screen. */
+                        uint32_t diffCnt = 0u, bx0 = 0xffffu, by0 = 0xffffu, bx1 = 0u, by1 = 0u;
+                        if (swap.address && swap.width >= 16u && swap.height >= 16u &&
+                            swap.bytes >= swap.stride * swap.height) {
+                            const uint32_t sw = swap.width / 4u, sh = swap.height / 4u;
+                            const bool havePrev = (idlePrevSnap != nullptr && idleSnapW == sw && idleSnapH == sh);
+                            if (!havePrev) {
+                                free(idlePrevSnap);
+                                idlePrevSnap = static_cast<uint32_t *>(malloc((size_t)sw * (size_t)sh * sizeof(uint32_t)));
+                                idleSnapW = idlePrevSnap ? sw : 0u;
+                                idleSnapH = idlePrevSnap ? sh : 0u;
+                            }
+                            if (idlePrevSnap) {
+                                const uint8_t *sBase = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(swap.address));
+                                for (uint32_t sy = 0u; sy < sh; ++sy) {
+                                    const uint32_t py = sy * 4u;
+                                    const uint32_t *row = reinterpret_cast<const uint32_t *>(sBase + (size_t)py * (size_t)swap.stride);
+                                    uint32_t *dst = idlePrevSnap + (size_t)sy * (size_t)sw;
+                                    for (uint32_t sx = 0u; sx < sw; ++sx) {
+                                        const uint32_t px = sx * 4u;
+                                        const uint32_t rgb = row[px] & UINT32_C(0x00ffffff);
+                                        if (havePrev && dst[sx] != rgb) {
+                                            diffCnt++;
+                                            if (px < bx0) bx0 = px;
+                                            if (py < by0) by0 = py;
+                                            if (px > bx1) bx1 = px;
+                                            if (py > by1) by1 = py;
+                                        }
+                                        dst[sx] = rgb;
+                                    }
+                                }
+                            }
+                        }
                         const auto &rp = a840diag::lastRenderPass();
                         const uint32_t curSeq = rp.seq.load(std::memory_order_relaxed);
                         const uint32_t dSeq = curSeq - lastIdlePassSeq;
                         lastIdlePassSeq = curSeq;
                         const uint32_t fl = rp.flags.load(std::memory_order_relaxed);
                         char imsg[128] = {};
-                        snprintf(imsg, sizeof(imsg), "A840IDLE f=%llu same=%llu/%llu addr=%llu dp=%u %ux%u d=%u fmt=%u gm=%u ls=%u/%u",
+                        snprintf(imsg, sizeof(imsg), "A840IDLE f=%llu diff=%u box=%u,%u-%u,%u dp=%u %ux%u d=%u gm=%u",
                                  (unsigned long long)winFrames,
-                                 (unsigned long long)winIdleSamePix, (unsigned long long)winFrames,
-                                 (unsigned long long)winIdleSameAddr,
+                                 diffCnt,
+                                 diffCnt ? bx0 : 0u, diffCnt ? by0 : 0u, bx1, by1,
                                  dSeq,
                                  rp.width.load(std::memory_order_relaxed),
                                  rp.height.load(std::memory_order_relaxed),
                                  rp.draws.load(std::memory_order_relaxed),
-                                 rp.fmt.load(std::memory_order_relaxed),
-                                 fl & 1u, (fl >> 1u) & 0xfu, (fl >> 5u) & 0xfu);
+                                 fl & 1u);
                         a840diag::reportText(imsg);
+                        (void)winIdleSamePix; (void)winIdleSameAddr;
                     }
                     lastReportUs = tEndUs;
                     winFrames = 0u; winAnimFrames = 0u; winAnimDtSum = 0u; winAnimDtMax = 0u;
@@ -604,6 +640,7 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                 (void)bridge;
             }
         }
+        free(idlePrevSnap);
         clearSrcCache();
         if (cachedDstView) a840_rt_texture_release(cachedDstView);
         if (link.closeFn && link.conn) link.closeFn(link.conn);

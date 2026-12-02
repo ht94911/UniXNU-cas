@@ -710,6 +710,7 @@ static int create_unix_listener(const char *socket_path)
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
@@ -880,6 +881,163 @@ static uint32_t a840_wipe_icon_cache_parent(const char *parent_dir, uint32_t *lo
     (void)closedir(dir);
     return total;
 }
+
+#if defined(__APPLE__)
+/* sys037: zero-overhead root-daemon full-system CPU top profiler (every 15s) using XNU
+ * proc_listallpids / proc_pidinfo(PROC_PIDTASKINFO) / proc_name resolved via dlsym so
+ * iOS arm64e SDK builds cleanly with zero private headers. */
+typedef struct {
+    uint64_t pti_virtual_size;
+    uint64_t pti_resident_size;
+    uint64_t pti_total_user;
+    uint64_t pti_total_system;
+    uint64_t pti_threads_user;
+    uint64_t pti_threads_system;
+    int32_t  pti_policy;
+    int32_t  pti_faults;
+    int32_t  pti_pageins;
+    int32_t  pti_cow_faults;
+    int32_t  pti_messages_sent;
+    int32_t  pti_messages_received;
+    int32_t  pti_syscalls_mach;
+    int32_t  pti_syscalls_unix;
+    int32_t  pti_csw;
+    int32_t  pti_threadnum;
+    int32_t  pti_numrunning;
+    int32_t  pti_priority;
+} A840ProcTaskInfo;
+
+typedef struct {
+    int32_t pid;
+    uint64_t cpu_ns;
+} A840TopPrevEntry;
+
+static void a840_top_sample_if_due(void)
+{
+    typedef int (*listallpids_fn)(void *, int);
+    typedef int (*pidinfo_fn)(int, int, uint64_t, void *, int);
+    typedef int (*procname_fn)(int, void *, uint32_t);
+    static int s_init = 0;
+    static listallpids_fn s_list = NULL;
+    static pidinfo_fn s_info = NULL;
+    static procname_fn s_name = NULL;
+    static mach_timebase_info_data_t s_tb = {1u, 1u};
+    static uint64_t s_prev_wall_ns = 0u;
+    static A840TopPrevEntry s_prev[1024];
+    static size_t s_prev_count = 0u;
+
+    if (!s_init) {
+        s_init = 1;
+        s_list = (listallpids_fn)dlsym(RTLD_DEFAULT, "proc_listallpids");
+        s_info = (pidinfo_fn)dlsym(RTLD_DEFAULT, "proc_pidinfo");
+        s_name = (procname_fn)dlsym(RTLD_DEFAULT, "proc_name");
+        if (mach_timebase_info(&s_tb) != KERN_SUCCESS || s_tb.denom == 0u) {
+            s_tb.numer = 1u;
+            s_tb.denom = 1u;
+        }
+    }
+    if (!s_list || !s_info || !s_name) return;
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
+    const uint64_t now_ns = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    if (s_prev_wall_ns != 0u && now_ns >= s_prev_wall_ns &&
+        (now_ns - s_prev_wall_ns) < UINT64_C(15000000000)) {
+        return;
+    }
+    const uint64_t wall_ns = (s_prev_wall_ns != 0u && now_ns > s_prev_wall_ns)
+                             ? (now_ns - s_prev_wall_ns) : 0u;
+
+    int32_t pids[1024];
+    int nbytes = s_list(pids, (int)sizeof(pids));
+    if (nbytes <= 0) return;
+    size_t npids = (size_t)nbytes / sizeof(int32_t);
+    if (npids > 1024u) npids = 1024u;
+
+    A840TopPrevEntry cur[1024];
+    size_t cur_count = 0u;
+    int32_t top_pid[4] = {-1, -1, -1, -1};
+    uint64_t top_ns[4] = {0u, 0u, 0u, 0u};
+    uint64_t sum_user_ns = 0u;
+    uint64_t kern_delta_ns = 0u;
+
+    for (size_t i = 0u; i < npids; ++i) {
+        int32_t pid = pids[i];
+        if (pid < 0) continue;
+        A840ProcTaskInfo ti;
+        memset(&ti, 0, sizeof(ti));
+        int r = s_info(pid, 4 /* PROC_PIDTASKINFO */, 0u, &ti, (int)sizeof(ti));
+        if (r < (int)sizeof(ti)) continue;
+        const uint64_t raw_ticks = ti.pti_total_user + ti.pti_total_system;
+        const uint64_t cpu_ns = (raw_ticks / (uint64_t)s_tb.denom) * (uint64_t)s_tb.numer +
+                                ((raw_ticks % (uint64_t)s_tb.denom) * (uint64_t)s_tb.numer) / (uint64_t)s_tb.denom;
+        if (cur_count < 1024u) {
+            cur[cur_count].pid = pid;
+            cur[cur_count].cpu_ns = cpu_ns;
+            cur_count++;
+        }
+        if (wall_ns == 0u) continue;
+        uint64_t prev_cpu = 0u;
+        int found = 0;
+        for (size_t j = 0u; j < s_prev_count; ++j) {
+            if (s_prev[j].pid == pid) {
+                prev_cpu = s_prev[j].cpu_ns;
+                found = 1;
+                break;
+            }
+        }
+        uint64_t delta = found ? ((cpu_ns >= prev_cpu) ? (cpu_ns - prev_cpu) : 0u) : cpu_ns;
+        if (pid == 0) {
+            kern_delta_ns = delta;
+            continue;
+        }
+        sum_user_ns += delta;
+        for (int k = 0; k < 4; ++k) {
+            if (delta > top_ns[k]) {
+                for (int m = 3; m > k; --m) {
+                    top_ns[m] = top_ns[m - 1];
+                    top_pid[m] = top_pid[m - 1];
+                }
+                top_ns[k] = delta;
+                top_pid[k] = pid;
+                break;
+            }
+        }
+    }
+
+    if (wall_ns > 0u) {
+        const uint64_t u_pct = (sum_user_ns * 100u) / wall_ns;
+        const uint64_t k_pct = (kern_delta_ns * 100u) / wall_ns;
+        char n0[24] = "-", n1[24] = "-", n2[24] = "-", n3[24] = "-";
+        char *names[4] = {n0, n1, n2, n3};
+        uint64_t pcts[4] = {0u, 0u, 0u, 0u};
+        for (int k = 0; k < 4; ++k) {
+            if (top_pid[k] > 0) {
+                char tmp[64];
+                memset(tmp, 0, sizeof(tmp));
+                if (s_name(top_pid[k], tmp, (uint32_t)sizeof(tmp)) > 0 && tmp[0]) {
+                    snprintf(names[k], 24u, "%.10s", tmp);
+                } else {
+                    snprintf(names[k], 24u, "p%d", top_pid[k]);
+                }
+                pcts[k] = (top_ns[k] * 100u) / wall_ns;
+            }
+        }
+        char msg[124];
+        snprintf(msg, sizeof(msg), "A840TOP n=%zu u=%llu%% k=%llu%% %s(%d):%llu %s(%d):%llu %s(%d):%llu %s(%d):%llu",
+                 cur_count, (unsigned long long)u_pct, (unsigned long long)k_pct,
+                 n0, top_pid[0], (unsigned long long)pcts[0],
+                 n1, top_pid[1], (unsigned long long)pcts[1],
+                 n2, top_pid[2], (unsigned long long)pcts[2],
+                 n3, top_pid[3], (unsigned long long)pcts[3]);
+        a840_sc_report_console_and_iokit(msg);
+    }
+
+    memcpy(s_prev, cur, cur_count * sizeof(A840TopPrevEntry));
+    s_prev_count = cur_count;
+    s_prev_wall_ns = now_ns;
+}
+#endif
 
 static void a840_refresh_stale_icon_caches_once(void)
 {
@@ -1066,8 +1224,9 @@ int main(int argc, char **argv)
         fallback_opts.pack_path = NULL;
         cache_store = create_daemon_cache_store(&fallback_opts, abi_fp);
     }
-    if (opts.cache_dir && !cache_store)
-        return EXIT_FAILURE;
+    if (opts.cache_dir && !cache_store) {
+        a840_sc_report_console_and_iokit("A840SC cache_store_init_failed fallback=memonly");
+    }
 
     A840ScIr3BackendConfig bcfg;
     memset(&bcfg, 0, sizeof(bcfg));
@@ -1112,11 +1271,22 @@ int main(int argc, char **argv)
 
     int listen_fd = create_unix_listener(opts.socket_path);
     if (listen_fd < 0) {
+        char smsg[96];
+        snprintf(smsg, sizeof(smsg), "A840SC sock_fail e=%d try=/tmp", errno);
+        a840_sc_report_console_and_iokit(smsg);
+        opts.socket_path = "/tmp/org.unixnu.nezha.shader-compiler.sock";
+        listen_fd = create_unix_listener(opts.socket_path);
+    }
+    if (listen_fd < 0) {
+        char smsg[96];
+        snprintf(smsg, sizeof(smsg), "A840SC sock_tmp_fail e=%d", errno);
+        a840_sc_report_console_and_iokit(smsg);
         a840_sc_service_destroy(svc);
         a840_sc_ir3_backend_destroy(backend);
         a840_system_cache_destroy(cache_store);
         return EXIT_FAILURE;
     }
+    a840_sc_report_console_and_iokit("A840SC READY");
 
     ClientConn *clients = (ClientConn *)calloc(DAEMON_MAX_CLIENTS, sizeof(ClientConn));
     if (!clients) {
@@ -1159,6 +1329,10 @@ int main(int argc, char **argv)
                 break;
         }
 
+#if defined(__APPLE__)
+        if (!opts.once_mode)
+            a840_top_sample_if_due();
+#endif
         struct pollfd pfd;
         pfd.fd = listen_fd;
         pfd.events = POLLIN;
