@@ -902,6 +902,17 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     A840RtTexture *texture = nullptr;
     const A840RtStatus status = a840_rt_texture_create(_runtime, &desc, &texture);
     if (status != A840_RT_OK) return nil;
+    if (texture && texture->format_caps && (texture->format_caps->flags & A840_FORMAT_COMPRESSED) != 0u) {
+        a840diag::recordCompTex(texture->mtl_pixel_format, texture->width, texture->height,
+                                texture->pitch_bytes, texture->tile_mode, 0, 0);
+        if (a840diag::isIconServicesProcess()) {
+            a840diag::icoXray().astc.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
+        const uint32_t tn = a840diag::icoXray().tex.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (tn == 50u || tn == 200u) a840diag::reportIcoXray(1000u + tn);
+    }
     return [[A840MTLTexture alloc] initWithOwner:self native:texture descriptor:descriptor];
 }
 

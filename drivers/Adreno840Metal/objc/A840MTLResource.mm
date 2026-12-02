@@ -919,6 +919,9 @@ static uint32_t a840MapTextureType(MTLTextureType t)
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes
           bytesPerRow:(NSUInteger)rowBytes
 {
+    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
+        a840diag::icoXray().rep.fetch_add(1u, std::memory_order_relaxed);
+    }
     [self transfer:region level:level slice:0 bytes:const_cast<void *>(bytes) rowBytes:rowBytes write:YES];
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice

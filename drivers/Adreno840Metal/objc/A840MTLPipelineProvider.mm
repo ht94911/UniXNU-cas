@@ -439,6 +439,7 @@ static const A840SeedView *a840GetGlobalSeedView(void)
                       mappedBytes, openedPath);
         a840diag::reportText(msg);
     });
+    if (a840diag::isIconServicesProcess()) return nullptr; /* sys035-bisect */ 
     return gA840SeedReady ? &gA840SeedView : nullptr;
 }
 

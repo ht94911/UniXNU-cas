@@ -353,6 +353,9 @@ static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, 
     A840MTLCommandBuffer *cb = self.command;
     [cb useResource:src];
     [cb useWrittenResource:dst];
+    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
+        a840diag::icoXray().c2t.fetch_add(1u, std::memory_order_relaxed);
+    }
     if (!cb.wantsRaw || !size.width || !size.height) return;
     if ([(id)src isKindOfClass:A840MTLTexture.class]) {
         [(A840MTLTexture *)src syncCpuShadowIfNeeded];
@@ -498,6 +501,9 @@ static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, 
 {
     (void)sourceBytesPerImage;
     if (![self checkActive]) return;
+    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
+        a840diag::icoXray().cbt.fetch_add(1u, std::memory_order_relaxed);
+    }
     A840MTLCommandBuffer *cb = self.command;
     [cb useResource:sourceBuffer];
     [cb useWrittenResource:destinationTexture];
@@ -1730,7 +1736,11 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
         } else {
             A840RtRenderPassDesc passDesc = descriptor;
             passDesc.has_memoryless_attachment = false;
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+            passDesc.allow_gmem = false; /* sys035-bisect: pure SYSMEM on iOS */
+#else
             passDesc.allow_gmem = true;
+#endif
             _pendingPassDesc = passDesc;
             _pendingPassValid = YES;
             if (__builtin_expect(a840diag::isMapKitProcess() && passDesc.sample_count > 1u, 0)) {
@@ -1921,6 +1931,9 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 - (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next rejectKind:(int *)rejectKind
 {
     if (rejectKind) *rejectKind = 2;
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+    return NO; /* sys035-bisect: disable intra-CB render pass fusion on iOS */
+#endif
     if (!next || !_pendingPassValid || !_canParkForFusion || _usedFenceOrBarrier || _finalized) return NO;
     if (_native && !a840_rt_render_has_ib2_headroom(_native)) return NO;
     const A840RtRenderPassDesc &prev = _pendingPassDesc;
@@ -3010,7 +3023,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
         if (__builtin_expect(a840diag::isIconServicesProcess(), 0) && _drawCount == 0u) {
             static std::atomic<uint32_t> sIcoLog{0u};
             const uint32_t iidx = sIcoLog.fetch_add(1u, std::memory_order_relaxed);
-            if (iidx < 16u) {
+            if (iidx < 8u) {
                 A840RtTexture *ct0 = (_colorTextureCount > 0u) ? nativeTexture(_colorTextures[0], cb.owner) : nullptr;
                 char msg[96] = {};
                 snprintf(msg, sizeof(msg), "A840ICO #%u %ux%u f=%u t=%u s=%u l=%u/%u gm=%d fbf=%d",
@@ -3022,6 +3035,9 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
                          static_cast<unsigned>(_pendingPassDesc.color_store_action[0]),
                          isGmem ? 1 : 0, isFetchedColor ? 1 : 0);
                 a840diag::reportText(msg);
+            }
+            if (iidx == 0u || iidx == 15u || iidx == 60u || iidx == 150u) {
+                a840diag::reportIcoXray(iidx);
             }
         }
         _drawCount++;

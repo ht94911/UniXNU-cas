@@ -80,6 +80,58 @@ inline bool isIconServicesProcess()
     return sIsIco;
 }
 
+struct IcoXrayStats {
+    std::atomic<uint32_t> tex{0u};
+    std::atomic<uint32_t> astc{0u};
+    std::atomic<uint32_t> ios{0u};
+    std::atomic<uint32_t> rsh{0u};
+    std::atomic<uint32_t> nc{0u};
+    std::atomic<uint32_t> ncSlack{0u};
+    std::atomic<uint32_t> rep{0u};
+    std::atomic<uint32_t> cbt{0u};
+    std::atomic<uint32_t> c2t{0u};
+};
+
+inline IcoXrayStats &icoXray()
+{
+    static IcoXrayStats s;
+    return s;
+}
+
+inline void reportText(const char *text);
+
+inline void reportIcoXray(uint32_t tag)
+{
+    if (!isIconServicesProcess()) return;
+    auto &x = icoXray();
+    char msg[96] = {};
+    snprintf(msg, sizeof(msg), "A840ICOX#%u t=%u a=%u i=%u rs=%u nc=%u/%u rp=%u cb=%u ct=%u",
+             tag,
+             x.tex.load(std::memory_order_relaxed),
+             x.astc.load(std::memory_order_relaxed),
+             x.ios.load(std::memory_order_relaxed),
+             x.rsh.load(std::memory_order_relaxed),
+             x.nc.load(std::memory_order_relaxed),
+             x.ncSlack.load(std::memory_order_relaxed),
+             x.rep.load(std::memory_order_relaxed),
+             x.cbt.load(std::memory_order_relaxed),
+             x.c2t.load(std::memory_order_relaxed));
+    reportText(msg);
+}
+
+inline void recordCompTex(uint32_t fmt, uint32_t w, uint32_t h, uint32_t pitch,
+                          uint32_t tile, int isIos, int isRsh)
+{
+    static std::atomic<uint32_t> sCompLog{0u};
+    const uint32_t idx = sCompLog.fetch_add(1u, std::memory_order_relaxed);
+    if (idx < 6u) {
+        char msg[96] = {};
+        snprintf(msg, sizeof(msg), "A840CMPTX#%u p=%d f=%u %ux%u r=%u t=%u i=%d rs=%d",
+                 idx, (int)getpid(), fmt, w, h, pitch, tile, isIos, isRsh);
+        reportText(msg);
+    }
+}
+
 inline void setAcceleratorPort(unsigned port)
 {
     if (port) gAccelPort.store(port, std::memory_order_release);

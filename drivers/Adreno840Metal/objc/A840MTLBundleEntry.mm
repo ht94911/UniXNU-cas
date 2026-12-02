@@ -1828,14 +1828,15 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
     }
 
     {
-        const bool allowGmem = t5aOk && t5bOk && t6aOk && t8Ok;
-        const bool allowMulti = allowGmem && t7Ok;
-        const bool allowFetch = allowGmem && t6bOk;
-        a840_rt_set_gmem_caps(allowGmem, allowMulti, allowFetch);
-        a840_rt_set_gmem_fb_lite(t6bLiteOk);
+        const bool probeGmem = t5aOk && t5bOk && t6aOk && t8Ok;
+        const bool probeMulti = probeGmem && t7Ok;
+        const bool probeFetch = probeGmem && t6bOk;
+        /* sys035-bisect: force pure SYSMEM globally after probes to binary-bisect icon dots. */
+        a840_rt_set_gmem_caps(false, false, false);
+        a840_rt_set_gmem_fb_lite(false);
         char gmsg[128] = {};
-        snprintf(gmsg, sizeof(gmsg), "A840GMEM_GATES gm=%d mt=%d fb=%d fl=%d",
-                 allowGmem ? 1 : 0, allowMulti ? 1 : 0, allowFetch ? 1 : 0, t6bLiteOk ? 1 : 0);
+        snprintf(gmsg, sizeof(gmsg), "A840GMEM_GATES gm=0 mt=0 fb=0 fl=0 probe=%d%d%d bisect=sys035",
+                 probeGmem ? 1 : 0, probeMulti ? 1 : 0, probeFetch ? 1 : 0);
         a840diag::reportText(gmsg);
     }
 
