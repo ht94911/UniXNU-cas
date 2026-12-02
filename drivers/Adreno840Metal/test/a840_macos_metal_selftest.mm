@@ -214,6 +214,11 @@ static void selftestTimeoutHandler(int sig)
     _exit(124);
 }
 
+@interface NSObject (A840Wave29CameraSPISelftest)
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues pipelineLibrary:(id)pipelineLibrary error:(NSError **)error;
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues functionCache:(id)functionCache error:(NSError **)error;
+@end
+
 int main(int argc, const char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);

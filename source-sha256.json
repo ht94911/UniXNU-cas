@@ -1,7 +1,7 @@
 {
   "branch": "codex/ios27-adreno840-wave12-system-010-20261127",
   "device_verified": false,
-  "file_count": 314,
+  "file_count": 311,
   "files": {
     ".github/workflows/nezha-adreno840-release.yml": {
       "bytes": 7947,
@@ -319,17 +319,9 @@
       "bytes": 25977,
       "sha256": "6f1724c64169527eaf68a7a024f9deccf126aae94cfde7381d4a732e4878ddc8"
     },
-    "ci/patches/mesa/freedreno-tools-nir.patch": {
-      "bytes": 254,
-      "sha256": "77e966b6e9a725892d10889a4d8deeefb03a32ae3a007904868132e56350191f"
-    },
-    "ci/patches/mesa/ir3-darwin-build-id.patch": {
-      "bytes": 734,
-      "sha256": "be3ca7840a16cb7696d8d7e67195c8d097cf0e38a3b5011edc674a5aed9c6975"
-    },
     "ci/release_build_graph.json": {
-      "bytes": 2386,
-      "sha256": "af360e23b0dbda09d46c5f9a751c830ab68978f81362b157942ed4493e4eabff"
+      "bytes": 2387,
+      "sha256": "569017a30aaae35ed048edb4e5a2e52c7e2507857bc3a5abc28f5074f7351bd5"
     },
     "ci/seal_release_outputs.py": {
       "bytes": 1665,
@@ -342,10 +334,6 @@
     "ci/xnu/artifact-recipient.pem": {
       "bytes": 1513,
       "sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7"
-    },
-    "ci/xnu/artifacts.py": {
-      "bytes": 8027,
-      "sha256": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c"
     },
     "contracts/Adreno840CapsContract.md": {
       "bytes": 4042,
@@ -828,8 +816,8 @@
       "sha256": "b2c051e9fcb8596ca1458fa21236deee0fa76bb3be13dc4005575fb9fea1b022"
     },
     "drivers/Adreno840Metal/test/a840_macos_metal_selftest.mm": {
-      "bytes": 55261,
-      "sha256": "2e9ec676ce56d4a33f5f80e1181cb4a593df1791a7ef9598d647de7d77abd0da"
+      "bytes": 55665,
+      "sha256": "28eccdc0c147e7d9828e60883703e823d04c6237f09e6f857176a6f94eecd1b3"
     },
     "drivers/Adreno840Metal/test/test_sys020_e2e.c": {
       "bytes": 11565,
@@ -1269,7 +1257,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "58fc37cd47564f83285e65da969eb848df998f5677d82d4dc897e6bc25ad5659",
+  "manifest_sha256": "4e4a77a38b7014eaacca64ee49f2213b74e609f4f5f84ce749b4055f0559b52c",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1268,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8473360,
+  "total_bytes": 8464750,
   "zero_turnip_verified": true
 }
