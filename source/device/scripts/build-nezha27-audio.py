@@ -90,7 +90,7 @@ def build_native():
  for source in sources:
   relative=str(source.relative_to(SRC)) if source.is_relative_to(SRC) else 'soc/'+str(source.relative_to(soc))
   name=relative.replace('/','_');obj=OUT/(name+'.o');rc=records[source.suffix=='.c']
-  extra=['-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(SRC),'-I',str(smmu),'-I',str(soc/'include'),'-I',str(ROOT/'drivers/QcomXnuUsbDebug/include'),'-I',str(ROOT/'kits/nezha/als'),'-DNEZHA_ALS_NATIVE_OWNER=1','-Wno-unknown-warning-option']
+  extra=['-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(SRC),'-I',str(smmu),'-I',str(soc/'include'),'-I',str(ROOT/'drivers/QcomXnuUsbDebug/include'),'-I',str(SRC/'upstream'),'-I',str(ROOT/'kits/nezha/als'),'-DNEZHA_ALS_NATIVE_OWNER=1','-Wno-unknown-warning-option']
   if source.name=='NezhaAudioTask.c':rc=task_record
   command=helper.compile_command(rc,source,obj,[],extra)
   (OUT/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')

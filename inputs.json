@@ -14,7 +14,7 @@
       "reason": "native-only CI; actual prelink runs locally with reviewed matcher"
     }
   },
-  "device_revision": "ad8092b664fadb9d8d707466c1f41ac4dbc1eb49",
+  "device_revision": "3cc713aa754553315cde51e618bbddd13a33f35a",
   "soc_revision": "unified-cam155-sm8850+spmiV8",
   "xcode": "26.6",
   "files": {
@@ -1406,7 +1406,7 @@
     "source/device/scripts/build-ios27-pmgr.py": "f88a0596937cbf0504922751a3194e3a33bba609f683a415262887d2b64241e4",
     "source/device/scripts/build-nezha27-als-owner.py": "fc9b83797765f8d4ed94284e7c1a1deda53059784c8c7ca9d21a52c979b61cb2",
     "source/device/scripts/build-nezha27-als.py": "a5674473dcb8d092b46a68be38b989e119c10bab6f2a283ccaa55e4070ebfe8e",
-    "source/device/scripts/build-nezha27-audio.py": "05e2ba829a925b74221db93f5a7652614e4ebb27d1965f2b533e08b5ef99c825",
+    "source/device/scripts/build-nezha27-audio.py": "661c2ec7bae73d33d830997021e6a1b80693286ef040c59506d1b95d074e4c94",
     "source/device/scripts/build-nezha27-baseband.py": "53f63f977e768776f638007a55b548064b2a3ce3df605a00ce8e041fcdf75597",
     "source/device/scripts/build-nezha27-bluetooth.py": "91d540e33f87ecdb1aa9684b09d5a2ccc1c7bbc438f34e7539176cd4ac89dc0e",
     "source/device/scripts/build-nezha27-camera-core.py": "c8aaacaf384b8b55be4c32fefb5ac649b527e8e2a75d9136cff392fef117beec",
