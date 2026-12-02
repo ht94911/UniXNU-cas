@@ -69,6 +69,17 @@ inline bool isBackboardProcess()
     return sIsBb;
 }
 
+inline bool isIconServicesProcess()
+{
+    static bool sIsIco = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        sIsIco = (pn && strstr(pn, "iconservices") != nullptr);
+    });
+    return sIsIco;
+}
+
 inline void setAcceleratorPort(unsigned port)
 {
     if (port) gAccelPort.store(port, std::memory_order_release);

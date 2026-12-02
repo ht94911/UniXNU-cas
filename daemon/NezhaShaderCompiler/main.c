@@ -707,7 +707,78 @@ static int create_unix_listener(const char *socket_path)
  * Data27 across boots, so icons rendered by an older GPU build stay corrupted after the
  * driver is fixed. Once per build stamp, clear ONLY the IconServices render caches (never
  * user data) and prepare a world-writable persistent disk IR3 cache dir on Data27. */
-#define A840_ICON_CACHE_BUILD_ID "a840-sys031-wfi-ccu-v1"
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
+
+#define A840_ICON_CACHE_BUILD_ID "a840-sys032-icon-refresh-v2"
+
+static void a840_sc_report_console_and_iokit(const char *line)
+{
+    if (!line || !line[0]) return;
+    fprintf(stderr, "%s\n", line);
+    int cfd = open("/dev/console", O_WRONLY | O_NOCTTY);
+    if (cfd >= 0) {
+        size_t len = strlen(line);
+        (void)write(cfd, line, len);
+        (void)write(cfd, "\n", 1u);
+        (void)close(cfd);
+    }
+#if defined(__APPLE__)
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    if (iokit) {
+        typedef void *(*MatchFn)(const char *);
+        typedef unsigned (*GetSvcFn)(unsigned, void *);
+        typedef int (*OpenFn)(unsigned, unsigned, uint32_t, unsigned *);
+        typedef int (*CloseFn)(unsigned);
+        MatchFn matchFn = (MatchFn)dlsym(iokit, "IOServiceMatching");
+        GetSvcFn getSvcFn = (GetSvcFn)dlsym(iokit, "IOServiceGetMatchingService");
+        OpenFn openFn = (OpenFn)dlsym(iokit, "IOServiceOpen");
+        CloseFn closeFn = (CloseFn)dlsym(iokit, "IOServiceClose");
+        if (matchFn && getSvcFn && openFn && closeFn) {
+            void *matching = matchFn("IOAcceleratorES");
+            unsigned svc = matching ? getSvcFn(0u, matching) : 0u;
+            if (svc) {
+                unsigned conn = 0u;
+                if (openFn(svc, mach_task_self(), 0x4147C02Eu, &conn) == 0 && conn) {
+                    (void)closeFn(conn);
+                }
+                size_t slen = strnlen(line, 88u);
+                for (size_t i = 0u; i < slen; i += 2u) {
+                    unsigned a = ((unsigned char)line[i]) & 0x7fu;
+                    unsigned b = (i + 1u < slen) ? (((unsigned char)line[i + 1u]) & 0x7fu) : 0u;
+                    conn = 0u;
+                    if (openFn(svc, mach_task_self(), 0x41478000u | (a << 7u) | b, &conn) == 0 && conn) {
+                        (void)closeFn(conn);
+                    }
+                }
+            }
+        }
+        (void)dlclose(iokit);
+    }
+#endif
+}
+
+static unsigned a840_sc_pkill_proc(const char *proc_name)
+{
+#if defined(__APPLE__)
+    if (!proc_name || !proc_name[0]) return 0u;
+    char *argv_pkill[] = { (char *)"/usr/bin/pkill", (char *)"-TERM", (char *)"-x", (char *)proc_name, NULL };
+    pid_t pid = 0;
+    if (posix_spawn(&pid, "/usr/bin/pkill", NULL, NULL, argv_pkill, environ) == 0 && pid > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1u : 0u;
+    }
+#else
+    (void)proc_name;
+#endif
+    return 0u;
+}
 
 static void a840_mkdir_p_mode(const char *path, mode_t mode)
 {
@@ -766,38 +837,49 @@ static void a840_refresh_stale_icon_caches_once(void)
         if (n > 0) {
             while (n > 0 && (cur[n - 1] == '\n' || cur[n - 1] == '\r')) cur[--n] = '\0';
             if (strcmp(cur, A840_ICON_CACHE_BUILD_ID) == 0) {
-                fprintf(stderr, "A840ICONCACHE refreshed=0 build=%s\n", A840_ICON_CACHE_BUILD_ID);
+                char msg[96];
+                snprintf(msg, sizeof(msg), "A840ICONCACHE refreshed=0 build=%s", A840_ICON_CACHE_BUILD_ID);
+                a840_sc_report_console_and_iokit(msg);
                 return;
             }
         }
     }
 
     uint32_t removed = 0u;
+    /* sys032 (UniXNU e23dc5a + 3cb1692 + iOS 27 SpringBoard sharedimagecache):
+     * remove ONLY rendered icon bitmap stores; never touch user data or IconState layout. */
     static const char *const kFixedStores[] = {
         "/Library/Caches/com.apple.iconservices.store",
         "/private/var/mobile/Library/Caches/com.apple.IconsCache",
         "/private/var/mobile/Library/Caches/com.apple.IconServices",
         "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
-        "/private/var/mobile/Library/Caches/com.apple.iconservices"
+        "/private/var/mobile/Library/Caches/com.apple.iconservices",
+        "/private/var/mobile/Library/Caches/com.apple.springboard.sharedimagecache",
+        "/private/var/mobile/Library/Caches/com.apple.SpringBoard/IconCache"
     };
     for (size_t i = 0u; i < sizeof(kFixedStores) / sizeof(kFixedStores[0]); ++i) {
         removed += a840_rm_tree_bounded(kFixedStores[i], 0u);
     }
 
-    DIR *sg = opendir("/private/var/containers/Shared/SystemGroup");
-    if (sg) {
+    static const char *const kContainerRoots[] = {
+        "/private/var/containers/Shared/SystemGroup",
+        "/private/var/containers/Data/System"
+    };
+    static const char *const kSgSub[] = {
+        "Library/Caches/com.apple.IconsCache",
+        "Library/Caches/com.apple.IconServices",
+        "Library/Caches/com.apple.iconservices.store",
+        "Library/Caches/com.apple.iconservices"
+    };
+    for (size_t r = 0u; r < sizeof(kContainerRoots) / sizeof(kContainerRoots[0]); ++r) {
+        DIR *sg = opendir(kContainerRoots[r]);
+        if (!sg) continue;
         struct dirent *de;
         while ((de = readdir(sg)) != NULL) {
             if (de->d_name[0] == '.') continue;
-            static const char *const kSgSub[] = {
-                "Library/Caches/com.apple.IconsCache",
-                "Library/Caches/com.apple.IconServices",
-                "Library/Caches/com.apple.iconservices.store"
-            };
             for (size_t j = 0u; j < sizeof(kSgSub) / sizeof(kSgSub[0]); ++j) {
                 char p[PATH_MAX];
-                int n = snprintf(p, sizeof(p), "/private/var/containers/Shared/SystemGroup/%s/%s",
-                                 de->d_name, kSgSub[j]);
+                int n = snprintf(p, sizeof(p), "%s/%s/%s", kContainerRoots[r], de->d_name, kSgSub[j]);
                 if (n > 0 && (size_t)n < sizeof(p)) {
                     removed += a840_rm_tree_bounded(p, 0u);
                 }
@@ -811,6 +893,8 @@ static void a840_refresh_stale_icon_caches_once(void)
         struct dirent *d1;
         while ((d1 = readdir(vf)) != NULL) {
             if (d1->d_name[0] == '.') continue;
+            /* UniXNU 3cb1692: prune /private/var/folders/zz SIP/datavault bucket */
+            if (strcmp(d1->d_name, "zz") == 0) continue;
             char p1[PATH_MAX];
             int n1 = snprintf(p1, sizeof(p1), "/private/var/folders/%s", d1->d_name);
             if (n1 <= 0 || (size_t)n1 >= sizeof(p1)) continue;
@@ -837,14 +921,22 @@ static void a840_refresh_stale_icon_caches_once(void)
         (void)closedir(vf);
     }
 
+    unsigned killed = 0u;
+    if (removed > 0u) {
+        killed += a840_sc_pkill_proc("iconservicesagent");
+        killed += a840_sc_pkill_proc("iconservicesd");
+    }
+
     int wfd = open(stamp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (wfd >= 0) {
         const char line[] = A840_ICON_CACHE_BUILD_ID "\n";
         (void)write(wfd, line, sizeof(line) - 1u);
         (void)close(wfd);
     }
-    fprintf(stderr, "A840ICONCACHE refreshed=1 removed=%u build=%s\n",
-            removed, A840_ICON_CACHE_BUILD_ID);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "A840ICONCACHE refreshed=1 rm=%u kill=%u v=sys032-v2",
+             removed, killed);
+    a840_sc_report_console_and_iokit(msg);
 }
 
 int main(int argc, char **argv)

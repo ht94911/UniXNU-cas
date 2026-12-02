@@ -7,6 +7,7 @@
 
 #include <dlfcn.h>
 #include <mach/error.h>
+#include <mach/mach_time.h>
 #include <mach/vm_types.h>
 #include <sched.h>
 #include <time.h>
@@ -308,8 +309,15 @@ static A840TransportStatus unmapMemory(void *cookie, uint32_t token)
         const uint64_t startNs = static_cast<uint64_t>(startTs.tv_sec) * 1000000000ull +
                                  static_cast<uint64_t>(startTs.tv_nsec);
         constexpr uint64_t kBusyDeadlineNs = 5000000000ull;
+        /* sys032: avoid XNU usleep(100) timer-coalescing multi-ms stalls on 25k submit_busy hits;
+         * use 64x sched_yield() + exact non-coalesced mach_wait_until(+50us). */
+        static mach_timebase_info_data_t sTb{0u, 0u};
+        if (sTb.denom == 0u) (void)mach_timebase_info(&sTb);
+        const uint64_t waitTicks50us = (sTb.numer > 0u)
+            ? ((UINT64_C(50000) * sTb.denom) / sTb.numer)
+            : UINT64_C(1200);
         for (uint32_t attempt = 0u; status == A840_TRANSPORT_BUSY; ++attempt) {
-            if (attempt < 32u) {
+            if (attempt < 64u) {
                 sched_yield();
             } else {
                 struct timespec nowTs{};
@@ -319,7 +327,7 @@ static A840TransportStatus unmapMemory(void *cookie, uint32_t token)
                 if (nowNs >= startNs && (nowNs - startNs) >= kBusyDeadlineNs) {
                     break;
                 }
-                usleep(100);
+                (void)mach_wait_until(mach_absolute_time() + (waitTicks50us ? waitTicks50us : 1u));
             }
             status = [self callOnce:method input:input size:inBytes output:output size:outBytes];
         }

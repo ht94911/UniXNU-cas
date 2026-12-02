@@ -1402,6 +1402,163 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
                 t6bOk = true;
             }
         }
+        /* ---- T6c_ICON_180_TILED: exact iOS 27 icon geometry (180x180 unaligned TILE6_3 + 3-draw GMEM FetchedColor) ---- */
+        if (fsOk && fsBo && t6bOk) {
+            constexpr uint32_t kDim6c = 180u;
+            A840RtTexture *tiledDst = nullptr;
+            A840RtTexture *linRead = nullptr;
+            A840RtBuffer *descBo = nullptr;
+            A840RtBuffer *sdsBo = nullptr;
+            A840RtCmdBuffer *cb = nullptr;
+            A840RtStatus st = A840_RT_OK;
+            bool wasGmem = false;
+            A840RtTextureDesc td{};
+            td.mtl_pixel_format = static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm);
+            td.tex_type = A840_TEX_2D;
+            td.width = kDim6c; td.height = kDim6c; td.depth = 1u;
+            td.array_layers = 1u; td.mip_levels = 1u; td.samples = 1u;
+            td.tile_mode = A840_TILE_TILED;
+            td.usage_flags = A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ;
+            A840RtTextureDesc ld = td;
+            ld.tile_mode = A840_TILE_LINEAR;
+            ld.usage_flags = A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ;
+            if (a840_rt_texture_create(rtDev, &td, &tiledDst) == A840_RT_OK &&
+                a840_rt_texture_create(rtDev, &ld, &linRead) == A840_RT_OK &&
+                a840_rt_buffer_create(rtDev, 4096u, A840_BUF_USAGE_CPU_VISIBLE | A840_BUF_USAGE_UNIFORM, &descBo) == A840_RT_OK &&
+                a840_rt_buffer_create(rtDev, 4096u, A840_BUF_USAGE_CPU_VISIBLE, &sdsBo) == A840_RT_OK &&
+                a840_rt_cb_create(rtDev, queue, &cb) == A840_RT_OK) {
+                std::memset(linRead->cpu_ptr, 0x22, static_cast<size_t>(linRead->pitch_bytes) * kDim6c);
+                A840RtRenderPassDesc rp{};
+                rp.color_count = 1u;
+                rp.color_targets[0] = tiledDst;
+                rp.color_load_action[0] = A840_RT_LOAD_CLEAR;
+                rp.color_store_action[0] = A840_RT_STORE_STORE;
+                rp.color_clear[0] = true;
+                rp.color_clear_is_f32[0] = true;
+                rp.color_clear_rgba_f32[0][0] = 0.0f;
+                rp.color_clear_rgba_f32[0][1] = 0.25f;
+                rp.color_clear_rgba_f32[0][2] = 0.75f;
+                rp.color_clear_rgba_f32[0][3] = 1.0f;
+                rp.allow_gmem = true;
+                rp.uses_fbfetch = true;
+                A840RtRenderEncoder *re = nullptr;
+                st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+                if (st == A840_RT_OK && re) {
+                    wasGmem = a840_rt_render_is_gmem(re);
+                    uint32_t gOff = 0u, gPitch = 0u;
+                    if (wasGmem && a840_rt_render_get_gmem_color_slice(re, 0u, &gOff, &gPitch)) {
+                        auto *dCpu = static_cast<uint8_t *>(descBo->cpu_ptr);
+                        std::memset(dCpu, 0, 4096u);
+                        uint32_t tw[A840_TEX_CONST_DWORDS];
+                        std::memcpy(tw, tiledDst->tex_const, sizeof(tw));
+                        tw[0] = gOff;
+                        tw[1] = (A840_TEX_2D << A840_TEX_1_TYPE_SHIFT) | (1u << A840_TEX_1_DEPTH_SHIFT);
+                        tw[3] = (tw[3] & ~(UINT32_C(3) << A840_TEX_3_SWAP_SHIFT)) | (A840_WZYX << A840_TEX_3_SWAP_SHIFT);
+                        tw[4] = (tw[4] & A840_TEX_4_SRGB) | UINT32_C(2) /* TILE6_2 */;
+                        tw[5] = 0u; tw[6] = gPitch * 8u; tw[7] = 0u; tw[8] = 0u;
+                        std::memcpy(dCpu + 0u, tw, sizeof(tw));
+                        uint64_t setVas[ADRENO_COMPILE_MAX_BIND_SETS] = {};
+                        setVas[0] = descBo->gpu_va;
+                        A840CmdStream sdsCs{};
+                        a840_cs_init(&sdsCs, static_cast<uint32_t *>(sdsBo->cpu_ptr), 1024u, nullptr, 0u);
+                        (void)a840_gfx_sds_emit_bindless(&sdsCs, 1u, setVas);
+                        if (fsConst && fsSt.const_data_dwords > 0u && fsIo.imm_offset_vec4 != UINT32_MAX) {
+                            A840GfxConstUpload up{};
+                            up.stage = A840_STAGE_FRAGMENT;
+                            up.dst_vec4 = fsIo.imm_offset_vec4;
+                            up.count_vec4 = (fsSt.const_data_dwords + 3u) / 4u;
+                            up.constlen_vec4 = fsSt.constlen_vec4;
+                            up.words = fsSt.const_data_words;
+                            (void)a840_gfx_sds_emit_consts(&sdsCs, &up);
+                        }
+                        if (a840_rt_render_consume_gmem_blit_clean(re)) {
+                            st = a840_rt_render_barrier(re, A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_UCHE_INV, false, true);
+                        }
+                        A840RtGraphicsProgramDesc gp{};
+                        gp.emit_desc.vs.stage = &vsSt;
+                        gp.emit_desc.vs.code_va = vsBo->gpu_va;
+                        gp.emit_desc.fs.stage = &fsSt;
+                        gp.emit_desc.fs.code_va = fsBo->gpu_va;
+                        gp.emit_desc.vertex_id = vsIo.vertex_id_regid;
+                        gp.emit_desc.position = vsIo.position_regid;
+                        gp.emit_desc.fs_inputs = fsIo.fs_inputs;
+                        gp.emit_desc.color_count = 1u;
+                        gp.emit_desc.colors[0] = fsIo.color_outputs[0];
+                        gp.vs_code_buffer = vsBo; gp.fs_code_buffer = fsBo;
+                        A840RtRenderStateDesc rs{};
+                        rs.viewport_count = 1u;
+                        rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kDim6c), static_cast<float>(kDim6c), 0.0f, 1.0f};
+                        rs.scissor_count = 1u;
+                        rs.scissors[0] = {0u, 0u, kDim6c, kDim6c};
+                        rs.line_width = 1.0f; rs.sample_mask = 0xffffu;
+                        rs.color_blends[0].write_mask = 0xfu;
+                        rs.raster_order_feedback = true;
+                        A840RtSdsGroupDesc grp{};
+                        grp.group_id = 0u;
+                        grp.enable_mask = A840_SDS_SYSMEM | A840_SDS_GMEM;
+                        grp.state_dwords = static_cast<uint32_t>(sdsCs.used_dwords);
+                        grp.state_buffer = sdsBo;
+                        A840RtDrawDesc dd{};
+                        dd.primitive = A840_PRIM_TRIANGLES; dd.index_type = A840_INDEX_NONE;
+                        dd.count = 3u; dd.instance_count = 1u;
+                        if (st == A840_RT_OK) st = a840_rt_render_set_program(re, &gp);
+                        if (st == A840_RT_OK) st = a840_rt_render_set_state(re, &rs);
+                        if (st == A840_RT_OK) st = a840_rt_render_retain_buffer(re, descBo);
+                        if (st == A840_RT_OK) st = a840_rt_render_set_sds(re, &grp, 1u);
+                        /* 3 consecutive FetchedColor draws (+0.25,+0.25,0,0 each -> (0.75, 1.00, 0.75, 1.0) = 0xffbfffbf) */
+                        if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                        if (st == A840_RT_OK) st = a840_rt_render_barrier(re, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, false, true);
+                        if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                        if (st == A840_RT_OK) st = a840_rt_render_barrier(re, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, false, true);
+                        if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                        if (st == A840_RT_OK) st = a840_rt_render_end_pass(re);
+                    }
+                    a840_rt_render_destroy(re);
+                }
+                if (st == A840_RT_OK) {
+                    A840RtBlitEncoder *be = nullptr;
+                    st = a840_rt_cb_begin_blit(cb, &be);
+                    if (st == A840_RT_OK && be) {
+                        A840Rect2D r{0u, 0u, kDim6c, kDim6c};
+                        st = a840_rt_blit_barrier(be, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, true);
+                        if (st == A840_RT_OK) st = a840_rt_blit_copy_texture_2d(be, tiledDst, r, linRead, r, false);
+                        if (st == A840_RT_OK) st = a840_rt_blit_end(be);
+                        a840_rt_blit_destroy(be);
+                    }
+                }
+                if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+                if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+            }
+            uint32_t matched = 0u, badX = 999u, badY = 999u, badPx = 0u;
+            if (st == A840_RT_OK && linRead && linRead->cpu_ptr) {
+                const auto *base = static_cast<const uint8_t *>(linRead->cpu_ptr);
+                for (uint32_t y = 0u; y < kDim6c; ++y) {
+                    const auto *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * linRead->pitch_bytes);
+                    for (uint32_t x = 0u; x < kDim6c; ++x) {
+                        const uint32_t px = row[x];
+                        if (a840ProbeCloseU8(px & 0xffu, 0xbf, 3) &&
+                            a840ProbeCloseU8((px >> 8) & 0xffu, 0xff, 3) &&
+                            a840ProbeCloseU8((px >> 16) & 0xffu, 0xbf, 3) &&
+                            a840ProbeCloseU8((px >> 24) & 0xffu, 0xff, 2)) {
+                            ++matched;
+                        } else if (badX == 999u) {
+                            badX = x; badY = y; badPx = px;
+                        }
+                    }
+                }
+            }
+            const bool passOk = (st == A840_RT_OK && wasGmem && matched == kDim6c * kDim6c);
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840PROBE T6c_ICON_180_TILED ok=%d m=%u/%u gm=%d bad=%u,%u:%08x st=%d",
+                     passOk ? 1 : 0, matched, kDim6c * kDim6c, wasGmem ? 1 : 0, badX, badY, badPx, static_cast<int>(st));
+            a840diag::reportText(msg);
+            if (cb) a840_rt_cb_release(cb);
+            if (sdsBo) a840_rt_buffer_release(sdsBo);
+            if (descBo) a840_rt_buffer_release(descBo);
+            if (linRead) a840_rt_texture_release(linRead);
+            if (tiledDst) a840_rt_texture_release(tiledDst);
+        }
+
         if (fsConst) a840_rt_buffer_release(fsConst);
         if (fsBo) a840_rt_buffer_release(fsBo);
         if (fsOk) a840_compile_stage_free(&fsSt);

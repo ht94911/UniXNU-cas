@@ -1078,6 +1078,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     NmbLibrary *_parsedLib;
     os_unfair_lock _hashLock;
     NSMutableDictionary<NSString *, NSData *> *_bitCodeHashCache;
+    NSMutableDictionary<NSString *, A840MTLFunction *> *_specFnCache;
 }
 @synthesize label = _label;
 
@@ -1132,6 +1133,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     _externNames = [externs copy];
     _hashLock = OS_UNFAIR_LOCK_INIT;
     _bitCodeHashCache = [NSMutableDictionary new];
+    _specFnCache = [NSMutableDictionary new];
     return self;
 }
 
@@ -1192,14 +1194,46 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
         }
         return nil;
     }
-    id<MTLFunction> fn = [[A840MTLFunction alloc] initWithLibrary:self
-                                                       sourceName:name
-                                                  specializedName:nil
-                                                     functionType:static_cast<MTLFunctionType>(kind.unsignedIntegerValue)
-                                                   constantValues:constantValues
-                                                      specialized:YES
-                                                            error:error];
-    if (fn && error) *error = nil;
+    /* sys032 (NativeMetal PR #50 593c830): reuse library compiled specializations in memory. */
+    A840MTLFunction *fn = [[A840MTLFunction alloc] initWithLibrary:self
+                                                        sourceName:name
+                                                   specializedName:nil
+                                                      functionType:static_cast<MTLFunctionType>(kind.unsignedIntegerValue)
+                                                    constantValues:constantValues
+                                                       specialized:YES
+                                                             error:error];
+    if (fn) {
+        const auto &cs = [fn ownedConstants];
+        std::string sk = name.UTF8String ? name.UTF8String : "";
+        sk.push_back('#');
+        char buf[32];
+        for (const auto &c : cs) {
+            if (c.hasName) { sk.append(c.name); }
+            else { std::snprintf(buf, sizeof(buf), "@%u", c.index); sk.append(buf); }
+            std::snprintf(buf, sizeof(buf), ":%u=", static_cast<unsigned>(c.dataType));
+            sk.append(buf);
+            for (uint8_t b : c.bytes) {
+                std::snprintf(buf, sizeof(buf), "%02x", b);
+                sk.append(buf);
+            }
+            sk.push_back(';');
+        }
+        NSString *cacheKey = [NSString stringWithUTF8String:sk.c_str()];
+        if (cacheKey) {
+            os_unfair_lock_lock(&_hashLock);
+            A840MTLFunction *cached = _specFnCache[cacheKey];
+            if (cached) {
+                os_unfair_lock_unlock(&_hashLock);
+                if (error) *error = nil;
+                return cached;
+            }
+            if (_specFnCache.count < 1024u) {
+                _specFnCache[cacheKey] = fn;
+            }
+            os_unfair_lock_unlock(&_hashLock);
+        }
+        if (error) *error = nil;
+    }
     return fn;
 }
 static inline dispatch_queue_t a840AsyncCompileQueueLib(void)
@@ -3477,35 +3511,44 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     nmb_spirv_result_free(spv);
     if (__builtin_expect(a840IsBackboardProcess(), 0) &&
         _seedHits.load(std::memory_order_relaxed) < bbSeedHitsBefore + 2u) {
+        /* sys032 (NativeMetal PR #42 1412be3): harvest compact untruncated FC manifest for ir3seed v5. */
         static std::atomic<uint32_t> sBbFcLog{0u};
         const uint32_t bidx = sBbFcLog.fetch_add(1u, std::memory_order_relaxed);
-        if (bidx < 24u) {
-            auto fmtConsts = [](const std::vector<A840OwnedConstant> &cs, char *out, size_t cap) {
+        if (bidx < 140u) {
+            auto fmtIdx = [](const std::vector<A840OwnedConstant> &cs, char *out, size_t cap) {
                 size_t pos = 0u;
-                pos += static_cast<size_t>(std::snprintf(out, cap, "%zu[", cs.size()));
+                out[0] = '\0';
                 for (size_t i = 0u; i < cs.size() && pos + 8u < cap; ++i) {
                     uint32_t v = 0u;
                     const size_t nb = cs[i].bytes.size() < 4u ? cs[i].bytes.size() : 4u;
                     if (nb > 0u) std::memcpy(&v, cs[i].bytes.data(), nb);
                     if (v == 0u) continue;
-                    const int n = cs[i].hasName
-                        ? std::snprintf(out + pos, cap - pos, "%s%.5s=%x", (pos > 0u && out[pos - 1u] != '[') ? "," : "", cs[i].name.c_str(), v)
-                        : std::snprintf(out + pos, cap - pos, "%s%u=%x", (pos > 0u && out[pos - 1u] != '[') ? "," : "", cs[i].index, v);
+                    const unsigned keyIdx = cs[i].hasName ? static_cast<unsigned>(i) : cs[i].index;
+                    const int n = std::snprintf(out + pos, cap - pos, "%s%u=%x", pos ? "," : "", keyIdx, v);
                     if (n > 0) pos += static_cast<size_t>(n);
                 }
-                if (pos + 1u < cap) { out[pos++] = ']'; out[pos] = '\0'; }
             };
-            char vcBuf[40] = {}, fcBuf[64] = {};
-            fmtConsts([vsFn ownedConstants], vcBuf, sizeof(vcBuf));
-            if (hasFs) fmtConsts([fsFn ownedConstants], fcBuf, sizeof(fcBuf));
+            char vcBuf[40] = {}, fcBuf[220] = {};
+            fmtIdx([vsFn ownedConstants], vcBuf, sizeof(vcBuf));
+            if (hasFs) fmtIdx([fsFn ownedConstants], fcBuf, sizeof(fcBuf));
             else std::snprintf(fcBuf, sizeof(fcBuf), "-");
-            char msg[128] = {};
-            std::snprintf(msg, sizeof(msg), "A840BBFC #%u f%u b%u w%x %.10s v=%s f=%s",
-                          bidx, static_cast<unsigned>(rdescV3.color_states[0].pixel_format),
-                          static_cast<unsigned>(rdescV3.color_states[0].blending_enabled),
-                          static_cast<unsigned>(rdescV3.color_states[0].write_mask),
-                          fsLabel, vcBuf, fcBuf);
-            a840diag::reportText(msg);
+            const size_t flen = std::strlen(fcBuf);
+            char msg[96] = {};
+            if (flen <= 42u) {
+                std::snprintf(msg, sizeof(msg), "BBFC#%u f%u b%u %.6s V[%s] F[%s]",
+                              bidx, static_cast<unsigned>(rdescV3.color_states[0].pixel_format),
+                              static_cast<unsigned>(rdescV3.color_states[0].blending_enabled),
+                              fsLabel, vcBuf, fcBuf);
+                a840diag::reportText(msg);
+            } else {
+                std::snprintf(msg, sizeof(msg), "BBFC#%u f%u b%u %.6s V[%s] F0[%.40s]",
+                              bidx, static_cast<unsigned>(rdescV3.color_states[0].pixel_format),
+                              static_cast<unsigned>(rdescV3.color_states[0].blending_enabled),
+                              fsLabel, vcBuf, fcBuf);
+                a840diag::reportText(msg);
+                std::snprintf(msg, sizeof(msg), "BBFC#%u F1[%.64s]", bidx, fcBuf + 40u);
+                a840diag::reportText(msg);
+            }
         }
     }
     if (__builtin_expect(a840IsMapKitProcess(), 0)) {

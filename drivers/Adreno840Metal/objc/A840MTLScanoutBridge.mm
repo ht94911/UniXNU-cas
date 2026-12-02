@@ -295,12 +295,14 @@ static void *a840GopScanoutThreadMain(void *rawArg)
         uint64_t prevFrameUs = 0u, lastReportUs = 0u;
         uint64_t winFrames = 0u, winAnimFrames = 0u, winAnimDtSum = 0u, winAnimDtMax = 0u;
         uint64_t winBlitSum = 0u, winBlitMax = 0u, winFast120 = 0u;
+        uint64_t winWaitSum = 0u, winWaitMax = 0u;
 
         for (;;) {
             @autoreleasepool {
                 A840NgpWait waitReq{500u};
                 A840NgpSwap swap{};
                 if (frames == 0u && failures == 0u) a840diag::markPort(port, 0x6720u);
+                const uint64_t tWait0 = a840ScanoutNowUs();
                 const int waitRc = link.method(kNgpTunnelBase + kNgpMethodWaitSwap,
                                                &waitReq, sizeof(waitReq), &swap, sizeof(swap));
                 if (waitRc != 0) {
@@ -311,6 +313,7 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                     break;
                 }
                 const uint64_t tStartUs = a840ScanoutNowUs();
+                const uint64_t waitUs = (tStartUs >= tWait0) ? (tStartUs - tWait0) : 0u;
                 if (prevFrameUs != 0u && tStartUs > prevFrameUs) {
                     const uint64_t dt = tStartUs - prevFrameUs;
                     if (dt < 50000u) {
@@ -318,6 +321,8 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                         winAnimDtSum += dt;
                         if (dt > winAnimDtMax) winAnimDtMax = dt;
                         if (dt <= 9500u) winFast120++;
+                        winWaitSum += waitUs;
+                        if (waitUs > winWaitMax) winWaitMax = waitUs;
                     }
                 }
                 prevFrameUs = tStartUs;
@@ -499,15 +504,16 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                             a840_rt_device_bo_cache_stats(device.runtime, &hits, &misses, &evicts, &cachedB);
                             const uint64_t avgBl = winFrames ? (winBlitSum / winFrames) : 0u;
                             const uint64_t avgDt = winAnimFrames ? (winAnimDtSum / winAnimFrames) : 0u;
+                            const uint64_t avgWs = winAnimFrames ? (winWaitSum / winAnimFrames) : 0u;
                             const uint64_t fps10 = avgDt ? (UINT64_C(10000000) / avgDt) : 0u;
-                            snprintf(msg, sizeof(msg), "PF %llu/%llu a=%llu/%llu fps=%llu.%llu dt=%llu/%llu bl=%llu/%llu bo=%llu/%llu/%lluM",
+                            snprintf(msg, sizeof(msg), "PF %llu/%llu a=%llu/%llu fps=%llu.%llu dt=%llu/%llu bl=%llu/%llu ws=%llu/%llu",
                                      (unsigned long long)frames, (unsigned long long)failures,
                                      (unsigned long long)winFast120, (unsigned long long)winAnimFrames,
                                      (unsigned long long)(fps10 / 10u), (unsigned long long)(fps10 % 10u),
                                      (unsigned long long)avgDt, (unsigned long long)winAnimDtMax,
                                      (unsigned long long)avgBl, (unsigned long long)winBlitMax,
-                                     (unsigned long long)hits, (unsigned long long)misses,
-                                     (unsigned long long)(cachedB >> 20u));
+                                     (unsigned long long)avgWs, (unsigned long long)winWaitMax);
+                            (void)hits; (void)misses; (void)cachedB;
                         }
                     } else {
                         snprintf(msg, sizeof(msg), "PF %llu/%llu fail %ux%u s=%llu/%llu f=%u",
@@ -547,7 +553,7 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                     }
                     lastReportUs = tEndUs;
                     winFrames = 0u; winAnimFrames = 0u; winAnimDtSum = 0u; winAnimDtMax = 0u;
-                    winBlitSum = 0u; winBlitMax = 0u; winFast120 = 0u;
+                    winBlitSum = 0u; winBlitMax = 0u; winFast120 = 0u; winWaitSum = 0u; winWaitMax = 0u;
                 }
                 if (compRc != 0) break;
                 (void)bridge;
