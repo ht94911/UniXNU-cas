@@ -1276,8 +1276,12 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeGmemFetchFsSpv,
                                                    sizeof(kProbeGmemFetchFsSpv) / sizeof(uint32_t),
                                                    &fsSt, &fsIo, &fsBo, &fsConst);
-        for (int mode = 1; mode < 2 && fsOk; ++mode) {
-            const uint32_t interMask = (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
+        /* sys040: iconservicesagent is permanently locked to pure SYSMEM (ico_gm=0, 100% zero icon dots).
+         * Re-enable silicon-gated mode=0 (UCHE_INV-only fb_lite) for backboardd GMEM FetchedColor glass passes! */
+        for (int mode = 0; mode < 2 && fsOk; ++mode) {
+            const uint32_t interMask = (mode == 0)
+                                           ? A840_CACHE_UCHE_INV
+                                           : (A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV);
             A840RtTexture *dst = a840ProbeCreateLinearTex(rt, 80u, kDim6b, kDim6b, A840_TEX_USAGE_RENDER_TARGET, 0x11u);
             A840RtBuffer *descBo = nullptr, *sdsBo = nullptr;
             A840RtCmdBuffer *cb = nullptr;

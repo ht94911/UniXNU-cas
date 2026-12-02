@@ -47,6 +47,15 @@ namespace {
 
 constexpr uint32_t kA840DiskCacheMagic = 0x31304350u; /* "PC01" */
 constexpr uint32_t kA840DiskCacheVersion = 1u;
+constexpr uint32_t kA840CompactPlanMagic = 0x32504341u; /* "ACP2" */
+constexpr uint32_t kA840CompactPlanVersion = 1u;
+static_assert(sizeof(NmbSpirvBinding) == 32u, "ACP2 ABI: NmbSpirvBinding");
+static_assert(sizeof(NmbSpirvPushField) == 28u, "ACP2 ABI: NmbSpirvPushField");
+static_assert(sizeof(NmbSpirvPushConstantRange) == 8u, "ACP2 ABI: NmbSpirvPushConstantRange");
+static_assert(sizeof(NmbSpirvVertexInput) == 32u, "ACP2 ABI: NmbSpirvVertexInput");
+static_assert(sizeof(NmbSpirvConstexprSampler) == 60u, "ACP2 ABI: NmbSpirvConstexprSampler");
+static_assert(sizeof(NmbVertexAttribute) == 16u, "ACP2 ABI: NmbVertexAttribute");
+static_assert(sizeof(NmbVertexLayout) == 16u, "ACP2 ABI: NmbVertexLayout");
 constexpr size_t kA840DiskCacheMaxFileBytes = 8u * 1024u * 1024u;
 
 static uint32_t a840Crc32(const uint8_t *data, size_t len)
@@ -1694,6 +1703,7 @@ static inline uint64_t a840PipeNowUs(void)
     std::atomic<uint64_t> _diskCacheMisses;
     std::atomic<uint64_t> _seedHits;
     std::atomic<uint64_t> _stageRamHits;
+    std::atomic<uint64_t> _fullPlanSeedHits;
     std::unordered_map<A840SeedKey32, A840CachedStageEntry, A840SeedKey32Hash> _stageIr3Cache;
 }
 
@@ -1717,6 +1727,7 @@ static inline uint64_t a840PipeNowUs(void)
     _diskCacheMisses.store(0u, std::memory_order_relaxed);
     _seedHits.store(0u, std::memory_order_relaxed);
     _stageRamHits.store(0u, std::memory_order_relaxed);
+    _fullPlanSeedHits.store(0u, std::memory_order_relaxed);
     (void)a840GetGlobalSeedView();
     return self;
 }
@@ -1868,6 +1879,54 @@ static inline uint64_t a840PipeNowUs(void)
     if (seedHits) *seedHits = _seedHits.load(std::memory_order_relaxed);
     if (stageRamHits) *stageRamHits = _stageRamHits.load(std::memory_order_relaxed);
 }
+- (uint64_t)fullPlanSeedHits
+{
+    return _fullPlanSeedHits.load(std::memory_order_relaxed);
+}
+- (BOOL)loadStageFromSeedKey:(const uint8_t[32])stageKey
+                    intoPlan:(A840MTLCompiledPlan *)plan
+                  stageIndex:(uint32_t)slot
+{
+    A840SeedKey32 key{};
+    std::memcpy(key.bytes, stageKey, 32u);
+    auto bindEntry = [&](const A840CachedStageEntry &ent) {
+        plan->loadedFromDisk = YES;
+        plan->cachedIsaWords[slot] = ent.isaWords;
+        plan->cachedConstWords[slot] = ent.constWords;
+        plan->cachedSdsWords[slot] = ent.sdsWords;
+        plan->stages[slot] = ent.stage;
+        plan->stages[slot].isa_words = plan->cachedIsaWords[slot].empty() ? nullptr : plan->cachedIsaWords[slot].data();
+        plan->stages[slot].const_data_words = plan->cachedConstWords[slot].empty() ? nullptr : plan->cachedConstWords[slot].data();
+        plan->stages[slot].sds_state_words = plan->cachedSdsWords[slot].empty() ? nullptr : plan->cachedSdsWords[slot].data();
+        plan->stages[slot].owner = nullptr;
+        plan->ioInfo[slot] = ent.io;
+    };
+    auto it = _stageIr3Cache.find(key);
+    if (it != _stageIr3Cache.end()) {
+        bindEntry(it->second);
+        _stageRamHits.fetch_add(1u, std::memory_order_relaxed);
+        return YES;
+    }
+    const A840SeedView *seed = a840GetGlobalSeedView();
+    const uint8_t *payload = nullptr;
+    size_t payloadLen = 0u;
+    if (seed && a840_seed_lookup(seed, A840_SEED_KIND_STAGE_IR3, key.bytes, &payload, &payloadLen)) {
+        A840CachedStageEntry ent{};
+        const uint8_t *isaLe = nullptr, *constLe = nullptr, *sdsLe = nullptr;
+        if (a840_seed_decode_stage(payload, payloadLen, &ent.stage, &ent.io, &isaLe, &constLe, &sdsLe)) {
+            a840CopyLeWords(isaLe, ent.stage.isa_dwords, ent.isaWords);
+            a840CopyLeWords(constLe, ent.stage.const_data_dwords, ent.constWords);
+            a840CopyLeWords(sdsLe, ent.stage.sds_state_dwords, ent.sdsWords);
+            bindEntry(ent);
+            if (_stageIr3Cache.size() < 4096u) {
+                _stageIr3Cache.emplace(key, std::move(ent));
+            }
+            _seedHits.fetch_add(1u, std::memory_order_relaxed);
+            return YES;
+        }
+    }
+    return NO;
+}
 
 - (BOOL)planUsesUavWrite:(id)planObj
 {
@@ -1939,6 +1998,94 @@ static void a840AppendCacheConsts(std::vector<uint8_t> &buf, const std::vector<N
         a840AppendCacheBytes(buf, &len32, sizeof(len32));
         if (c.bytes && len32) a840AppendCacheBytes(buf, c.bytes, len32);
     }
+}
+
+static void a840AppendCanonConsts(std::vector<uint8_t> &buf, const std::vector<NmbFunctionConstant> &consts)
+{
+    struct Item {
+        uint32_t index;
+        uint32_t mtl_data_type;
+        std::string name;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Item> nz;
+    nz.reserve(consts.size());
+    for (const auto &c : consts) {
+        bool anyNz = false;
+        if (c.bytes && c.length > 0u) {
+            const auto *p = static_cast<const uint8_t *>(c.bytes);
+            for (size_t b = 0u; b < c.length; ++b) {
+                if (p[b] != 0u) { anyNz = true; break; }
+            }
+        }
+        if (!anyNz) continue;
+        Item it{};
+        it.index = c.name ? 0u : c.index;
+        it.mtl_data_type = c.mtl_data_type;
+        if (c.name) it.name = c.name;
+        const auto *p = static_cast<const uint8_t *>(c.bytes);
+        it.bytes.assign(p, p + c.length);
+        nz.push_back(std::move(it));
+    }
+    std::sort(nz.begin(), nz.end(), [](const Item &a, const Item &b) {
+        if (a.name != b.name) return a.name < b.name;
+        if (a.index != b.index) return a.index < b.index;
+        return a.mtl_data_type < b.mtl_data_type;
+    });
+    const uint32_t n = static_cast<uint32_t>(nz.size());
+    a840AppendCacheBytes(buf, &n, sizeof(n));
+    for (const auto &it : nz) {
+        const uint32_t len32 = static_cast<uint32_t>(it.bytes.size());
+        a840AppendCacheBytes(buf, &it.index, sizeof(it.index));
+        a840AppendCacheBytes(buf, &it.mtl_data_type, sizeof(it.mtl_data_type));
+        a840AppendCacheStr(buf, it.name.empty() ? nullptr : it.name.c_str());
+        a840AppendCacheBytes(buf, &len32, sizeof(len32));
+        if (len32) a840AppendCacheBytes(buf, it.bytes.data(), len32);
+    }
+}
+
+static void a840ComputeCanonRpSeedKey(const void *vsBitHash, const char *vsName,
+                                      BOOL hasFs, const void *fsBitHash, const char *fsName,
+                                      const NmbRenderPipelineDescV3 &rdescV3,
+                                      const std::vector<NmbFunctionConstant> &vsConsts,
+                                      const std::vector<NmbFunctionConstant> &fsConsts,
+                                      uint8_t outKey[32])
+{
+    std::vector<uint8_t> k;
+    k.reserve(384u);
+    a840AppendCacheStr(k, "A840PC02-RP-CANON");
+    a840AppendCacheBytes(k, vsBitHash, 32u);
+    a840AppendCacheStr(k, vsName);
+    const uint8_t hf = hasFs ? 1u : 0u;
+    a840AppendCacheBytes(k, &hf, sizeof(hf));
+    if (hasFs && fsBitHash) {
+        a840AppendCacheBytes(k, fsBitHash, 32u);
+        a840AppendCacheStr(k, fsName);
+    }
+    const uint32_t sc = rdescV3.base.sample_count;
+    const uint32_t df = rdescV3.base.depth_mtl_format;
+    const uint32_t sf = rdescV3.base.stencil_mtl_format;
+    a840AppendCacheBytes(k, &sc, sizeof(sc));
+    a840AppendCacheBytes(k, &df, sizeof(df));
+    a840AppendCacheBytes(k, &sf, sizeof(sf));
+    uint8_t blendMask = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t pf = rdescV3.color_states[i].pixel_format;
+        a840AppendCacheBytes(k, &pf, sizeof(pf));
+        if (rdescV3.color_states[i].blending_enabled) blendMask |= static_cast<uint8_t>(1u << i);
+    }
+    a840AppendCacheBytes(k, &blendMask, sizeof(blendMask));
+    const uint32_t vaN = rdescV3.base.vertex_attribute_count;
+    const uint32_t vlN = rdescV3.base.vertex_layout_count;
+    a840AppendCacheBytes(k, &vaN, sizeof(vaN));
+    if (vaN > 0u) a840AppendCacheBytes(k, rdescV3.base.vertex_attributes, vaN * sizeof(NmbVertexAttribute));
+    a840AppendCacheBytes(k, &vlN, sizeof(vlN));
+    if (vlN > 0u) a840AppendCacheBytes(k, rdescV3.base.vertex_layouts, vlN * sizeof(NmbVertexLayout));
+    a840AppendCacheBytes(k, &rdescV3.vs_specialized, sizeof(rdescV3.vs_specialized));
+    a840AppendCacheBytes(k, &rdescV3.fs_specialized, sizeof(rdescV3.fs_specialized));
+    a840AppendCanonConsts(k, vsConsts);
+    a840AppendCanonConsts(k, fsConsts);
+    CC_SHA256(k.data(), static_cast<CC_LONG>(k.size()), outKey);
 }
 
 - (id<MTLLibrary>)defaultLibraryForDevice:(A840MTLDevice *)device
@@ -3419,9 +3566,100 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         else _diskCacheHits.fetch_add(1u, std::memory_order_relaxed);
         return diskPlan;
     }
-    _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
+    /* sys040: ACP2 compact FULL_PLAN lookup in prewarmed read-only ir3seed v6.
+     * Skips BOTH Rust nmb_compile_render_spirv_v3 (60-90 ms) AND Mesa a840_compile_stage! */
+    A840MTLCompiledPlan *plan = nil;
+    std::vector<NmbSpirvBinding> bindings;
+    NmbSpirvPushConstantRange pushRanges[2]{};
+    BOOL fromCompactSeed = NO;
+    if (rdescV3.vs_linked_count == 0u && rdescV3.fs_linked_count == 0u) {
+        const A840SeedView *seed = a840GetGlobalSeedView();
+        if (seed) {
+            uint8_t canonKey[32] = {};
+            a840ComputeCanonRpSeedKey([vsFn bitCodeHash], vsName,
+                                      hasFs, hasFs ? [fsFn bitCodeHash] : nullptr, fsName,
+                                      rdescV3, vsConsts, fsConsts, canonKey);
+            const uint8_t *cpRaw = nullptr;
+            size_t cpLen = 0u;
+            if (a840_seed_lookup(seed, A840_SEED_KIND_FULL_PLAN, canonKey, &cpRaw, &cpLen) && cpLen > 16u) {
+                uint32_t hdr[4] = {};
+                std::memcpy(hdr, cpRaw, sizeof(hdr));
+                if (hdr[0] == kA840CompactPlanMagic && hdr[1] == kA840CompactPlanVersion &&
+                    hdr[2] == cpLen - 16u && a840Crc32(cpRaw + 16u, cpLen - 16u) == hdr[3]) {
+                    A840BinReader cr(cpRaw + 16u, cpLen - 16u);
+                    uint8_t vsKey[32] = {}, fsKey[32] = {};
+                    std::string dbgLbl;
+                    std::vector<NmbSpirvBinding> cBindings;
+                    std::vector<NmbSpirvPushField> cPf[2];
+                    uint32_t cArgB[2] = {};
+                    NmbSpirvPushConstantRange cPr[2]{};
+                    int32_t cSamp = -1, cStor = -1, cSmp = -1;
+                    uint32_t cFbf = 0u, cVaN = 0u, cVlN = 0u;
+                    std::vector<NmbSpirvVertexInput> cRvi;
+                    std::vector<NmbSpirvConstexprSampler> cCs;
+                    NmbVertexAttribute cVa[NMB_MAX_VERTEX_ATTRIBUTES]{};
+                    NmbVertexLayout cVl[NMB_MAX_VERTEX_LAYOUTS]{};
+                    bool okDec = cr.readRaw(vsKey, 32u) && cr.readRaw(fsKey, 32u) &&
+                                 cr.readStr(dbgLbl, 1024u) && cr.readVec(cBindings, 512u);
+                    for (uint32_t s = 0u; s < 2u && okDec; ++s) {
+                        okDec = cr.readVec(cPf[s], 512u) && cr.readU32(cArgB[s]) && cr.readPod(cPr[s]);
+                    }
+                    if (okDec) {
+                        okDec = cr.readPod(cSamp) && cr.readPod(cStor) && cr.readPod(cSmp) &&
+                                cr.readU32(cFbf) && cr.readVec(cRvi, 64u) && cr.readVec(cCs, 64u) &&
+                                cr.readU32(cVaN) && cVaN <= NMB_MAX_VERTEX_ATTRIBUTES &&
+                                (cVaN == 0u || cr.readRaw(cVa, cVaN * sizeof(NmbVertexAttribute))) &&
+                                cr.readU32(cVlN) && cVlN <= NMB_MAX_VERTEX_LAYOUTS &&
+                                (cVlN == 0u || cr.readRaw(cVl, cVlN * sizeof(NmbVertexLayout))) &&
+                                cr.ok && cr.pos == cr.len;
+                    }
+                    if (okDec) {
+                        A840MTLCompiledPlan *cp = [A840MTLCompiledPlan new];
+                        cp->isCompute = NO;
+                        cp->ownerDevice = device;
+                        cp->rtDevice = device.runtime;
+                        cp->debugLabel = std::move(dbgLbl);
+                        cp->stageCount = 2u;
+                        if ([self loadStageFromSeedKey:vsKey intoPlan:cp stageIndex:0u] &&
+                            [self loadStageFromSeedKey:fsKey intoPlan:cp stageIndex:1u]) {
+                            bool needsZeroPage = false;
+                            for (uint32_t s = 0u; s < 2u; ++s) {
+                                cp->pushFields[s] = std::move(cPf[s]);
+                                cp->argTableBytes[s] = cArgB[s];
+                                cp->pushRanges[s] = cPr[s];
+                                pushRanges[s] = cPr[s];
+                                cp->stages[s].constlen_vec4 = a840AlignConstlenForPush(cp->stages[s].constlen_vec4, pushRanges[s], cp->ioInfo[s]);
+                                for (const auto &pf : cp->pushFields[s]) {
+                                    if (pf.kind == NMB_PUSH_ZERO_ADDRESS || pf.kind == NMB_PUSH_BUFFER_ADDRESS ||
+                                        pf.kind == NMB_PUSH_ARGUMENT_TABLE_ADDRESS || pf.kind == NMB_PUSH_BUFFER_BOUNDS) {
+                                        needsZeroPage = true;
+                                    }
+                                }
+                            }
+                            cp->sampledImageSet = cSamp;
+                            cp->storageImageSet = cStor;
+                            cp->samplerSet = cSmp;
+                            cp->usesFetchedColor = (cFbf != 0u);
+                            cp->reflectedVertexInputs = std::move(cRvi);
+                            cp->constexprSamplers = std::move(cCs);
+                            if (needsZeroPage && (!cp->rtDevice || cp->rtDevice->zero_page_va == 0u) && !cp->zeroPageBo) {
+                                cp->zeroPageBo = allocZeroPageBuffer(cp->rtDevice);
+                            }
+                            if (!needsZeroPage || (cp->rtDevice && cp->rtDevice->zero_page_va != 0u) || cp->zeroPageBo) {
+                                bindings = std::move(cBindings);
+                                plan = cp;
+                                fromCompactSeed = YES;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    const uint64_t tRpStartUs = a840PipeNowUs();
+    const uint64_t tRpStartUs = fromCompactSeed ? 0u : a840PipeNowUs();
+    if (!fromCompactSeed) {
+    _diskCacheMisses.fetch_add(1u, std::memory_order_relaxed);
     NmbSpirvResult *spv = nmb_compile_render_spirv_v3(
         _translator,
         vsLib, vsName, vsConsts.empty() ? nullptr : vsConsts.data(), vsConsts.size(),
@@ -3438,7 +3676,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         return nil;
     }
 
-    A840MTLCompiledPlan *plan = [A840MTLCompiledPlan new];
+    plan = [A840MTLCompiledPlan new];
     plan->isCompute = NO;
     plan->ownerDevice = device;
     plan->rtDevice = device.runtime;
@@ -3492,10 +3730,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     }
 
     const size_t bcount = nmb_spirv_binding_count(spv);
-    std::vector<NmbSpirvBinding> bindings(bcount);
+    bindings.resize(bcount);
     for (size_t i = 0u; i < bcount; ++i)
         (void)nmb_spirv_binding(spv, i, &bindings[i]);
-    NmbSpirvPushConstantRange pushRanges[2]{};
     (void)nmb_spirv_push_constant_range(spv, 0u, &pushRanges[0]);
     if (spvStages >= 2u) (void)nmb_spirv_push_constant_range(spv, 1u, &pushRanges[1]);
     for (uint32_t s = 0u; s < 2u; ++s) {
@@ -3571,6 +3808,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             a840diag::reportText(msg);
         }
     }
+
+    } /* end if (!fromCompactSeed) */
 
     const auto bpst = a840_binding_plan_build(bindings.empty() ? nullptr : bindings.data(),
                                               bindings.size(), plan->stages, 2u,
@@ -3749,8 +3988,12 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     os_unfair_lock_lock(&_cacheLock);
     if (_renderCache.count < 2048u) _renderCache[cacheKey] = plan;
     os_unfair_lock_unlock(&_cacheLock);
-    (void)a840SerializePlanToDisk(rpDiskHexKey, plan);
-    [self recordCompileDurationUs:(a840PipeNowUs() - tRpStartUs) forDevice:device];
+    if (fromCompactSeed) {
+        _fullPlanSeedHits.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        (void)a840SerializePlanToDisk(rpDiskHexKey, plan);
+        [self recordCompileDurationUs:(a840PipeNowUs() - tRpStartUs) forDevice:device];
+    }
     return plan;
 }
 

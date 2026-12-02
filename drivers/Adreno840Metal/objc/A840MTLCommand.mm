@@ -285,7 +285,14 @@ static inline bool useRealtimeExecutors(uint32_t procRole) noexcept {
         if (env[0] == '1') return true;
         if (env[0] == '0') return false;
     }
-    return procRole == A840_SYS_ROLE_RENDER_SERVER;
+    if (procRole == A840_SYS_ROLE_RENDER_SERVER) return true;
+    static bool sIsSpringBoard = false;
+    static dispatch_once_t sSbOnce;
+    dispatch_once(&sSbOnce, ^{
+        const char *pn = getprogname();
+        sIsSpringBoard = (pn && std::strcmp(pn, "SpringBoard") == 0);
+    });
+    return sIsSpringBoard;
 }
 
 }  // namespace a840_rt_sync

@@ -542,12 +542,17 @@ static void *a840GopScanoutThreadMain(void *rawArg)
                             [device.pipelineProvider compileStatsCount:&cpN totalUs:&cpUs];
                         }
                         char msg2[192] = {};
-                        snprintf(msg2, sizeof(msg2), "PF2 gm=%llu/%llu/%llu cl=%llu/%llu fb=%llu/%llu cp=%llu/%llums sd=%llu/%llu io=%llu/%llu",
+                        uint64_t fpH = 0u;
+                        if ([device.pipelineProvider respondsToSelector:@selector(fullPlanSeedHits)]) {
+                            fpH = [device.pipelineProvider fullPlanSeedHits];
+                        }
+                        snprintf(msg2, sizeof(msg2), "PF2 gm=%llu/%llu/%llu cl=%llu/%llu fb=%llu/%llu cp=%llu/%llums sd=%llu/%llu fp=%llu io=%llu/%llu",
                                  (unsigned long long)gmP, (unsigned long long)smP, (unsigned long long)mtP,
                                  (unsigned long long)clP, (unsigned long long)clT,
                                  (unsigned long long)fbE, (unsigned long long)fbS,
                                  (unsigned long long)cpN, (unsigned long long)(cpUs / 1000u),
                                  (unsigned long long)sdH, (unsigned long long)srH,
+                                 (unsigned long long)fpH,
                                  (unsigned long long)ioH, (unsigned long long)ioM);
                         (void)fuOk; (void)fuTgt; (void)fuAct; (void)fuOth; (void)ioB; (void)dcH; (void)dcM;
                         a840diag::reportText(msg2);

@@ -38,6 +38,7 @@
 - (void)compileStatsCount:(uint64_t *)count totalUs:(uint64_t *)totalUs
                  diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses
                  seedHits:(uint64_t *)seedHits stageRamHits:(uint64_t *)stageRamHits;
+- (uint64_t)fullPlanSeedHits;
 @end
 
 #ifdef __cplusplus
