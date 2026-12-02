@@ -368,8 +368,8 @@
       "sha256": "468c478b5c70ece0f9c712545d51b0ebf7b24ba3dfc14cd16b5ecd05f141dc3a"
     },
     "daemon/NezhaShaderCompiler/main.c": {
-      "bytes": 41903,
-      "sha256": "dfade8e29391166b597c99c5815825f5e1f1822ec69ff33bbfffebae448b9922"
+      "bytes": 41918,
+      "sha256": "ecc49c3eacacb07ae3786a1d8fc4f6ca861bf0f190419e99230205f040d60dd0"
     },
     "daemon/NezhaShaderCompiler/org.unixnu.nezha.shader-compiler.plist": {
       "bytes": 1183,
@@ -752,12 +752,12 @@
       "sha256": "396dc6b48929d6f0155cd0fad6d45c93a246b8d06615dc672f046b62d4d70f15"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.h": {
-      "bytes": 2458,
-      "sha256": "1d552088e649d50fa7ef5aa16552ed301e531d4cc07f2847485eb9690598737a"
+      "bytes": 2489,
+      "sha256": "75c236f8ff81d754cb84fa53330c9c145c9ce321277dc937206e49852ef2e892"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.mm": {
-      "bytes": 54239,
-      "sha256": "5ce8851419900a91f3d5e1f359e99208efa0310a792ff50df8a446394ae649d8"
+      "bytes": 57115,
+      "sha256": "bdac765764c8319b90405692e23ce703dc74a5b00d3f8f4527b202a8ab73bac6"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.h": {
       "bytes": 8755,
@@ -776,8 +776,8 @@
       "sha256": "54c7b5fae81d140e34a706303be59dbed70648de8ac544241368b5efe1346159"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.mm": {
-      "bytes": 151351,
-      "sha256": "ffee3cabdf5d670e2f7656df1b339d975db8c3c068a0b1bd9e83af0226b479dc"
+      "bytes": 153902,
+      "sha256": "7ae70b4026ba41d74903dd9ef66d9168cafb632f30b7093dfa6ca7f075544b01"
     },
     "drivers/Adreno840Metal/objc/A840MTLHeapAndEvents.h": {
       "bytes": 2198,
@@ -1269,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "ff0ac8ff14285d1fc5e704bfc8356b786718e45bfb249462ea6aa6c9678aa811",
+  "manifest_sha256": "554f60c688229ca3a43df10a435da8676e913968d6d1081bef47345de16cd37e",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8411522,
+  "total_bytes": 8416995,
   "zero_turnip_verified": true
 }

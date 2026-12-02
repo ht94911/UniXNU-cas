@@ -715,7 +715,7 @@ static int create_unix_listener(const char *socket_path)
 extern char **environ;
 #endif
 
-#define A840_ICON_CACHE_BUILD_ID "a840-sys032-icon-refresh-v2"
+#define A840_ICON_CACHE_BUILD_ID "a840-sys033-icon-refresh-v3"
 
 static void a840_sc_report_console_and_iokit(const char *line)
 {
@@ -724,8 +724,8 @@ static void a840_sc_report_console_and_iokit(const char *line)
     int cfd = open("/dev/console", O_WRONLY | O_NOCTTY);
     if (cfd >= 0) {
         size_t len = strlen(line);
-        (void)write(cfd, line, len);
-        (void)write(cfd, "\n", 1u);
+        if (write(cfd, line, len) < 0) {}
+        if (write(cfd, "\n", 1u) < 0) {}
         (void)close(cfd);
     }
 #if defined(__APPLE__)
@@ -930,11 +930,11 @@ static void a840_refresh_stale_icon_caches_once(void)
     int wfd = open(stamp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (wfd >= 0) {
         const char line[] = A840_ICON_CACHE_BUILD_ID "\n";
-        (void)write(wfd, line, sizeof(line) - 1u);
+        if (write(wfd, line, sizeof(line) - 1u) < 0) {}
         (void)close(wfd);
     }
     char msg[96];
-    snprintf(msg, sizeof(msg), "A840ICONCACHE refreshed=1 rm=%u kill=%u v=sys032-v2",
+    snprintf(msg, sizeof(msg), "A840ICONCACHE refreshed=1 rm=%u kill=%u v=sys033-v3",
              removed, killed);
     a840_sc_report_console_and_iokit(msg);
 }

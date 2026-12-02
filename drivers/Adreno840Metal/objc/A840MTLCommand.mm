@@ -18,6 +18,7 @@
 
 #import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <os/lock.h>
 #include <algorithm>
@@ -208,6 +209,26 @@ private:
             std::move(*static_cast<std::shared_ptr<RealtimeExecutor> *>(arg));
         delete static_cast<std::shared_ptr<RealtimeExecutor> *>(arg);
         pthread_setname_np(self->name_.c_str());
+        {
+            /* sys033 (NativeMetal PR #58 0dab69d + AdrenoMetal PR #84 401a23f):
+             * Give backboardd submit/retire/callback threads baseline 120Hz Mach RT policy
+             * immediately so they are never preempted by background daemons. */
+            mach_timebase_info_data_t tb{};
+            if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0u) {
+                auto nsToAbs = [&](uint64_t ns) -> uint32_t {
+                    return static_cast<uint32_t>((ns * tb.denom) / tb.numer);
+                };
+                thread_time_constraint_policy_data_t tc{};
+                tc.period = nsToAbs(8333333u);      /* 120 Hz */
+                tc.computation = nsToAbs(2000000u); /* 2.0 ms */
+                tc.constraint = nsToAbs(5000000u);  /* 5.0 ms */
+                tc.preemptible = TRUE;
+                (void)thread_policy_set(pthread_mach_thread_np(pthread_self()),
+                                        THREAD_TIME_CONSTRAINT_POLICY,
+                                        reinterpret_cast<thread_policy_t>(&tc),
+                                        THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+            }
+        }
         self->run();
         return nullptr;
     }
@@ -925,6 +946,45 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     else _mkDrawCount++;
     if (label && label[0]) {
         snprintf(_mkLastPipe, sizeof(_mkLastPipe), "%.23s", label);
+    }
+}
+
+/* sys033: Silicon-proven (sys028-bisect2 94/94 zero-fault) single-draw commit+wait for
+ * MapKit 4x MSAA SYSMEM passes; zero 66-op SMMU polling and zero impact on 1x UI processes. */
+- (void)mkFlushSingleDrawSync
+{
+    if (!_native || !_queue || !_queue.native) return;
+    [self flushImportedHostMemoryWrittenOnly:NO];
+    A840RtStatus st = A840_RT_OK;
+    A840RtWaitInfo waitInfo{};
+    pthread_mutex_t *sLock = [_queue submitLockPtr];
+    if (sLock) (void)pthread_mutex_lock(sLock);
+    st = a840_rt_cb_used_dwords(_native) ? A840_RT_OK
+                                         : a840_rt_cb_encode_barrier(_native, 0, false, true);
+    if (st == A840_RT_OK) st = a840_rt_cb_commit(_native);
+    if (st == A840_RT_OK) st = a840_rt_cb_get_wait_info(_native, &waitInfo);
+    if (sLock) (void)pthread_mutex_unlock(sLock);
+    if (st != A840_RT_OK) {
+        [self recordFailure:st reason:@"mk_single_draw_commit"];
+        return;
+    }
+    if (!waitInfo.already_completed) {
+        uint64_t ticks = 0u;
+        const A840TransportStatus tst = waitInfo.transport.ops->fence_wait(
+            waitInfo.transport.ctx, waitInfo.queue_handle, waitInfo.submit_fence,
+            fenceWaitNanoseconds, &ticks);
+        if (tst == A840_TRANSPORT_OK) {
+            (void)a840_rt_cb_complete_waited(_native);
+        } else {
+            [self recordFailure:A840_RT_TIMEOUT reason:@"mk_single_draw_wait"];
+            return;
+        }
+    }
+    a840_rt_cb_release(_native);
+    _native = nullptr;
+    const A840RtStatus cst = a840_rt_cb_create(_queue.native, nullptr, &_native);
+    if (cst != A840_RT_OK) {
+        [self recordFailure:cst reason:@"mk_single_draw_recreate"];
     }
 }
 

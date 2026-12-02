@@ -1511,6 +1511,9 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     uint32_t _dirtyRectCount;
     BOOL _dirtyFullPass;
     BOOL _passHasUavWrite;
+    BOOL _mkIsolateMsaa;
+    BOOL _mkOrigHasResolve;
+    uint8_t _mkOrigColorStore[A840_MAX_COLOR_TARGETS];
 }
 
 static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
@@ -1730,6 +1733,11 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
             passDesc.allow_gmem = true;
             _pendingPassDesc = passDesc;
             _pendingPassValid = YES;
+            if (__builtin_expect(a840diag::isMapKitProcess() && passDesc.sample_count > 1u, 0)) {
+                _mkIsolateMsaa = YES;
+                _mkOrigHasResolve = passDesc.has_msaa_resolve ? YES : NO;
+                std::memcpy(_mkOrigColorStore, passDesc.color_store_action, sizeof(_mkOrigColorStore));
+            }
             for (uint32_t hi = 0u; hi < _colorTextureCount; ++hi) {
                 if ([(id)_colorTextures[hi] isKindOfClass:A840MTLAllocation.class] &&
                     ((A840MTLAllocation *)_colorTextures[hi]).heapSubAlloc != nullptr) {
@@ -2081,6 +2089,16 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
         a840_rt_render_destroy(_native);
         _native = nullptr;
     }
+    if (__builtin_expect(_mkIsolateMsaa && _mkOrigHasResolve && _drawCount > 0u, 0) && self.command.wantsRaw) {
+        _pendingPassDesc.has_msaa_resolve = true;
+        std::memcpy(_pendingPassDesc.color_store_action, _mkOrigColorStore, sizeof(_mkOrigColorStore));
+        if ([self ensureNativePassStartedForDraw:NO isFetchedColor:NO] && _native) {
+            (void)a840_rt_render_end_pass(_native);
+            a840_rt_render_destroy(_native);
+            _native = nullptr;
+            [self.command mkFlushSingleDrawSync];
+        }
+    }
     if (_passWidth && _passHeight) {
         const BOOL gmemFlag = _useGmemScope || realGmem;
         const uint32_t tw = realGmem ? realTw : (_useGmemScope ? 96u : 0u);
@@ -2108,7 +2126,7 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 }
 - (void)endNative
 {
-    if (_canParkForFusion && !_usedFenceOrBarrier && self.command.wantsRaw &&
+    if (!_mkIsolateMsaa && _canParkForFusion && !_usedFenceOrBarrier && self.command.wantsRaw &&
         (_native == nullptr || a840_rt_render_has_ib2_headroom(_native))) {
         [self.command parkRenderEncoder:self];
         return;
@@ -2959,6 +2977,35 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
                                   ? ((A840MTLRenderPipelineState *)_pipeline).label.UTF8String
                                   : nullptr;
             [self.command noteMkDrawIndexed:(draw.index_type != A840_INDEX_NONE) label:lbl];
+            if (_mkIsolateMsaa && _native && !a840_rt_render_is_gmem(_native)) {
+                if (_mkOrigHasResolve) {
+                    for (uint32_t ci = 0u; ci < _colorTextureCount && ci < A840_MAX_COLOR_TARGETS; ++ci) {
+                        (void)a840_rt_render_set_color_store_action(_native, ci, A840_RT_STORE_STORE);
+                    }
+                }
+                (void)a840_rt_render_end_pass(_native);
+                a840_rt_render_destroy(_native);
+                _native = nullptr;
+                [self.command mkFlushSingleDrawSync];
+                _boundPipeline = nil;
+                _lastBindPlan = nil;
+                _stateEmitted = NO;
+                _stateDirty = YES;
+                _dirtyRectCount = 0u;
+                _dirtyFullPass = NO;
+                _passHasUavWrite = NO;
+                for (uint32_t ci = 0u; ci < A840_MAX_COLOR_TARGETS; ++ci) {
+                    _pendingPassDesc.color_clear[ci] = false;
+                    if (_pendingPassDesc.color_targets[ci]) {
+                        _pendingPassDesc.color_load_action[ci] = A840_RT_LOAD_LOAD;
+                    }
+                }
+                _pendingPassDesc.depth_clear = false;
+                if (_pendingPassDesc.depth_target) _pendingPassDesc.depth_load_action = A840_RT_LOAD_LOAD;
+                _pendingPassDesc.stencil_clear = false;
+                if (_pendingPassDesc.stencil_target) _pendingPassDesc.stencil_load_action = A840_RT_LOAD_LOAD;
+                _pendingPassDesc.has_msaa_resolve = false;
+            }
         }
         if (__builtin_expect(a840diag::isIconServicesProcess(), 0) && _drawCount == 0u) {
             static std::atomic<uint32_t> sIcoLog{0u};
