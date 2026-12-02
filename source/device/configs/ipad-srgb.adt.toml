@@ -1,0 +1,5 @@
+# n5-metal-018B: the iPad identity of the iPadOS 17.7.11 profile (no phone overlay) with the sRGB gamut, to tell the phone
+# identity apart from the GPU path in the black-wallpaper question (cas dp-001 showed the iPad wallpaper with CPU rendering;
+# sheng f5e6296 reports sRGB for an 8-bit BGRX scanout). Used by tools n3-payload.sh through UNIXNU_ADT_OVERLAY.
+[adt.product.string]
+artwork-display-gamut = "sRGB"

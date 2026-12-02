@@ -1,0 +1,57 @@
+{
+  "purpose": "Deliver the original coordinated ringtone completion on the original main queue when a live CSDCall has no queue",
+  "image": "callservicesd",
+  "image_uuid": "639899c0-5808-3d3c-b465-b97d35269c8e",
+  "image_sha256": "90d9c16ca1430c2c09258a737c607250298231d14e2f11d64f7add243e798ac3",
+  "fixups": [
+    {
+      "file": "callservicesd",
+      "file_offset": "0x16be8c",
+      "virtual_address": "0x10016be8c",
+      "original": "180500b4",
+      "replacement": "7d8d1514"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf480",
+      "virtual_address": "0x1006cf480",
+      "original": "00000000000000000000000000000000",
+      "replacement": "f80000b5d80100f0188341f9b80000b4"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf490",
+      "virtual_address": "0x1006cf490",
+      "original": "00000000000000000000000000000000",
+      "replacement": "e00315aae20318aa8afbf9977d72ea17"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf4a0",
+      "virtual_address": "0x1006cf4a0",
+      "original": "00000000",
+      "replacement": "a372ea17"
+    }
+  ],
+  "original_live_call_guard": "0x10016be74",
+  "original_missing_queue_drop": "0x10016be8c",
+  "original_setQueue_selector_stub": "0x10054e2c0",
+  "original_main_dispatch_queue_import": "0x10070a300",
+  "original_main_dispatch_queue_symbol": "__dispatch_main_q",
+  "original_callback_resume": "0x10016be90",
+  "original_drop_cleanup": "0x10016bf2c",
+  "code_bytes": 36,
+  "existing_call_queue_preserved": true,
+  "missing_call_retains_original_drop": true,
+  "fallback_queue_retained_by_original_setter": true,
+  "original_bestIsMe_error_and_info_preserved": true,
+  "original_resolution_only_bestIsMe_one_unsuppresses": true,
+  "original_silent_Focus_provider_and_audio_decisions_preserved": true,
+  "original_request_timeout_and_cleanup_preserved": true,
+  "original055_twentyfour_fixups_preserved": true,
+  "original050_kernel_and102HAL_preserved": true,
+  "failed056_and057_experiments_not_packaged": true,
+  "source": "Original24A446 CSDCall constructors, TUCall.queue/setQueue:, unsuppressRingtoneIfNecessary completion and original SFCoordinatedAlertRequest timeout completion",
+  "hardware_verified": false,
+  "phone_operations": false
+}

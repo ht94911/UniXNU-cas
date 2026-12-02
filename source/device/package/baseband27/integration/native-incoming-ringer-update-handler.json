@@ -1,0 +1,89 @@
+{
+  "purpose": "Register the original incoming-call completion as SFCoordinatedAlertRequest updateHandler too, then clear both at original cleanup",
+  "image": "callservicesd",
+  "image_uuid": "639899c0-5808-3d3c-b465-b97d35269c8e",
+  "image_sha256": "90d9c16ca1430c2c09258a737c607250298231d14e2f11d64f7add243e798ac3",
+  "fixups": [
+    {
+      "file": "callservicesd",
+      "file_offset": "0x16bd7c",
+      "virtual_address": "0x10016bd7c",
+      "original": "99700f94",
+      "replacement": "b18d1594"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x16bffc",
+      "virtual_address": "0x10016bffc",
+      "original": "f96f0f94",
+      "replacement": "118d1594"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf440",
+      "virtual_address": "0x1006cf440",
+      "original": "00000000000000000000000000000000",
+      "replacement": "f37bbea9e20b00f9f30300aae5e2f997"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf450",
+      "virtual_address": "0x1006cf450",
+      "original": "00000000000000000000000000000000",
+      "replacement": "c80100d000b142f942010010b912fa97"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf460",
+      "virtual_address": "0x1006cf460",
+      "original": "00000000000000000000000000000000",
+      "replacement": "632bf997e10300aae00313aae20b40f9"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf470",
+      "virtual_address": "0x1006cf470",
+      "original": "00000000000000000000000000000000",
+      "replacement": "272ff997f37bc2a8c0035fd61f2003d5"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf480",
+      "virtual_address": "0x1006cf480",
+      "original": "00000000000000000000000000000000",
+      "replacement": "73657455706461746548616e646c6572"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf490",
+      "virtual_address": "0x1006cf490",
+      "original": "0000",
+      "replacement": "3a00"
+    }
+  ],
+  "registration_site": "0x10016bd7c",
+  "cleanup_site": "0x10016bffc",
+  "original_completion_setter": "0x100547fe0",
+  "original_NSString_class_slot": "0x100709560",
+  "original_NSString_utf8_stub": "0x100553f40",
+  "original_NSSelectorFromString_stub": "0x10051a1ec",
+  "original_objc_msgSend_stub": "0x10051b10c",
+  "source": "Original iPhone24A446 CSD unsuppress callback and Sharing update38/completion28",
+  "actual055_evidence": {
+    "UUID": "C409C79E9C624FFA83ECE5FE8B8633D7",
+    "support": true,
+    "suppress": true,
+    "coordinated_start_and_finish": true,
+    "resolution_callback_observed": false
+  },
+  "forward_actual_bestIsMe_error_info_without_modification": true,
+  "original_suppression_and_Focus_and_provider_rules_preserved": true,
+  "original_completion_handler_preserved": true,
+  "update_handler_cleared_with_original_completion": true,
+  "retained_request_block_cycle_broken": true,
+  "original055_twentyfour_fixups_preserved": true,
+  "original050_kernel_and102HAL_preserved": true,
+  "board_only": true,
+  "hardware_verified": false,
+  "phone_operations": false
+}

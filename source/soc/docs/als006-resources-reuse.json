@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "scope": "ALS006 source-only reuse of four fixed SM8850 shared resource files; existing consumers and build inputs are not connected or selected.",
+  "manual005_base": "93289d118bb53452871be52def702d40f8f5ca0f",
+  "source": {
+    "git_root": "/home/hua/nezha-work/ios27/audio27-codex/soc-audio006",
+    "revision": "703d7b4bb00904b4a6e5d96f9e9bf72eec170f6b",
+    "selection": "Exact Git objects only; active source checkout HEAD and working-tree bytes are not used.",
+    "files": [
+      {
+        "path": "include/Sm8850Resources.h",
+        "source_revision": "703d7b4bb00904b4a6e5d96f9e9bf72eec170f6b",
+        "source_git_blob": "e6de4c7fa17616d5cd717daeb912e2d3c6c94a4d",
+        "bytes": 3885,
+        "sha256": "e75bd077715897e28bf518770f3e0de4c74d52d34aa525b3a8531cae5460b1f3",
+        "copied_bytes_equal_source_Git_object": true,
+        "SPDX": "BSD-2-Clause-Patent"
+      },
+      {
+        "path": "include/Sm8850ResourcesNative.h",
+        "source_revision": "703d7b4bb00904b4a6e5d96f9e9bf72eec170f6b",
+        "source_git_blob": "85742211e4d0e48e437177aaa93f533ac722c483",
+        "bytes": 731,
+        "sha256": "96a542ad251ca57765dbd299e71267eca66632356f6922007c8952b85917fc63",
+        "copied_bytes_equal_source_Git_object": true,
+        "SPDX": "BSD-2-Clause-Patent"
+      },
+      {
+        "path": "src/Sm8850Resources.c",
+        "source_revision": "703d7b4bb00904b4a6e5d96f9e9bf72eec170f6b",
+        "source_git_blob": "2e7e915c84cdd3061b3bd034a90ad78014a8557f",
+        "bytes": 9183,
+        "sha256": "944379b776f769dd0718492749abb46b52bb74bef6b903dca4f674469d7bae26",
+        "copied_bytes_equal_source_Git_object": true,
+        "SPDX": "BSD-2-Clause-Patent"
+      },
+      {
+        "path": "src/Sm8850ResourcesNative.cpp",
+        "source_revision": "703d7b4bb00904b4a6e5d96f9e9bf72eec170f6b",
+        "source_git_blob": "43f6b226d8b59c1c5b7376dbbfb89e8441263731",
+        "bytes": 2975,
+        "sha256": "0f3b7453cf11c59d50ab2cec923699af791f1510d0f6fe95b0f7413e4201b36a",
+        "copied_bytes_equal_source_Git_object": true,
+        "SPDX": "BSD-2-Clause-Patent"
+      }
+    ]
+  },
+  "existing_manual005_inputs": {
+    "include/Sm8850DsiFifo.h": {
+      "sha256": "d98354f8ebd13b492292fa9c480985b4ec0eeed6a26c4e4397fe4e3be5c68def",
+      "matches_manual005_base": true
+    },
+    "soc.toml": {
+      "sha256": "9cebcadf2d5a271ceb44ee5fc378ed739cff0e7e5a940007164a9917042fd92f",
+      "matches_manual005_base": true
+    },
+    "dts/sm8850.dtsi": {
+      "sha256": "a807f32e1405372584d95137bf3ff347e09c269c7979324d2531edb8089619a1",
+      "matches_manual005_base": true
+    },
+    "tests/dsi-fifo.c": {
+      "sha256": "49cf3da0e78952e96e3b72b585535296b6626442da757f29adcee068ffd1d85d",
+      "matches_manual005_base": true
+    },
+    "tests/dsi-fifo-budget.c": {
+      "sha256": "174b21bf7ef8e78d7c832ea41940da8284c3cdad2ab29353afabc91b544f72ff",
+      "matches_manual005_base": true
+    },
+    "tests/dsi-fifo-budget.py": {
+      "sha256": "a5c5b322345f797c62d556c9876318091b57c9ad217f36d27e5e0e9f3b6e05d4",
+      "matches_manual005_base": true
+    },
+    "docs/dsi-fifo005-qualification.json": {
+      "sha256": "c5de4c5d6cca4f44d301c72988069a584633f74eae71bb2d799ce12396517c99",
+      "matches_manual005_base": true
+    }
+  },
+  "interfaces": {
+    "configuration_lock": "One normal-thread APPS configuration lock for participating controller users; clients must not wait or call a backend/frontend under that lock.",
+    "leases": "Explicit scoped leases precede resource operations; source presence does not acquire a resource.",
+    "SMEM": "Local APPS gate plus bounded shared hardware-mutex try for SMEM allocation.",
+    "IPCC": "Immutable routes registered before dispatch sealing; sole RX_ID/CLEAR dispatcher; callbacks publish or wake outside the configuration lock.",
+    "initialization": "Native mappings and resource object are obtained only through the explicit caller API, with no hardware initialization at module load."
+  },
+  "integration": {
+    "existing_GPU_USB_touch_consumers_connected": false,
+    "common_owner_caller_connected": false,
+    "actual_SSC_edge_domain_selected": false,
+    "actual_SSC_service_instance_selected": false,
+    "archive_selected": false,
+    "soc_toml_or_DTS_changed": false,
+    "frozen_device_source_or_feeds_changed": false,
+    "resource_acquisition_performed": false,
+    "PIL_or_DSP_operation_performed": false,
+    "next": "Connect participating callers to the same owner and configuration lock, establish the actual SSC edge/endpoint, and qualify native/archive/package behavior before changing the selected SoC pin."
+  },
+  "verification": {
+    "source_Git_object_byte_comparison": "PASS for all four files",
+    "protected_manual005_byte_comparison": "PASS",
+    "git_diff_check_command": "git diff --check; git diff --cached --check",
+    "compiler_or_host_tests_run": false,
+    "phone_operations": false,
+    "native_operations": false,
+    "hardware_qualified": false
+  }
+}

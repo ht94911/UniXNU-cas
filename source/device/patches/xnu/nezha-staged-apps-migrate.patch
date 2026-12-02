@@ -1,0 +1,230 @@
+--- a/bsd/kern/kern_exec.c	2026-10-28 16:11:06.736184693 +0800
++++ b/bsd/kern/kern_exec.c	2026-10-28 16:11:06.736184693 +0800
+@@ -7744,6 +7744,40 @@
+ 	}
+ 	return error;
+ }
++/* nezha n5-metal-018: boot-arg nezha-apps=<name>[,<name>...] limits the copy to those top-level entries of the staged
++ * directory (app bundle names without ".app"). The written Data pages stay in RAM (persistent overlay), and the whole 21H461 set is
++ * 445 MiB; the phone home screen's default widget stacks need Weather, Maps, MobileNotes, MobileCal and News (99 MiB,
++ * DefaultIconState.plist of the OS image). Absent: everything, as upstream. */
++static char nezha_staged_apps_list[128];
++static int nezha_staged_apps_list_state;   /* 0 unread, 1 no list, 2 list */
++static int
++nezha_staged_apps_wanted(const char *name)
++{
++	if (!nezha_staged_apps_list_state) {
++		nezha_staged_apps_list_state = PE_parse_boot_argn("nezha-apps", nezha_staged_apps_list, sizeof(nezha_staged_apps_list)) &&
++		    nezha_staged_apps_list[0] ? 2 : 1;
++		nezha_staged_apps_list[sizeof(nezha_staged_apps_list) - 1] = 0;
++	}
++	if (nezha_staged_apps_list_state != 2) {
++		return 1;
++	}
++	size_t n = strlen(name);
++	if (n > 4 && !strcmp(name + n - 4, ".app")) {
++		n -= 4;
++	}
++	for (const char *at = nezha_staged_apps_list; *at;) {
++		size_t length = 0;
++		while (at[length] && at[length] != ',') {
++			++length;
++		}
++		if (length == n && !strncmp(at, name, n)) {
++			return 1;
++		}
++		at += length + (at[length] == ',' ? 1 : 0);
++	}
++	return 0;
++}
++volatile int native_staged_apps_skipped = 0;
+ /* Reads to the end of the source rather than trusting a size: most of these files are compressed on the OS volume. */
+ static int
+ native_staged_apps_file(vnode_t source, const char *path, int mode, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
+@@ -7842,6 +7876,10 @@
+ 			if (!entry->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
+ 				continue;
+ 			}
++			if (rel == base + 1 && !nezha_staged_apps_wanted(name)) {   /* nezha: top level only */
++				native_staged_apps_skipped++;
++				continue;
++			}
+ 			if (base + 1 + strlen(name) >= path_size) {
+ 				native_staged_apps_fail(ENAMETOOLONG);
+ 				continue;
+@@ -8029,6 +8067,167 @@
+ 	}
+ }
+ 
++/* nezha n5-metal-018: run the first-boot data migration once more on a persistent Data volume. With boot-arg nezha-mig=<n>
++ * (1..99) and no /private/var/db/.nezha-migrate-<n> yet, mobile's com.apple.migration.plist is rewritten with LastSystemVersion
++ * 20A000, the keys UniXNU-myron 4ae097a scripts/seed-data-skip-setup.py --migration-pending writes into a fresh seed:
++ * DataMigrator then sees a build change and runs its plugins, SystemAppMigrator among them, which installs the apps waiting in
++ * /private/var/staged_system_apps (sheng-staged-apps=1 copies them first). The migration records the running build again, so the
++ * next boot migrates nothing; the marker keeps this rewrite to one boot per <n>. Stage: 1 written, 2 done before, -n error n. */
++volatile int native_nezha_migrate_stage = 0;
++/* nezha n5-metal-018: with the same generation, PosterBoard's poster data store is set aside once (renamed
++ * PRBPosterExtensionDataStore.nezha-<n> in its data container), so that PosterBoard makes its lock and home posters again from
++ * DefaultWallpapers~iphone.plist. The phone identity had made the lock poster from descriptor 400 "Solid Black" (CollectionsPoster
++ * configuration on data.img, read offline 10-28): the default 7570 lives only in iPadOS_17~ipad.wallpaperCollection, which the
++ * phone idiom does not load. The store is the one container directory that has it; the scan reads the Application containers'
++ * names only. Count of stores renamed in native_nezha_poster_reset (-errno on failure). */
++volatile int native_nezha_poster_reset = 0;
++static void
++nezha_poster_store_reset(proc_t p, user_addr_t scratch, uint32_t generation, vfs_context_t ctx)
++{
++	static const char apps[] = "/private/var/mobile/Containers/Data/Application";
++	static const char store[] = "Library/Application Support/PRBPosterExtensionDataStore";
++	vnode_t dir = NULLVP;
++	int error = vnode_lookup(apps, VNODE_LOOKUP_NOFOLLOW, &dir, ctx);
++	if (error) {
++		native_nezha_poster_reset = -error;
++		return;
++	}
++	const uint32_t entries_size = 8192;
++	uint8_t *entries = kalloc_data(entries_size, Z_WAITOK);
++	char *from = kalloc_data(MAXPATHLEN, Z_WAITOK), *to = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (!entries || !from || !to || (error = VNOP_OPEN(dir, FREAD, ctx))) {
++		native_nezha_poster_reset = error ? -error : -ENOMEM;
++		goto out;
++	}
++	off_t offset = 0;
++	for (int eof = 0; !error && !eof;) {
++		uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		if (!uio) {
++			error = ENOMEM;
++			break;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_size);
++		int count = 0;
++		error = vnode_readdir64(dir, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
++		uint32_t filled = entries_size - (uint32_t)uio_resid(uio);
++		offset = uio_offset(uio);
++		uio_free(uio);
++		if (error || !filled) {
++			break;
++		}
++		for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++			struct direntry *entry = (struct direntry *)(entries + at);
++			if (!entry->d_reclen || at + entry->d_reclen > filled) {
++				error = EINVAL;
++				break;
++			}
++			at += entry->d_reclen;
++			if (!entry->d_ino || entry->d_name[0] == '.') {
++				continue;
++			}
++			snprintf(from, MAXPATHLEN, "%s/%s/%s", apps, entry->d_name, store);
++			vnode_t vp = NULLVP;
++			if (vnode_lookup(from, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++				continue;
++			}
++			vnode_put(vp);
++			snprintf(to, MAXPATHLEN, "%s.nezha-%u", from, generation);
++			/* The scratch page: the mount arguments end below 0xa00, the staged copy uses 0xa00; these two paths go at 0xc00/0xe00. */
++			struct rename_args request = {.from = scratch + 0xc00, .to = scratch + 0xe00};
++			int32_t result = 0;
++			int rename_error = strlen(from) >= 0x200 || strlen(to) >= 0x200 ? ENAMETOOLONG : 0;
++			if (!rename_error) {
++				rename_error = copyout(from, request.from, strlen(from) + 1);
++			}
++			if (!rename_error) {
++				rename_error = copyout(to, request.to, strlen(to) + 1);
++			}
++			if (!rename_error) {
++				rename_error = rename(p, &request, &result);
++			}
++			printf("nezha poster store %s: renamed .nezha-%u: %d\n", entry->d_name, generation, rename_error);
++			if (rename_error) {
++				native_nezha_poster_reset = -rename_error;
++			} else if (native_nezha_poster_reset >= 0) {
++				native_nezha_poster_reset++;
++			}
++		}
++	}
++	VNOP_CLOSE(dir, FREAD, ctx);
++out:
++	if (entries) {
++		kfree_data(entries, entries_size);
++	}
++	if (from) {
++		kfree_data(from, MAXPATHLEN);
++	}
++	if (to) {
++		kfree_data(to, MAXPATHLEN);
++	}
++	vnode_put(dir);
++}
++static void
++nezha_migrate_prepare(proc_t p, user_addr_t scratch)
++{
++	uint32_t generation = 0;
++	if (!PE_parse_boot_argn("nezha-mig", &generation, sizeof(generation)) || !generation || generation > 99) {
++		return;
++	}
++	char marker[64];
++	snprintf(marker, sizeof(marker), "/private/var/db/.nezha-migrate-%u", generation);
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	if (!vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		vnode_put(vp);
++		native_nezha_migrate_stage = 2;
++		return;
++	}
++	static const char plist[] =
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>DMUserDataDisposition</key><dict><key>SyntheticDidUpgrade</key><false/><key>buildVersion</key><string>21H461</string></dict>"
++	    "<key>LastSystemVersion</key><string>20A000</string>"
++	    "</dict></plist>\n";
++	const char *path = "/private/var/mobile/Library/Preferences/com.apple.migration.plist";
++	int error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0600, 0, &vp, ctx);
++	if (!error) {
++		int resid = 0;
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)plist, (int)(sizeof(plist) - 1), 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++		if (!error) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_mode, 0600);
++			VATTR_SET(&va, va_uid, 501);
++			VATTR_SET(&va, va_gid, 501);
++			error = vnode_setattr(vp, &va, ctx);
++		}
++		if (!error) {
++			error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		}
++		int close_error = vnode_close(vp, FWRITE, ctx);
++		if (!error) {
++			error = close_error;
++		}
++	}
++	if (!error) {
++		nezha_poster_store_reset(p, scratch, generation, ctx);
++	}
++	if (!error) {
++		vp = NULLVP;
++		error = vnode_open(marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
++		if (!error) {
++			error = vnode_close(vp, FWRITE, ctx);
++		}
++	}
++	native_nezha_migrate_stage = error ? -error : 1;
++	printf("nezha migrate %u: com.apple.migration LastSystemVersion 20A000: %d\n", generation, error);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8089,6 +8288,7 @@
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) nezha_migrate_prepare(p, scratch);
+ 	if (!error) native_poster_dirs_prepare(p, scratch);
+ 	/* Metal publish preferences must exist before launchd/cfprefsd reads them.
+ 	 * Call the device helper directly after Data is mounted, independently of the

@@ -1,0 +1,8 @@
+schema = 1
+[kit]
+name = "nezha"
+version = "0.1.0"
+description = "nezha board package; no firmware blobs"
+[match]
+arch = "AARCH64"
+fdt_compatible = ["qcom,kaanapali-mtp", "qcom,kaanapali", "qcom,mtp"]

@@ -1,0 +1,68 @@
+{
+  "product": "iPhone14,4",
+  "build": "24A446",
+  "cache_uuid": "dc5228ef6ad13606839ab3061987c90f",
+  "Metal_image": {
+    "path": "/System/Library/Frameworks/Metal.framework/Metal",
+    "va": 7068241920,
+    "text_size": 2563576,
+    "uuid": "15bb7854d1f333da8121c3cc4c472d1d"
+  },
+  "matching_class": "IOAcceleratorES",
+  "plugin_properties": [
+    "MetalPluginName",
+    "MetalPluginClassName"
+  ],
+  "bundle_pattern": "/System/Library/Extensions/%s.bundle",
+  "lookup_selectors": [
+    "bundleWithPath:",
+    "classNamed:",
+    "principalClass"
+  ],
+  "required_superclass": {
+    "name": "_MTLDevice",
+    "class_address": "0x1e71a0740",
+    "instance_bytes": 656
+  },
+  "initializer_selector": "initWithAcceleratorPort:",
+  "initializer_port_bits": 32,
+  "constructor_call": "0x1a550d348",
+  "functions": [
+    {
+      "name": "-[MTLIOAccelServiceGlobalContext init]",
+      "address": "0x1a550c24c",
+      "end": "0x1a550c398",
+      "bytes": 332,
+      "sha256": "a46c63b4fa73b928a72b596daff1076aa20fabf71bdc11e16f25d6347b9f7194"
+    },
+    {
+      "name": "_getMetalPluginClassForService",
+      "address": "0x1a550c55c",
+      "end": "0x1a550c884",
+      "bytes": 808,
+      "sha256": "126374af1bef12a53655fb284c56ae332362c7e2b5f439368c4527c18f5d9a4c"
+    },
+    {
+      "name": "-[MTLIOAccelServiceGlobalContext processPendingCreateIOAccelServiceRequests]",
+      "address": "0x1a550d2f0",
+      "end": "0x1a550d388",
+      "bytes": 152,
+      "sha256": "6d7aabc02d2772d52f8b1af16375c47a2c62203cae28653e49ad2d5449b1523f"
+    },
+    {
+      "name": "-[MTLIOAccelServiceDescriptor acceleratorPort]",
+      "address": "0x1a550c8f0",
+      "end": "0x1a550c8f8",
+      "bytes": 8,
+      "sha256": "2f3b6f6686fd51e88030785bd4646403cb57ac71a5cbf077e500a85bdf0afab3"
+    }
+  ],
+  "native_source_class": "NativeAdrenoMetalDevice : _MTLDevice",
+  "static_discovery_contract_passed": true,
+  "original_cache_modified": false,
+  "native_plugin_execution_qualified": false,
+  "full_Metal_API_qualified": false,
+  "GPU_shader_execution_qualified": false,
+  "hardware_verified": false,
+  "SystemOS_sha256": "00fac48583c9d347aa9403c9cecf8d511650fba28f670aa70265e4c61f46aad8"
+}

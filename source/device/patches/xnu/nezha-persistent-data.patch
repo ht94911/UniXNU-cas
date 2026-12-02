@@ -1,0 +1,26 @@
+--- a/bsd/kern/kern_mib.c	2026-10-28 20:17:20.986956069 +0800
++++ b/bsd/kern/kern_mib.c	2026-10-28 20:17:20.986956069 +0800
+@@ -717,6 +717,23 @@
+ 			property_existence.ephemeral_storage = 1;
+ 		}
+ 	}
++	/*
++	 * nezha n5-metal-019: with a persistent Data store (sheng-data-persist=2, /data/unixnu/data.img keeps the writes) the Data
++	 * volume is not ephemeral, but the device tree always carries /chosen/ephemeral-storage = 1 for its Data seed (board.toml
++	 * has no [payload.adt] persistent_data, which would change every image of this board). datamigrator reads it through
++	 * hw.ephemeral_storage (os_variant_uses_ephemeral_storage) and then skips every migration ("Ephemeral environment. Skipping
++	 * migration."), so SystemAppMigrator never installed the staged system apps and the Weather/Calendar widgets stayed
++	 * "waiting" (018A). UniXNU-sheng 77490e5 / UniXNU aef9bec / UniXNU-myron 4ae097a leave the property out for a persistent
++	 * Data store; here the sysctl answers as on a device without it, only for sheng-data-persist=2 (RAM-only and read-only
++	 * resumed Data stay ephemeral). The /chosen property itself stays (the owned AppleKeyStore events service reads it).
++	 */
++	{
++		uint32_t nezha_persist = 0;
++		if (PE_parse_boot_argn("sheng-data-persist", &nezha_persist, sizeof(nezha_persist)) && nezha_persist == 2) {
++			property_existence.ephemeral_storage = 0;
++			ephemeral_storage = 0;
++		}
++	}
+ 
+ 	/* load use_recovery_securityd */
+ 	if (kSuccess == SecureDTGetProperty(chosen, "use-recovery-securityd", (void const **) &value, &size)) {

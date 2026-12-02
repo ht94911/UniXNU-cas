@@ -1,0 +1,161 @@
+diff -ru -x RootExtents.h -x '*.orig' a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp	2026-10-27 01:49:37.484456818 +0800
++++ b/NativeUfs.cpp	2026-10-27 01:49:37.523524097 +0800
+@@ -37,6 +37,12 @@
+ static UfsRootDiagnostics gRootDiagnostic;
+ #include "RootExtents.h"
+ static UfsExtentMap gExtentMap = { nullptr, nullptr, 0, 0, 0, 0, false, false };
++// N5: the Data store file (/chosen/unixnu-data-extents). gDataWritable is set once, by
++// native_ufs_store_open in sheng-data-persist=2; it is the only switch that lets a WRITE out.
++static UfsExtentMap gDataMap = { nullptr, nullptr, 0, 0, 0, 0, false, false };
++static bool gDataWritable = false;
++static const char *gDataWhy = "no data extents";
++extern "C" { const char *volatile native_ufs_data_why = "no data extents"; }
+ static bool gRootDiagnosticEnabled;
+ static void rootDiagnosticFailure (const char *reason);
+ 
+@@ -1106,6 +1112,19 @@
+   if (!storeMode ()) reason = "off";
+   else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
+   else if (gStoreRegionBlocks) reason = "already open";
++  else if (gExtentMap.armed) {
++    // Pinned-file root (N5): the window is the start of the Data store file; window block N is
++    // file block N. Never the partition end, which belongs to Android.
++    if (!gDataMap.bound) reason = gDataWhy[0] ? gDataWhy : "data map not bound";
++    else if (!blocks || blocks > gDataMap.fileBlocks) reason = "data file smaller than the store window";
++    else {
++      if (storeMode () == 2) gDataWritable = true;
++      gStoreRegionFirst = 0;
++      gStoreRegionBlocks = blocks;
++      if (firstLba) *firstLba = gDataMap.partFirst + gDataMap.ext[0].part;
++      ok = 1;
++    }
++  }
+   else {
+     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
+     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+@@ -1129,9 +1148,29 @@
+   return ok;
+ }
+ 
++// Pinned-file root: window blocks are data-file blocks, translated run by run; every run is
++// checked against both maps again right before its command (reads and writes alike).
++static int dataFileIo (uint64_t rel, uint32_t blocks, uint8_t *buffer, bool write)
++{
++  while (blocks) {
++    uint64_t lba, run;
++    if (!ufsExtentMapBlock (gDataMap, rel, &lba, &run)) return 0;
++    uint32_t n = run < blocks ? static_cast<uint32_t> (run) : blocks;
++    if (n > kDataMax / 4096) n = static_cast<uint32_t> (kDataMax / 4096);
++    if (!ufsExtentWritable (gDataMap, gExtentMap, lba, n)) return 0;
++    IOReturn status = write ? hostWrite4k (0, lba, n, buffer, true) : hostRead4kRaw (0, lba, n, buffer);
++    if (status != kIOReturnSuccess) return 0;
++    buffer += n * 4096ULL;
++    rel += n;
++    blocks -= n;
++  }
++  return 1;
++}
++
+ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
+ {
+   if (!gStoreRegionBlocks || !dst || !blocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return 0;
++  if (gExtentMap.armed) return dataFileIo (rel, blocks, static_cast<uint8_t *> (dst), false);
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+     if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) return 0;
+@@ -1146,6 +1185,8 @@
+ {
+   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
+       blocks > gStoreRegionBlocks - rel) return 0;
++  if (gExtentMap.armed)
++    return gDataWritable && dataFileIo (rel, blocks, const_cast<uint8_t *> (static_cast<const uint8_t *> (src)), true);
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+     // Forced unit access: the block is on the medium when the command completes, so the overlay needs no cache flush.
+@@ -1814,6 +1855,34 @@
+   return result;
+ }
+ 
++// N5: /chosen/unixnu-data-extents + unixnu-data-blocks (tools/root-extents.py --data). Only with a
++// pinned-file root. Absent or invalid: persistence stays off (reason in native_ufs_data_why).
++static void loadDataExtents (void)
++{
++  IORegistryEntry *chosen = IORegistryEntry::fromPath ("IODeviceTree:/chosen");
++  if (!chosen) return;
++  OSData *table = OSDynamicCast (OSData, chosen->getProperty ("unixnu-data-extents"));
++  OSData *count = OSDynamicCast (OSData, chosen->getProperty ("unixnu-data-blocks"));
++  if (table || count) {
++    uint64_t blocks = 0;
++    if (!table || !count || count->getLength () != 8 || !table->getLength () || table->getLength () % 24) {
++      gDataWhy = "data extent properties";
++    } else {
++      memcpy (&blocks, count->getBytesNoCopy (), 8);
++      gDataMap.ext = static_cast<UfsExtent *> (IOMalloc (sizeof (UfsExtent) * kExtentMax));
++      gDataMap.byPart = static_cast<uint16_t *> (IOMalloc (sizeof (uint16_t) * kExtentMax));
++      if (!gDataMap.ext || !gDataMap.byPart) gDataWhy = "data extent allocation";
++      else {
++        const char *refused = ufsExtentLoad (gDataMap, static_cast<const uint64_t *> (table->getBytesNoCopy ()),
++                                             table->getLength () / 8, blocks);
++        gDataWhy = refused ? refused : "data map not bound";
++      }
++    }
++  }
++  native_ufs_data_why = gDataWhy;
++  chosen->release ();
++}
++
+ bool NativeUfs::start (IOService *provider)
+ {
+   unsigned probe = 0, rootMode = 0;
+@@ -1838,6 +1907,7 @@
+   // Pinned-file root: only probes that read through the map (10-14) may run.
+   if (extents > 0 && probe && (probe < 10 || probe > 14)) probe = 0;
+   if (extents > 0 && !probe && !rootMode) return false;
++  if (extents > 0) loadDataExtents ();
+   if (probe == 2) {
+     inspect ();
+   }
+diff -ru -x RootExtents.h -x '*.orig' a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h	2026-10-27 01:49:37.484456818 +0800
++++ b/RootCommands.h	2026-10-27 01:49:37.523524097 +0800
+@@ -303,8 +303,11 @@
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+-  if (gExtentMap.armed || !gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 ||
+-      !hostInWindow (lba, blocks)) {
++  // Pinned-file root: the only writable blocks are those of the Data store file, never the root
++  // file (RootExtents.h ufsExtentWritable), and only after the store was opened read-write.
++  if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 ||
++      (gExtentMap.armed ? !(gDataWritable && ufsExtentWritable (gDataMap, gExtentMap, lba, blocks))
++                        : !hostInWindow (lba, blocks))) {
+     return kIOReturnBadArgument;
+   }
+   IOLockLock (gHost.lock);
+@@ -321,7 +324,7 @@
+ // SYNCHRONIZE CACHE(10) for the whole LUN: everything written so far is on the medium when this returns.
+ static IOReturn hostSyncCache (void)
+ {
+-  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
++  if (!gHost.ready || (!gStoreOpen && !gLogOpen && !gDataWritable)) return kIOReturnNotReady;
+   IOLockLock (gHost.lock);
+   uint8_t cdb[10] = { 0x35 };
+   uint32_t scsi = 0;
+diff -ru -x RootExtents.h -x '*.orig' a/RootLayout.h b/RootLayout.h
+--- a/RootLayout.h	2026-10-27 01:49:37.484456818 +0800
++++ b/RootLayout.h	2026-10-27 01:49:37.523524097 +0800
+@@ -144,6 +144,13 @@
+   if (gExtentMap.armed) {
+     const char *refused = ufsExtentBind (gExtentMap, layout->userdataFirst, layout->userdataLast);
+     if (refused) { *why = refused; return false; }
++    // N5: the Data store file. A bad map only turns persistence off; the root still boots.
++    if (gDataMap.armed) {
++      const char *data = ufsExtentBind (gDataMap, layout->userdataFirst, layout->userdataLast);
++      if (!data && !ufsExtentDisjoint (gExtentMap, gDataMap)) data = "data file overlaps the root file";
++      if (data) { gDataMap.bound = false; gDataWhy = data; } else gDataWhy = "";
++      native_ufs_data_why = gDataWhy;
++    }
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+   gRootDiagnostic.last = layout->userdataLast;

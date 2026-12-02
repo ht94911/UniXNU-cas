@@ -1,0 +1,152 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7758,6 +7758,14 @@
+ 		    nezha_staged_apps_list[0] ? 2 : 1;
+ 		nezha_staged_apps_list[sizeof(nezha_staged_apps_list) - 1] = 0;
+ 	}
++	/* The 23 remaining 21H461 phone apps are already in the read-only OS.
++	 * Keep the five validated apps and the iPad-only Photo Booth untouched.
++	 * This explicit group avoids a >127-byte name list and an online restore. */
++	if (!strcmp(nezha_staged_apps_list, "remaining")) {
++		return strcmp(name, "Weather.app") && strcmp(name, "Maps.app") &&
++		    strcmp(name, "MobileNotes.app") && strcmp(name, "MobileCal.app") &&
++		    strcmp(name, "News.app") && strcmp(name, "Photo Booth.app");
++	}
+ 	if (nezha_staged_apps_list_state != 2) {
+ 		return 1;
+ 	}
+@@ -7777,7 +7785,37 @@
+ 	}
+ 	return 0;
+ }
++/* This is an explicit, fixed donor set, not a query of mutable install DBs. */
++static int
++nezha_staged_apps_remaining(void)
++{
++	(void)nezha_staged_apps_wanted("");   /* initialize the cached argument */
++	return !strcmp(nezha_staged_apps_list, "remaining");
++}
+ volatile int native_staged_apps_skipped = 0;
++static unsigned nezha_staged_apps_selected;
++/* An empty/short marker left by an interrupted boot must not suppress retry. */
++static const char nezha_remaining_marker_data[] = "21H461 remaining23 v1\n";
++static int
++nezha_apps_marker_valid(vnode_t vp, vfs_context_t ctx)
++{
++	char data[sizeof(nezha_remaining_marker_data)];
++	int resid = 0;
++	int error = vn_rdwr(UIO_READ, vp, data, (int)sizeof(data), 0, UIO_SYSSPACE, IO_NOAUTH,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	return !error && !resid && !memcmp(data, nezha_remaining_marker_data, sizeof(data));
++}
++static int
++nezha_apps_marker_finish(vnode_t vp, vfs_context_t ctx)
++{
++	int resid = 0;
++	int error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)nezha_remaining_marker_data,
++	    (int)sizeof(nezha_remaining_marker_data), 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && resid) error = EIO;
++	if (!error) error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	return error;
++}
+ /* Reads to the end of the source rather than trusting a size: most of these files are compressed on the OS volume. */
+ static int
+ native_staged_apps_file(vnode_t source, const char *path, int mode, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
+@@ -7880,6 +7918,7 @@
+ 				native_staged_apps_skipped++;
+ 				continue;
+ 			}
++			if (rel == base + 1) nezha_staged_apps_selected++;
+ 			if (base + 1 + strlen(name) >= path_size) {
+ 				native_staged_apps_fail(ENAMETOOLONG);
+ 				continue;
+@@ -7983,10 +8022,17 @@
+ 	}
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
+-	if (!vnode_lookup(native_staged_apps_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++	/* The old marker described only the selected five apps. Never remove it or
++	 * restage those apps; use a separate completion marker for this fixed set. */
++	const char *copy_marker = nezha_staged_apps_remaining() ?
++	    "/private/var/db/.nezha-staged-apps-remaining-1" : native_staged_apps_marker;
++	if (!vnode_lookup(copy_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		int complete = !nezha_staged_apps_remaining() || nezha_apps_marker_valid(vp, ctx);
+ 		vnode_put(vp);
+-		native_staged_apps_stage = 3;
+-		return;
++		if (complete) {
++			native_staged_apps_stage = 3;
++			return;
++		}
+ 	}
+ 	int error = covered ? vnode_getwithref(covered) : ENOENT;
+ 	if (!error) {
+@@ -8014,11 +8060,18 @@
+ 		} else {
+ 			native_staged_apps_walk(p, scratch, vp, path, MAXPATHLEN, buffer, chunk, ctx);
+ 		}
++		if (nezha_staged_apps_remaining()) {
++			printf("nezha remaining apps: selected=%u expected=23 files=%d failed=%d error=%d\n",
++			    nezha_staged_apps_selected, native_staged_apps_files, native_staged_apps_failed, native_staged_apps_error);
++			if (nezha_staged_apps_selected != 23) native_staged_apps_fail(EINVAL);
++		}
+ 		if (!native_staged_apps_failed) {
+ 			vnode_t marker = NULLVP;
+-			error = vnode_open(native_staged_apps_marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
++			error = vnode_open(copy_marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
+ 			if (!error) {
+-				error = vnode_close(marker, FWRITE, ctx);
++				if (nezha_staged_apps_remaining()) error = nezha_apps_marker_finish(marker, ctx);
++				int close_error = vnode_close(marker, FWRITE, ctx);
++				if (!error) error = close_error;
+ 			}
+ 			if (error) {
+ 				native_staged_apps_fail(error);
+@@ -8173,14 +8226,24 @@
+ 	if (!PE_parse_boot_argn("nezha-mig", &generation, sizeof(generation)) || !generation || generation > 99) {
+ 		return;
+ 	}
++	/* A failed or partial copy must not be handed to SystemAppMigrator.
++	 * The completion marker is written only after the entire selected set. */
++	if (nezha_staged_apps_remaining() && (generation != 2 || native_staged_apps_failed ||
++	    (native_staged_apps_stage != 2 && native_staged_apps_stage != 3))) {
++		native_nezha_migrate_stage = -EIO;
++		return;
++	}
+ 	char marker[64];
+ 	snprintf(marker, sizeof(marker), "/private/var/db/.nezha-migrate-%u", generation);
+ 	vfs_context_t ctx = vfs_context_current();
+ 	vnode_t vp = NULLVP;
+ 	if (!vnode_lookup(marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
++		int complete = !nezha_staged_apps_remaining() || nezha_apps_marker_valid(vp, ctx);
+ 		vnode_put(vp);
+-		native_nezha_migrate_stage = 2;
+-		return;
++		if (complete) {
++			native_nezha_migrate_stage = 2;
++			return;
++		}
+ 	}
+ 	static const char plist[] =
+ 	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+@@ -8214,14 +8277,17 @@
+ 			error = close_error;
+ 		}
+ 	}
+-	if (!error) {
++	/* App-only continuation: leave the validated wallpaper/poster store alone. */
++	if (!error && !nezha_staged_apps_remaining()) {
+ 		nezha_poster_store_reset(p, scratch, generation, ctx);
+ 	}
+ 	if (!error) {
+ 		vp = NULLVP;
+ 		error = vnode_open(marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
+ 		if (!error) {
+-			error = vnode_close(vp, FWRITE, ctx);
++			if (nezha_staged_apps_remaining()) error = nezha_apps_marker_finish(vp, ctx);
++			int close_error = vnode_close(vp, FWRITE, ctx);
++			if (!error) error = close_error;
+ 		}
+ 	}
+ 	native_nezha_migrate_stage = error ? -error : 1;

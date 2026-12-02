@@ -1,0 +1,16 @@
+nezha (from cas) legacy display and AppleKeyStore state probes
+
+From UniXNU-sheng (https://github.com/UniXNU/UniXNU-sheng) 08cde20edc3254ed6f7df8d0f5384fb887786e8f, BSD-2-Clause-Patent:
+
+- KeyStoreProbe.cpp: package/KeyStoreProbe.cpp, unchanged (offline-key-events, sheng-aks, sheng-aks-sls).
+- LegacyDisplayProbe.cpp: package/LegacyDisplayProbe.cpp. The only change follows UniXNU-umi
+  (https://github.com/reAAAq/UniXNU-umi 3eb72578597d2ca16471b172d45eddc096a34a04,
+  package/legacy-display/LegacyDisplayProbe.cpp): native_legacy_display_late_probe() keeps the KeyStore probe and
+  the complete display lifecycle, and gates the touch/HID probes (CAS_FTS_TOUCH, M3) and sheng's SM8550 board
+  probes (CPU frequency, GPU power, Wi-Fi, ADSP, battery, audio, buttons, backlight, DPU timing;
+  CAS_HAS_SHENG_AUXILIARY_PROVIDERS, never set on SM8250).
+
+The sheng revision is used rather than umi's older copy (sheng a599a1a) because the GopFramebuffer driver of the
+framework (33e941a) and AppleKeyStoreState (42ff83e) import the hooks the newer probes define.
+
+Built into build/native-legacy-display/libNativeLegacyDisplay.late.a by scripts/build-gop-legacy-display.py.

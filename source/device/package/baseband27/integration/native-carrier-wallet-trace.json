@@ -1,0 +1,29 @@
+{
+  "purpose": "Observe the actual native carrier-wallet/keychain wait blocking039 IMS identity and capability publication",
+  "scope": "Existing BootProcessProbe/BootUiTraceProbe focus arguments; same039 kernel,13fixups and033runtime",
+  "replace_arguments": {
+    "boot-ui-follow": "0",
+    "boot-ui-focus3": "trustd",
+    "sheng-exc-name": "CommCenter"
+  },
+  "append_arguments": [
+    "boot-ui-focus=CommCenter",
+    "boot-ui-focus2=securityd"
+  ],
+  "remove_explicit_defaults": [
+    "nezha-log=0",
+    "input-test=0"
+  ],
+  "expected_command_line_bytes": 990,
+  "maximum_command_line_bytes": 1000,
+  "native_source_revision": "ff72fcc0e1ff55dbaae856f0891f444578d7d4ae",
+  "kernel_sha256": "bc67769d5c8fbc10eedede9cb995d6132f3cf968d69ca027f282b23259444189",
+  "original_sampler_source": "package/BootProcessProbe.c and package/BootUiTraceProbe.c",
+  "observed039_boundary": "Carrier ctl GeneratedRealUniqueID124.511981 thenSecItemDelete124.512013; no DeviceID or capability event, TLS215-225 awaits trust thenpeerclosed",
+  "kernel_changes": false,
+  "new_trace_facility": false,
+  "identity_or_keychain_override": false,
+  "trust_validation_override": false,
+  "normal_XNU_return_required": true,
+  "board_only": true
+}

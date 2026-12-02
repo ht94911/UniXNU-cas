@@ -1,0 +1,86 @@
+{
+  "purpose": "Run the original Nearby-agent defaults prefill asynchronously so synchronous CBDiscovery does not delay SharingServices publication",
+  "image": "sharingd",
+  "image_uuid": "d3f03707c9cf3291810fdd6cb2905d89",
+  "image_sha256": "8c239cdd85d12e1e931ec3c1f67e5d0753b960a1bfed0a7d5938bfb23efc47c1",
+  "fixups": [
+    {
+      "file": "sharingd",
+      "file_offset": "0x1ebbb4",
+      "virtual_address": "0x1001ebbb4",
+      "original": "13c91394",
+      "replacement": "93041a94"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce00",
+      "virtual_address": "0x10086ce00",
+      "original": "00000000000000000000000000000000",
+      "replacement": "fe0f1bf8000080d2010080d2ec3bf997"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce10",
+      "virtual_address": "0x10086ce10",
+      "original": "00000000000000000000000000000000",
+      "replacement": "e1430091480200b008c543f9f10301aa"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce20",
+      "virtual_address": "0x10086ce20",
+      "original": "00000000000000000000000000000000",
+      "replacement": "315cedf2280ac1dae80b00f90800b852"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce30",
+      "virtual_address": "0x10086ce30",
+      "original": "00000000000000000000000000000000",
+      "replacement": "e80f00f968010010294000912801c1da"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce40",
+      "virtual_address": "0x10086ce40",
+      "original": "00000000000000000000000000000000",
+      "replacement": "e81300f92800009008611091e81700f9"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce50",
+      "virtual_address": "0x10086ce50",
+      "original": "00000000000000000000000000000000",
+      "replacement": "ff1b00f9ce3bf997fe0745f8c0035fd6"
+    },
+    {
+      "file": "sharingd",
+      "file_offset": "0x86ce60",
+      "virtual_address": "0x10086ce60",
+      "original": "0000000000000000",
+      "replacement": "000080d2b600e617"
+    }
+  ],
+  "original_query_function": "0x1001ed13c",
+  "original_callsite": "0x1001ebbb4",
+  "queued_original_query_unchanged": true,
+  "all_device_authentication_and_pairing_queries_preserved": true,
+  "original_global_dispatch_queue": true,
+  "existing_own_dispatch_lifetime": true,
+  "source": "Original24A446 SDNearbyAgent init/default-prefill and CBDiscovery devicesWithDiscoveryFlags synchronous query",
+  "actual056_evidence": "sharingd boot has two original listeners, SDNearbyAgent init133..135 reaches synchronous query and no SDXPCServerSharingServices publication or callback",
+  "original55_twentyfour_functional_and_diagnostic_fixups_preserved": true,
+  "replaces_failed056_update_handler_experiment": true,
+  "board_only": true,
+  "phone_operations": false,
+  "hardware_verified": false,
+  "uses_existing_original_block_descriptor": "0x100870418",
+  "existing_descriptor_signature": "v8@?0",
+  "existing_descriptor_size": 40,
+  "total_candidate_fixups": 32,
+  "original57_query_object_lifetime": "Original prefill overwrites x0 with NSUserDefaults before any self use; no object capture",
+  "original_query_self_parameter_unused": true,
+  "block_isa_data_key_diversity": "6ae1/address original convention",
+  "block_invoke_instruction_key_address_diversity": true,
+  "no_captured_object_lifetime": true
+}

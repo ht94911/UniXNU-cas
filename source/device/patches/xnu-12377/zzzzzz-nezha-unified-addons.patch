@@ -1,0 +1,166 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8660,2 +8660,3 @@
++#include <pexpert/device_tree.h>
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8712,9 +8713,20 @@
+-	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
+-	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
+-	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
+-	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
+-	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
++	/* Mount the reviewed playback HAL and tunings only in explicit service mode (na=3). */
++	int audio_mode = 0;
++	if (PE_parse_boot_argn("na", &audio_mode, sizeof(audio_mode)) && audio_mode == 3) {
++		static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++		native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
++		    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/NezhaAudio27.driver/Info.plist",
++		    &native_gpu_addon4_stage, &native_gpu_addon4_status);
++		static const char tuning_source[] = "/private/var/ngpu/audio-tunings";
++		static const char tuning_point[] = "/Library/Audio/Tunings/AID8001/VAD";
++		volatile int tuning_stage = 0, tuning_status = -1;
++		native_gpu_addon_mount(p, scratch, 0xa00, tuning_source, sizeof(tuning_source),
++		    tuning_point, sizeof(tuning_point), "/Library/Audio/Tunings/AID8001/VAD/speaker_raw.dspg",
++		    "/Library/Audio/Tunings/AID8001/VAD/nezha_playback.dspg", &tuning_stage, &tuning_status);
++		printf("Nezha audio tunings: stage=%d status=%d\n", tuning_stage, tuning_status);
++	}
+ 	/* Reuse sheng's readonly system-path unions and original launchd cache. */
+ 	uint32_t bluetooth_enabled = 0;
+ 	if (PE_parse_boot_argn("nezha-bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
+@@ -8736,6 +8748,143 @@
+ 		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d cache=%d/%d\n",
+ 		    bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status, bt_xpc_stage, bt_xpc_status);
+ 	}
++	/* Cellular helper executable view; launchd cache is already unified in /private/var/ngpu/xpc. */
++	DTEntry cellular_chosen = NULL;
++	const void *cellular_launch = NULL;
++	unsigned int cellular_launch_size = 0;
++	uint32_t cellular_launch_version = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &cellular_chosen) == kSuccess &&
++	    SecureDTGetProperty(cellular_chosen, "nezha-cellular-launch", &cellular_launch,
++	        &cellular_launch_size) == kSuccess && cellular_launch &&
++	    cellular_launch_size == sizeof(cellular_launch_version)) {
++		memcpy(&cellular_launch_version, cellular_launch, sizeof(cellular_launch_version));
++	}
++	if (cellular_launch_version == 29) {
++		static const char cellular_bin_source[] = "/private/var/ngpu/cellular-bin", cellular_bin_point[] = "/usr/libexec";
++		static volatile int cellular_bin_stage, cellular_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, cellular_bin_source, sizeof(cellular_bin_source),
++		    cellular_bin_point, sizeof(cellular_bin_point), "/usr/libexec/launchd_cache_loader",
++		    "/usr/libexec/cellular-demand021", &cellular_bin_stage, &cellular_bin_status);
++		printf("NEZHA27 cellular launch executable=%d/%d\n", cellular_bin_stage, cellular_bin_status);
++	}
++	/* Haptics actuator HAL, helpers and debug app (NezhaHapticsUI.app). */
++	uint32_t haptic_os = 0;
++	if (PE_parse_boot_argn("nezha-haptics-ios", &haptic_os, sizeof(haptic_os)) && haptic_os) {
++		static const char hap_source[] = "/private/var/ngpu/haptics-hal";
++		static const char hap_point[] = "/System/Library/Audio/Plug-Ins/HAL";
++		static volatile int hap_stage, hap_status;
++		native_gpu_addon_mount(p, scratch, 0x600, hap_source, sizeof(hap_source), hap_point, sizeof(hap_point),
++		    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver/Info.plist",
++		    "/System/Library/Audio/Plug-Ins/HAL/NezhaHaptics27.driver/Info.plist", &hap_stage, &hap_status);
++		static const char hap_bin_source[] = "/private/var/ngpu/haptics-bin";
++		static const char hap_bin_point[] = "/usr/libexec";
++		static volatile int hap_bin_stage, hap_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, hap_bin_source, sizeof(hap_bin_source),
++		    hap_bin_point, sizeof(hap_bin_point), "/usr/libexec/launchd_cache_loader",
++		    "/usr/libexec/NezhaHapticCoreTest", &hap_bin_stage, &hap_bin_status);
++		printf("NEZHA HAPTICS: executables %d/%d\n", hap_bin_stage, hap_bin_status);
++		static const char hap_app_source[] = "/private/var/ngpu/haptics-apps";
++		static const char hap_app_point[] = "/Applications";
++		static volatile int hap_app_stage, hap_app_status;
++		native_gpu_addon_mount(p, scratch, 0x600, hap_app_source, sizeof(hap_app_source),
++		    hap_app_point, sizeof(hap_app_point), "/Applications/Preferences.app/Info.plist",
++		    "/Applications/NezhaHapticsUI.app/Info.plist", &hap_app_stage, &hap_app_status);
++		printf("NEZHA HAPTICS: test app %d/%d\n", hap_app_stage, hap_app_status);
++		extern int nezha_haptics_ios_commit(int, int) __attribute__((weak_import));
++		extern void nezha_haptics_start(void) __attribute__((weak_import));
++		extern int nezha_haptics_wait_ready(uint32_t) __attribute__((weak_import));
++		if (nezha_haptics_start) nezha_haptics_start();
++		int hap_ready = nezha_haptics_wait_ready ? nezha_haptics_wait_ready(1000) : ENXIO;
++		vnode_t preset = NULLVP;
++		int preset_visible = !vnode_lookup("/Library/Audio/Tunings/D16/Haptics/hapticengineconfig.plist", 0,
++		    &preset, vfs_context_current());
++		if (preset_visible) vnode_put(preset);
++		int hap_commit = nezha_haptics_ios_commit ? nezha_haptics_ios_commit(hap_stage == 5 && !hap_status && !hap_ready, preset_visible) : ENXIO;
++		printf("NEZHA HAPTICS: addon %d/%d preset %d commit %d\n", hap_stage, hap_status, preset_visible, hap_commit);
++	}
++	/* GNSS test app (NezhaLocation.app) and launcher. */
++	DTEntry gnss_chosen = NULL;
++	const void *gnss_property = NULL;
++	unsigned int gnss_property_bytes = 0;
++	uint32_t gnss_test = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &gnss_chosen) == kSuccess &&
++	    SecureDTGetProperty(gnss_chosen, "nezha-gnss-test-app", &gnss_property,
++	        &gnss_property_bytes) == kSuccess && gnss_property &&
++	    gnss_property_bytes == sizeof(gnss_test)) {
++		memcpy(&gnss_test, gnss_property, sizeof(gnss_test));
++	}
++	if (gnss_test == 1) {
++		static const char gnss_bin_source[] = "/private/var/ngpu/gnss-bin", gnss_bin_point[] = "/usr/libexec";
++		static const char gnss_apps_source[] = "/private/var/ngpu/gnss-apps", gnss_apps_point[] = "/Applications";
++		static volatile int gnss_bin_stage, gnss_bin_status, gnss_apps_stage, gnss_apps_status;
++		native_gpu_addon_mount(p, scratch, 0x600, gnss_bin_source, sizeof(gnss_bin_source),
++		    gnss_bin_point, sizeof(gnss_bin_point), "/usr/libexec/launchd_cache_loader",
++		    "/usr/libexec/nezha-location-launch", &gnss_bin_stage, &gnss_bin_status);
++		native_gpu_addon_mount(p, scratch, 0x600, gnss_apps_source, sizeof(gnss_apps_source),
++		    gnss_apps_point, sizeof(gnss_apps_point), "/Applications/Preferences.app/Info.plist",
++		    "/Applications/NezhaLocation.app/Info.plist", &gnss_apps_stage, &gnss_apps_status);
++		printf("NEZHA27 GNSS test runtime executable=%d/%d app=%d/%d\n",
++		    gnss_bin_stage, gnss_bin_status, gnss_apps_stage, gnss_apps_status);
++	}
++	/* AppSync owner-signed runtime (library, unixnu-appinst/installd, helper, SpringBoard). */
++	uint32_t appsync_enabled = 0;
++	PE_parse_boot_argn("appsync", &appsync_enabled, sizeof(appsync_enabled));
++	if (appsync_enabled == 1) {
++		static const char as_lib_source[] = "/private/var/ngpu/appsync/lib", as_lib_point[] = "/usr/lib";
++		static volatile int as_lib_stage, as_lib_status;
++		native_gpu_addon_mount(p, scratch, 0x600, as_lib_source, sizeof(as_lib_source),
++		    as_lib_point, sizeof(as_lib_point), "/usr/lib/dyld", "/usr/lib/UniXNUAppSync.dylib",
++		    &as_lib_stage, &as_lib_status);
++		if (as_lib_stage == 5 && !as_lib_status) {
++			static const char as_exec_source[] = "/private/var/ngpu/appsync/libexec", as_exec_point[] = "/usr/libexec";
++			static const char as_helper_source[] = "/private/var/ngpu/appsync/helper";
++			static const char as_helper_point[] = "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/"
++			    "com.apple.MobileInstallationHelperService.xpc";
++			static const char as_sb_source[] = "/private/var/ngpu/appsync/coreservices";
++			static const char as_sb_point[] = "/System/Library/CoreServices";
++			static volatile int as_exec_stage, as_exec_status, as_helper_stage, as_helper_status, as_sb_stage, as_sb_status;
++			native_gpu_addon_mount(p, scratch, 0x600, as_exec_source, sizeof(as_exec_source),
++			    as_exec_point, sizeof(as_exec_point), "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-appinst",
++			    &as_exec_stage, &as_exec_status);
++			native_gpu_addon_mount(p, scratch, 0x600, as_helper_source, sizeof(as_helper_source),
++			    as_helper_point, sizeof(as_helper_point),
++			    "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/"
++			    "com.apple.MobileInstallationHelperService.xpc/Info.plist",
++			    "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/"
++			    "com.apple.MobileInstallationHelperService.xpc/UniXNUAppSync.runtime", &as_helper_stage, &as_helper_status);
++			native_gpu_addon_mount(p, scratch, 0x600, as_sb_source, sizeof(as_sb_source),
++			    as_sb_point, sizeof(as_sb_point), "/System/Library/CoreServices/SystemVersion.plist",
++			    "/System/Library/CoreServices/SpringBoard.app/UniXNUAppSync.runtime", &as_sb_stage, &as_sb_status);
++			printf("[appsync-runtime] installd=%d/%d helper=%d/%d SpringBoard=%d/%d\n",
++			    as_exec_stage, as_exec_status, as_helper_stage, as_helper_status, as_sb_stage, as_sb_status);
++		}
++		printf("[appsync-runtime] library=%d/%d\n", as_lib_stage, as_lib_status);
++	}
++	/* Camera media view and discovery/launch helpers (launchd cache unified in /private/var/ngpu/xpc). */
++	unsigned camera_mode = 0;
++	if (PE_parse_boot_argn("nezha-camera", &camera_mode, sizeof(camera_mode)) && camera_mode == 6) {
++		static const char camera_media_source[] = "/private/var/ngpu/camera-media";
++		static const char camera_media_point[] = "/System/Library/MediaCapture";
++		static volatile int camera_media_stage, camera_media_status;
++		native_gpu_addon_mount(p, scratch, 0x600, camera_media_source, sizeof(camera_media_source),
++		    camera_media_point, sizeof(camera_media_point), "/System/Library/MediaCapture/H13ISP.mediacapture",
++		    "/System/Library/MediaCapture/libNezhaCamera27.dylib", &camera_media_stage, &camera_media_status);
++		printf("NEZHA27 camera media=%d/%d\n", camera_media_stage, camera_media_status);
++		static const char camera_bin_source[] = "/private/var/ngpu/camera-bin", camera_bin_point[] = "/usr/libexec";
++		static volatile int camera_bin_stage, camera_bin_status;
++		native_gpu_addon_mount(p, scratch, 0x600, camera_bin_source, sizeof(camera_bin_source),
++		    camera_bin_point, sizeof(camera_bin_point), "/usr/libexec/launchd_cache_loader",
++		    "/usr/libexec/nezha-camera-enumerate", &camera_bin_stage, &camera_bin_status);
++		printf("NEZHA27 camera launch executable=%d/%d\n", camera_bin_stage, camera_bin_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

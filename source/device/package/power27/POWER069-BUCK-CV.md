@@ -1,0 +1,17 @@
+# 069：主buck空闲不提前停止仍在调节的充电泵
+
+068已实测120W-a565认证、APDO5/4:1/PPS1A，唯一启泵300ms读回、26.428s和25feed、六调压ACK/五双电压确认到18240mV。最后电池4464mV/1664mA进入stage3，但主buck状态7为idle/off、charging0，被共用控制条件当FAULT而正常退出，未有CV调节；完整CCCV不能据阶段出现宣称通过。639日志CRC/S1完整，113安卓/root与目标后验/11796退出19:37:28释放，旧验证不重放。
+
+本改动只把当前有效原0x2001状态字保存在同一NpCharger采样cohort，mode9事实层在新鲜CP0/1 controls-valid/switching-valid/enable/switching/无fault时，允许已知主buck非charging状态6/7维持泵调节。真实buckdone5、Gaugefull、JEITA终止、未知/失败的MCA值、失联/陈旧CP、已停泵、关闭充电、源变化与原温度/电压/电流预算继续走原退出。旧mode6/7/8不使用这个新条件；初始500mA主buck反馈仍需原真实状态。
+
+不改变原厂温区曲线、PPS输入1A与电池4A调试预算、启动/运行电压窗口或300秒期限，也不改变原判满和回充状态机。原厂quickchg用CP charging owner和曲线阶段判据；主buck状态是不同测点，不能当所有路径的charging状态。existingP1追加main_state/raw-valid，不新增trace。
+
+电脑：raw6/7+validCP、未知state、staleCP、故障、停止CP、真实done与旧mode8八类检查；6实际worker完整CC-CV/丢ACK/认证/停机/logcap场景在主buck7下通过，原19worker/currentdiagnostic消费者当前头编译及ASanUBSan通过。NpCharger内部头扩展必须在当前原生重编所有生产者/消费者。
+
+来源：068真实最后新鲜采样、同版mca_strategy_quickchg的CP charging/阶段与原完成指令、既有NezhaPowerControl/Runtime/NezhaPower数据结构。原件和日志仅本机。原生、签名封包、113工具与固定SHA完成前不排手机；真机CV持续调节与90W/FFC高电流仍待。
+
+系统充电状态消费者续步：当前控制器同代snapshot在mode9、仍持有泵enable且处于运行/调节观察状态时，借已验raw6/7与新鲜switching/无故障事实发布Charging；同时核正电池电流、外接供电、非满充、JEITA和元数据有效，原main_state/charger.charging保持真实测点。np_snapshot_read沿已有controlLock一次投影，避免混入另一代读数；旧mode6/7/8保持原入口。停泵后旧CP读数即使尚在3s窗口也不继续显示Charging。
+
+28核心发布场景、实际worker362次raw7投影及停止/失效、6CCCV worker原回归、原snapshot失效、诊断容量/固定PD17和核心预算已在当前对象上ASanUBSan通过。测试复用原运行fixture的新命名入口；只修测试main宏/显式return后继续，先前失败证据保留。新增系统消费者尚未原生或实机，需下轮所有对象重编和手机结果，不能以电脑结果升级主包。
+
+失联消费者补齐：mode9系统快照的charger epoch与当前Control不一致或link-down时，立即撤回外接/充电/满充与USB电压电流有效位，保留真实gauge和rawmain缓存为诊断。MCA事件已使全局charger失效但系统发布读Control那份快照，必须在这个读入口同步当前link事实；不会等下轮cohort或靠旧3s数据继续发布。29facts及真实workerlinkup/down消费者场景通过；此提交晚于primary070固定，不覆盖其源或重派它的Native。

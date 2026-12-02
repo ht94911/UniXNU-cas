@@ -1,0 +1,60 @@
+{
+  "integration": "unapplied, source only",
+  "repo": "https://github.com/ShueiTsuki/data-a-live",
+  "commit": "d2c7089b0a2e6da2b1e7e843337b503ec032b2c5",
+  "origin": "UniXNU-sheng Qcom protocol cores as vendored by pandora",
+  "files": [
+    {
+      "path": "vendor/qcom/QcomSmem.h",
+      "source": "wsl/qcom/QcomSmem.h",
+      "license": "BSD-2-Clause-Patent",
+      "upstream_sha256": "f2a25e807bfa0556f2ec19258d8b2f47782acdc5fe1d9bdab23ecbb9f948ae37",
+      "local_sha256": "f2a25e807bfa0556f2ec19258d8b2f47782acdc5fe1d9bdab23ecbb9f948ae37",
+      "modified": false
+    },
+    {
+      "path": "vendor/qcom/QcomSmem.c",
+      "source": "wsl/qcom/QcomSmem.c",
+      "license": "BSD-2-Clause-Patent",
+      "upstream_sha256": "4e9eb0ee22458dad30e1fcb7edb74a9d762222aff0623a6d5b85fb4a6e08bd03",
+      "local_sha256": "df26f380bb2d6e8f65222ec9eccc7784bda188d19abe2964dd571bc242f44e7c",
+      "modified": true
+    },
+    {
+      "path": "vendor/qcom/QcomSmp2p.h",
+      "source": "wsl/qcom/QcomSmp2p.h",
+      "license": "BSD-2-Clause-Patent",
+      "upstream_sha256": "894f36fd14be184252ce64c4c8c908d161d31433185b190041f4bd18d47d68c6",
+      "local_sha256": "894f36fd14be184252ce64c4c8c908d161d31433185b190041f4bd18d47d68c6",
+      "modified": false
+    },
+    {
+      "path": "vendor/qcom/QcomSmp2p.c",
+      "source": "wsl/qcom/QcomSmp2p.c",
+      "license": "BSD-2-Clause-Patent",
+      "upstream_sha256": "f91c38e60fe86c5a55cbf9e822e0486997f7104d564ea90d6afe6ab40ac9d60b",
+      "local_sha256": "f91c38e60fe86c5a55cbf9e822e0486997f7104d564ea90d6afe6ab40ac9d60b",
+      "modified": false
+    },
+    {
+      "path": "vendor/qcom/QcomGlink.h",
+      "source": "wsl/qcom/QcomGlink.h",
+      "license": "BSD-2-Clause-Patent",
+      "upstream_sha256": "7e617c764e11ba7ca08e9976e39c35710515a16613ea66f3e845da538ad2df07",
+      "local_sha256": "652024b24636045b29b4a0b0657699fa0cb4658d40defb3370dd48f3b3ff1883",
+      "modified": true
+    },
+    {
+      "path": "vendor/qcom/QcomGlink.c",
+      "source": "wsl/qcom/QcomGlink.c",
+      "license": "BSD-2-Clause-Patent",
+      "upstream_sha256": "3d7e18c2cae2c6136b1b7bf43f8d69e49c99ed8e60d3ee7cd98c37891df9b1ba",
+      "local_sha256": "ee901690927c77d56d9b2b5f91d08716cc44993657ad964934c2dbe1fc67f9c5",
+      "modified": true
+    }
+  ],
+  "local_changes": [
+    "QcomSmem: validate current partition/walk bounds and propagate corrupt cached lookup errors",
+    "QcomGlink: attachment preserves indices, bounded valid FIFO/fragment/version handling, pending RX_DONE and duplicate intent protection"
+  ]
+}

@@ -1,0 +1,26 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8089,6 +8089,11 @@
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ 	if (!error) native_poster_dirs_prepare(p, scratch);
++	/* Metal publish preferences must exist before launchd/cfprefsd reads them.
++	 * Call the device helper directly after Data is mounted, independently of the
++	 * temporary watchdog-policy integration. */
++	extern int nezha_gpu_preferences_prepare(void *, uint64_t);
++	if (!error) error = nezha_gpu_preferences_prepare(p, (uint64_t)scratch);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+@@ -8244,6 +8249,11 @@
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ 	boot_progress_stage("Data mount returned");
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	/* Also cover an already-mounted Data fast path. The helper is idempotent
++	 * after its first verified write in native_owner_data_prepare. */
++	extern int nezha_gpu_preferences_prepare(void *, uint64_t);
++	int gpu_preferences_error = nezha_gpu_preferences_prepare(p, (uint64_t)scratch_addr);
++	if (gpu_preferences_error) panic("nezha GPU preferences failed: %d", gpu_preferences_error);
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+ 	boot_progress_stage("temporary watchdog launch policy enter");

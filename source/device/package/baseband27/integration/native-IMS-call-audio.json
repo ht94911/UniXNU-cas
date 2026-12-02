@@ -1,0 +1,64 @@
+{
+  "purpose": "Use the existing AP audio policy for this board's ordinary IMS calls",
+  "image": "CommCenter",
+  "image_uuid": "3e3091d1-178e-3f0b-99da-5382317ea990",
+  "image_sha256": "aa96ad9197abf1bbb53e053803ea01eb4c724941dcaaafe2f0f6f49a63fe628c",
+  "function": "TelephonyProviderDelegate evaluateAndCreateCallUpdateWithCallInfo:previousCallInfo:",
+  "source": "Actual051 VoNR and VoLTE calls retain an AP RTP backend but report usingBaseband=1 and voice over BB to CallKit. CSD sends a baseband uplink clock and PhoneCall category, AVConference receives no category or mode, and audiomxd refuses activation with -12986. HAL input never starts. Both network BYE requests report RTP/RTCP time-out. Preserve the original SystemDeterminationManager isIMSAudioOnAPEnabled query and select its existing AP policy only for nonemergency subtypes4 and8.",
+  "fixups": [
+    {
+      "file": "CommCenter",
+      "file_offset": "0x238d68",
+      "virtual_address": "0x100238d68",
+      "original": "f40300aa",
+      "replacement": "a6708214",
+      "original_instruction": "mov x20, x0",
+      "replacement_instruction": "b 0x1022d5000"
+    },
+    {
+      "file": "CommCenter",
+      "file_offset": "0x22d5000",
+      "virtual_address": "0x1022d5000",
+      "original": "00000000000000000000000000000000",
+      "replacement": "e84f40b9bf120071a41a487a0009407a",
+      "replacement_instructions": [
+        "ldr w8, [sp, #0x4c]",
+        "cmp w21, #4",
+        "ccmp w21, #8, #4, ne",
+        "ccmp w8, #0, #0, eq"
+      ]
+    },
+    {
+      "file": "CommCenter",
+      "file_offset": "0x22d5010",
+      "virtual_address": "0x1022d5010",
+      "original": "0000000000000000",
+      "replacement": "14149f1a568f7d17",
+      "replacement_instructions": [
+        "csinc w20, w0, wzr, ne",
+        "b 0x100238d6c"
+      ]
+    }
+  ],
+  "policy_code_location": "Original signed executable __TEXT padding after __eh_frame; no section overlaps0x1022d5000..0x1022d5018",
+  "native_call_subtypes": {
+    "Telephony": 1,
+    "Wifi": 2,
+    "VoLTE": 4,
+    "VoNR": 8,
+    "SOSCall": 16
+  },
+  "emergency_flag": "Original isEmergencyCall(PhoneNumberType) result from kCallType atsp+0x4c",
+  "native_existing_AP_category": "kMXSessionAudioCategory_PlayAndRecord_NoBluetooth",
+  "native_existing_AP_mode": "kMXSessionAudioMode_RemoteVoiceChat",
+  "original_SD_query_and_SIM_selection_preserved": true,
+  "original_CS_Wifi_SOS_and_emergency_paths_preserved": true,
+  "original_category_mode_and_interruption_setters_preserved": true,
+  "original_DTMF_and_cellular_exclusivity_setters_preserved": true,
+  "original_PAC_LR_SP_and_completion_flow_preserved": true,
+  "original102_DSP_HAL_and_all050_native_objects_preserved": true,
+  "original051_sixteen_fixups_preserved": true,
+  "signed_page_validation_required": true,
+  "board_only": true,
+  "root_and_Data_not_written": true
+}

@@ -1,0 +1,5 @@
+# Development-only overrides; copy to ignored local.toml.
+[[source]]
+name = "sm8850"
+kind = "soc"
+local = "../UniXNU-sm8850-common"

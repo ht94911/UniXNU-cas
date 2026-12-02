@@ -1,0 +1,36 @@
+# iPhone interface over the iPadOS 17.7.11 root (tools/n3-payload.sh --phone-ui sets UNIXNU_ADT_OVERLAY to this file).
+# Copied from cas 3dfc84b (board.toml, run ph-001: phone lock screen and home screen on the same route). Values from
+# DeviceTree.d16ap of iPhone14,4_17.7_21H16. Upstream docs/guide/mobilegestalt.md lists the properties; it pairs a
+# phone identity only with an iOS root, so this is unsupported. Root compatible stays J120AP (audio routing tables).
+# iPhone 13 mini (1080x2340, aspect 2.167) is kept for nezha 1200x2608 (aspect 2.173): the only phone identity proven
+# on this route, same 3x scale; the panel gives 400x869 points with offline-legacy-unit-scale=3.
+[adt.root.string]
+model = "iPhone14,4"
+target-type = "D16"
+
+[adt.product.string]
+product-name = "iPhone 13 mini"
+product-description = "iPhone 13 mini"
+artwork-device-idiom = "phone"
+compatible-device-fallback = "iPhone13,1"
+# n5-metal-017, UniXNU-sheng f5e6296: the panel is scanned out as 8-bit BGRX, so the gamut is sRGB. With P3 (the iPad Pro 2
+# profile's value, which this overlay did not change) layers such as the wallpaper are drawn into wide-color surfaces.
+artwork-display-gamut = "sRGB"
+
+[adt.product.u32]
+artwork-device-subtype = 2340
+artwork-scale-factor = 3
+
+[adt.product.bytes]
+product-id = "e153ccb9f39350dfd963a37f6de50e33b9f05607"
+
+# Home-button-less device: full-screen gestures (as sheng and cas).
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2

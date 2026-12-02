@@ -1,0 +1,143 @@
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -69,6 +69,10 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/codesign.h>
++#include <pexpert/pexpert.h>
++#include <sys/fcntl.h>
+ #include <sys/kauth.h>
+ 
+ #include <sys/file_internal.h>
+@@ -89,6 +93,9 @@
+ 
+ #include <security/mac_internal.h>
+ 
++extern boolean_t nezha_haptics_vnode(vfs_context_t, vnode_t, struct componentname *) __attribute__((weak_import));
++extern boolean_t nezha_haptics_ioctl(vfs_context_t, vnode_t, u_long) __attribute__((weak_import));
++
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+ 
+@@ -931,6 +938,37 @@
+ 	return result;
+ }
+ 
++extern bool nezha_camera_native_node(vnode_t) __attribute__((weak_import));
++static bool
++nezha_camera_node_reader(vfs_context_t ctx, vnode_t vp)
++{
++    unsigned mode = 0;
++    if (!nezha_camera_native_node || !nezha_camera_native_node(vp) ||
++        !PE_parse_boot_argn("nezha-camera", &mode, sizeof(mode)) || mode != 6 ||
++        kauth_cred_getuid(vfs_context_ucred(ctx)) != 501) return false;
++    proc_t p = vfs_context_proc(ctx);
++    if (!p || proc_original_ppid(p) != 1 || !(proc_getcsflags(p) & CS_VALID)) return false;
++    struct cs_blob *blob = csvnode_get_blob(p->p_textvp, p->p_textoff);
++    const char *identity = blob ? csblob_get_identity(blob) : NULL;
++    uint8_t hash[CS_CDHASH_LEN];
++    static const uint8_t daemon_hash[CS_CDHASH_LEN] = {
++        0xca, 0x24, 0xf7, 0x1b, 0x70, 0x27, 0x47, 0xd2, 0xed, 0x01,
++        0x2c, 0x3a, 0xed, 0x2d, 0xaa, 0x4f, 0x00, 0x70, 0x6c, 0x45
++    };
++    return identity && !strcmp(identity, "com.apple.cameracaptured") &&
++        proc_getcdhash(p, hash) == 0 && !memcmp(hash, daemon_hash, sizeof(hash));
++}
++
++bool
++nezha_camera_exposure_ioctl_allowed(vfs_context_t ctx, vnode_t vp, u_long cmd)
++{
++    return cmd == 0x80184e31UL && nezha_camera_node_reader(ctx, vp);
++}
++
+ int
+ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+     int acc_mode)
+@@ -954,6 +992,7 @@
+ 	VFS_KERNEL_DEBUG_START1(29, vp);
+ 	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
+ 	VFS_KERNEL_DEBUG_END1(29, vp);
++	if (error == EPERM && acc_mode == R_OK && nezha_camera_node_reader(ctx, vp)) return 0;
+ 	return error;
+ }
+ 
+@@ -1510,6 +1549,8 @@
+ 	VFS_KERNEL_DEBUG_START1(46, vp);
+ 	MAC_CHECK(vnode_check_ioctl, cred, vp, mac_vnode_label(vp), cmd);
+ 	VFS_KERNEL_DEBUG_END1(46, vp);
++	if (error == EPERM && nezha_haptics_ioctl && nezha_haptics_ioctl(ctx, vp, cmd)) return 0;
++	if (error == EPERM && nezha_camera_exposure_ioctl_allowed(ctx, vp, cmd)) return 0;
+ 	return error;
+ }
+ 
+@@ -1650,6 +1691,7 @@
+ 	VFS_KERNEL_DEBUG_START1(51, dvp);
+ 	MAC_CHECK(vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(51, dvp);
++	if (error == EPERM && nezha_haptics_vnode && nezha_haptics_vnode(ctx, dvp, cnp)) return 0;
+ 	return error;
+ }
+ 
+@@ -1672,6 +1714,8 @@
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
++	if (error == EPERM && (acc_mode & (FREAD | FWRITE)) == FWRITE && nezha_haptics_vnode && nezha_haptics_vnode(ctx, vp, NULL)) return 0;
++	if (error == EPERM && (acc_mode & (FREAD | FWRITE)) == FREAD && nezha_camera_node_reader(ctx, vp)) return 0;
+ 	return error;
+ }
+ 
+@@ -1697,6 +1741,7 @@
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(53, vp);
+ 
++	if (error == EPERM && nezha_camera_node_reader(ctx, vp)) return 0;
+ 	return error;
+ }
+ 
+@@ -2057,7 +2102,8 @@
+ 	VFS_KERNEL_DEBUG_START1(68, vp);
+ 	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(68, vp);
++	if (error == EPERM && nezha_camera_node_reader(ctx, vp)) return 0;
+ 	return error;
+ }
+ 
+@@ -2129,6 +2175,7 @@
+ 	MAC_CHECK(vnode_check_write, cred, file_cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(71, vp);
+ 
++	if (error == EPERM && nezha_haptics_vnode && nezha_haptics_vnode(ctx, vp, NULL)) return 0;
+ 	return error;
+ }
+ 
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -81,6 +81,12 @@
+ 	int error;
+ 
+ 	MAC_CHECK(file_check_ioctl, cred, fg, NULL, cmd);
++	extern bool nezha_camera_exposure_ioctl_allowed(vfs_context_t, vnode_t, u_long)
++	    __attribute__((weak_import));
++	if (error == EPERM && cmd == 0x80184e31UL && fg &&
++	    FILEGLOB_DTYPE(fg) == DTYPE_VNODE && nezha_camera_exposure_ioctl_allowed &&
++	    nezha_camera_exposure_ioctl_allowed(vfs_context_current(), (vnode_t)fg_get_data(fg), cmd))
++		return 0;
+ 	return error;
+ }
+ 
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -930,6 +930,12 @@
+ 	context.vc_ucred = fp->fp_glob->fg_cred;
+ 
+ #if CONFIG_MACF
++	extern boolean_t nezha_haptics_ioctl(vfs_context_t, vnode_t, u_long) __attribute__((weak_import));
+ 	error = mac_file_check_ioctl(context.vc_ucred, fp->fp_glob, com);
++	if (error == EPERM && fp->f_type == DTYPE_VNODE && nezha_haptics_ioctl &&
++	    nezha_haptics_ioctl(&context, (vnode_t)fp_get_data(fp), com)) error = 0;
+ 	if (error) {
+ 		goto out;

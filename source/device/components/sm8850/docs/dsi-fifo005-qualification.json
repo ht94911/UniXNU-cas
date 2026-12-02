@@ -1,0 +1,37 @@
+{
+  "passed": true,
+  "ASan_UBSan": true,
+  "actual_source_header_SHA256": "d98354f8ebd13b492292fa9c480985b4ec0eeed6a26c4e4397fe4e3be5c68def",
+  "retained_protocol_cases": 98,
+  "new_budget_DONE_cases": 18,
+  "models": {
+    "dsi-fifo": {
+      "cases": 98,
+      "source_SHA256": "49cf3da0e78952e96e3b72b585535296b6626442da757f29adcee068ffd1d85d",
+      "run_log": "/home/hua/.codex/worktrees/brightness27-dsi005/soc-dsi067/build/dsi-fifo005-host/dsi-fifo-run.log"
+    },
+    "dsi-fifo-budget": {
+      "cases": 18,
+      "source_SHA256": "174b21bf7ef8e78d7c832ea41940da8284c3cdad2ab29353afabc91b544f72ff",
+      "run_log": "/home/hua/.codex/worktrees/brightness27-dsi005/soc-dsi067/build/dsi-fifo005-host/dsi-fifo-budget-run.log"
+    }
+  },
+  "existing_default_budget_us": 5000,
+  "explicit_single_budget_test_us": 1200000,
+  "default_observe_poll_IO_sequences_equal_to_explicit5000": true,
+  "STATUS_read_retained_on_DONE": true,
+  "completion_predicate_DONE_only": true,
+  "preflight_DMA_BUSY_refusal_retained": true,
+  "errors_lease_cleanup_W1C_no_retry_retained": true,
+  "caller_owned_began_us_origin_tested": true,
+  "timeout_layout_members_added": false,
+  "OEM_repository": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850",
+  "OEM_revision": "5ab2a689ff87d7d28c511f1762cf41c1b90d965a",
+  "hardware": false,
+  "phone_operations": false,
+  "native_layout_ABI_and_hardware_pending": true,
+  "source_revision": "cb3f4e42a12ea056f8114382bb5785a41734f738",
+  "base_revision": "5a71f9eb5724ff58eddf49f7f5baecc9f4233a7c",
+  "command": "python3 tests/dsi-fifo-budget.py",
+  "report_scope": "Committed host evidence; native layout/PAC/actual device acceptance remain separate."
+}

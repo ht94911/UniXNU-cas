@@ -1,0 +1,73 @@
+{
+  "purpose": "Correct the original OSLog argument positions: supports atbuffer0xc, suppression at0x16; descriptor0x20 remains private",
+  "image": "callservicesd",
+  "image_uuid": "639899c0-5808-3d3c-b465-b97d35269c8e",
+  "image_sha256": "90d9c16ca1430c2c09258a737c607250298231d14e2f11d64f7add243e798ac3",
+  "function": "AudioResolver original incoming interruption builder",
+  "function_start": "0x10001e728",
+  "function_end": "0x100020098",
+  "private_fields_retained": [
+    "uniqueProxyIdentifier",
+    "holdMusicDescriptor",
+    "hasDisclosureDescriptor"
+  ],
+  "public_boolean_fields": [
+    "deviceSupportsRingtone",
+    "shouldSuppressRingtone"
+  ],
+  "original_bool_values_and_logic_preserved": true,
+  "fixups": [
+    {
+      "file": "callservicesd",
+      "file_offset": "0x1fc90",
+      "virtual_address": "0x10001fc90",
+      "original": "bb1a0079",
+      "replacement": "e4bd1a14"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf420",
+      "virtual_address": "0x1006cf420",
+      "original": "000000000000000000000000",
+      "replacement": "48048152a81a00791b42e517"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x1fcc8",
+      "virtual_address": "0x10001fcc8",
+      "original": "bb2e0079",
+      "replacement": "dabd1a14"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf430",
+      "virtual_address": "0x1006cf430",
+      "original": "000000000000000000000000",
+      "replacement": "48048152a82e00792542e517"
+    }
+  ],
+  "original053_twenty_fixups_preserved": true,
+  "original102_DSP_HAL_and050_kernel_preserved": true,
+  "board_only": true,
+  "signed_page_validation_required": true,
+  "diagnosis_only": true,
+  "hardware_verified": false,
+  "corrected054_argument_positions": true,
+  "original055_preserves053_twenty_functional_fixups": true,
+  "actual054_wrong_tag_evidence": "D1E32F98E2924468A10C65A65DD2DA69 raw_message + message_entries: privateSupport/publicSuppress/publicHold",
+  "boolean_parameter_slots": [
+    {
+      "index": 1,
+      "name": "deviceSupportsRingtone",
+      "buffer_tag_offset": "0xc",
+      "tag_instruction": "0x10001fc90"
+    },
+    {
+      "index": 2,
+      "name": "shouldSuppressRingtone",
+      "buffer_tag_offset": "0x16",
+      "tag_instruction": "0x10001fcc8"
+    }
+  ],
+  "original_UPI_holdMusic_and_disclosure_fields_private": true
+}

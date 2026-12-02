@@ -1,0 +1,35 @@
+# Device XNU patches, applied after the arch, SM8850 and iPadOS 17 profile series.
+# Provider-less original ApplePMGRNub for AMFI ("AMFI: No PMGR?"), as pandora/sirius.
+nezha-pmgr-nub.patch
+# N4: start the nezha touch/keys threads and the umi HID device after IOKitBSDInit
+# (package/input, scripts/nezha-input.py; boot-args offline-hid-input=1 offline-hid-home=1 sheng-touch-hid=1).
+nezha-input-probe.patch
+# N5: PSCI core retention in cpu_idle plus per-CPU idle time and the CLPC core-recommendation hook for
+# package/cpu/NezhaCpu.c (port of UniXNU-myron myron-next zzz-myron-cpu-idle.patch); retention only with nezha-idle=1.
+nezha-cpu-idle.patch
+# N5 phone identity (tools/n3-payload.sh --phone-ui): ~iphone wallpaper lookup unions over /Library/Wallpaper and its Collections
+# (sheng-gpu-addon=1) and PosterBoard's data store directories (gated by myron-dp-none=1), both from UniXNU-myron myron-next
+# (zzy-native-gpu-addon-mount.patch, zzy-staged-system-apps.patch) as a delta over the upstream patches.
+nezha-phone-wallpaper-poster.patch
+# PROTECTION_CLASS_D for files of the unprotected Data volume (myron-dp-none=1); UniXNU-myron zzv-myron-dataprotect-none.patch verbatim.
+nezha-myron-dataprotect-none.patch
+
+# Device Metal preference policy, after scratch Data mounts and before launchd.
+nezha-gpu-prelaunch-prefs.patch
+
+# Read-only phone wallpaper queries on the actual GOP display resource.
+nezha-poster-display-properties.patch
+
+# Observe actual IOMFB sandbox filter results before external method admission.
+nezha-iomfb-filter-observation.patch
+
+# n5-metal-018: staged system apps limited to a list (nezha-apps=) and a one-shot data migration on persistent Data (nezha-mig=N,
+# com.apple.migration LastSystemVersion 20A000 as UniXNU-myron seed-data-skip-setup.py --migration-pending). Needs sheng-staged-apps=1.
+nezha-staged-apps-migrate.patch
+
+# Widget-only continuation: Claude 019 persistent Data / datamigrator fix.
+# Keep all 018A GPU/thermal/timer behavior for this isolated verification.
+nezha-persistent-data.patch
+
+# Same-donor remaining apps: independent copy marker, migration gated on complete copy, no poster reset.
+nezha-remaining-system-apps.patch

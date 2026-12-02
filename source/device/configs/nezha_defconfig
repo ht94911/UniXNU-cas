@@ -1,0 +1,47 @@
+# nezha N3: read-only UFS root through the pinned-file extent map (ShengUfs), owner-verified root,
+# Data in RAM (RamBlock, packed seed), GOP legacy display, AppleKeyStore state, boot-progress page, 8 cores.
+# Same chain as cas wt/platform (M2); PMGR is patches/xnu/nezha-pmgr-nub.patch.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_AES=y
+CONFIG_XNU_NATIVE_PAN=y
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+CONFIG_XNU_SOURCE_MOCKFS=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+
+# Storage: UFS root (read-only, pinned-file map), verified VirtIO block policy, RAM Data.
+CONFIG_XNU_NATIVE_UFS=y
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
+
+# Owner root: signed OS + SystemOS policies (scripts/nezha-verified-root.py), SystemOS union, Data mount.
+CONFIG_XNU_VERIFIED_ROOT_PROBE=y
+CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a"
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# APFS volume of the packed Data seed (private/data-seed/data.json).
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="A949FB4A-9420-4034-8E71-EB659BDBD3DA"
+# SystemOS cryptex volume of 044-76034-038.dmg.
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
+
+# Platform services and display.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+CONFIG_XNU_BOOT_PROGRESS=y
+
+# N4 touch/keys and HID device; N5 GPU bring-up (scripts/nezha-gpu.py), CPU/thermal/battery (scripts/nezha-cpu.py) (scripts/nezha-input.py, patches/xnu/nezha-input-probe.patch).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/nezha-input/libNezhaInput.a -Wl,-force_load,{tree}/build/nezha-gpu/libNezhaGpu.a -Wl,-force_load,{tree}/build/nezha-cpu/libNezhaCpu.a"
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+# CONFIG_XNU_NATIVE_ADRENO is not set

@@ -1,0 +1,37 @@
+{
+  "purpose": "First cold duplex microphone waits for completed output endpoint activation after ringtone Stop/Start",
+  "base_native_run": 44062594298,
+  "base_kernel_sha256": "f7a7fb584a21c8ae1e0a0e5c9f504b170f5eba7adda60ac07a2ad2c47f9d1b60",
+  "source": "package/audio27/core/AudioRuntime.c",
+  "symbol": "_na_runtime_poll",
+  "runtime_active0_offset": 72,
+  "instructions": [
+    {
+      "address": "0xfffffff00ab1fb74",
+      "offset": 61979508,
+      "old": "9b000037",
+      "new": "9d4e0414"
+    },
+    {
+      "address": "0xfffffff00ac335e8",
+      "offset": 63108584,
+      "old": "000000000000000000000000000000000000000000000000",
+      "new": "9b000036684a40b96800003464b1fb1760b1fb1761b1fb17"
+    },
+    {
+      "offset": 1492832,
+      "old": "e875ab0000000000",
+      "new": "0076ab0000000000",
+      "meaning": "native __text extends through its unused24B padding, ending exactly at original __hib_text"
+    }
+  ],
+  "source_logic_sha256": "9c1ef9eb966c61e00cf7ecdb48a000bd3aca083e709b9b8129a1bf7cef076144",
+  "original_102_codec_DSP_PRM_HAL_retained": true,
+  "original_059_ringing_fixups_retained": true,
+  "production_input_only_capture_unchanged": true,
+  "native_source_delta_compilation": "arm64e/iOS27 pure branch gate; exact original linked function retained",
+  "source_native_equivalence_cases": 2048,
+  "POST_HMAC_resealed_including_new_executable_bytes": true,
+  "hardware_test_pending": true,
+  "phone_writes": false
+}

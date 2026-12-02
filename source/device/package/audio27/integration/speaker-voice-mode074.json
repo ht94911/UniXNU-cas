@@ -1,0 +1,30 @@
+{
+  "purpose": "Allow this board's software RemoteVoiceChat processing on its existing built-in speaker and microphone route",
+  "donor": "iPhone14,4/24A446",
+  "image": "VirtualAudio",
+  "image_uuid": "6776a3c8-2bff-3918-8faa-0a284018eb88",
+  "image_sha256": "e7a108fdd51d1e3f393ac2a7f7afe8a12dd6b55c058ae529e55a4b524ab53adb",
+  "fixups": [
+    {
+      "file": "VirtualAudio",
+      "file_offset": "0x617cc4",
+      "original": "63766d72",
+      "replacement": "63677076",
+      "role": "Remove rmvc alone from the five-item excluded-mode set by repeating its existing vpgc member; original set insertion deduplicates it"
+    }
+  ],
+  "original_excluded_modes": ["vpgc", "vpvi", "vpvo", "rmvc", "ibis"],
+  "board_excluded_modes": ["vpgc", "vpvi", "vpvo", "ibis"],
+  "source_evidence": "073 two same-override requests: without VP rmvc becomes imoc and built-in speaker succeeds; with VP mode6 rmvc remains and ActivateForOverride returns1, falling back to prec. Original cpar rule at196b68 uses the excluded-mode set7516b8 constructed from617cb8, with pap->pspk and pmbi->pap. The board retains its software voice processing, mono capture and accepted-output reference stream.",
+  "original_set_insert": "1dd920/1dd974; equal member at1dda78 branches to1ddab4 without insertion",
+  "original_mode_match": "42e74/43408/43c08",
+  "original_speaker_receiver_ports_and_selection_retained": true,
+  "voice_processing_configuration_retained": true,
+  "reference_stream073_retained": true,
+  "native066_microphone_recovery_and070_kernel_retained": true,
+  "HAL074_control_feedback_retained": true,
+  "ring_and065_browser_and_SMS_retained": true,
+  "only_existing_signed_RAM_page_application": true,
+  "phone_operations": false,
+  "hardware_verified": false
+}

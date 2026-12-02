@@ -1,0 +1,36 @@
+{
+  "purpose": "Encode the existing two real card provisioning records for the native24A446 per-card consumer",
+  "base_kernel_sha256": "d922a2e0216b1bb33504a5556781e008ad76453dec1996f350f47a2210ca1372",
+  "function": "bb_activation_indicate",
+  "function_address": "0xfffffff00ab613bc",
+  "function_sha256": "f5b768814de2ad47ccead93d3c1bda21da2b833ae5923ebdebfd261770969223",
+  "changes": [
+    {
+      "address": "0xfffffff00ab614f8",
+      "file_offset": "0x3b5d4f8",
+      "original": "0d40a0f2",
+      "replacement": "0d60a0f2",
+      "field": "BSP activation card1 TLV0x50"
+    },
+    {
+      "address": "0xfffffff00ab61590",
+      "file_offset": "0x3b5d590",
+      "original": "0d40a072",
+      "replacement": "0d60a072",
+      "field": "BSP activation card2 TLV0x51"
+    }
+  ],
+  "native_consumers": {
+    "slot1_callback": "0x2486983c8",
+    "slot2_callback": "0x248698560",
+    "subscriber_projection": "0x1015ec000",
+    "wire3": "model2 kProvisioned -> subscriber1 kCardProvisionedStateProvisioned",
+    "wire2": "model1 kNotProvisioned -> subscriber3 kCardProvisionedStateProvisioningFailed"
+  },
+  "legacy_TLV0x4f_value2_preserved": true,
+  "original_UIM_identity_and_subscription_mapping_preserved": true,
+  "all074_audio_and48_RAM_entries_preserved": true,
+  "no_new_function_or_PAC_or_layout": true,
+  "POST_HMAC_reseal_required": true,
+  "hardware_verified": false
+}

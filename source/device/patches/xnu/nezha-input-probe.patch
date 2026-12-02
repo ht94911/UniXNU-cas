@@ -1,0 +1,19 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1313,6 +1313,16 @@
+ 	extern void native_legacy_display_late_probe(void);
+ 	native_legacy_display_late_probe();
+ #endif
++#if DEVELOPMENT || DEBUG
++	/* nezha N4: Synaptics TCM touch and PMK8850/TLMM key threads (kits/nezha/input/NezhaInput.c,
++	 * nezha-input=0 turns them off), then the umi HID device (offline-hid-input=1, offline-hid-home=1,
++	 * sheng-touch-hid=1). All fail soft: errors are logged and shown on the boot-progress page.
++	 */
++	extern void nezha_input_start(void);
++	extern void native_hid_input_probe(void);
++	nezha_input_start();
++	native_hid_input_probe();
++#endif
+ 	return result;
+ }
+ 

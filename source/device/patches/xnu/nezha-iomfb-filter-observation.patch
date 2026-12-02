@@ -1,0 +1,41 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -5004,6 +5004,12 @@
+ 	io_filter_policy_t filterPolicy = client->filterForTask(current_task(), 0);
+ 	if (filterPolicy && gIOUCFilterCallbacks->io_filter_applier) {
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
++        if(client->metaCast("IOMobileFramebufferUserClient")) {
++            static uint32_t seen[128]={};unsigned k=selector<128?selector:127;
++            uint32_t n=__atomic_add_fetch(&seen[k],1,__ATOMIC_RELAXED);
++            if(n<=3 || (ret && !(n&(n-1))))
++                IOLog("NEZHA IOMFB FILTER: sel=%u kind=%u n=%u st=%x\n",selector,(unsigned)io_filter_type_external_method,n,(unsigned)ret);
++        }
+ 	}
+ 
+ 	if (kIOReturnSuccess == ret) {
+@@ -5126,6 +5132,12 @@
+ 	io_filter_policy_t filterPolicy = client->filterForTask(current_task(), 0);
+ 	if (filterPolicy && gIOUCFilterCallbacks->io_filter_applier) {
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_method, selector);
++        if(client->metaCast("IOMobileFramebufferUserClient")) {
++            static uint32_t seen[128]={};unsigned k=selector<128?selector:127;
++            uint32_t n=__atomic_add_fetch(&seen[k],1,__ATOMIC_RELAXED);
++            if(n<=3 || (ret && !(n&(n-1))))
++                IOLog("NEZHA IOMFB FILTER: sel=%u kind=%u n=%u st=%x\n",selector,(unsigned)io_filter_type_external_method,n,(unsigned)ret);
++        }
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+@@ -5240,6 +5252,12 @@
+ 	io_filter_policy_t filterPolicy = client->filterForTask(current_task(), 0);
+ 	if (filterPolicy && gIOUCFilterCallbacks->io_filter_applier) {
+ 		ret = gIOUCFilterCallbacks->io_filter_applier(client, filterPolicy, io_filter_type_external_async_method, selector);
++        if(client->metaCast("IOMobileFramebufferUserClient")) {
++            static uint32_t seen[128]={};unsigned k=selector<128?selector:127;
++            uint32_t n=__atomic_add_fetch(&seen[k],1,__ATOMIC_RELAXED);
++            if(n<=3 || (ret && !(n&(n-1))))
++                IOLog("NEZHA IOMFB FILTER: sel=%u kind=%u n=%u st=%x\n",selector,(unsigned)io_filter_type_external_async_method,n,(unsigned)ret);
++        }
+ 	}
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );

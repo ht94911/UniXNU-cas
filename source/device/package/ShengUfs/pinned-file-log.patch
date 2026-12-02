@@ -1,0 +1,242 @@
+diff -ru -x RootExtents.h -x '*.orig' a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp	2026-10-27 03:56:24.665115511 +0800
++++ b/NativeUfs.cpp	2026-10-27 04:46:38.976649053 +0800
+@@ -43,6 +43,20 @@
+ static bool gDataWritable = false;
+ static const char *gDataWhy = "no data extents";
+ extern "C" { const char *volatile native_ufs_data_why = "no data extents"; }
++// N5 log: the diagnostic log file (/chosen/unixnu-log-extents, nezha-log=N). gLogWritable is set once,
++// by native_ufs_log_open; a log write must lie inside one extent of the log file, clear of the root
++// file and (when bound) of the Data store file. gPanicIo: the panic path, no mutex (native_ufs_log_panic).
++static UfsExtentMap gLogMap = { nullptr, nullptr, 0, 0, 0, 0, false, false };
++static bool gLogWritable = false;
++static volatile bool gPanicIo = false;
++static volatile uint32_t gHostOwned = 0;
++static const char *gLogWhy = "no log extents";
++extern "C" { const char *volatile native_ufs_log_why = "no log extents"; }
++static inline bool ufsLogWritable (uint64_t lba, uint64_t blocks)
++{
++  return gLogWritable && ufsExtentContains (gLogMap, lba, blocks) && !ufsExtentIntersects (gExtentMap, lba, blocks) &&
++         !(gDataMap.bound && ufsExtentIntersects (gDataMap, lba, blocks));
++}
+ static bool gRootDiagnosticEnabled;
+ static void rootDiagnosticFailure (const char *reason);
+ 
+@@ -1222,6 +1236,24 @@
+ {
+   const char *reason = "";
+   int ok = 0;
++  if (gExtentMap.armed) {
++    // Pinned-file root (N5): the window is the whole log file; window block N is file block N.
++    uint32_t arg = 0;
++    if (!PE_parse_boot_argn ("nezha-log", &arg, sizeof (arg)) || !arg) reason = "off (nezha-log)";
++    else if (!gHost.ready) reason = "no host";
++    else if (gLogRegionBlocks) reason = "already open";
++    else if (!gLogMap.bound) reason = gLogWhy[0] ? gLogWhy : "log map not bound";
++    else {
++      gLogWritable = true;
++      gLogRegionFirst = 0;
++      gLogRegionBlocks = gLogMap.fileBlocks;
++      if (firstLba) *firstLba = gLogMap.partFirst + gLogMap.ext[0].part;
++      if (blocks) *blocks = gLogMap.fileBlocks;
++      ok = 1;
++    }
++    if (why) *why = reason;
++    return ok;
++  }
+   if (!logMode ()) reason = "off";
+   else if (!gStoreGeometry.valid || !gHost.ready) reason = "no root layout";
+   else if (gLogRegionBlocks) reason = "already open";
+@@ -1247,9 +1279,28 @@
+   return ok;
+ }
+ 
++// Pinned-file log: window blocks are log-file blocks, translated run by run; each run is checked again
++// (ufsLogWritable, then hostWrite4k) before its command.
++static int logFileWrite (uint64_t rel, uint32_t blocks, const uint8_t *src)
++{
++  while (blocks) {
++    uint64_t lba, run;
++    if (!ufsExtentMapBlock (gLogMap, rel, &lba, &run)) return 0;
++    uint32_t n = run < blocks ? static_cast<uint32_t> (run) : blocks;
++    if (n > kDataMax / 4096) n = static_cast<uint32_t> (kDataMax / 4096);
++    if (!ufsLogWritable (lba, n)) return 0;
++    if (hostWrite4k (0, lba, n, src) != kIOReturnSuccess) return 0;
++    src += n * 4096ULL;
++    rel += n;
++    blocks -= n;
++  }
++  return 1;
++}
++
+ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *src)
+ {
+   if (!gLogRegionBlocks || !src || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
++  if (gExtentMap.armed) return gLogWritable && logFileWrite (rel, blocks, static_cast<const uint8_t *> (src));
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+     if (hostWrite4k (0, gLogRegionFirst + rel, chunk, src) != kIOReturnSuccess) return 0;
+@@ -1261,11 +1312,14 @@
+ }
+ 
+ // The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
+-extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks ? kExportBlocks : 0; }
++extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks && !gExtentMap.armed ? kExportBlocks : 0; }
++
++// N5 log: from now on host commands take no mutex (the panic path; other CPUs are stopped).
++extern "C" void native_ufs_log_panic (void) { gPanicIo = true; }
+ 
+ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const void *src)
+ {
+-  if (!gLogRegionBlocks || !src || !blocks || rel >= kExportBlocks || blocks > kExportBlocks - rel) return 0;
++  if (gExtentMap.armed || !gLogRegionBlocks || !src || !blocks || rel >= kExportBlocks || blocks > kExportBlocks - rel) return 0;
+   const uint64_t base = gLogRegionFirst - kExportBlocks;
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+@@ -1883,6 +1937,35 @@
+   chosen->release ();
+ }
+ 
++// N5 log: /chosen/unixnu-log-extents + unixnu-log-blocks (tools/root-extents.py --log). Only with a
++// pinned-file root. Absent or invalid: no log (reason in native_ufs_log_why).
++static void loadLogExtents (void)
++{
++  IORegistryEntry *chosen = IORegistryEntry::fromPath ("IODeviceTree:/chosen");
++  if (!chosen) return;
++  OSData *table = OSDynamicCast (OSData, chosen->getProperty ("unixnu-log-extents"));
++  OSData *count = OSDynamicCast (OSData, chosen->getProperty ("unixnu-log-blocks"));
++  if (table || count) {
++    uint64_t blocks = 0;
++    uint32_t n = table ? table->getLength () / 24 : 0;
++    if (!table || !count || count->getLength () != 8 || !n || table->getLength () % 24 || n > 4096) {
++      gLogWhy = "log extent properties";
++    } else {
++      memcpy (&blocks, count->getBytesNoCopy (), 8);
++      gLogMap.ext = static_cast<UfsExtent *> (IOMalloc (sizeof (UfsExtent) * n));
++      gLogMap.byPart = static_cast<uint16_t *> (IOMalloc (sizeof (uint16_t) * n));
++      if (!gLogMap.ext || !gLogMap.byPart) gLogWhy = "log extent allocation";
++      else {
++        const char *refused = ufsExtentLoad (gLogMap, static_cast<const uint64_t *> (table->getBytesNoCopy ()),
++                                             table->getLength () / 8, blocks);
++        gLogWhy = refused ? refused : "log map not bound";
++      }
++    }
++  }
++  native_ufs_log_why = gLogWhy;
++  chosen->release ();
++}
++
+ bool NativeUfs::start (IOService *provider)
+ {
+   unsigned probe = 0, rootMode = 0;
+@@ -1908,6 +1991,7 @@
+   if (extents > 0 && probe && (probe < 10 || probe > 14)) probe = 0;
+   if (extents > 0 && !probe && !rootMode) return false;
+   if (extents > 0) loadDataExtents ();
++  if (extents > 0) loadLogExtents ();
+   if (probe == 2) {
+     inspect ();
+   }
+diff -ru -x RootExtents.h -x '*.orig' a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h	2026-10-27 03:56:24.665115511 +0800
++++ b/RootCommands.h	2026-10-27 04:46:38.972380147 +0800
+@@ -237,13 +237,31 @@
+   return kIOReturnSuccess;
+ }
+ 
++// N5 log: host ownership. Normally the mutex. In the panic path (gPanicIo) the other CPUs are stopped:
++// no mutex is taken; a command another CPU left in flight gets 200 ms to finish, else nothing is sent.
++// Returns 0 (refused), 1 (mutex held) or 2 (panic path).
++static int hostLock (void)
++{
++  if (!gPanicIo) { IOLockLock (gHost.lock); gHostOwned = 1; return 1; }
++  for (unsigned i = 0; i < 20000 && gHostOwned; ++i) IODelay (10);
++  if (gHostOwned) return 0;
++  gHostOwned = 1;
++  return 2;
++}
++static void hostUnlock (int how)
++{
++  gHostOwned = 0;
++  if (how == 1) IOLockUnlock (gHost.lock);
++}
++
+ // Read `blocks` (<= kDataMax / 4096) 4096-byte blocks of LUN `lun` starting at `lba` into dst.
+ static IOReturn hostRead4kRaw (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+   if (!gHost.ready || !dst || !blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+   }
+-  IOLockLock (gHost.lock);
++  int how = hostLock ();
++  if (!how) return kIOReturnBusy;
+   gRootDiagnostic.lba = lba;
+   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+@@ -252,7 +270,7 @@
+   if (status == kIOReturnSuccess) {
+     memcpy (dst, gHost.virt + kDataOffset, blocks * 4096U);
+   }
+-  IOLockUnlock (gHost.lock);
++  hostUnlock (how);
+   return status;
+ }
+ 
+@@ -306,30 +324,33 @@
+   // Pinned-file root: the only writable blocks are those of the Data store file, never the root
+   // file (RootExtents.h ufsExtentWritable), and only after the store was opened read-write.
+   if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 ||
+-      (gExtentMap.armed ? !(gDataWritable && ufsExtentWritable (gDataMap, gExtentMap, lba, blocks))
++      (gExtentMap.armed ? !((gDataWritable && ufsExtentWritable (gDataMap, gExtentMap, lba, blocks)) ||
++                            ufsLogWritable (lba, blocks))
+                         : !hostInWindow (lba, blocks))) {
+     return kIOReturnBadArgument;
+   }
+-  IOLockLock (gHost.lock);
++  int how = hostLock ();
++  if (!how) return kIOReturnBusy;
+   gRootDiagnostic.lba = lba;
+   memcpy (gHost.virt + kDataOffset, src, blocks * 4096U);
+   uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+   uint32_t scsi = 0;
+   IOReturn status = hostScsiDir (0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi);
+-  IOLockUnlock (gHost.lock);
++  hostUnlock (how);
+   return status;
+ }
+ 
+ // SYNCHRONIZE CACHE(10) for the whole LUN: everything written so far is on the medium when this returns.
+ static IOReturn hostSyncCache (void)
+ {
+-  if (!gHost.ready || (!gStoreOpen && !gLogOpen && !gDataWritable)) return kIOReturnNotReady;
+-  IOLockLock (gHost.lock);
++  if (!gHost.ready || (!gStoreOpen && !gLogOpen && !gDataWritable && !gLogWritable)) return kIOReturnNotReady;
++  int how = hostLock ();
++  if (!how) return kIOReturnBusy;
+   uint8_t cdb[10] = { 0x35 };
+   uint32_t scsi = 0;
+   IOReturn status = hostScsiDir (0, cdb, 10, 0, 0, 10000000, &scsi);
+-  IOLockUnlock (gHost.lock);
++  hostUnlock (how);
+   return status;
+ }
+ 
+diff -ru -x RootExtents.h -x '*.orig' a/RootLayout.h b/RootLayout.h
+--- a/RootLayout.h	2026-10-27 03:56:24.665115511 +0800
++++ b/RootLayout.h	2026-10-27 04:46:38.976649053 +0800
+@@ -151,6 +151,14 @@
+       if (data) { gDataMap.bound = false; gDataWhy = data; } else gDataWhy = "";
+       native_ufs_data_why = gDataWhy;
+     }
++    // N5 log: the log file. A bad map only turns the log off.
++    if (gLogMap.armed) {
++      const char *log = ufsExtentBind (gLogMap, layout->userdataFirst, layout->userdataLast);
++      if (!log && !ufsExtentDisjoint (gExtentMap, gLogMap)) log = "log file overlaps the root file";
++      if (!log && gDataMap.bound && !ufsExtentDisjoint (gDataMap, gLogMap)) log = "log file overlaps the data file";
++      if (log) { gLogMap.bound = false; gLogWhy = log; } else gLogWhy = "";
++      native_ufs_log_why = gLogWhy;
++    }
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+   gRootDiagnostic.last = layout->userdataLast;

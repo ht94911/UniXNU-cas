@@ -1,0 +1,5 @@
+# MAX_CPUS 8 and cluster-aware reset handler (upstream patch, not in the arm64 series).
+arch:../../../patches/xnu/native-smp-secondary.patch
+# SM8850 numbers the prime cluster in MPIDR Affinity2 (0x10000, 0x10100).
+# From UniXNU-myron myron-next c156a57 (BSD-2-Clause-Patent).
+native-smp-wide-affinity.patch

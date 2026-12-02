@@ -1,0 +1,26 @@
+/* Auto-generated symbol isolation for power27 private Qcom transport copies. */
+#ifndef NEZHA_POWER_QCOM_PREFIX_H
+#define NEZHA_POWER_QCOM_PREFIX_H
+#define qcom_glink_attach npwr_qcom_glink_attach
+#define qcom_glink_channel npwr_qcom_glink_channel
+#define qcom_glink_init npwr_qcom_glink_init
+#define qcom_glink_poll npwr_qcom_glink_poll
+#define qcom_glink_rx_avail npwr_qcom_glink_rx_avail
+#define qcom_glink_send npwr_qcom_glink_send
+#define qcom_glink_set_rx npwr_qcom_glink_set_rx
+#define qcom_glink_tx_avail npwr_qcom_glink_tx_avail
+#define qcom_smem_alloc npwr_qcom_smem_alloc
+#define qcom_smem_find npwr_qcom_smem_find
+#define qcom_smem_partition npwr_qcom_smem_partition
+#define qcom_smem_read32 npwr_qcom_smem_read32
+#define qcom_smem_write32 npwr_qcom_smem_write32
+#define qcom_smp2p_add_entry npwr_qcom_smp2p_add_entry
+#define qcom_smp2p_check_in npwr_qcom_smp2p_check_in
+#define qcom_smp2p_find_in npwr_qcom_smp2p_find_in
+#define qcom_smp2p_in_value npwr_qcom_smp2p_in_value
+#define qcom_smp2p_init_out npwr_qcom_smp2p_init_out
+#define qcom_smp2p_init_out_version npwr_qcom_smp2p_init_out_version
+#define qcom_smp2p_out_value npwr_qcom_smp2p_out_value
+#define qcom_smp2p_service npwr_qcom_smp2p_service
+#define qcom_smp2p_update npwr_qcom_smp2p_update
+#endif

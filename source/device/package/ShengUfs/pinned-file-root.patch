@@ -1,0 +1,232 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -35,6 +35,8 @@
+ #include "SmmuTakeover.h"
+ 
+ static UfsRootDiagnostics gRootDiagnostic;
++#include "RootExtents.h"
++static UfsExtentMap gExtentMap = { nullptr, nullptr, 0, 0, 0, 0, false, false };
+ static bool gRootDiagnosticEnabled;
+ static void rootDiagnosticFailure (const char *reason);
+ 
+@@ -281,10 +283,45 @@
+ static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
+                               uint64_t dma, uint64_t bytes)
+ {
+-  uintptr_t smmu = mapPhys (0x15000000ULL, 0xd0000, keep);
++  uintptr_t smmu = mapPhys (0x15000000ULL, 0x100000, keep);
+   if (!smmu) {
+     panic ("NATIVE_UFS smmu: map failed");
+   }
++  // nezha (SM8850): the bootloader already leaves a stream-match entry for UFS (0x60) pointing at a
++  // pass-through context (pandora 0114/0120). Keep it untouched when its S2CR is BYPASS, or TRANSLATE
++  // to a bank with SCTLR.M=0; the planner below is only the fallback. DMA must stay below 36 bits.
++  {
++    uint32_t idr0 = read32 (smmu, 0x20), idr1 = read32 (smmu, 0x24);
++    unsigned count = idr0 & 255, banks = idr1 & 255, pages = 1U << (((idr1 >> 28) & 7) + 1);
++    for (unsigned i = 0; i < count; ++i) {
++      uint32_t smr = read32 (smmu, 0x800 + 4 * i);
++      if (!(smr & 0x80000000U)) continue;
++      uint32_t mask = (smr >> 16) & 0x7fff;
++      if (((smr ^ stream) & 0x7fff & ~mask) != 0) continue;
++      uint32_t s2cr = read32 (smmu, 0xc00 + 4 * i), type = (s2cr >> 16) & 3;
++      unsigned bank = s2cr & 255;
++      uint32_t sctlr = 0xffffffffU, cbar = 0;
++      if (type == 0 && bank < banks && (pages + bank) * 4096 + 4096 <= 0x100000) {
++        sctlr = read32 (smmu, (pages + bank) * 4096);
++        cbar = read32 (smmu, 0x1000 + 4 * bank);
++      }
++      bool passThrough = type == 1 || (type == 0 && sctlr != 0xffffffffU && !(sctlr & 1));
++      if (!passThrough) continue;
++      if (dma + bytes > (1ULL << 36)) panic ("NATIVE_UFS smmu: DMA %llx above 36 bits", dma + bytes);
++      gRootDiagnostic.smmuId1 = idr1;
++      gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
++      gRootDiagnostic.smmuSlot = i;
++      gRootDiagnostic.smr = smr; gRootDiagnostic.s2cr = s2cr;
++      gRootDiagnostic.cbar = cbar; gRootDiagnostic.sctlr = sctlr;
++      gRootDiagnostic.cba2r = type == 0 ? read32 (smmu, 0x1800 + 4 * bank) : 0;
++      kprintf ("NATIVE_UFS smmu: reuse firmware pass-through slot=%u smr=%x s2cr=%x bank=%u sctlr=%x\n",
++               i, smr, s2cr, type == 0 ? bank : 0, sctlr);
++      report[0] = i | ((type == 0 ? bank : 0) << 16);
++      report[1] = cbar;
++      report[2] = sctlr;
++      return;
++    }
++  }
+   UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
+   gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
+   gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
+@@ -938,6 +975,25 @@
+     gRootDiagnostic.cba2r = read32 (gHost.smmu, 0x1800 + 4 * (report[0] >> 16));
+   }
+   if (!hostStartQueue (why)) return false;
++  // UFSHCI 4.0 hosts (SM8850): the bootloader leaves legacy single-doorbell mode (MEM_CFG 0) and the
++  // UniPro link in HIBERN8. Refuse MCQ; wake the link as Linux ufshcd_uic_hibern8_exit (pandora 0118/0120).
++  // No GCC/clock write: the bootloader keeps the UFS clocks on.
++  if (read32 (gHost.hc, 0x08) >= 0x400) {
++    gRootDiagnostic.stage = "hibernate exit";
++    if ((read32 (gHost.hc, 0x00) & (1U << 30)) && (read32 (gHost.hc, 0x300) & 1)) { *why = "MCQ mode enabled"; return false; }
++    if (!(read32 (gHost.hc, 0x30) & 8)) { *why = "UIC not ready"; return false; }
++    hostWrite (0x20, (1U << 10) | (1U << 5));
++    hostWrite (0x94, 0); hostWrite (0x98, 0); hostWrite (0x9c, 0);
++    hostWrite (0x90, 0x18);                                 // DME_HIBERNATE_EXIT
++    if (!hostWaitRegister (0x20, 1U << 10, 1U << 10)) { *why = "hibernate exit command"; return false; }
++    uint32_t rc = read32 (gHost.hc, 0x98) & 0xff;
++    hostWrite (0x20, 1U << 10);
++    native_ufs_uic_result = rc;
++    if (rc) { *why = "hibernate exit refused"; return false; }
++    if (!hostWaitRegister (0x20, 1U << 5, 1U << 5)) { *why = "hibernate exit status"; return false; }
++    hostWrite (0x20, 1U << 5);
++    if (((read32 (gHost.hc, 0x30) >> 8) & 7) != 1) { *why = "link power mode after hibernate exit"; return false; }
++  }
+   gRootDiagnostic.stage = "NOP OUT";
+   // NOP OUT proves the transport before touching the SCSI layer.
+   if (hostNop () != kIOReturnSuccess) {
+@@ -1727,6 +1783,37 @@
+   panic ("%s", gMediaReport);
+ }
+ 
++// /chosen/unixnu-root-extents + unixnu-root-blocks (tools/root-extents.py): arm the pinned-file
++// root map. Absent: 0 (whole-partition root as upstream). Present but invalid: -1, nothing runs.
++static int loadRootExtents (const char **why)
++{
++  IORegistryEntry *chosen = IORegistryEntry::fromPath ("IODeviceTree:/chosen");
++  if (!chosen) return 0;
++  OSData *table = OSDynamicCast (OSData, chosen->getProperty ("unixnu-root-extents"));
++  OSData *count = OSDynamicCast (OSData, chosen->getProperty ("unixnu-root-blocks"));
++  int result = 0;
++  if (table || count) {
++    result = -1;
++    uint64_t blocks = 0;
++    if (!table || !count || count->getLength () != 8 || !table->getLength () || table->getLength () % 24) {
++      *why = "root extent properties";
++    } else {
++      memcpy (&blocks, count->getBytesNoCopy (), 8);
++      gExtentMap.ext = static_cast<UfsExtent *> (IOMalloc (sizeof (UfsExtent) * kExtentMax));
++      gExtentMap.byPart = static_cast<uint16_t *> (IOMalloc (sizeof (uint16_t) * kExtentMax));
++      if (!gExtentMap.ext || !gExtentMap.byPart) {
++        *why = "root extent allocation";
++      } else {
++        const char *refused = ufsExtentLoad (gExtentMap, static_cast<const uint64_t *> (table->getBytesNoCopy ()),
++                                             table->getLength () / 8, blocks);
++        if (refused) *why = refused; else result = 1;
++      }
++    }
++  }
++  chosen->release ();
++  return result;
++}
++
+ bool NativeUfs::start (IOService *provider)
+ {
+   unsigned probe = 0, rootMode = 0;
+@@ -1741,6 +1828,16 @@
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
+   gRootDiagnosticEnabled = diagnostic == 1;
++  const char *extentWhy = "";
++  int extents = loadRootExtents (&extentWhy);
++  if (extents < 0) {
++    rootDiagnosticFailure (extentWhy);
++    IOLog ("NativeUfs: pinned-file root refused: %s\n", extentWhy);
++    return false;
++  }
++  // Pinned-file root: only probes that read through the map (10-14) may run.
++  if (extents > 0 && probe && (probe < 10 || probe > 14)) probe = 0;
++  if (extents > 0 && !probe && !rootMode) return false;
+   if (probe == 2) {
+     inspect ();
+   }
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -238,7 +238,7 @@
+ }
+ 
+ // Read `blocks` (<= kDataMax / 4096) 4096-byte blocks of LUN `lun` starting at `lba` into dst.
+-static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++static IOReturn hostRead4kRaw (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+   if (!gHost.ready || !dst || !blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+@@ -256,6 +256,15 @@
+   return status;
+ }
+ 
++// Pinned-file root (RootExtents.h): with an armed map, LUN 0 LBAs from userdata on are file blocks
++// and are translated run by run; reads outside the file and the GPT are refused.
++static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++  if (!dst || !blocks || blocks > kDataMax / 4096) return kIOReturnBadArgument;
++  return ufsExtentRead (gExtentMap, lun, lba, blocks, static_cast<uint8_t *> (dst),
++                        [lun] (uint64_t l, uint32_t n, uint8_t *d) { return hostRead4kRaw (lun, l, n, d); });
++}
++
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+ // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
+@@ -265,6 +274,7 @@
+ 
+ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+ {
++  if (gExtentMap.armed) return false;  // pinned-file root: read-only until M4
+   if (gLogOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+   if (gStoreOpen && first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) return false;
+   gLogFirst = first;
+@@ -281,6 +291,7 @@
+ 
+ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ {
++  if (gExtentMap.armed) return false;  // pinned-file root: read-only until M4
+   if (gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first) return false;
+   if (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks) return false;
+   gStoreFirst = first;
+@@ -292,7 +303,8 @@
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+-  if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
++  if (gExtentMap.armed || !gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 ||
++      !hostInWindow (lba, blocks)) {
+     return kIOReturnBadArgument;
+   }
+   IOLockLock (gHost.lock);
+diff --git a/RootLayout.h b/RootLayout.h
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -141,6 +141,10 @@
+     *why = "no userdata partition";
+     return false;
+   }
++  if (gExtentMap.armed) {
++    const char *refused = ufsExtentBind (gExtentMap, layout->userdataFirst, layout->userdataLast);
++    if (refused) { *why = refused; return false; }
++  }
+   gRootDiagnostic.first = layout->userdataFirst;
+   gRootDiagnostic.last = layout->userdataLast;
+   gRootDiagnostic.stage = "root manifest";
+@@ -166,7 +170,8 @@
+       SHA256_Final (digest, &context);
+       layout->manifestStatus = 3;
+       if (memcmp (digest, gScratch + 4064, 32) == 0) {
+-        uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
++        uint64_t partitionBytes = gExtentMap.armed ? gExtentMap.fileBlocks * 4096ULL :
++                                  (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
+         layout->manifestStatus = 4;
+         bool bounds = imageBytes >= 4096 && !(imageBytes & 4095) && imageBytes <= partitionBytes;
+         for (uint32_t index = 0; index < n && bounds; index++) {
+diff --git a/SmmuTakeover.h b/SmmuTakeover.h
+--- a/SmmuTakeover.h
++++ b/SmmuTakeover.h
+@@ -36,8 +36,8 @@
+   uint32_t idr1 = read(0x24);
+   unsigned banks = idr1 & 255;
+   p.pages = 1U << (((idr1 >> 28) & 7) + 1);
+-  if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 128 ||
+-      (p.pages + banks) * 4096 > 0xd0000) {
++  if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 255 ||
++      (p.pages + banks) * 4096 > 0x100000) {
+     p.error = "unsupported SMMU geometry"; return p;
+   }
+   if (count > 128) count = 128; // Firmware's reliably accessible groups only.

@@ -1,0 +1,97 @@
+{
+  "purpose": "Complete a timed-out type2 ringtone request when its original SharingServices connection has no peer PID",
+  "image": "Sharing",
+  "image_uuid": "c23528b4be8932fba2f2ed7f910656f3",
+  "fixups": [
+    {
+      "file": "callservicesd",
+      "file_offset": "0x16be8c",
+      "virtual_address": "0x10016be8c",
+      "original": "180500b4",
+      "replacement": "7d8d1514"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf480",
+      "virtual_address": "0x1006cf480",
+      "original": "00000000000000000000000000000000",
+      "replacement": "d80000b5d80100f0188341f9e00315aa"
+    },
+    {
+      "file": "callservicesd",
+      "file_offset": "0x6cf490",
+      "virtual_address": "0x1006cf490",
+      "original": "000000000000000000000000",
+      "replacement": "e20318aa8bfbf9977e72ea17"
+    },
+    {
+      "file": "dyld_shared_cache_arm64e.11",
+      "file_offset": "0x1b481e4",
+      "virtual_address": "0x1a9f481e4",
+      "original": "bbf38395",
+      "replacement": "8d8afc97"
+    },
+    {
+      "file": "dyld_shared_cache_arm64e.11",
+      "file_offset": "0x1a6ac18",
+      "virtual_address": "0x1a9e6ac18",
+      "original": "00000000000000000000000000000000",
+      "replacement": "882a40f91f0900f141010054e07bbfa9"
+    },
+    {
+      "file": "dyld_shared_cache_arm64e.11",
+      "file_offset": "0x1a6ac28",
+      "virtual_address": "0x1a9e6ac28",
+      "original": "00000000000000000000000000000000",
+      "replacement": "865f8795c0000035e00340f987678695"
+    },
+    {
+      "file": "dyld_shared_cache_arm64e.11",
+      "file_offset": "0x1a6ac38",
+      "virtual_address": "0x1a9e6ac38",
+      "original": "00000000000000000000000000000000",
+      "replacement": "000080d2e87bc1a8c0035fd6e07bc1a8"
+    },
+    {
+      "file": "dyld_shared_cache_arm64e.11",
+      "file_offset": "0x1a6ac48",
+      "virtual_address": "0x1a9e6ac48",
+      "original": "00000000",
+      "replacement": "22698715"
+    }
+  ],
+  "original_timeout_hook": "0x1a9f481e4",
+  "original_timeout_resume": "0x1a9f481e8",
+  "original_peer_PID_stub": "0x1b0042a40",
+  "original_connection_invalidate_stub": "0x1b0004a50",
+  "original_remote_proxy_stub": "0x1b00450d0",
+  "request_type_slot": "0x50",
+  "code_bytes": 52,
+  "original_timeout_timer_preserved": true,
+  "only_type2_without_peer_after_original_timeout": true,
+  "original_error_callback_and_bestIsMe_preserved": true,
+  "original_other_type_and_connected_peer_preserved": true,
+  "board_only": true,
+  "hardware_verified": false,
+  "phone_operations": false,
+  "original_CSD_call_queue_code_bytes": 28,
+  "original_CSD_main_queue_strong_import": true,
+  "total_candidate_fixups": 32,
+  "base": "Original05524fixups; shortened058queue and original SF timedout request cancellation",
+  "original_missing_call_guard_retained": true,
+  "images": {
+    "callservicesd": {
+      "uuid": "639899c058083d3cb465b97d35269c8e",
+      "source_sha256": "90d9c16ca1430c2c09258a737c607250298231d14e2f11d64f7add243e798ac3"
+    },
+    "Sharing": {
+      "uuid": "c23528b4be8932fba2f2ed7f910656f3",
+      "original_header_sha256": "859b899614e73e12f4bdfe5a9e3f2ecc591268cc9ae1e4236eeb4f87600dfcf7",
+      "cache_file": "dyld_shared_cache_arm64e.11"
+    }
+  },
+  "original58_evidence": "three type2 requests start; original2.5s finish queues behind offline SharingServices; no CSDbest callback, bluetooth35invalidMAC exits; Sharing CBDiscovery completes only448.930s shutdown",
+  "no_new_device_identity": true,
+  "no_Bluetooth_driver_or_authentication_change": true,
+  "source": "Original24A446 SFCoordinatedAlertRequest timeout/error/invalidate and NSXPC peer-PID getter; original058CSDcompletionqueue"
+}

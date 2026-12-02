@@ -1,0 +1,16 @@
+{
+  "upstream_component": "same-device current LaunchServices registration caller",
+  "source": "camera074 source03e0dae5c2b4172a86b1d870bd5610192f770c48",
+  "files": {
+    "NezhaCameraLaunch.m": "3be1683af298babb1f9c7e03f879deae02a0d95793d5797ed028df984f490452",
+    "NezhaCameraLaunch.entitlements.plist": "990976e864664ee1a6264c30806d55194650549bbf3f9ee484d80a456230e054"
+  },
+  "reuse": "Original24A446 modifydb post-installation request, with NezhaLocation bundle and empty app location entitlements",
+  "native_build_verified": true,
+  "physical_registration_verified": true,
+  "precise_Apple_bytes_included": false,
+  "physical_registration_reference": "GNSS007 fresh PID53 UID501 boot308B4298-AD3C-4ED1-8A38-CB5E9476C421 installed1/placeholder0; no new registration required",
+  "ordinary_launch_API": "FBSOpenApplicationService serviceWithDefaultShellEndpoint/openApplication:withOptions:completion:",
+  "ordinary_launch_reference": "Original24A446 _LSSpringBoardCall0x186e39350 and10s wait0x186f4a784 forward same finalFBS method; FBS0x1a7d07cd0 selects own processHandle, callback v24@?0@BSProcessHandle8@NSError16, no explicit clientHandle",
+  "ordinary_launch_executed": false
+}

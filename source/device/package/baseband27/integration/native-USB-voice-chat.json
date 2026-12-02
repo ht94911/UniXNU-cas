@@ -1,0 +1,53 @@
+{
+  "purpose": "Use VirtualAudio's existing AllowUSBInVoiceChat policy for the accepted102 USB microphone",
+  "image": "VirtualAudio",
+  "image_path": "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio",
+  "image_uuid": "6776a3c8-2bff-3918-8faa-0a284018eb88",
+  "image_sha256": "e7a108fdd51d1e3f393ac2a7f7afe8a12dd6b55c058ae529e55a4b524ab53adb",
+  "function_start": "0x294934",
+  "function_end": "0x294a48",
+  "source": "Actual052 explicitly authorized audio activation fails with -12986 because RemoteVoiceChat has no routable input, although accepted102 has already published USB input pusi/94. Preserve the original CFPreferences query and cache, and enable the existing AllowUSBInVoiceChat result used by the native route constructors.",
+  "preference_domain": "com.apple.audio.virtualaudio",
+  "preference_key": "AllowUSBInVoiceChat",
+  "fixups": [
+    {
+      "file": "VirtualAudio",
+      "file_offset": "0x294a30",
+      "virtual_address": "0x294a30",
+      "original": "a0c26239",
+      "replacement": "20008052",
+      "original_instruction": "ldrb w0, [x21, #0x8b0]",
+      "replacement_instruction": "mov w0, #1"
+    }
+  ],
+  "native_consumer_calls": [
+    "0x18cfd4",
+    "0x18d13c",
+    "0x19421c",
+    "0x49dc48",
+    "0x49dda8",
+    "0x49df00",
+    "0x49e060",
+    "0x4a5c20"
+  ],
+  "native_excluded_mode_template": {
+    "address": "0x751618",
+    "initializer_constant": "0x617ce8",
+    "modes": ["gmct", "imvc", "imoc", "vpgc", "vpvi", "vpvo", "rmvc", "ibis"]
+  },
+  "original_USB_input_to_AP_connection": {
+    "constant_address": "0x615e68",
+    "source": "pusi",
+    "destination": "pap ",
+    "constructor_loads": ["0x18038c", "0x49a738"]
+  },
+  "original_CFPreferences_query_cache_and_stack_preserved": true,
+  "original_route_constructors_hardware_and_port_selection_preserved": true,
+  "original_entitlement_checks_preserved": true,
+  "original102_DSP_HAL_and_all050_native_objects_preserved": true,
+  "original052_nineteen_fixups_preserved": true,
+  "signed_page_validation_required": true,
+  "hardware_verified": false,
+  "board_only": true,
+  "root_and_Data_not_written": true
+}

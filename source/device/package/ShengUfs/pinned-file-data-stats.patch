@@ -1,0 +1,31 @@
+diff -ru a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp	2026-10-28 06:13:44.875253686 +0800
++++ b/NativeUfs.cpp	2026-10-28 06:13:44.875253686 +0800
+@@ -1174,6 +1174,7 @@
+     if (!ufsExtentWritable (gDataMap, gExtentMap, lba, n)) return 0;
+     IOReturn status = write ? hostWrite4k (0, lba, n, buffer, true) : hostRead4kRaw (0, lba, n, buffer);
+     if (status != kIOReturnSuccess) return 0;
++    if (write) native_ufs_data_written_blocks = native_ufs_data_written_blocks + n;
+     buffer += n * 4096ULL;
+     rel += n;
+     blocks -= n;
+diff -ru a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h	2026-10-28 06:13:44.875253686 +0800
++++ b/RootCommands.h	2026-10-28 06:13:44.875253686 +0800
+@@ -318,6 +318,7 @@
+   return true;
+ }
+ 
++extern "C" { volatile uint32_t native_ufs_write_refused, native_ufs_data_written_blocks; }
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+@@ -327,6 +328,8 @@
+       (gExtentMap.armed ? !((gDataWritable && ufsExtentWritable (gDataMap, gExtentMap, lba, blocks)) ||
+                             ufsLogWritable (lba, blocks))
+                         : !hostInWindow (lba, blocks))) {
++    // n5-metal-015b: writes refused by the extent guard (logged by the GPU watch as NEZHA DATA WRITE).
++    native_ufs_write_refused = native_ufs_write_refused + 1;
+     return kIOReturnBadArgument;
+   }
+   int how = hostLock ();

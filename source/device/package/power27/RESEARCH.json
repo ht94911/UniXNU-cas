@@ -1,0 +1,326 @@
+{
+  "status": "research and source review only",
+  "public_pins": {
+    "framework": {
+      "repo": "https://github.com/UniXNU/UniXNU",
+      "commit": "b56f17c00aa0753ad9cf0714dfcac55c24e799c0"
+    },
+    "sheng": {
+      "repo": "https://github.com/UniXNU/UniXNU-sheng",
+      "commit": "679908d22cee24d15adfb1fceed9a8bf4e0d36ea"
+    },
+    "pandora": {
+      "repo": "https://github.com/ShueiTsuki/data-a-live",
+      "commit": "d2c7089b0a2e6da2b1e7e843337b503ec032b2c5"
+    },
+    "xiaomi-mipps-auth": {
+      "repo": "https://github.com/ianchb/xiaomi-mipps-auth.git",
+      "commit": "9176efbdf276b874fc0a97912a914449a88155fb"
+    },
+    "piano-mipps-auth": {
+      "repo": "https://github.com/blu-sharky/piano-mipps-auth.git",
+      "commit": "ccdc3ce7f5200ef736d7d552eb7b387ea3bb6fd9"
+    }
+  },
+  "official_build_document_inventory": [
+    "building.md",
+    "guide/debugging.md",
+    "guide/requirements.md",
+    "guide/userdata.md",
+    "guide/skip-setup.md",
+    "guide/overview.md",
+    "guide/mobilegestalt.md",
+    "guide/build-kernel.md",
+    "guide/boot.md",
+    "concepts/prelink.md",
+    "concepts/boot-chain.md",
+    "concepts/userdata.md",
+    "concepts/security.md",
+    "concepts/payload.md",
+    "reference/glossary.md",
+    "reference/index.md",
+    "reference/boot-configuration.md",
+    "reference/components.md",
+    "reference/cli.md",
+    "reference/configuration.md",
+    "reference/troubleshooting.md",
+    "reference/output-layout.md",
+    "reference/qemu.md",
+    "xnu/patch-reference.md",
+    "xnu/four-k-page-tables.md",
+    "xnu/boot-arguments.md",
+    "xnu/source-and-patches.md",
+    "porting/index.md",
+    "porting/device-repository.md",
+    "porting/device-tree.md",
+    "porting/drivers.md",
+    "porting/migration.md",
+    "porting/soc-support.md",
+    "porting/steps.md",
+    "porting/platform.md",
+    "porting/packaging.md",
+    "porting/uefi-firmware.md",
+    "porting/arm64e.md",
+    "porting/bring-up.md",
+    "porting/log-capture.md",
+    "porting/records.md",
+    "drivers/xnu-drivers.md",
+    "drivers/device-tree-matching.md",
+    "drivers/repositories.md",
+    "drivers/kexts.md",
+    "drivers/overview.md"
+  ],
+  "stock_public_modules": {
+    "repo": "Jiovanni-dump/xiaomi_nezha_dump",
+    "commit": "bfed9bed1d7e516f6ce273c8c766feaf532289c3",
+    "version": "OS3.0.7.0.WPACNXM from repository branch; not current OS4 device firmware",
+    "files": [
+      {
+        "path": "vendor_dlkm/lib/modules/bq27z561.ko",
+        "bytes": 190568,
+        "sha256": "e0a3fac99a731c3c41333f8b53c1872497b87e198f6789134707487a954f7e7d"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_adsp_glink.ko",
+        "bytes": 24648,
+        "sha256": "4199739b263bc6177c8686c81a96c8bbd7905d4f3d41db08b5edaf3df4e656f4"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_basic_wireless.ko",
+        "bytes": 176168,
+        "sha256": "35f07935dc42a26bf718400ee73a5b734c71c4d5f1d38d74bf693951dba77bcb"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_bmd.ko",
+        "bytes": 31384,
+        "sha256": "01a586d5bd17070c423ad224d3c67cb724951515d689e9d1fe67e99d10b0199e"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_buckchg_jeita.ko",
+        "bytes": 51200,
+        "sha256": "29de4fb8eb4a131fae3d0b0b8b566c2b7a23d0096001ffec173c685cb0f15d33"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_business_battery_comp.ko",
+        "bytes": 29128,
+        "sha256": "3f8e9bf017325e1bbfa7b87896d9145767fd284a5669d3181ab84aeeb615acdc"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_business_charger_comp.ko",
+        "bytes": 94136,
+        "sha256": "e768ad83994d70745bbb595e2853735d9521a927aa3c6b5a9a915a48a3a9eeac"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_business_misc_comp.ko",
+        "bytes": 17744,
+        "sha256": "fdfe47829f4a2d303b13b7127cb6318b4fe5eb1aa2d4cd221c3dae51d06b99d8"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_charge_interface.ko",
+        "bytes": 25400,
+        "sha256": "80725fc76498ec39ba0c42adbebe4ed0c483a0c9ba501a18815333187d51b374"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_charge_mievent.ko",
+        "bytes": 50376,
+        "sha256": "1fcdd59f79723b3d5d21d19d1e4fce408c741d73630dadd76d6a96ff2666144c"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_charger_thermal.ko",
+        "bytes": 62608,
+        "sha256": "b817cee333e22a057b02774db43e15f7fe902aa52d05488d381dfb10cb4a919d"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_connector_antiburn.ko",
+        "bytes": 44408,
+        "sha256": "dd1b04172438eab67b8e10fa6a113457491f102cb659b3a1dd2cdd44924843d0"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_event.ko",
+        "bytes": 22424,
+        "sha256": "f9ea428be6e121327734831fa16651032de9ceaefd91008789e084d9106bdc3f"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_hwid.ko",
+        "bytes": 15408,
+        "sha256": "c50169e01a7daa37fbc9e75757ca6292afbb7d8f83b9ea2dcaad07339cf85b5e"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_ibat_ocp_monitor.ko",
+        "bytes": 23272,
+        "sha256": "a2d9adaacfb28b12b91221774ffc7bac6fcb03fdb1e6a2ea0466ace9bc7b1b18"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_log.ko",
+        "bytes": 33488,
+        "sha256": "41316ebe6f165b63ee9acecd89037521b1685c19af80dfe2f88dc17a96f7bb42"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_lpd_detect.ko",
+        "bytes": 22088,
+        "sha256": "02c4d9f238c775048b0729c0a96ae4230fe8ffb91186dd55608840939728250d"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_parse_dts.ko",
+        "bytes": 24440,
+        "sha256": "06d9d9f160a640fd217c2ecc863f4dfeb1fa6fcd9d64ffe86b07a93481549077"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_path_control.ko",
+        "bytes": 41344,
+        "sha256": "9eabc2a5a873eb19108398aec191d30efc60c62531dba3be74acb6717cab0ab4"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_pd_auth.ko",
+        "bytes": 26968,
+        "sha256": "dec83c95361c48a22045e1d4f7563fec9105cf1420fb65bf956c5b3e4ff17ca1"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_base.ko",
+        "bytes": 17736,
+        "sha256": "1506d143cdc87cd51bcc6098f3f35260c70aa2dfd017139b185f90c69e04163b"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_bc12_class.ko",
+        "bytes": 17080,
+        "sha256": "0586488d274ce772637eeefe2c01d68c6c8b49c8c9ad6974158b84c6a21f003c"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_buckchg_class.ko",
+        "bytes": 88552,
+        "sha256": "151dfe89a3a46b333491bf747cc90212fdef18b37372668cbe253edc2aa1dd04"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_cp_class.ko",
+        "bytes": 68256,
+        "sha256": "249148b67d07c18c4710414a8fd237ac82d75a7dc2e4b467337713a1f09d32a4"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_fg_ic_ops.ko",
+        "bytes": 64928,
+        "sha256": "6336f6c483d59a8d4185d3ecd88080071481c8ce712eb1a646896c7fe632bbbd"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_loadsw_class.ko",
+        "bytes": 28256,
+        "sha256": "77704aff9b6cfadc1ed06c4d17c4ceefb3f540cacc6d9845be0e9e330cfa6c70"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_platform_wireless_class.ko",
+        "bytes": 83536,
+        "sha256": "b1244ff2f281447231ca084fe858dcadd4753983b4a2c5859cc921091a2754ca"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_protocol_class.ko",
+        "bytes": 22360,
+        "sha256": "ccceed58294bb8cfb577a1297970e306a7d9f61e3c6f19351db9791843982052"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_protocol_pd_class.ko",
+        "bytes": 78952,
+        "sha256": "f6a9751eacc6bb55ceabb483a2696731a866fde3902121da4ded50460304c1ce"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_protocol_qc_class.ko",
+        "bytes": 18648,
+        "sha256": "554e83bf69144559ebcb54fd8a78626592060d4337d8c9feb2923934240accf5"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_qcom_panel.ko",
+        "bytes": 21728,
+        "sha256": "de5a6e821860dd240e16bb6c0c0966fd364188d43a5adbcbee0c9e38dfe4c48d"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_qcom_smem.ko",
+        "bytes": 14080,
+        "sha256": "cbda8cd0f195af9c2dceceea94e978a0b44c3673ad10293ca73715ece7a11ae4"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_qcom_subpmic_proxy.ko",
+        "bytes": 67928,
+        "sha256": "4c579969bf4f71bda02e2f4ab30f7229439c9ba60ea177d72ff8a3dac411a626"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_qcom_sysfs.ko",
+        "bytes": 43616,
+        "sha256": "d6b3194c0dc1f19cc7975935f26a446f9c092f71edd0fd2e7d007d3d80ebc9f1"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_quick_wireless.ko",
+        "bytes": 97136,
+        "sha256": "1458b9347418b5099e8ec7f72183154120ecb6c167625f558c0a39b7b3ea3dd3"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_smart_charge.ko",
+        "bytes": 74840,
+        "sha256": "b2d9825d6f9b9319398561b260481d1086d2b9f6cce6f950405c6e5419b5ca0d"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_strategy_buckchg.ko",
+        "bytes": 103680,
+        "sha256": "169cd1634c1867f2006a26edb460a95df6597404edda785865ae472e54119ddf"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_strategy_class.ko",
+        "bytes": 16624,
+        "sha256": "7a3668f4a6d9fd12e2df4a7c3221e065916a32fc77ac7e9aee66016355f8707e"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_strategy_fg_class.ko",
+        "bytes": 32760,
+        "sha256": "d16afbcc9415efb92f2b3621a6b121f4787fc597156f75a88f69fc5bfa6b6a40"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_strategy_fg_comp.ko",
+        "bytes": 153216,
+        "sha256": "6226922aef5d30c2835db02c02dce15a16196fc214bfecc948efc13643e4c100"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_strategy_quickchg.ko",
+        "bytes": 160704,
+        "sha256": "b5cd26fd4e85399f11ae0b5621b1219dd687514eeb6e9d8212f6f15bea79b75a"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_sysfs.ko",
+        "bytes": 34928,
+        "sha256": "d8a48cd8e35c69b7706903a6406405b73029787059311a7eec42b53f818bb088"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_vbat_ovp_monitor.ko",
+        "bytes": 24632,
+        "sha256": "8fea214666eb7245564372dec9b140ae5963fa49e7530e1496a08e3c85f2fecc"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_voter.ko",
+        "bytes": 39352,
+        "sha256": "832a863c173df31e7e55d39c07a40cf146fdd294ea3bca10a2597c4fedc4ad15"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_wireless_revchg.ko",
+        "bytes": 82496,
+        "sha256": "1cda268500c7edecbaf47e45abbf911ede5052bc193fded94c473bbdef1cbf6a"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/mca_workqueue.ko",
+        "bytes": 16720,
+        "sha256": "47cacbfe9459ec425472e37e45aa2559755261d7f67d72055c849d7cb77ca9dc"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/qcom_adsp_pd_protocol.ko",
+        "bytes": 30344,
+        "sha256": "f16b902c8501a7450a73124898ccce59d028ce4781ae40ac82ae46b4d219b952"
+      },
+      {
+        "path": "vendor_dlkm/lib/modules/sc8581.ko",
+        "bytes": 77960,
+        "sha256": "5771b30f96c650f53e703def67aafebc77d89670e5061d30d891ee1d0f333e30"
+      }
+    ]
+  },
+  "unqualified_for_current_device": [
+    "public OS3 modules are not current OS4 firmware qualification",
+    "piano MiPPS authentication order is not a verified nezha order",
+    "linux-next and Android/common fetched context are not selected dependencies"
+  ],
+  "private_evidence_included": false
+}

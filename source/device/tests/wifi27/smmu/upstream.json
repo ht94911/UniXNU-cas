@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/UniXNU/ArmSmmu4K",
+  "commit": "83969cd874503e65997ff7639f7dcf3d0a92cd17",
+  "scope": "upstream CPU-only register/page-table fixtures; no real hardware accesses",
+  "files": {
+    "test_program.c": "5bb3277097593955d822f3ec50cbf799a946b48a20c3629599490e88bb27743b",
+    "test_tables.c": "6fbd816805a4e2557f90faee334f3ad57526220ea03456d4cf3618d28d259d35",
+    "test_permissions.c": "fa6b1f6590899e7e029d3e8f60a6bdcc56acb1b9c126a918ce866fcac401062b",
+    "test_streams.c": "f6c656db6964743295b83105cd0d6331670cc3a73cfc1581faba06ff3e64595a",
+    "test_audit.c": "25e87c17f0758863d8f1632fc42e10055e6573ebb677223e5f0b73650a269f3e",
+    "test_alias.c": "c1f652fe27fc38ca20c1144c6cb2d14e842418b003b9669837d73fb70c6b1a6f"
+  }
+}

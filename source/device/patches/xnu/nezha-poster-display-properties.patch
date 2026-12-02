@@ -1,0 +1,62 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3631,6 +3631,23 @@
+ 	return obj;
+ }
+ 
++/* Read-only display queries used by the phone wallpaper clients. */
++extern "C" void proc_selfname(char *, int);
++static bool
++nezha_poster_display_read(IORegistryEntry *entry, const char *key)
++{
++    if (!entry || !key) return false;
++    const bool display = entry->metaCast("NativeLegacyDisplay") != nullptr;
++    const bool nub = entry->metaCast("IOPlatformDevice") != nullptr &&
++        entry->getName() && !strcmp(entry->getName(), "NativeGOPFramebuffer");
++    if (!display && !nub) return false;
++    if (strcmp(key, "canvas-width") && strcmp(key, "canvas-height") &&
++        strcmp(key, "GainMapVersion") && strncmp(key, "IOMFBIntDcp", 11)) return false;
++    char name[17] = {};
++    proc_selfname(name, sizeof(name));
++    return !strcmp(name, "PosterBoard") || !strncmp(name, "CollectionsPoster", 16);
++}
++
+ /* Routine io_registry_entry_get_property */
+ kern_return_t
+ is_io_registry_entry_get_property_bytes(
+@@ -3652,7 +3669,7 @@
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+ #if CONFIG_MACF
+-	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
++	if (!nezha_poster_display_read(entry, property_name) && 0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -3720,7 +3737,7 @@
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+ #if CONFIG_MACF
+-	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
++	if (!nezha_poster_display_read(entry, property_name) && 0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -3767,7 +3784,7 @@
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+ #if CONFIG_MACF
+-	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
++	if (!nezha_poster_display_read(entry, property_name) && 0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
+@@ -3957,7 +3974,7 @@
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+ #if CONFIG_MACF
+-	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
++	if (!nezha_poster_display_read(entry, property_name) && 0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ #endif
