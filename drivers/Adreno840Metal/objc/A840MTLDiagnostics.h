@@ -80,56 +80,32 @@ inline bool isIconServicesProcess()
     return sIsIco;
 }
 
-struct IcoXrayStats {
-    std::atomic<uint32_t> tex{0u};
-    std::atomic<uint32_t> astc{0u};
-    std::atomic<uint32_t> ios{0u};
-    std::atomic<uint32_t> rsh{0u};
-    std::atomic<uint32_t> nc{0u};
-    std::atomic<uint32_t> ncSlack{0u};
-    std::atomic<uint32_t> rep{0u};
-    std::atomic<uint32_t> cbt{0u};
-    std::atomic<uint32_t> c2t{0u};
+struct LastRenderPassSnap {
+    std::atomic<uint32_t> seq{0u};
+    std::atomic<uint32_t> width{0u};
+    std::atomic<uint32_t> height{0u};
+    std::atomic<uint32_t> draws{0u};
+    std::atomic<uint32_t> fmt{0u};
+    std::atomic<uint32_t> flags{0u}; /* bit0=gmem, bit1..4=load, bit5..8=store */
 };
 
-inline IcoXrayStats &icoXray()
+inline LastRenderPassSnap &lastRenderPass()
 {
-    static IcoXrayStats s;
+    static LastRenderPassSnap s;
     return s;
 }
 
-inline void reportText(const char *text);
-
-inline void reportIcoXray(uint32_t tag)
+inline void noteRenderPassEnd(uint32_t w, uint32_t h, uint32_t draws, uint32_t fmt,
+                              bool gmem, uint32_t loadA, uint32_t storeA)
 {
-    if (!isIconServicesProcess()) return;
-    auto &x = icoXray();
-    char msg[96] = {};
-    snprintf(msg, sizeof(msg), "A840ICOX#%u t=%u a=%u i=%u rs=%u nc=%u/%u rp=%u cb=%u ct=%u",
-             tag,
-             x.tex.load(std::memory_order_relaxed),
-             x.astc.load(std::memory_order_relaxed),
-             x.ios.load(std::memory_order_relaxed),
-             x.rsh.load(std::memory_order_relaxed),
-             x.nc.load(std::memory_order_relaxed),
-             x.ncSlack.load(std::memory_order_relaxed),
-             x.rep.load(std::memory_order_relaxed),
-             x.cbt.load(std::memory_order_relaxed),
-             x.c2t.load(std::memory_order_relaxed));
-    reportText(msg);
-}
-
-inline void recordCompTex(uint32_t fmt, uint32_t w, uint32_t h, uint32_t pitch,
-                          uint32_t tile, int isIos, int isRsh)
-{
-    static std::atomic<uint32_t> sCompLog{0u};
-    const uint32_t idx = sCompLog.fetch_add(1u, std::memory_order_relaxed);
-    if (idx < 6u) {
-        char msg[96] = {};
-        snprintf(msg, sizeof(msg), "A840CMPTX#%u p=%d f=%u %ux%u r=%u t=%u i=%d rs=%d",
-                 idx, (int)getpid(), fmt, w, h, pitch, tile, isIos, isRsh);
-        reportText(msg);
-    }
+    auto &s = lastRenderPass();
+    s.width.store(w, std::memory_order_relaxed);
+    s.height.store(h, std::memory_order_relaxed);
+    s.draws.store(draws, std::memory_order_relaxed);
+    s.fmt.store(fmt, std::memory_order_relaxed);
+    const uint32_t fl = (gmem ? 1u : 0u) | ((loadA & 0xfu) << 1u) | ((storeA & 0xfu) << 5u);
+    s.flags.store(fl, std::memory_order_relaxed);
+    s.seq.fetch_add(1u, std::memory_order_relaxed);
 }
 
 inline void setAcceleratorPort(unsigned port)

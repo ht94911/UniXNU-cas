@@ -406,17 +406,6 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     if (tex && needsRowShadow) {
         [tex configureRowShadowPlaneOffset:planeOffset rowBytes:sdesc.bytes_per_row];
     }
-    if (tex && rtTex && rtTex->format_caps && (rtTex->format_caps->flags & A840_FORMAT_COMPRESSED) != 0u) {
-        a840diag::recordCompTex(rtTex->mtl_pixel_format, rtTex->width, rtTex->height,
-                                sdesc.bytes_per_row, rtTex->tile_mode, 1, needsRowShadow ? 1 : 0);
-        if (a840diag::isIconServicesProcess()) {
-            a840diag::icoXray().astc.fetch_add(1u, std::memory_order_relaxed);
-        }
-    }
-    if (__builtin_expect(a840diag::isIconServicesProcess(), 0) && tex) {
-        a840diag::icoXray().ios.fetch_add(1u, std::memory_order_relaxed);
-        if (needsRowShadow) a840diag::icoXray().rsh.fetch_add(1u, std::memory_order_relaxed);
-    }
     if (tex && plane == 0u && isB3a8Surface(iosurface) &&
         (sdesc.mtl_pixel_format == 550u || sdesc.mtl_pixel_format == 551u) &&
         canImportZeroCopy) {
@@ -641,10 +630,6 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     const uintptr_t pageMask = static_cast<uintptr_t>(A840_RT_PAGE_BYTES) - 1u;
     const uintptr_t pageBase = rawAddr & ~pageMask;
     const uint64_t headSlack = static_cast<uint64_t>(rawAddr - pageBase);
-    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
-        a840diag::icoXray().nc.fetch_add(1u, std::memory_order_relaxed);
-        if (headSlack != 0u) a840diag::icoXray().ncSlack.fetch_add(1u, std::memory_order_relaxed);
-    }
     if (headSlack > UINT64_MAX - static_cast<uint64_t>(length)) return nil;
     const uint64_t span = headSlack + static_cast<uint64_t>(length);
     if (span > UINT64_MAX - static_cast<uint64_t>(pageMask)) return nil;

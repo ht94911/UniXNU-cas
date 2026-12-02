@@ -1776,11 +1776,7 @@ A840RtStatus a840_rt_texture_create(A840RtDevice *device,
          * MTLStorageModePrivate texture BOs <= 4 MiB (iconservicesagent/CoreImage/
          * RenderBox intermediates); fresh kernel BOs are zero-filled, while > 4 MiB
          * full-screen Private framebuffers stay pooled for backboardd. */
-#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
-        const bool allow_bo_cache = false; /* sys035-bisect: fresh zero-filled BOs on iOS */
-#else
         const bool allow_bo_cache = want_cpu_map || (alloc_bytes > (UINT64_C(4) << 20));
-#endif
         uint64_t cached_alloc_bytes = alloc_bytes;
         map_desc.flags = A840_BO_MAP_GPU | (want_cpu_map ? A840_BO_MAP_CPU : 0u);
         if (allow_bo_cache &&
@@ -2406,11 +2402,7 @@ void a840_rt_texture_release(A840RtTexture *texture)
         a840_rt_texture_release(texture->parent_texture);
     } else if (texture->backing_buffer != NULL) {
         a840_rt_buffer_release(texture->backing_buffer);
-#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
-    } else if (!(false && /* sys035-bisect: no texture BO recycling on iOS */
-#else
     } else if (!((texture->cpu_mapped || texture->alloc_bytes > (UINT64_C(4) << 20)) &&
-#endif
                  bo_cache_recycle_locked(dev, texture->bo_handle, texture->gpu_va,
                                          texture->alloc_bytes, A840_RT_PAGE_BYTES,
                                          texture->cpu_ptr, texture->cpu_token,

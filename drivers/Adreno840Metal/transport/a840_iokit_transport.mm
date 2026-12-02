@@ -309,11 +309,11 @@ static A840TransportStatus unmapMemory(void *cookie, uint32_t token)
         const uint64_t startNs = static_cast<uint64_t>(startTs.tv_sec) * 1000000000ull +
                                  static_cast<uint64_t>(startTs.tv_nsec);
         constexpr uint64_t kBusyDeadlineNs = 5000000000ull;
-        /* sys034: avoid mach_wait_until() (syscall-mach 90), which iOS 27 sandbox denies
-         * 60k+ times in iconservicesagent (triggering 45k wakeups + Lightweight corpse);
-         * use 64x sched_yield() + standard POSIX nanosleep(50us) allowed in all sandboxes. */
+        /* sys036: sys034/035 showed 38k-85k submit_busy hits x 64 sched_yield() busy-spins
+         * heating little cores to 78-81C and triggering gpu cap 11..13. Yield at most twice
+         * for instant handover, then progressive POSIX nanosleep (50/150/400us; sandbox-safe). */
         for (uint32_t attempt = 0u; status == A840_TRANSPORT_BUSY; ++attempt) {
-            if (attempt < 64u) {
+            if (attempt < 2u) {
                 sched_yield();
             } else {
                 struct timespec nowTs{};
@@ -323,7 +323,8 @@ static A840TransportStatus unmapMemory(void *cookie, uint32_t token)
                 if (nowNs >= startNs && (nowNs - startNs) >= kBusyDeadlineNs) {
                     break;
                 }
-                struct timespec reqTs{0, 50000};
+                const long sleepNs = (attempt < 10u) ? 50000L : ((attempt < 40u) ? 150000L : 400000L);
+                struct timespec reqTs{0, sleepNs};
                 (void)nanosleep(&reqTs, nullptr);
             }
             status = [self callOnce:method input:input size:inBytes output:output size:outBytes];

@@ -715,7 +715,7 @@ static int create_unix_listener(const char *socket_path)
 extern char **environ;
 #endif
 
-#define A840_ICON_CACHE_BUILD_ID "a840-sys035-icon-refresh-v5"
+#define A840_ICON_CACHE_BUILD_ID "a840-sys036-icon-refresh-v6"
 
 static void a840_sc_report_console_and_iokit(const char *line)
 {
@@ -973,7 +973,7 @@ static void a840_refresh_stale_icon_caches_once(void)
         (void)close(wfd);
     }
     char msg[96];
-    snprintf(msg, sizeof(msg), "A840ICONCACHE rm=%u k=%u d=%u [%.40s] s35",
+    snprintf(msg, sizeof(msg), "A840ICONCACHE rm=%u k=%u d=%u [%.40s] s36",
              removed, killed, logged_dirs, dir_summary[0] ? dir_summary : "none");
     a840_sc_report_console_and_iokit(msg);
 }

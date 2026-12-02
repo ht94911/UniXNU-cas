@@ -353,9 +353,7 @@ static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, 
     A840MTLCommandBuffer *cb = self.command;
     [cb useResource:src];
     [cb useWrittenResource:dst];
-    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
-        a840diag::icoXray().c2t.fetch_add(1u, std::memory_order_relaxed);
-    }
+
     if (!cb.wantsRaw || !size.width || !size.height) return;
     if ([(id)src isKindOfClass:A840MTLTexture.class]) {
         [(A840MTLTexture *)src syncCpuShadowIfNeeded];
@@ -501,9 +499,7 @@ static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, 
 {
     (void)sourceBytesPerImage;
     if (![self checkActive]) return;
-    if (__builtin_expect(a840diag::isIconServicesProcess(), 0)) {
-        a840diag::icoXray().cbt.fetch_add(1u, std::memory_order_relaxed);
-    }
+
     A840MTLCommandBuffer *cb = self.command;
     [cb useResource:sourceBuffer];
     [cb useWrittenResource:destinationTexture];
@@ -1736,11 +1732,10 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
         } else {
             A840RtRenderPassDesc passDesc = descriptor;
             passDesc.has_memoryless_attachment = false;
-#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
-            passDesc.allow_gmem = false; /* sys035-bisect: pure SYSMEM on iOS */
-#else
-            passDesc.allow_gmem = true;
-#endif
+            /* sys036: sys035-bisect proved pure SYSMEM eliminates 100% of 4x4 icon black dots.
+             * Keep iconservicesagent permanently on SYSMEM (zero runtime FPS cost since icons
+             * cache in MappedImageCache/IconsCache), while backboardd/apps run full GMEM. */
+            passDesc.allow_gmem = !a840diag::isIconServicesProcess();
             _pendingPassDesc = passDesc;
             _pendingPassValid = YES;
             if (__builtin_expect(a840diag::isMapKitProcess() && passDesc.sample_count > 1u, 0)) {
@@ -1931,9 +1926,7 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
 - (BOOL)canFuseWithNextDesc:(const A840RtRenderPassDesc *)next rejectKind:(int *)rejectKind
 {
     if (rejectKind) *rejectKind = 2;
-#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
-    return NO; /* sys035-bisect: disable intra-CB render pass fusion on iOS */
-#endif
+    if (a840diag::isIconServicesProcess()) return NO; /* sys036: match dot-free iconservicesagent SYSMEM path */
     if (!next || !_pendingPassValid || !_canParkForFusion || _usedFenceOrBarrier || _finalized) return NO;
     if (_native && !a840_rt_render_has_ib2_headroom(_native)) return NO;
     const A840RtRenderPassDesc &prev = _pendingPassDesc;
@@ -2096,6 +2089,12 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
         a840_rt_render_get_gmem_plan_dims(_native, &realTw, &realTh, &realTx, &realTy);
     if (_native) {
         if (self.command.wantsRaw) {
+            A840RtTexture *ct0Snap = (_colorTextureCount > 0u) ? nativeTexture(_colorTextures[0], self.command.owner) : nullptr;
+            a840diag::noteRenderPassEnd(_passWidth, _passHeight, _drawCount,
+                                        ct0Snap ? ct0Snap->mtl_pixel_format : 0u,
+                                        realGmem ? true : false,
+                                        static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
+                                        static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]));
             const A840RtStatus st = a840_rt_render_end_pass(_native);
             if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_end"];
         }
@@ -3036,9 +3035,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
                          isGmem ? 1 : 0, isFetchedColor ? 1 : 0);
                 a840diag::reportText(msg);
             }
-            if (iidx == 0u || iidx == 15u || iidx == 60u || iidx == 150u) {
-                a840diag::reportIcoXray(iidx);
-            }
+            (void)iidx;
         }
         _drawCount++;
     }
