@@ -942,16 +942,17 @@ static void a840_top_sample_if_due(void)
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
     const uint64_t now_ns = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
     if (s_prev_wall_ns != 0u && now_ns >= s_prev_wall_ns &&
-        (now_ns - s_prev_wall_ns) < UINT64_C(15000000000)) {
+        (now_ns - s_prev_wall_ns) < UINT64_C(10000000000)) {
         return;
     }
     const uint64_t wall_ns = (s_prev_wall_ns != 0u && now_ns > s_prev_wall_ns)
                              ? (now_ns - s_prev_wall_ns) : 0u;
 
     int32_t pids[1024];
-    int nbytes = s_list(pids, (int)sizeof(pids));
-    if (nbytes <= 0) return;
-    size_t npids = (size_t)nbytes / sizeof(int32_t);
+    /* proc_listallpids() returns NUMBER OF PIDS (not bytes!) on Darwin. */
+    int ncount = s_list(pids, (int)sizeof(pids));
+    if (ncount <= 0) return;
+    size_t npids = (size_t)ncount;
     if (npids > 1024u) npids = 1024u;
 
     A840TopPrevEntry cur[1024];
@@ -1016,16 +1017,16 @@ static void a840_top_sample_if_due(void)
                 char tmp[64];
                 memset(tmp, 0, sizeof(tmp));
                 if (s_name(top_pid[k], tmp, (uint32_t)sizeof(tmp)) > 0 && tmp[0]) {
-                    snprintf(names[k], 24u, "%.10s", tmp);
+                    snprintf(names[k], 24u, "%.9s", tmp);
                 } else {
                     snprintf(names[k], 24u, "p%d", top_pid[k]);
                 }
                 pcts[k] = (top_ns[k] * 100u) / wall_ns;
             }
         }
-        char msg[124];
-        snprintf(msg, sizeof(msg), "A840TOP n=%zu u=%llu%% k=%llu%% %s(%d):%llu %s(%d):%llu %s(%d):%llu %s(%d):%llu",
-                 cur_count, (unsigned long long)u_pct, (unsigned long long)k_pct,
+        char msg[120];
+        snprintf(msg, sizeof(msg), "A840TOP %zu/%zu u=%llu k=%llu %s(%d):%llu %s(%d):%llu %s(%d):%llu %s(%d):%llu",
+                 cur_count, npids, (unsigned long long)u_pct, (unsigned long long)k_pct,
                  n0, top_pid[0], (unsigned long long)pcts[0],
                  n1, top_pid[1], (unsigned long long)pcts[1],
                  n2, top_pid[2], (unsigned long long)pcts[2],
