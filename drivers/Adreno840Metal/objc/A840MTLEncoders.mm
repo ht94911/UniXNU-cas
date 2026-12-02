@@ -3010,14 +3010,16 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
         if (__builtin_expect(a840diag::isIconServicesProcess(), 0) && _drawCount == 0u) {
             static std::atomic<uint32_t> sIcoLog{0u};
             const uint32_t iidx = sIcoLog.fetch_add(1u, std::memory_order_relaxed);
-            if (iidx < 10u) {
+            if (iidx < 16u) {
                 A840RtTexture *ct0 = (_colorTextureCount > 0u) ? nativeTexture(_colorTextures[0], cb.owner) : nullptr;
                 char msg[96] = {};
-                snprintf(msg, sizeof(msg), "A840ICO #%u %ux%u f=%u t=%u s=%u gm=%d fbf=%d",
+                snprintf(msg, sizeof(msg), "A840ICO #%u %ux%u f=%u t=%u s=%u l=%u/%u gm=%d fbf=%d",
                          iidx, _passWidth, _passHeight,
                          ct0 ? ct0->mtl_pixel_format : 0u,
                          ct0 ? ct0->tile_mode : 9u,
                          ct0 ? ct0->samples : 0u,
+                         static_cast<unsigned>(_pendingPassDesc.color_load_action[0]),
+                         static_cast<unsigned>(_pendingPassDesc.color_store_action[0]),
                          isGmem ? 1 : 0, isFetchedColor ? 1 : 0);
                 a840diag::reportText(msg);
             }

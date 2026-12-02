@@ -1553,6 +1553,98 @@ static void a840RunSiliconProbe(A840MTLDevice *device)
         if (fsOk) a840_compile_stage_free(&fsSt);
     }
 
+    /* ---- T6d_ICON_220_LIN_FP16 & T6e_ICON_220_LIN_RG16 (sys034): exact iconservicesagent
+     * linear GMEM targets (220x220 f=115 RGBA16Float & f=65 RG16Float, t=0 LINEAR, gm=1)
+     * verified directly via CPU readback with NO manual post-pass blit barrier! ---- */
+    if (gmemChainOk) {
+        A840CompiledStage fsSt{};
+        A840Ir3StageIoInfo fsIo{};
+        A840RtBuffer *fsBo = nullptr, *fsConst = nullptr;
+        const bool fsOk = vsOk && a840ProbeCompile(rt, A840_STAGE_FRAGMENT, kProbeAliasFsSpv,
+                                                   sizeof(kProbeAliasFsSpv) / sizeof(uint32_t),
+                                                   &fsSt, &fsIo, &fsBo, &fsConst);
+        const uint32_t kIconDim = 220u;
+        const uint32_t kFmts[2] = { 115u /* RGBA16Float */, 65u /* RG16Float */ };
+        const char *const kNames[2] = { "T6d_ICON_220_LIN_FP16", "T6e_ICON_220_LIN_RG16" };
+        for (uint32_t ti = 0u; ti < 2u; ++ti) {
+            A840RtTexture *dst = a840ProbeCreateLinearTex(
+                rt, kFmts[ti], kIconDim, kIconDim, A840_TEX_USAGE_RENDER_TARGET, 0x22u);
+            A840RtCmdBuffer *cb = nullptr;
+            A840RtStatus st = (fsOk && dst) ? a840_rt_cb_create(q, nullptr, &cb) : A840_RT_STATE_ERROR;
+            bool wasGmem = false;
+            if (st == A840_RT_OK) {
+                A840RtRenderPassDesc rp{};
+                rp.color_count = 1u;
+                rp.color_targets[0] = dst;
+                rp.color_clear[0] = true;
+                rp.color_clear_is_f32[0] = true;
+                rp.sample_count = 1u;
+                rp.allow_gmem = true;
+                rp.color_load_action[0] = A840_RT_LOAD_CLEAR;
+                rp.color_store_action[0] = A840_RT_STORE_STORE;
+                A840RtRenderEncoder *re = nullptr;
+                st = a840_rt_cb_begin_render_pass(cb, &rp, &re);
+                if (st == A840_RT_OK && re) {
+                    wasGmem = a840_rt_render_is_gmem(re);
+                    A840RtGraphicsProgramDesc gp{};
+                    a840ProbeFillGraphicsDesc(&vsSt, &vsIo, vsBo, &fsSt, &fsIo, fsBo, &gp);
+                    A840RtRenderStateDesc rs{};
+                    rs.viewport_count = 1u;
+                    rs.viewports[0] = {0.0f, 0.0f, static_cast<float>(kIconDim), static_cast<float>(kIconDim), 0.0f, 1.0f};
+                    rs.scissor_count = 1u;
+                    rs.scissors[0] = {0u, 0u, kIconDim, kIconDim};
+                    rs.line_width = 1.0f;
+                    rs.sample_mask = 0xffffu;
+                    rs.color_blends[0].write_mask = 0xfu;
+                    A840RtDrawDesc dd{};
+                    dd.primitive = A840_PRIM_TRIANGLES;
+                    dd.index_type = A840_INDEX_NONE;
+                    dd.count = 3u;
+                    dd.instance_count = 1u;
+                    st = a840_rt_render_set_program(re, &gp);
+                    if (st == A840_RT_OK) st = a840_rt_render_set_state(re, &rs);
+                    if (st == A840_RT_OK) st = a840_rt_render_draw(re, &dd);
+                    if (st == A840_RT_OK) st = a840_rt_render_end_pass(re);
+                    a840_rt_render_destroy(re);
+                }
+                /* Intentionally NO manual blit barrier after end_pass: tests real GMEM epilogue! */
+                if (st == A840_RT_OK) st = a840_rt_cb_commit(cb);
+                if (st == A840_RT_OK) st = a840_rt_cb_wait_until_completed(cb, kTimeoutNs);
+            }
+            uint32_t matched = 0u, badX = 999u, badY = 999u, badPx = 0u;
+            if (st == A840_RT_OK && dst && dst->cpu_ptr) {
+                const auto *base = static_cast<const uint8_t *>(dst->cpu_ptr);
+                const size_t bpp = (kFmts[ti] == 115u) ? 8u : 4u;
+                for (uint32_t y = 0u; y < kIconDim; ++y) {
+                    const uint8_t *row = base + static_cast<size_t>(y) * dst->pitch_bytes;
+                    for (uint32_t x = 0u; x < kIconDim; ++x) {
+                        const auto *px = reinterpret_cast<const uint16_t *>(row + static_cast<size_t>(x) * bpp);
+                        const bool ok = (kFmts[ti] == 115u)
+                            ? (px[0] == 0x3400u && px[1] == 0x3800u && px[2] == 0x3a00u && px[3] == 0x3c00u)
+                            : (px[0] == 0x3400u && px[1] == 0x3800u);
+                        if (ok) {
+                            ++matched;
+                        } else if (badX == 999u) {
+                            badX = x; badY = y;
+                            badPx = (static_cast<uint32_t>(px[1]) << 16u) | static_cast<uint32_t>(px[0]);
+                        }
+                    }
+                }
+            }
+            const bool passOk = (st == A840_RT_OK && wasGmem && matched == kIconDim * kIconDim);
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840PROBE %s ok=%d m=%u/%u gm=%d bad=%u,%u:%08x st=%d",
+                     kNames[ti], passOk ? 1 : 0, matched, kIconDim * kIconDim,
+                     wasGmem ? 1 : 0, badX, badY, badPx, static_cast<int>(st));
+            a840diag::reportText(msg);
+            if (cb) a840_rt_cb_release(cb);
+            if (dst) a840_rt_texture_release(dst);
+        }
+        if (fsConst) a840_rt_buffer_release(fsConst);
+        if (fsBo) a840_rt_buffer_release(fsBo);
+        if (fsOk) a840_compile_stage_free(&fsSt);
+    }
+
     /* ---- T8_SYS_TO_GMEM: SYSMEM CP_SET_DRAW_STATE(Group 0 -> R8=0x00) followed immediately by
      * 1-tile GMEM inline SDS (R8=0x80). Verifies DISABLE_ALL_GROUPS prevents stale SYSMEM Group 0
      * from clobbering inline GMEM bindings/push constants (root cause of MapKit 0x80000000 fault). ---- */

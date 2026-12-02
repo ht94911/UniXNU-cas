@@ -3324,8 +3324,10 @@ static A840EmitStatus emit_gmem_cache_mode(A840CmdStream *cs, bool gmem)
     const uint32_t th_both = 3u;            /* CP_SET_THREAD_BOTH */
     const uint32_t ev_fl_c = A840_EVENT_CCU_FLUSH_COLOR;
     const uint32_t ev_fl_d = A840_EVENT_CCU_FLUSH_DEPTH;
+    const uint32_t ev_clean = A840_RT_EVENT_CACHE_CLEAN;
     const uint32_t ev_inv_c = A840_EVENT_CCU_INVALIDATE_COLOR;
     const uint32_t ev_inv_d = A840_RT_EVENT_CCU_INVALIDATE_DEPTH;
+    const uint32_t ev_uche_inv = A840_EVENT_CACHE_INVALIDATE7;
     const uint32_t ccu_cntl = gmem ? UINT32_C(0x0fccd14c) : UINT32_C(0xced00ff0);
     const uint32_t attr_sz = gmem ? UINT32_C(49152) : UINT32_C(131072);
     const uint32_t attr_base = gmem ? UINT32_C(18382848) : UINT32_C(17891328);
@@ -3335,15 +3337,29 @@ static A840EmitStatus emit_gmem_cache_mode(A840CmdStream *cs, bool gmem)
     const uint32_t bv_sz = UINT32_C(32768);
     A840EmitStatus est;
 
+    /* sys034 (NativeMetal gmem_a740.cpp:2099-2145 + c2df896): MUST wait for
+     * CCU/UCHE flushes to land in memory (CP_WAIT_MEM_WRITES + WFI) BEFORE
+     * invalidating CCU and relocating RB_CCU_CACHE_CNTL; otherwise CCU_INV
+     * drops in-flight dirty color cachelines (causing periodic 32px icon dots). */
     est = a840_cs_emit_pkt7(cs, A840_CP_THREAD_CONTROL, &th_br, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_fl_c, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_fl_d, 1u);
     if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_clean, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_emit_wait_mem_writes(cs);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_emit_wfi(cs);
+    if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_inv_c, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_inv_d, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_uche_inv, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_emit_wfi(cs);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt4(cs, A840_REG_RB_CCU_CACHE_CNTL, &ccu_cntl, 1u);
     if (est != A840_EMIT_OK) return est;
@@ -3426,6 +3442,7 @@ static A840EmitStatus emit_gmem_nonbinning_pass_end(A840CmdStream *cs)
 {
     const uint32_t ev_rc = A840_RT_EVENT_CCU_RESOLVE_CLEAN;
     const uint32_t zero = 0u;
+    const uint32_t bin_cntl_sysmem = UINT32_C(1) << 31; /* RENDERING_PASS | FORCE_LRZ_WRITE_DIS */
     const uint32_t sysmem_bufs = UINT32_C(0x3ff);
     A840EmitStatus est;
 
@@ -3436,13 +3453,34 @@ static A840EmitStatus emit_gmem_nonbinning_pass_end(A840CmdStream *cs)
     }
     est = a840_emit_gmem_tile_end(cs);
     if (est != A840_EMIT_OK) return est;
+    /* sys034 (NativeMetal gmem_a740.cpp:2100-2185 + c2df896): drain resolve writes
+     * completely to DRAM before switching CCU back to SYSMEM, then restore
+     * CP_SET_VISIBILITY_OVERRIDE(0) and SYSMEM bin/resolve registers. */
     est = a840_cs_emit_pkt7(cs, A840_CP_EVENT_WRITE7, &ev_rc, 1u);
     if (est != A840_EMIT_OK) return est;
+    est = a840_emit_wait_mem_writes(cs);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_emit_wfi(cs);
+    if (est != A840_EMIT_OK) return est;
     est = emit_gmem_cache_mode(cs, false);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt7(cs, A840_CP_SET_VISIBILITY_OVERRIDE, &zero, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt4(cs, A840_REG_RB_CLEAR_TARGET, &zero, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt4(cs, A840_REG_RB_BUFFER_CNTL, &sysmem_bufs, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_GRAS_SC_BIN_CNTL, &bin_cntl_sysmem, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_CNTL, &bin_cntl_sysmem, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_RB_RESOLVE_CNTL_3, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_TPL1_BIN_SIZE, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_TPL1_A2D_BIN_SIZE, &zero, 1u);
+    if (est != A840_EMIT_OK) return est;
+    est = a840_cs_emit_pkt4(cs, A840_REG_SP_BIN_SIZE, &zero, 1u);
     if (est != A840_EMIT_OK) return est;
     est = a840_cs_emit_pkt4(cs, A840_REG_RB_WINDOW_OFFSET, &zero, 1u);
     if (est != A840_EMIT_OK) return est;
@@ -3565,7 +3603,7 @@ A840RtStatus a840_rt_cb_begin_render_pass(A840RtCmdBuffer *cb,
                                     &enc->gmem_any_load_or_clear)) {
         const uint32_t tile_count = enc->gmem_plan.tiles_x * enc->gmem_plan.tiles_y;
         if (tile_count == 1u) {
-            st = ensure_cb_headroom(cb, 768u, 32u);
+            st = ensure_cb_headroom(cb, 896u, 32u);
             if (st == A840_RT_OK) {
                 A840EmitStatus est = emit_gmem_nonbinning_begin(&cb->cs);
                 if (est == A840_EMIT_OK) est = a840_emit_gmem_tile_select(&cb->cs, &enc->gmem_plan, 0u, 0u, NULL);
@@ -4721,7 +4759,7 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
             __atomic_fetch_add(&cb->device->gmem_clipped_pass_count, 1u, __ATOMIC_RELAXED);
         }
         if (!enc->gmem_multitile) {
-            st = ensure_cb_headroom(cb, 512u, 24u);
+            st = ensure_cb_headroom(cb, 640u, 24u);
             if (st != A840_RT_OK) {
                 return st;
             }
@@ -4770,7 +4808,7 @@ A840RtStatus a840_rt_render_end_pass(A840RtRenderEncoder *enc)
             }
             if (replayed_tiles > 0u) {
                 uint32_t replayed_idx = 0u;
-                st = ensure_cb_headroom(cb, 512u + (size_t)replayed_tiles * 768u, 32u + (size_t)replayed_tiles * 24u);
+                st = ensure_cb_headroom(cb, 640u + (size_t)replayed_tiles * 768u, 32u + (size_t)replayed_tiles * 24u);
                 if (st != A840_RT_OK) {
                     return st;
                 }

@@ -715,7 +715,7 @@ static int create_unix_listener(const char *socket_path)
 extern char **environ;
 #endif
 
-#define A840_ICON_CACHE_BUILD_ID "a840-sys033-icon-refresh-v3"
+#define A840_ICON_CACHE_BUILD_ID "a840-sys034-icon-refresh-v4"
 
 static void a840_sc_report_console_and_iokit(const char *line)
 {
@@ -822,6 +822,61 @@ static uint32_t a840_rm_tree_bounded(const char *path, unsigned depth)
     return removed;
 }
 
+static bool a840_strcasestr_ascii(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; ++p) {
+        size_t i = 0u;
+        while (i < nlen && p[i]) {
+            unsigned char ca = (unsigned char)p[i];
+            unsigned char cb = (unsigned char)needle[i];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+            if (ca != cb) break;
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool a840_name_is_icon_cache_entry(const char *name)
+{
+    return a840_strcasestr_ascii(name, "icon") ||
+           a840_strcasestr_ascii(name, "springboard") ||
+           a840_strcasestr_ascii(name, "mappedimagecache") ||
+           a840_strcasestr_ascii(name, "imagecache");
+}
+
+static uint32_t a840_wipe_icon_cache_parent(const char *parent_dir, uint32_t *logged_dirs)
+{
+    DIR *dir = opendir(parent_dir);
+    if (!dir) return 0u;
+    uint32_t total = 0u;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (!a840_name_is_icon_cache_entry(de->d_name)) continue;
+        char full[PATH_MAX];
+        int n = snprintf(full, sizeof(full), "%s/%s", parent_dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        uint32_t rm = a840_rm_tree_bounded(full, 0u);
+        total += rm;
+        if (rm > 0u && logged_dirs && *logged_dirs < 12u) {
+            const char *tail = full;
+            size_t flen = strlen(full);
+            if (flen > 56u) tail = full + (flen - 56u);
+            char dmsg[96];
+            snprintf(dmsg, sizeof(dmsg), "A840ICODIR %.56s=%u", tail, rm);
+            a840_sc_report_console_and_iokit(dmsg);
+            (*logged_dirs)++;
+        }
+    }
+    (void)closedir(dir);
+    return total;
+}
+
 static void a840_refresh_stale_icon_caches_once(void)
 {
     a840_mkdir_p_mode("/private/var/db/unixnu", 0755);
@@ -846,30 +901,21 @@ static void a840_refresh_stale_icon_caches_once(void)
     }
 
     uint32_t removed = 0u;
-    /* sys032 (UniXNU e23dc5a + 3cb1692 + iOS 27 SpringBoard sharedimagecache):
-     * remove ONLY rendered icon bitmap stores; never touch user data or IconState layout. */
-    static const char *const kFixedStores[] = {
-        "/Library/Caches/com.apple.iconservices.store",
-        "/private/var/mobile/Library/Caches/com.apple.IconsCache",
-        "/private/var/mobile/Library/Caches/com.apple.IconServices",
-        "/private/var/mobile/Library/Caches/com.apple.iconservices.store",
-        "/private/var/mobile/Library/Caches/com.apple.iconservices",
-        "/private/var/mobile/Library/Caches/com.apple.springboard.sharedimagecache",
-        "/private/var/mobile/Library/Caches/com.apple.SpringBoard/IconCache"
+    uint32_t logged_dirs = 0u;
+    /* sys034 (UniXNU e23dc5a + 3cb1692 + iOS 27 SpringBoard/MappedImageCache discovery):
+     * remove ONLY rendered icon / SpringBoard image caches strictly inside Library/Caches
+     * (never touch Preferences, IconState.plist, or user data) and log non-empty stores. */
+    static const char *const kCacheParents[] = {
+        "/Library/Caches",
+        "/private/var/mobile/Library/Caches"
     };
-    for (size_t i = 0u; i < sizeof(kFixedStores) / sizeof(kFixedStores[0]); ++i) {
-        removed += a840_rm_tree_bounded(kFixedStores[i], 0u);
+    for (size_t i = 0u; i < sizeof(kCacheParents) / sizeof(kCacheParents[0]); ++i) {
+        removed += a840_wipe_icon_cache_parent(kCacheParents[i], &logged_dirs);
     }
 
     static const char *const kContainerRoots[] = {
         "/private/var/containers/Shared/SystemGroup",
         "/private/var/containers/Data/System"
-    };
-    static const char *const kSgSub[] = {
-        "Library/Caches/com.apple.IconsCache",
-        "Library/Caches/com.apple.IconServices",
-        "Library/Caches/com.apple.iconservices.store",
-        "Library/Caches/com.apple.iconservices"
     };
     for (size_t r = 0u; r < sizeof(kContainerRoots) / sizeof(kContainerRoots[0]); ++r) {
         DIR *sg = opendir(kContainerRoots[r]);
@@ -877,12 +923,10 @@ static void a840_refresh_stale_icon_caches_once(void)
         struct dirent *de;
         while ((de = readdir(sg)) != NULL) {
             if (de->d_name[0] == '.') continue;
-            for (size_t j = 0u; j < sizeof(kSgSub) / sizeof(kSgSub[0]); ++j) {
-                char p[PATH_MAX];
-                int n = snprintf(p, sizeof(p), "%s/%s/%s", kContainerRoots[r], de->d_name, kSgSub[j]);
-                if (n > 0 && (size_t)n < sizeof(p)) {
-                    removed += a840_rm_tree_bounded(p, 0u);
-                }
+            char p[PATH_MAX];
+            int n = snprintf(p, sizeof(p), "%s/%s/Library/Caches", kContainerRoots[r], de->d_name);
+            if (n > 0 && (size_t)n < sizeof(p)) {
+                removed += a840_wipe_icon_cache_parent(p, &logged_dirs);
             }
         }
         (void)closedir(sg);
@@ -903,17 +947,10 @@ static void a840_refresh_stale_icon_caches_once(void)
             struct dirent *d2;
             while ((d2 = readdir(sub1)) != NULL) {
                 if (d2->d_name[0] == '.') continue;
-                static const char *const kFSub[] = {
-                    "C/com.apple.iconservices",
-                    "C/com.apple.iconservices.store",
-                    "C/com.apple.IconsCache"
-                };
-                for (size_t k = 0u; k < sizeof(kFSub) / sizeof(kFSub[0]); ++k) {
-                    char p2[PATH_MAX];
-                    int n2 = snprintf(p2, sizeof(p2), "%s/%s/%s", p1, d2->d_name, kFSub[k]);
-                    if (n2 > 0 && (size_t)n2 < sizeof(p2)) {
-                        removed += a840_rm_tree_bounded(p2, 0u);
-                    }
+                char p2[PATH_MAX];
+                int n2 = snprintf(p2, sizeof(p2), "%s/%s/C", p1, d2->d_name);
+                if (n2 > 0 && (size_t)n2 < sizeof(p2)) {
+                    removed += a840_wipe_icon_cache_parent(p2, &logged_dirs);
                 }
             }
             (void)closedir(sub1);
@@ -934,8 +971,8 @@ static void a840_refresh_stale_icon_caches_once(void)
         (void)close(wfd);
     }
     char msg[96];
-    snprintf(msg, sizeof(msg), "A840ICONCACHE refreshed=1 rm=%u kill=%u v=sys033-v3",
-             removed, killed);
+    snprintf(msg, sizeof(msg), "A840ICONCACHE refreshed=1 rm=%u dirs=%u kill=%u v=sys034-v4",
+             removed, logged_dirs, killed);
     a840_sc_report_console_and_iokit(msg);
 }
 
