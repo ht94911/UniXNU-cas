@@ -985,6 +985,414 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 - (void)storeBitCodeHash:(const uint8_t[32])hash forFunctionName:(NSString *)name;
 @end
 
+
+/* ---- wave29-camera (port of d830641/44cf905/6148a48/380f084): MTLB public ARGR/RETR metadata & Camera SPI ---- */
+struct A840PublicMetadataReader {
+    const uint8_t *bytes;
+    size_t length, at = 0;
+    bool take(size_t count, const uint8_t **out) {
+        if (count > length - at) return false;
+        *out = bytes + at;
+        at += count;
+        return true;
+    }
+    template <class T> bool word(T *out) {
+        const uint8_t *p;
+        if (!take(sizeof(T), &p)) return false;
+        std::memcpy(out, p, sizeof(T));
+        return true;
+    }
+    NSString *string() {
+        const void *end = std::memchr(bytes + at, 0, length - at);
+        if (!end) return nil;
+        const size_t count = static_cast<size_t>(static_cast<const uint8_t *>(end) - (bytes + at));
+        NSString *ans = [[NSString alloc] initWithBytes:bytes + at length:count encoding:NSUTF8StringEncoding];
+        at += count + 1;
+        return ans;
+    }
+    static void attach(NSMutableDictionary *json, NSDictionary *details) {
+        switch ([details[@"dataType"] unsignedIntValue]) {
+        case 1: json[@"struct"] = details; break;
+        case 2: json[@"array"] = details; break;
+        case 58: json[@"texture"] = details; break;
+        case 60: json[@"pointer"] = details; break;
+        }
+    }
+    static bool indirectArguments(NSDictionary *type) {
+        const unsigned kind = [type[@"dataType"] unsignedIntValue];
+        if (kind == 1) {
+            for (NSDictionary *member in type[@"members"]) {
+                if (indirectArguments(member[@"details"])) return true;
+            }
+            return false;
+        }
+        if (kind == 2) {
+            NSDictionary *elem = type[@"struct"] ?: type[@"array"];
+            return elem ? indirectArguments(elem) : indirectArguments(@{@"dataType": type[@"elementType"]});
+        }
+        return (kind >= 57 && kind <= 60) || (kind >= 78 && kind <= 80) || (kind >= 139 && kind <= 141);
+    }
+    NSDictionary *type(uint8_t kind, unsigned depth = 0) {
+        if (depth > length) return nil;
+        NSMutableDictionary *json = [NSMutableDictionary dictionaryWithObject:@(kind) forKey:@"dataType"];
+        if (kind == 1) {
+            uint8_t count;
+            if (!word(&count)) return nil;
+            NSMutableArray *members = [NSMutableArray array];
+            for (unsigned i = 0; i < count; i++) {
+                NSString *name = string();
+                uint8_t memberKind;
+                uint32_t index;
+                if (!name || !word(&memberKind) || !word(&index)) return nil;
+                NSDictionary *details = type(memberKind, depth + 1);
+                if (!details) return nil;
+                NSMutableDictionary *member = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"name": name, @"dataType": @(memberKind), @"offset": @0,
+                    @"argumentIndex": @(index), @"details": details
+                }];
+                attach(member, details);
+                [members addObject:member];
+            }
+            json[@"members"] = members;
+        } else if (kind == 2) {
+            uint32_t count, stride;
+            uint8_t element;
+            if (!word(&count) || !word(&stride) || !word(&element)) return nil;
+            NSDictionary *details = type(element, depth + 1);
+            if (!details) return nil;
+            json[@"length"] = @(count);
+            json[@"stride"] = @(stride);
+            json[@"elementType"] = @(element);
+            attach(json, details);
+        } else if (kind == 58) {
+            uint8_t element, flags;
+            uint32_t count;
+            if (!word(&element) || !word(&count) || !word(&flags)) return nil;
+            json[@"elementType"] = @(element);
+            json[@"textureType"] = @(flags & 31);
+            json[@"access"] = @((flags >> 5) & 3);
+            json[@"depth"] = @((flags >> 7) != 0);
+            if (count >= 2) {
+                return @{@"dataType": @2, @"elementType": @58, @"length": @(count), @"stride": @0, @"texture": json};
+            }
+        } else if (kind == 60) {
+            uint8_t access, alignment, element;
+            uint64_t size;
+            if (!word(&access) || !word(&alignment) || !word(&size) || !word(&element)) return nil;
+            NSDictionary *details = type(element, depth + 1);
+            if (!details) return nil;
+            json[@"elementType"] = @(element);
+            json[@"access"] = @(access);
+            json[@"alignment"] = @(alignment);
+            json[@"size"] = @(size & 0xffff);
+            json[@"argumentBuffer"] = @(indirectArguments(details));
+            attach(json, details);
+        }
+        return json;
+    }
+};
+
+static NSDictionary *a840PublicFunctionArguments(const uint8_t *file, size_t length,
+                                                 NSString *wanted, bool *found)
+{
+    *found = false;
+    if (!file || !wanted || length < 88 || std::memcmp(file, "MTLB", 4) != 0) return nil;
+    uint64_t list = 0, listSize = 0, publicAt = 0, publicSize = 0;
+    std::memcpy(&list, file + 24, 8);
+    std::memcpy(&listSize, file + 32, 8);
+    std::memcpy(&publicAt, file + 40, 8);
+    std::memcpy(&publicSize, file + 48, 8);
+    if (list > length || length - list < 4 || listSize > length - list - 4 ||
+        publicAt > length || publicSize > length - publicAt) return nil;
+    const size_t listEnd = static_cast<size_t>(list + 4 + listSize);
+    uint32_t count = 0;
+    std::memcpy(&count, file + list, 4);
+    size_t at = static_cast<size_t>(list + 4);
+    for (uint32_t i = 0; i < count; i++) {
+        if (listEnd - at < 4) return nil;
+        uint32_t size = 0;
+        std::memcpy(&size, file + at, 4);
+        if (size < 8 || size > listEnd - at) return nil;
+        A840PublicMetadataReader entry{file + at + 4, size - 4};
+        NSString *name = nil;
+        uint64_t metadataOffset = 0;
+        bool placed = false, ended = false;
+        while (entry.at < entry.length) {
+            const uint8_t *tag = nullptr;
+            if (!entry.take(4, &tag)) return nil;
+            if (std::memcmp(tag, "ENDT", 4) == 0) { ended = true; break; }
+            uint16_t bytes = 0;
+            const uint8_t *value = nullptr;
+            if (!entry.word(&bytes) || !entry.take(bytes, &value)) return nil;
+            if (std::memcmp(tag, "NAME", 4) == 0) {
+                const void *end = std::memchr(value, 0, bytes);
+                if (!end) return nil;
+                name = [[NSString alloc] initWithBytes:value
+                                                length:static_cast<size_t>(static_cast<const uint8_t *>(end) - value)
+                                              encoding:NSUTF8StringEncoding];
+            } else if (std::memcmp(tag, "OFFT", 4) == 0 && bytes == 24) {
+                std::memcpy(&metadataOffset, value, 8);
+                placed = true;
+            }
+        }
+        if (!ended) return nil;
+        if ([name isEqualToString:wanted]) {
+            if (!placed || metadataOffset > publicSize || publicSize - metadataOffset < 4) return nil;
+            const uint8_t *block = file + publicAt + metadataOffset;
+            uint32_t blockSize = 0;
+            std::memcpy(&blockSize, block, 4);
+            if (blockSize < 8 || blockSize > publicSize - metadataOffset) return nil;
+            A840PublicMetadataReader metadata{block + 4, blockSize - 4};
+            NSMutableDictionary *answer = nil;
+            while (metadata.at < metadata.length) {
+                const uint8_t *tag = nullptr;
+                if (!metadata.take(4, &tag)) return nil;
+                if (std::memcmp(tag, "ENDT", 4) == 0) return answer;
+                uint16_t bytes = 0;
+                const uint8_t *value = nullptr;
+                if (!metadata.word(&bytes) || !metadata.take(bytes, &value)) return nil;
+                if (std::memcmp(tag, "RETR", 4) == 0) {
+                    *found = true;
+                    if (answer[@"returnType"]) return nil;
+                    A840PublicMetadataReader result{value, bytes};
+                    uint8_t kind = 0;
+                    if (!result.word(&kind)) return nil;
+                    NSDictionary *t = result.type(kind);
+                    if (!t || result.at != result.length) return nil;
+                    if (!answer) answer = [NSMutableDictionary dictionary];
+                    answer[@"returnType"] = t;
+                    continue;
+                }
+                if (std::memcmp(tag, "ARGR", 4) != 0) continue;
+                *found = true;
+                if (answer[@"bindings"]) return nil;
+                A840PublicMetadataReader arguments{value, bytes};
+                uint8_t argCount = 0;
+                if (!arguments.word(&argCount)) return nil;
+                NSMutableArray *bindings = [NSMutableArray array];
+                for (unsigned j = 0; j < argCount; j++) {
+                    NSString *argName = arguments.string();
+                    uint8_t kind = 0;
+                    if (!argName || !arguments.word(&kind)) return nil;
+                    NSDictionary *details = arguments.type(kind);
+                    if (!details) return nil;
+                    [bindings addObject:@{
+                        @"name": argName, @"type": @18, @"index": @0, @"access": @0,
+                        @"used": @YES, @"argument": @NO, @"publicType": details
+                    }];
+                }
+                if (arguments.at != arguments.length) return nil;
+                if (!answer) answer = [NSMutableDictionary dictionary];
+                answer[@"bindings"] = bindings;
+            }
+            return nil;
+        }
+        at += size;
+    }
+    return nil;
+}
+
+static NSUInteger a840ReflVal(NSDictionary *json, NSString *key)
+{
+    return [json[key] unsignedIntegerValue];
+}
+@class A840MTLStructType, A840MTLArrayType, A840MTLPointerType, A840MTLTextureReferenceType;
+static A840MTLStructType *a840ReflStruct(NSDictionary *json);
+static A840MTLArrayType *a840ReflArray(NSDictionary *json);
+static A840MTLPointerType *a840ReflPointer(NSDictionary *json);
+static A840MTLTextureReferenceType *a840ReflTexture(NSDictionary *json);
+static MTLType *a840PublicMetaType(NSDictionary *json);
+
+@interface A840MTLTextureReferenceType : MTLTextureReferenceType
+@property(nonatomic, strong) NSDictionary *json;
+@end
+@implementation A840MTLTextureReferenceType
+- (MTLDataType)dataType { return MTLDataTypeTexture; }
+- (MTLDataType)textureDataType { return (MTLDataType)a840ReflVal(_json, _json[@"elementType"] ? @"elementType" : @"dataType"); }
+- (MTLTextureType)textureType { return (MTLTextureType)a840ReflVal(_json, @"textureType"); }
+- (MTLBindingAccess)access { return (MTLBindingAccess)a840ReflVal(_json, @"access"); }
+- (BOOL)isDepthTexture { return [_json[@"depth"] boolValue]; }
+@end
+
+@interface A840MTLPointerType : MTLPointerType
+@property(nonatomic, strong) NSDictionary *json;
+@end
+@implementation A840MTLPointerType
+- (MTLDataType)dataType { return MTLDataTypePointer; }
+- (MTLDataType)elementType { return (MTLDataType)a840ReflVal(_json, @"elementType"); }
+- (MTLBindingAccess)access { return (MTLBindingAccess)a840ReflVal(_json, @"access"); }
+- (NSUInteger)alignment { return a840ReflVal(_json, @"alignment"); }
+- (NSUInteger)dataSize { return a840ReflVal(_json, @"size"); }
+- (BOOL)elementIsArgumentBuffer { return [_json[@"argumentBuffer"] boolValue]; }
+- (MTLStructType *)elementStructType { return (MTLStructType *)a840ReflStruct(_json[@"struct"]); }
+- (MTLArrayType *)elementArrayType { return (MTLArrayType *)a840ReflArray(_json[@"array"]); }
+@end
+
+@interface A840MTLArrayType : MTLArrayType
+@property(nonatomic, strong) NSDictionary *json;
+@end
+@implementation A840MTLArrayType
+- (MTLDataType)dataType { return MTLDataTypeArray; }
+- (MTLDataType)elementType { return (MTLDataType)a840ReflVal(_json, @"elementType"); }
+- (NSUInteger)arrayLength { return a840ReflVal(_json, @"length"); }
+- (NSUInteger)stride { return a840ReflVal(_json, @"stride"); }
+- (NSUInteger)argumentIndexStride { return 0u; }
+- (MTLStructType *)elementStructType { return (MTLStructType *)a840ReflStruct(_json[@"struct"]); }
+- (MTLArrayType *)elementArrayType { return (MTLArrayType *)a840ReflArray(_json[@"array"]); }
+- (MTLPointerType *)elementPointerType { return (MTLPointerType *)a840ReflPointer(_json[@"pointer"]); }
+- (MTLTextureReferenceType *)elementTextureReferenceType { return (MTLTextureReferenceType *)a840ReflTexture(_json[@"texture"]); }
+@end
+
+@interface A840MTLStructMember : MTLStructMember
+@property(nonatomic, strong) NSDictionary *json;
+@end
+@implementation A840MTLStructMember
+- (NSString *)name { return _json[@"name"]; }
+- (NSUInteger)offset { return a840ReflVal(_json, @"offset"); }
+- (MTLDataType)dataType { return (MTLDataType)a840ReflVal(_json, @"dataType"); }
+- (NSUInteger)argumentIndex { return a840ReflVal(_json, @"argumentIndex"); }
+- (MTLStructType *)structType { return (MTLStructType *)a840ReflStruct(_json[@"struct"]); }
+- (MTLArrayType *)arrayType { return (MTLArrayType *)a840ReflArray(_json[@"array"]); }
+- (MTLPointerType *)pointerType { return (MTLPointerType *)a840ReflPointer(_json[@"pointer"]); }
+- (MTLTextureReferenceType *)textureReferenceType { return (MTLTextureReferenceType *)a840ReflTexture(_json[@"texture"]); }
+- (MTLType *)dataTypeDescription { return a840PublicMetaType(_json[@"details"]); }
+@end
+
+@interface A840MTLStructType : MTLStructType
+@property(nonatomic, strong) NSArray *memberList;
+@property(nonatomic, copy) NSString *publicTypeName;
+@end
+@implementation A840MTLStructType
+- (MTLDataType)dataType { return MTLDataTypeStruct; }
+- (NSArray<MTLStructMember *> *)members { return _memberList; }
+- (NSString *)typeName { return _publicTypeName; }
+- (MTLStructMember *)memberByName:(NSString *)name {
+    for (A840MTLStructMember *m in _memberList) {
+        if ([m.name isEqualToString:name]) return m;
+    }
+    return nil;
+}
+@end
+
+@interface A840MTLPublicScalarType : MTLType
+@property(nonatomic) MTLDataType rawDataType;
+@end
+@implementation A840MTLPublicScalarType
+- (MTLDataType)dataType { return _rawDataType; }
+@end
+
+static A840MTLStructType *a840ReflStruct(NSDictionary *json)
+{
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    NSMutableArray *members = [NSMutableArray array];
+    for (NSDictionary *m in json[@"members"]) {
+        A840MTLStructMember *member = [A840MTLStructMember new];
+        member.json = m;
+        [members addObject:member];
+    }
+    A840MTLStructType *t = [A840MTLStructType new];
+    t.memberList = members;
+    t.publicTypeName = json[@"typeName"];
+    return t;
+}
+static A840MTLArrayType *a840ReflArray(NSDictionary *json)
+{
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    A840MTLArrayType *t = [A840MTLArrayType new];
+    t.json = json;
+    return t;
+}
+static A840MTLPointerType *a840ReflPointer(NSDictionary *json)
+{
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    A840MTLPointerType *t = [A840MTLPointerType new];
+    t.json = json;
+    return t;
+}
+static A840MTLTextureReferenceType *a840ReflTexture(NSDictionary *json)
+{
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    A840MTLTextureReferenceType *t = [A840MTLTextureReferenceType new];
+    t.json = json;
+    return t;
+}
+static MTLType *a840PublicMetaType(NSDictionary *json)
+{
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    switch ([json[@"dataType"] unsignedIntValue]) {
+    case MTLDataTypeStruct: return a840ReflStruct(json);
+    case MTLDataTypeArray: return a840ReflArray(json);
+    case MTLDataTypeTexture: {
+        NSMutableDictionary *tex = [json mutableCopy];
+        tex[@"dataType"] = json[@"elementType"];
+        return a840ReflTexture(tex);
+    }
+    case MTLDataTypePointer: return a840ReflPointer(json);
+    default: {
+        A840MTLPublicScalarType *t = [A840MTLPublicScalarType new];
+        t.rawDataType = (MTLDataType)[json[@"dataType"] unsignedLongLongValue];
+        return t;
+    }
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface A840MTLArgument : MTLArgument
+@property(nonatomic, strong) NSDictionary *json;
+@property(nonatomic, strong) A840MTLStructType *madeStruct;
+@property(nonatomic, strong) MTLType *madePublicType;
+@end
+@implementation A840MTLArgument
+- (NSString *)name { return _json[@"name"]; }
+- (MTLArgumentType)type { return (MTLArgumentType)a840ReflVal(_json, @"type"); }
+- (MTLBindingAccess)access { return (MTLBindingAccess)a840ReflVal(_json, @"access"); }
+- (NSUInteger)index { return a840ReflVal(_json, @"index"); }
+- (BOOL)isActive { return [_json[@"used"] boolValue]; }
+- (BOOL)isUsed { return self.isActive; }
+- (BOOL)isArgument { return [_json[@"argument"] boolValue]; }
+- (NSUInteger)bufferAlignment { return a840ReflVal(_json[@"buffer"], @"alignment"); }
+- (NSUInteger)bufferDataSize { return a840ReflVal(_json[@"buffer"], @"size"); }
+- (MTLDataType)bufferDataType { return (MTLDataType)a840ReflVal(_json[@"buffer"], @"dataType"); }
+- (MTLStructType *)bufferStructType {
+    if (!_madeStruct) _madeStruct = a840ReflStruct(_json[@"buffer"][@"struct"]);
+    return _madeStruct;
+}
+- (MTLPointerType *)bufferPointerType { return a840ReflPointer(_json[@"buffer"][@"pointer"]); }
+- (MTLTextureType)textureType { return (MTLTextureType)a840ReflVal(_json[@"texture"], @"textureType"); }
+- (MTLDataType)textureDataType { return (MTLDataType)a840ReflVal(_json[@"texture"], @"dataType"); }
+- (BOOL)isDepthTexture { return [_json[@"texture"][@"depth"] boolValue]; }
+- (NSUInteger)arrayLength { return _json[@"texture"] ? a840ReflVal(_json[@"texture"], @"arrayLength") : 1u; }
+- (MTLType *)dataTypeDescription {
+    if (!_madePublicType) _madePublicType = a840PublicMetaType(_json[@"publicType"]);
+    return _madePublicType;
+}
+@end
+#pragma clang diagnostic pop
+
+static NSArray *a840ReflArguments(NSArray *bindings)
+{
+    if (![bindings isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:bindings.count];
+    for (NSDictionary *b in bindings) {
+        A840MTLArgument *arg = [A840MTLArgument new];
+        arg.json = b;
+        [out addObject:arg];
+    }
+    return out;
+}
+
+@interface A840MTLFunctionConstant : NSObject
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic) MTLDataType type;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic, getter=isRequired) BOOL required;
+- (BOOL)required;
+@end
+@implementation A840MTLFunctionConstant
+- (BOOL)required { return self.isRequired; }
+@end
+
 @implementation A840MTLFunction {
     NSString *_sourceName;
     NSString *_specializedName;
@@ -993,6 +1401,10 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     std::vector<A840OwnedConstant> _constants;
     uint8_t _bitCodeHash[32];
     BOOL _bitCodeHashReady;
+    os_unfair_lock _argLock;
+    BOOL _argumentsRead;
+    NSArray *_argumentList;
+    MTLType *_publicReturnType;
 }
 @synthesize label = _label;
 
@@ -1030,6 +1442,7 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
     _specializedName = specializedName.length ? [specializedName copy] : nil;
     _type = functionType;
     _specialized = specialized || !_constants.empty();
+    _argLock = OS_UNFAIR_LOCK_INIT;
     return self;
 }
 - (const std::vector<A840OwnedConstant> &)ownedConstants { return _constants; }
@@ -1066,6 +1479,33 @@ static NSData *a840ExtractMtlbBitcode(NSData *libData, const char *wantedName)
 - (NSArray<MTLAttribute *> *)stageInputAttributes { return nil; }
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary { return @{}; }
 - (MTLFunctionOptions)options { return MTLFunctionOptionNone; }
+- (NSArray *)arguments
+{
+    os_unfair_lock_lock(&_argLock);
+    if (!_argumentsRead) {
+        NSData *libData = _ownerLibrary.metallibData;
+        bool found = false;
+        NSDictionary *pub = a840PublicFunctionArguments(
+            static_cast<const uint8_t *>(libData.bytes), libData.length,
+            _sourceName ?: _specializedName, &found);
+        if (found && pub) {
+            if (pub[@"bindings"]) _argumentList = a840ReflArguments(pub[@"bindings"]);
+            _publicReturnType = a840PublicMetaType(pub[@"returnType"]);
+        }
+        _argumentsRead = YES;
+    }
+    NSArray *ans = _argumentList;
+    os_unfair_lock_unlock(&_argLock);
+    return ans;
+}
+- (MTLType *)returnType
+{
+    (void)[self arguments];
+    os_unfair_lock_lock(&_argLock);
+    MTLType *rt = _publicReturnType;
+    os_unfair_lock_unlock(&_argLock);
+    return rt;
+}
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLFunction", sel_getName(selector));
@@ -1253,6 +1693,22 @@ static inline dispatch_queue_t a840AsyncCompileQueueLib(void)
         qos = QOS_CLASS_USER_INITIATED;
     }
     return dispatch_get_global_queue(qos, 0);
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+                        constantValues:(MTLFunctionConstantValues *)constantValues
+                       pipelineLibrary:(id)pipelineLibrary
+                                 error:(NSError **)error
+{
+    (void)pipelineLibrary;
+    return [self newFunctionWithName:name constantValues:constantValues error:error];
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+                        constantValues:(MTLFunctionConstantValues *)constantValues
+                         functionCache:(id)functionCache
+                                 error:(NSError **)error
+{
+    (void)functionCache;
+    return [self newFunctionWithName:name constantValues:constantValues error:error];
 }
 - (void)newFunctionWithName:(NSString *)name
              constantValues:(MTLFunctionConstantValues *)constantValues

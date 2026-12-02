@@ -104,7 +104,8 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
 - (MTLStorageMode)storageMode { return _descriptor.storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return _descriptor.cpuCacheMode; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return _descriptor.hazardTrackingMode; }
-- (MTLResourceOptions)resourceOptions { return _descriptor.resourceOptions; }
+/* wave29-camera (port of a4e0887): omit iOS 27 heap granularity hint bits (0x600000) from reported options. */
+- (MTLResourceOptions)resourceOptions { return (_descriptor.resourceOptions & ~(MTLResourceOptions)0x600000); }
 - (MTLHeapType)type { return _descriptor.type; }
 - (NSUInteger)size { A840Heap *h = self.nativeHeap; return h ? (NSUInteger)h->size_bytes : 0u; }
 - (NSUInteger)usedSize { A840Heap *h = self.nativeHeap; return h ? (NSUInteger)a840_heap_used_bytes(h) : 0u; }

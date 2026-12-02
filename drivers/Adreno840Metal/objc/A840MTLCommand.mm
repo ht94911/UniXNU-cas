@@ -605,6 +605,9 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     id<A840ParkableRenderEncoder> _parkedRenderEncoder;
     /* sys026 (NativeMetal PR #10): 64-slot direct-mapped pointer dedup ring for useResource:. */
     uintptr_t _retainedRecent[64];
+    /* wave29-camera (port of 23db491): tie IOSurface use-count to CB completion/dealloc
+     * rather than cached textures so CoreVideo CVPixelBufferPool recycles safely. */
+    std::vector<IOSurfaceRef> _usedIOSurfaces;
     A840Phase3Evidence _phase3Evidence;
     BOOL _hasPhase3Evidence;
     uint64_t _protectionOptions;
@@ -778,6 +781,18 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
                 A840MTLTexture *tex = (A840MTLTexture *)resource;
                 if (tex.surfaceHandle != A840_SYS_INVALID_HANDLE && _owner.systemFrontend) {
                     (void)a840_sys_surface_increment_use(_owner.systemFrontend, tex.surfaceHandle);
+                }
+                IOSurfaceRef surf = tex.iosurface;
+                if (surf) {
+                    BOOL tracked = NO;
+                    for (IOSurfaceRef s : _usedIOSurfaces) {
+                        if (s == surf) { tracked = YES; break; }
+                    }
+                    if (!tracked) {
+                        CFRetain(surf);
+                        IOSurfaceIncrementUseCount(surf);
+                        _usedIOSurfaces.push_back(surf);
+                    }
                 }
             }
         }
@@ -1345,6 +1360,14 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
                 (void)a840_sys_surface_decrement_use(_owner.systemFrontend, tex.surfaceHandle);
             }
         }
+    }
+    std::vector<IOSurfaceRef> surfacesToRelease;
+    [_changed lock];
+    surfacesToRelease.swap(_usedIOSurfaces);
+    [_changed unlock];
+    for (IOSurfaceRef surf : surfacesToRelease) {
+        IOSurfaceDecrementUseCount(surf);
+        CFRelease(surf);
     }
     [_resources removeAllObjects];
     [_writtenResources removeAllObjects];

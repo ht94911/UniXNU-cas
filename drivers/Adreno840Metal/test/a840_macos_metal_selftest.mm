@@ -836,6 +836,48 @@ int main(int argc, const char **argv)
             gTex1 = nil;
         }
 
+        /* wave29-camera selftest: IOSurface command-completion use-count + pipelineLibrary SPI + heap hint mask */
+        if (surface && surfTex) {
+            REQUIRE(!IOSurfaceIsInUse(surface), "wave29 cached IOSurface texture not in-use before CB encode");
+            id<MTLTexture> surfView = [surfTex newTextureViewWithPixelFormat:surfTex.pixelFormat];
+            REQUIRE(surfView != nil && surfView.iosurface == surface && surfView.iosurfacePlane == surfTex.iosurfacePlane,
+                    "wave29 IOSurface texture view preserves iosurface and plane");
+            @autoreleasepool {
+                id<MTLCommandBuffer> uncb = [q commandBuffer];
+                id<MTLBlitCommandEncoder> be = [uncb blitCommandEncoder];
+                [be copyFromTexture:surfView sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                         sourceSize:MTLSizeMake(4,4,1) toBuffer:b1 destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
+                [be endEncoding];
+                REQUIRE(IOSurfaceIsInUse(surface), "wave29 IOSurface in-use while CB holds view");
+            }
+            REQUIRE(!IOSurfaceIsInUse(surface), "wave29 uncommitted discarded CB releases IOSurface use-count");
+            id<MTLCommandBuffer> ccb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> be2 = [ccb blitCommandEncoder];
+            [be2 copyFromTexture:surfView sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                      sourceSize:MTLSizeMake(4,4,1) toBuffer:b1 destinationOffset:0 destinationBytesPerRow:16 destinationBytesPerImage:64];
+            [be2 endEncoding];
+            REQUIRE(IOSurfaceIsInUse(surface), "wave29 IOSurface in-use before commit");
+            [ccb commit];
+            [ccb waitUntilCompleted];
+            REQUIRE(!IOSurfaceIsInUse(surface), "wave29 completed CB releases IOSurface use-count");
+            surfView = nil;
+        }
+        {
+            NSError *plErr = nil;
+            id<MTLFunction> plFn = [(id)libA newFunctionWithName:@"vs_main" constantValues:nil pipelineLibrary:nil error:&plErr];
+            REQUIRE(plFn != nil && plErr == nil, "wave29 newFunctionWithName:constantValues:pipelineLibrary:error:");
+            id<MTLFunction> fcFn = [(id)libA newFunctionWithName:@"vs_main" constantValues:nil functionCache:nil error:&plErr];
+            REQUIRE(fcFn != nil && plErr == nil, "wave29 newFunctionWithName:constantValues:functionCache:error:");
+            REQUIRE([(id)plFn respondsToSelector:@selector(arguments)] && [(id)plFn respondsToSelector:@selector(returnType)],
+                    "wave29 A840MTLFunction responds to arguments and returnType");
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.size = 256u * 1024u;
+            hd.storageMode = MTLStorageModePrivate;
+            hd.resourceOptions = (MTLResourceOptions)(MTLResourceStorageModePrivate | 0x600000u);
+            id<MTLHeap> camHeap = [dev newHeapWithDescriptor:hd];
+            REQUIRE(camHeap != nil && (camHeap.resourceOptions & 0x600000u) == 0u, "wave29 heap masks 0x600000 granularity hints");
+            camHeap = nil;
+        }
         if (surface) CFRelease(surface);
         /* Release ObjC objects before tearing down mock transport */
         surfTex = nil;
