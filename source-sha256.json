@@ -1,7 +1,7 @@
 {
   "branch": "codex/ios27-adreno840-wave12-system-010-20261127",
   "device_verified": false,
-  "file_count": 311,
+  "file_count": 314,
   "files": {
     ".github/workflows/nezha-adreno840-release.yml": {
       "bytes": 7947,
@@ -319,6 +319,14 @@
       "bytes": 25977,
       "sha256": "6f1724c64169527eaf68a7a024f9deccf126aae94cfde7381d4a732e4878ddc8"
     },
+    "ci/patches/mesa/freedreno-tools-nir.patch": {
+      "bytes": 254,
+      "sha256": "77e966b6e9a725892d10889a4d8deeefb03a32ae3a007904868132e56350191f"
+    },
+    "ci/patches/mesa/ir3-darwin-build-id.patch": {
+      "bytes": 734,
+      "sha256": "be3ca7840a16cb7696d8d7e67195c8d097cf0e38a3b5011edc674a5aed9c6975"
+    },
     "ci/release_build_graph.json": {
       "bytes": 2387,
       "sha256": "569017a30aaae35ed048edb4e5a2e52c7e2507857bc3a5abc28f5074f7351bd5"
@@ -334,6 +342,10 @@
     "ci/xnu/artifact-recipient.pem": {
       "bytes": 1513,
       "sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7"
+    },
+    "ci/xnu/artifacts.py": {
+      "bytes": 8027,
+      "sha256": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c"
     },
     "contracts/Adreno840CapsContract.md": {
       "bytes": 4042,
@@ -1257,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "4e4a77a38b7014eaacca64ee49f2213b74e609f4f5f84ce749b4055f0559b52c",
+  "manifest_sha256": "806a0094ac41781aea1655f9602332934c8357eb024eedf0e3515408981e5e0f",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1268,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8464750,
+  "total_bytes": 8473765,
   "zero_turnip_verified": true
 }
