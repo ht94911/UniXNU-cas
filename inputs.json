@@ -14,7 +14,7 @@
       "reason": "native-only CI; actual prelink runs locally with reviewed matcher"
     }
   },
-  "device_revision": "3cc713aa754553315cde51e618bbddd13a33f35a",
+  "device_revision": "091bb3c926ac3aace3dc61f1335ae340f718520c",
   "soc_revision": "unified-cam155-sm8850+spmiV8",
   "xcode": "26.6",
   "files": {
@@ -1135,7 +1135,7 @@
     "source/device/package/power27/platform/NezhaPowerGpi.c": "022dd1ff20d36a4dae5107c9a3da94b420447c3bb23d8a9adb62de91ff290d36",
     "source/device/package/power27/platform/NezhaPowerGpu015.cpp": "89bc69ec17e96c359d8588197e94c6010842af9cd45eaf3298a73e09b0802493",
     "source/device/package/power27/platform/NezhaPowerLog.c": "056ad359eb6d5962f50b89bba7b7a22d6280f03892c0b95e067dc63d3ef63fa9",
-    "source/device/package/power27/platform/NezhaPowerRuntime.cpp": "7c0022215a981144fb5c1d9f0adc57475eb297252790c3b73aa93f22ffa041d8",
+    "source/device/package/power27/platform/NezhaPowerRuntime.cpp": "541fe1088dc9daadc35a32c28791e83d261b543f7b282917c3d60aea153bba42",
     "source/device/package/power27/platform/NezhaSoccp.c": "ec789f9af638eca86244765563e785767e685030c06867fe7a9b051fcf8b7e6a",
     "source/device/package/power27/platform/NezhaTsensNative.cpp": "62e38c6403a669315a5262764a1d832882300b142f234b428640599e76a8a662",
     "source/device/package/power27/tests/ack_catalog088.c": "f51f8dc30540f2a83b92eedc95c4d01336aebfcc3e2544b3d65cbdc7805b65db",

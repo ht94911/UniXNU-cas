@@ -142,14 +142,14 @@ void log_usb(uint64_t now) {
     /* CPU snapshot only. Poll counters do not cause one record per USB tick;
      * preserve connection/generation/failure changes, including failed USB. */
     if(usbReported&&status.phase==lastUsb.phase&&status.error==lastUsb.error&&
-       status.core_result==lastUsb.core_result&&status.core_failed==lastUsb.core_failed&&
-       status.rx_generation==lastUsb.rx_generation&&status.connected==lastUsb.connected&&
+       status.core_result==lastUsb.core_result&&status.stop_failed==lastUsb.stop_failed&&
+       status.rx_generation==lastUsb.rx_generation&&
        status.configured==lastUsb.configured&&status.dtr==lastUsb.dtr&&status.io_failed==lastUsb.io_failed)return;
     char line[512];int size=snprintf(line,sizeof(line),
-      "U1 ms=%llu phase=%u error=%u result=%d failed=%d io=%u gen=%u connected=%u configured=%u dtr=%u poll=%u events=%u commands=%u last=%x active=%x trace=%u trace_a=%x trace_b=%x buffered=%llu dropped=%llu\n",
-      (unsigned long long)now,status.phase,status.error,status.core_result,status.core_failed,status.io_failed,
-      status.rx_generation,status.connected,status.configured,status.dtr,status.poll_calls,status.core_events,
-      status.core_commands,status.core_last_event,status.core_active_endpoints,status.last_trace,status.trace_a,status.trace_b,
+      "U1 ms=%llu phase=%u error=%u result=%d failed=%u io=%u gen=%u connected=%u configured=%u dtr=%u poll=%u events=%u commands=%u last=%x active=%x trace=%u trace_a=%x trace_b=%x buffered=%llu dropped=%llu\n",
+      (unsigned long long)now,status.phase,status.error,status.core_result,status.stop_failed,status.io_failed,
+      status.rx_generation,status.configured,status.configured,status.dtr,status.poll_calls,status.last_poll_events,
+      status.traces,status.last_trace,status.control_enabled,status.last_trace,status.trace_a,status.trace_b,
       (unsigned long long)status.buffer_pending,(unsigned long long)status.dropped);
     if(size>0&&(size_t)size<sizeof(line)&&!np_power_log_push(line,(size_t)size)){lastUsb=status;usbReported=true;}
 }
