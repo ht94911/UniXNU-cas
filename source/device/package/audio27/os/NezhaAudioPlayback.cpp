@@ -5,6 +5,7 @@
 #endif
 #include "NezhaAudioService.h"
 #include <Sm8850ResourcesNative.h>
+#include <IOKit/IOLib.h>
 #include <string.h>
 extern "C" volatile int nezha_touch_stage;
 namespace {

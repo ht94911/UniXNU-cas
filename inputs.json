@@ -14,7 +14,7 @@
       "reason": "native-only CI; actual prelink runs locally with reviewed matcher"
     }
   },
-  "device_revision": "a32ae78038ed227e8e37ae8ff354323941e1ffa8",
+  "device_revision": "ad8092b664fadb9d8d707466c1f41ac4dbc1eb49",
   "soc_revision": "unified-cam155-sm8850+spmiV8",
   "xcode": "26.6",
   "files": {
@@ -466,7 +466,7 @@
     "source/device/package/audio27/os/NezhaAudioMicBoard.h": "1944f411b626ba4f67ad0c0d54a5532f63e5ac6c5d75e8f3f09063ae2011611d",
     "source/device/package/audio27/os/NezhaAudioNative.cpp": "9ae60c7fec347d7636f94cebc830978517b827bd280f7d4dcd8e010cd730e4bc",
     "source/device/package/audio27/os/NezhaAudioNative.h": "0725f4406d74f14761a11c22aefa94c4cf0c8c0e332f5df7dd57ede7dea68183",
-    "source/device/package/audio27/os/NezhaAudioPlayback.cpp": "d3dbc0bbda3b61d8bb517bf814b4c8f808bfe46480217a82498315984a6f9b67",
+    "source/device/package/audio27/os/NezhaAudioPlayback.cpp": "4e03c8fd8f623dd4aba751b58e4d186238f15c9a87ee8a42839fdd96a0d99ccb",
     "source/device/package/audio27/os/NezhaAudioPlayback.h": "3d23a3f4427cafcc2dbd3db062c16cd2f637ab6f3c08188237900f7bc49a0d75",
     "source/device/package/audio27/os/NezhaAudioPlaybackBoot.cpp": "94bbf1d15a49ad7472da275ede1df8f320cfadeb5e95a1b011b0da2d90733b80",
     "source/device/package/audio27/os/NezhaAudioResourceProbe.c": "ef71e01cce731961f99e7c74dcfb6a5e1122ff9105b11c22caf8ba0c90f546a6",
@@ -1007,7 +1007,7 @@
     "source/device/package/nezha27-input/NezhaAA27Input.h": "d112cd0663fc3fb84dc6be506fe4efac4ede748d541b48f2cc9c3a25852829a2",
     "source/device/package/nezha27-input/NezhaAA27InputUsb.h": "518bef1aed0bff912d8c97ca036b6c9357a1c49164b074ce8d35fa1861542aa7",
     "source/device/package/nezha27-input/NezhaHidPacing.h": "2be615567252073a62587b41fa7f646f6d9bda4dbae2523cceef14caa300a5a9",
-    "source/device/package/nezha27-input/NezhaInput.c": "ace300cfdf2d4d3be1ca23ff51f1e65c17319eec00c2e646c92f8206f22def3d",
+    "source/device/package/nezha27-input/NezhaInput.c": "8de59b63ed07127157ad33ba73066d5baa6dcb57226addf2b1dd48f2e8bc2758",
     "source/device/package/nezha27-input/NezhaInput.h": "38f46ca9bf4c7d37f782a6a67bbaa29a25263b3fc3c960bdea929c478af08106",
     "source/device/package/nezha27-input/NezhaInputTelemetry.h": "5483fb9b489a0f7517e26102f20cdfa050b7f61214f2a3495b95820e122e0022",
     "source/device/package/nezha27-input/NezhaTouchEdge.h": "d132e77508b3b01d4ac01a13ec8617881ebe816fdd608461de1d7dd34c4b31dd",
@@ -1405,7 +1405,7 @@
     "source/device/scripts/build-gop-legacy-display.py": "2285041f7330e3da32c0cf80dda11bfbdf461c0aa42fba7de5f89a418fc43160",
     "source/device/scripts/build-ios27-pmgr.py": "f88a0596937cbf0504922751a3194e3a33bba609f683a415262887d2b64241e4",
     "source/device/scripts/build-nezha27-als-owner.py": "fc9b83797765f8d4ed94284e7c1a1deda53059784c8c7ca9d21a52c979b61cb2",
-    "source/device/scripts/build-nezha27-als.py": "1f6b777019220dca8c86839b5d55757dd7638b10add047e6dd4678be2eeaf541",
+    "source/device/scripts/build-nezha27-als.py": "a5674473dcb8d092b46a68be38b989e119c10bab6f2a283ccaa55e4070ebfe8e",
     "source/device/scripts/build-nezha27-audio.py": "05e2ba829a925b74221db93f5a7652614e4ebb27d1965f2b533e08b5ef99c825",
     "source/device/scripts/build-nezha27-baseband.py": "53f63f977e768776f638007a55b548064b2a3ce3df605a00ce8e041fcdf75597",
     "source/device/scripts/build-nezha27-bluetooth.py": "91d540e33f87ecdb1aa9684b09d5a2ccc1c7bbc438f34e7539176cd4ac89dc0e",
