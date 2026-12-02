@@ -1,10 +1,19 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a9ef04a..6d225aa 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8660,2 +8660,3 @@
+@@ -8673,6 +8673,7 @@ done:
+ 		kfree_data(path, 256);
+ 	}
+ }
 +#include <pexpert/device_tree.h>
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -8712,9 +8713,20 @@
+ {
+@@ -8710,11 +8711,21 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
 -	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
 -	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
 -	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
@@ -28,11 +37,11 @@
  	/* Reuse sheng's readonly system-path unions and original launchd cache. */
  	uint32_t bluetooth_enabled = 0;
  	if (PE_parse_boot_argn("nezha-bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
-@@ -8736,6 +8748,143 @@
+@@ -8736,6 +8747,135 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d cache=%d/%d\n",
  		    bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status, bt_xpc_stage, bt_xpc_status);
  	}
-+	/* Cellular helper executable view; launchd cache is already unified in /private/var/ngpu/xpc. */
++	/* Cellular helper executable view; launchd cache is unified in /private/var/ngpu/xpc. */
 +	DTEntry cellular_chosen = NULL;
 +	const void *cellular_launch = NULL;
 +	unsigned int cellular_launch_size = 0;

@@ -14,7 +14,7 @@
       "reason": "native-only CI; actual prelink runs locally with reviewed matcher"
     }
   },
-  "device_revision": "22b2c65ae3244187678392c3cebbecab57263eff",
+  "device_revision": "a32ae78038ed227e8e37ae8ff354323941e1ffa8",
   "soc_revision": "unified-cam155-sm8850+spmiV8",
   "xcode": "26.6",
   "files": {
@@ -1376,9 +1376,9 @@
     "source/device/patches/xnu-12377/zzzzzz-nezha-input-chain-trace.patch": "4f19ecf52c9dddd68859b4abd74bb0a00fcf4688a73adf5dccf52a2e6c0c4fc9",
     "source/device/patches/xnu-12377/zzzzzz-nezha-kernel-class-lock-order.patch": "cd90c61d6838f4e6a7248da81b6180f14db03d00f2f7a64f4bbe4034c0aa8dcb",
     "source/device/patches/xnu-12377/zzzzzz-nezha-sigp-startup-order.patch": "18275910b909d187e459c68f5d937cc09bc01923180141dc155aa7f4ff14aaf9",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-unified-addons.patch": "7a0d3a63a7e81603881b15b628a725fdd32ba41500797ffb4797d9c143523b2e",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-unified-device-access.patch": "0868284144d33b23e57846a8435279e70f2a694749fc0e79d693b47af57defdb",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-unified-launch-identity.patch": "85db19d884b96e862f982b9be1e632254a242d05f14e6050f8015c62d619144b",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-unified-addons.patch": "0f7d849ddb82faa019a891cc8894d56d611da97d20398924a6b3233cf27c7a2d",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-unified-device-access.patch": "8541315accca298337d7c6f76c6583c77b265609bb698b016bdc11e8d04c1437",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-unified-launch-identity.patch": "3f475bf725693b13f94f23dd4336d9ccbca770f1bb78c0e8b8dac817eb8d0488",
     "source/device/patches/xnu/nezha-cpu-idle.patch": "b7a764e7d8994d6390f54cf592a7d1ca2f711e8c97215136a9840949fd11e5e3",
     "source/device/patches/xnu/nezha-gpu-prelaunch-prefs.patch": "a7839f7d81024e74bc3a41c83f2cdfb7d64222c8916483b33ec8c1fd862eb240",
     "source/device/patches/xnu/nezha-input-probe.patch": "bf843da5ede71dabb864e9de26e164f535c9e435ec908e09c18479c156f644df",
