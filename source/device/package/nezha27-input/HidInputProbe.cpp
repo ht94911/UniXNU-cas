@@ -192,7 +192,11 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
             lastDriverKitSample = now;
             observeDriverKit(driver);
         }
-        if (autoHomeTick && counterNow()-autoHomeTick>=5*autoFrequency)
+        static uint64_t driverFirstSeenTick;
+        if (!autoFrequency) __asm__ volatile("mrs %0, cntfrq_el0":"=r"(autoFrequency));
+        if (!driverFirstSeenTick) driverFirstSeenTick = now;
+        if ((autoHomeTick && now - autoHomeTick >= 5 * autoFrequency) ||
+            (autoFrequency && now - driverFirstSeenTick >= 5 * autoFrequency))
             nezha_input_integration_install(driver);
         nezha_input_chain_attach(driver, device);
         size_t props=0;native_hid_input_props[0]=0;

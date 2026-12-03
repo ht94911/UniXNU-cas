@@ -223,10 +223,10 @@ cpu_domains_default(void)
 	struct cpu_domain *d0 = &cpu_dom[0], *d1 = &cpu_dom[1];
 	d0->levels = sizeof(pandora_khz0) / 4;
 	memcpy(d0->khz, pandora_khz0, sizeof(pandora_khz0));
-	d0->first = 0; d0->count = 6; d0->top = d0->levels - 1; d0->fixed = ~0u; d0->floor_khz = 1670400;
+	d0->first = 0; d0->count = 6; d0->top = d0->levels - 1; d0->fixed = ~0u; d0->floor_khz = 691200;
 	d1->levels = sizeof(pandora_khz1) / 4;
 	memcpy(d1->khz, pandora_khz1, sizeof(pandora_khz1));
-	d1->first = 6; d1->count = 2; d1->top = d1->levels - 1; d1->fixed = ~0u; d1->floor_khz = 1747200;
+	d1->first = 6; d1->count = 2; d1->top = d1->levels - 1; d1->fixed = ~0u; d1->floor_khz = 768000;
 	d1->method = -1;
 }
 
