@@ -89,7 +89,7 @@ def main():
                     "NezhaCameraNativeGcc", "Sm8850Resources", "Sm8850ResourcesNative"):
                 includes += ["-I", str(shared / "include")]
             compile_record = records[source.suffix]
-            command = helper["compile_command"](compile_record, source, obj, includes, [])
+            command = helper["compile_command"](compile_record, source, obj, includes, ["-Oz", "-fno-sanitize=signed-integer-overflow"])
             subprocess.run(command, cwd=compile_record["directory"], check=True)
             check_object(obj.read_bytes(), name)
         else:

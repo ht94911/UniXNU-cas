@@ -42,7 +42,7 @@ def build(tree,kind):
         includes=[pkg/'bridge',pkg/'bridge/upstream',pkg,pkg/'upstream',soc/'include',tree/'kits/ArmSmmu4K',tree/'drivers/QcomXnuUsbDebug/include',tree/'.cache/xnu-work/osfmk']
         # compile_command already ends with -Wall -Wextra -Werror, its reviewed -Wno-* set and
         # -mgeneral-regs-only. Repeating -Wall/-Wextra here would switch those exceptions back on.
-        flags=[item for include in includes for item in ['-I',str(include)]]+['-Wno-unknown-warning-option']
+        flags=[item for include in includes for item in ['-I',str(include)]]+['-Oz','-fno-sanitize=signed-integer-overflow','-Wno-unknown-warning-option']
         command=helper.compile_command(record,source,obj,[],flags)
         (out/(source.name+'.command.json')).write_text(json.dumps(command,indent=2)+'\n')
         cp=subprocess.run(command,cwd=record['directory'],capture_output=True,text=True)

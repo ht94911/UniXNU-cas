@@ -43,7 +43,7 @@ def main():
     additions=['-I',str(OUT/'headers/include'),'-idirafter',str(Path(headers['sdk'])/'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'),
                '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(device/'components'),'-I',str(device/'components/sm8850/kits'),
                '-I',str(source),'-I',str(ROOT/'drivers/QcomXnuUsbDebug/include'),
-               '-mgeneral-regs-only','-Wno-unknown-warning-option']
+               '-mgeneral-regs-only','-Oz','-fno-sanitize=signed-integer-overflow','-Wno-unknown-warning-option']
     rows=[];objects=[];errors=[]
     for path in sources:
         obj=OUT/(path.stem+'.o');record=records[path.suffix]

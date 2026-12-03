@@ -19,7 +19,7 @@ files=sorted([*source.glob('core/*.c'),*source.glob('platform/*.c'),*source.glob
 objects=[];details={};failures=[]
 for path in files:
  obj=OUT/(path.stem+'.o');record=records[path.suffix]
- command=helper.compile_command(record,path,obj,includes,[])
+ command=helper.compile_command(record,path,obj,includes,['-Oz','-fno-sanitize=signed-integer-overflow'])
  if any('host_stubs' in str(arg) for arg in command):raise SystemExit('Host fixture leaked into native compilation')
  (OUT/(path.stem+'-command.json')).write_text(json.dumps(command,indent=2))
  p=subprocess.run(command,cwd=record['directory'],capture_output=True,text=True)

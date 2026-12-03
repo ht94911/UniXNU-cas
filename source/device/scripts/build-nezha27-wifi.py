@@ -73,7 +73,7 @@ def main():
         command = helper.compile_command(record, source, obj, include_flags, extra)
         # XNU's socket header names an Apple-internal warning group unavailable
         # in this qualified Xcode. Keep Werror and all supported diagnostics.
-        command += ['-Wno-unknown-warning-option']
+        command += ['-Oz', '-fno-sanitize=signed-integer-overflow', '-Wno-unknown-warning-option']
         (OUT / (source.stem + '-command.json')).write_text(json.dumps(command, indent=2) + '\n')
         result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True)
         (OUT / (source.stem + '.log')).write_text(result.stdout + result.stderr)
