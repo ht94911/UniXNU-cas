@@ -893,6 +893,7 @@ int main(int argc, const char **argv)
             MTLRenderPipelineDescriptor *rpdRefl = [MTLRenderPipelineDescriptor new];
             rpdRefl.vertexFunction = vsFn;
             rpdRefl.fragmentFunction = fsFn;
+            rpdRefl.vertexDescriptor = vd;
             rpdRefl.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
             id<MTLRenderPipelineState> rpsoRefl = [dev newRenderPipelineStateWithDescriptor:rpdRefl
                 options:(MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)
