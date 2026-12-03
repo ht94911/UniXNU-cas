@@ -3592,9 +3592,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     const char *entry = fn.sourceName.UTF8String ?: fn.name.UTF8String;
     if (!lib || !entry) return refl;
     std::vector<NmbFunctionConstant> ffiConsts;
-    [fn fillFfiConstants:ffiConsts];
-    A840LinkedFfiStorage ffiLinked;
-    fillLinkedFfi(pipelineDescriptor.linkedFunctions, ffiLinked);
+    a840MarshalConstants([fn ownedConstants], ffiConsts);
+    A840MarshaledLinked ffiLinked{};
+    (void)a840MarshalLinkedFunctions(pipelineDescriptor.linkedFunctions, ffiLinked);
     char *raw = nmb_reflect_compute_json(
         lib, entry,
         ffiConsts.empty() ? nullptr : ffiConsts.data(), ffiConsts.size(),
@@ -3665,7 +3665,7 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
             if (!ad || ad.format == MTLVertexFormatInvalid) continue;
             NmbVertexAttribute &out = rdesc.vertex_attributes[rdesc.vertex_attribute_count++];
             out.attribute_index = static_cast<uint32_t>(a);
-            out.format = static_cast<uint32_t>(ad.format);
+            out.mtl_vertex_format = static_cast<uint32_t>(ad.format);
             out.offset = static_cast<uint32_t>(ad.offset);
             out.buffer_index = static_cast<uint32_t>(ad.bufferIndex);
         }
@@ -3680,11 +3680,11 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         }
     }
     std::vector<NmbFunctionConstant> vsConsts, fsConsts;
-    [vsFn fillFfiConstants:vsConsts];
-    if (fsFn) [fsFn fillFfiConstants:fsConsts];
-    A840LinkedFfiStorage vsLinked, fsLinked;
-    fillLinkedFfi(pipeline.vertexLinkedFunctions, vsLinked);
-    fillLinkedFfi(pipeline.fragmentLinkedFunctions, fsLinked);
+    a840MarshalConstants([vsFn ownedConstants], vsConsts);
+    if (fsFn) a840MarshalConstants([fsFn ownedConstants], fsConsts);
+    A840MarshaledLinked vsLinked{}, fsLinked{};
+    (void)a840MarshalLinkedFunctions(pipeline.vertexLinkedFunctions, vsLinked);
+    (void)a840MarshalLinkedFunctions(pipeline.fragmentLinkedFunctions, fsLinked);
     rdescV3.vs_linked = vsLinked.entries.empty() ? nullptr : vsLinked.entries.data();
     rdescV3.vs_linked_count = vsLinked.entries.size();
     rdescV3.fs_linked = fsLinked.entries.empty() ? nullptr : fsLinked.entries.data();
