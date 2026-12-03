@@ -924,13 +924,30 @@ int main(int argc, const char **argv)
             CoreCountFn fnCC = (CoreCountFn)[(id)dev methodForSelector:selCC];
             REQUIRE(fnCC((id)dev, selCC) == 8u, "wave32 gpuCoreCount == 8");
 
-            /* Wave 33 selftest: -[A840MTLFunction arguments] fallback via nmb_reflect_function_json
-             * returns real non-empty bindings for compiled functions without ARGR public tags. */
+            /* Wave 33 selftest: test -[A840MTLFunction arguments] + -returnType on BOTH:
+             * (a) cs_scale (kernel with [[buffer(0)]] resource binding via function.reflection fallback)
+             * (b) ci_wave33_stitch ([[stitchable]] visible function via AIR !air.visible air.stitching_info) */
             using FnArgsFn = NSArray *(*)(id, SEL);
+            using FnRetFn = MTLType *(*)(id, SEL);
             SEL selArgs = sel_registerName("arguments");
-            FnArgsFn fnArgs = (FnArgsFn)[(id)plFn methodForSelector:selArgs];
-            NSArray *plArgs = fnArgs ? fnArgs((id)plFn, selArgs) : nil;
-            REQUIRE(plArgs != nil, "wave33 A840MTLFunction -arguments fallback returns non-nil bindings");
+            SEL selRet = sel_registerName("returnType");
+            id<MTLFunction> csReflFn = [libA newFunctionWithName:@"cs_scale"];
+            REQUIRE(csReflFn != nil, "wave33 fetch cs_scale");
+            FnArgsFn fnArgs = (FnArgsFn)[(id)csReflFn methodForSelector:selArgs];
+            NSArray *csArgs = fnArgs ? fnArgs((id)csReflFn, selArgs) : nil;
+            REQUIRE(csArgs != nil && csArgs.count >= 1u, "wave33 cs_scale -arguments returns buffer binding");
+            id<MTLFunction> stitchFn = [libA newFunctionWithName:@"ci_wave33_stitch"];
+            REQUIRE(stitchFn != nil, "wave33 fetch [[stitchable]] ci_wave33_stitch");
+            NSArray *stArgs = fnArgs ? fnArgs((id)stitchFn, selArgs) : nil;
+            FnRetFn fnRet = (FnRetFn)[(id)stitchFn methodForSelector:selRet];
+            MTLType *stRet = fnRet ? fnRet((id)stitchFn, selRet) : nil;
+            std::printf("WAVE33_STITCH_REFL: args=%lu ret=%lu\n",
+                        (unsigned long)(stArgs ? stArgs.count : 0u),
+                        (unsigned long)(stRet ? stRet.dataType : 0u));
+            REQUIRE(stArgs != nil && stArgs.count == 3u && stRet != nil && stRet.dataType == MTLDataTypeHalf4,
+                    "wave33 [[stitchable]] ci_wave33_stitch returns 3 AIR arguments + Half4 returnType");
+            csReflFn = nil;
+            stitchFn = nil;
             cpsoRefl = nil;
             rpsoRefl = nil;
             camHeap = nil;

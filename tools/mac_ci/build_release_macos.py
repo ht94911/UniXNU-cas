@@ -1003,6 +1003,9 @@ def run_macos_host_selftest(repo: Path, mesa: Path, m2v: Path, meson: Path,
         "}\n"
         "kernel void cs_scale(device uint *buf [[buffer(0)]], uint gid [[thread_position_in_grid]]) {\n"
         "    buf[gid] = buf[gid] * kScale;\n"
+        "}\n"
+        "[[stitchable]] half4 ci_wave33_stitch(half4 pixel, float gain, texture2d<float, access::sample> tex) {\n"
+        "    return pixel * half(gain) + half4(tex.read(uint2(0, 0)));\n"
         "}\n",
         encoding="utf-8",
     )
