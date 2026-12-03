@@ -1434,6 +1434,7 @@ static NSArray *a840ReflArguments(NSArray *bindings)
     NSArray *_argumentList;
     MTLType *_publicReturnType;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithLibrary:(A840MTLLibrary *)library name:(NSString *)name
@@ -1558,6 +1559,7 @@ static NSArray *a840ReflArguments(NSArray *bindings)
     NSMutableDictionary<NSString *, NSData *> *_bitCodeHashCache;
     NSMutableDictionary<NSString *, A840MTLFunction *> *_specFnCache;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithDevice:(A840MTLDevice *)device data:(NSData *)data error:(NSError **)error

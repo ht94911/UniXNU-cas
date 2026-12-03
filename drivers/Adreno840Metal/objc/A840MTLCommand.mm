@@ -387,6 +387,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     BOOL _skipRender;
     BOOL _executionEnabled;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
@@ -622,6 +623,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     uint32_t _mkCompCount;
     char _mkLastPipe[24];
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithQueue:(A840MTLCommandQueue *)queue

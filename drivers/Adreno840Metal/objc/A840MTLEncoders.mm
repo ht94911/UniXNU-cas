@@ -269,6 +269,7 @@ static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, 
 }
 - (void)dealloc { if (!_ended) [_command abandonEncoder]; }
 - (id<MTLDevice>)device { return _command.owner; }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (BOOL)checkActive
 {
     if (_ended) {
@@ -1738,7 +1739,7 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
             passDesc.allow_gmem = !a840diag::isIconServicesProcess();
             _pendingPassDesc = passDesc;
             _pendingPassValid = YES;
-            if (__builtin_expect(a840diag::isMapKitProcess() && passDesc.sample_count > 1u, 0)) {
+            if (__builtin_expect(passDesc.sample_count > 1u, 0)) {
                 _mkIsolateMsaa = YES;
                 _mkOrigHasResolve = passDesc.has_msaa_resolve ? YES : NO;
                 std::memcpy(_mkOrigColorStore, passDesc.color_store_action, sizeof(_mkOrigColorStore));

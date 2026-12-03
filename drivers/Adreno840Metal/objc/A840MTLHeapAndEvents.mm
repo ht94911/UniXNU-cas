@@ -60,6 +60,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
     MTLHeapDescriptor *_descriptor;
     os_unfair_lock _heapLock;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner descriptor:(MTLHeapDescriptor *)descriptor
@@ -249,6 +250,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
 @end
 
 @implementation A840MTLEvent
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
@@ -313,6 +315,7 @@ static void sharedEventNotifyTrampoline(void *rawCtx, A840SysEventHandle handle,
 }
 
 @implementation A840MTLSharedEvent
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
                  initialValue:(uint64_t)initialValue
@@ -381,6 +384,7 @@ static void sharedEventNotifyTrampoline(void *rawCtx, A840SysEventHandle handle,
     A840DepthStencilVariantDesc _desc;
     NSString *_label;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner descriptor:(MTLDepthStencilDescriptor *)descriptor
 {
@@ -519,6 +523,7 @@ static void sharedEventNotifyTrampoline(void *rawCtx, A840SysEventHandle handle,
 @implementation A840MTLIndirectCommandBuffer {
     NSUInteger _size;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
                    descriptor:(MTLIndirectCommandBufferDescriptor *)descriptor

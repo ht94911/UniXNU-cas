@@ -900,6 +900,16 @@ int main(int argc, const char **argv)
                 reflection:&rpRefl error:&rpReflErr];
             REQUIRE(rpsoRefl != nil && rpReflErr == nil && rpRefl != nil && rpRefl.vertexArguments != nil && rpRefl.fragmentArguments != nil,
                     "wave30 render pipeline reflection returns non-nil vertex/fragment arguments");
+            REQUIRE(a840_canonical_backing_pixel_format_plane(540u, 0u) == (uint32_t)MTLPixelFormatR8Unorm &&
+                    a840_canonical_backing_pixel_format_plane(540u, 1u) == (uint32_t)MTLPixelFormatRG8Unorm,
+                    "wave31 f=540 RGB8_420_2P plane 0/1 maps to R8Unorm/RG8Unorm");
+            id<MTLCommandBuffer> tcb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> tcenc = [tcb computeCommandEncoder];
+            REQUIRE([(id)tcenc respondsToSelector:@selector(globalTraceObjectID)] &&
+                    [(id)dev respondsToSelector:@selector(globalTraceObjectID)] &&
+                    [(id)tcb respondsToSelector:@selector(globalTraceObjectID)],
+                    "wave31 globalTraceObjectID selector present on encoder/device/cb");
+            [tcenc endEncoding];
             cpsoRefl = nil;
             rpsoRefl = nil;
             camHeap = nil;

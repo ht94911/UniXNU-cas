@@ -47,6 +47,7 @@ static const uint8_t *a840B3a8Xr10Lut()
     BOOL _pendingAliasable;
     os_unfair_lock _allocLock;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner options:(MTLResourceOptions)options
@@ -980,6 +981,7 @@ typedef struct A840SamplerLodKey {
     A840MTLSamplerState *_overrideSamplers[4];
     uint32_t _overrideNext;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner descriptor:(MTLSamplerDescriptor *)descriptor
 {
@@ -1152,6 +1154,7 @@ typedef struct A840SamplerLodKey {
 @implementation A840MTLFence {
     A840MTLDevice *_owner;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
@@ -1172,6 +1175,7 @@ typedef struct A840SamplerLodKey {
     id<MTLFunction> _function;
     A840RtComputePipelineDesc _descriptor;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (instancetype)initWithOwner:(A840MTLDevice *)owner function:(id<MTLFunction>)function
                    descriptor:(const A840RtComputePipelineDesc *)descriptor plan:(id)plan
 {
@@ -1214,6 +1218,7 @@ typedef struct A840SamplerLodKey {
     A840MTLDevice *_owner;
     A840RtGraphicsProgramDesc _descriptor;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (instancetype)initWithOwner:(A840MTLDevice *)owner configuration:(MTLRenderPipelineDescriptor *)configuration
                    descriptor:(const A840RtGraphicsProgramDesc *)descriptor plan:(id)plan
 {

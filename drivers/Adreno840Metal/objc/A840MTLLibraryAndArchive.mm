@@ -215,6 +215,7 @@ static A840PipelineKey hashStringToPipelineKey(NSString *tag)
 }
 
 @implementation A840MTLBinaryArchive
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner

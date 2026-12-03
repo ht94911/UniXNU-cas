@@ -53,7 +53,7 @@ inline bool isMapKitProcess()
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *pn = getprogname();
-        sIsMk = (pn && strstr(pn, "MapKit") != nullptr);
+        sIsMk = (pn && (strstr(pn, "MapKit") != nullptr || strstr(pn, "CoreLocation") != nullptr || strstr(pn, "Maps") != nullptr));
     });
     return sIsMk;
 }

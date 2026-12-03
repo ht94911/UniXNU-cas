@@ -108,10 +108,19 @@ uint32_t a840_canonical_backing_pixel_format_plane(uint32_t mtl_pixel_format, ui
 {
     switch (mtl_pixel_format) {
     case 500u: /* MTLPixelFormatYCBCR8_420_2P (NV12: plane 0 Y=R8, plane 1 UV=RG8) */
+    case 501u: /* MTLPixelFormatYCBCR8_422_2P */
+    case 503u: /* MTLPixelFormatYCBCR8_444_2P */
+    case 540u: /* MTLPixelFormatRGB8_420_2P (cameracaptured 2-plane 8-bit) */
+    case 541u: /* MTLPixelFormatRGB8_422_2P */
+    case 542u: /* MTLPixelFormatRGB8_444_2P */
         return (plane == 0u) ? (uint32_t)MTLPixelFormatR8Unorm : (uint32_t)MTLPixelFormatRG8Unorm;
     case 502u: /* MTLPixelFormatYCBCR8_420_2P_sRGB */
+    case 504u: /* MTLPixelFormatYCBCR8_422_2P_sRGB */
         return (plane == 0u) ? (uint32_t)MTLPixelFormatR8Unorm_sRGB : (uint32_t)MTLPixelFormatRG8Unorm_sRGB;
     case 505u: /* MTLPixelFormatYCBCR10_420_2P (P010: plane 0 Y=R16, plane 1 UV=RG16) */
+    case 508u: /* MTLPixelFormatYCBCR10_420_2P_PACKED */
+    case 509u: /* MTLPixelFormatYCBCR10_420_2P_FULL */
+    case 543u: /* MTLPixelFormatRGB10_420_2P */
         return (plane == 0u) ? (uint32_t)MTLPixelFormatR16Unorm : (uint32_t)MTLPixelFormatRG16Unorm;
     case 550u: /* MTLPixelFormatRGB10A8_2P_XR10 ('b3a8' plane 0 = 4 B/px) */
     case 554u: /* MTLPixelFormatBGR10_XR */
@@ -268,6 +277,7 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     std::atomic<uint64_t> _fusedRejectAction;
     std::atomic<uint64_t> _fusedRejectFlush;
 }
+- (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 
 + (void)initialize
 {
