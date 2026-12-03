@@ -130,7 +130,7 @@ extern "C" int na_assembly_init(NaAssembly *assembly,const NaAssemblyPlan *p,uin
 }
 extern "C" int na_resource_owner_ipcc(NaResourceOwner *owner,NaAdsp *adsp) {
     assert(owner==&current->inputs.resources && adsp==&current->assembly.adsp);
-    assert(adsp->gpr_initiator==1 && adsp->glink_delay_ms==20000 && adsp->glink_observe_ms==100);return step();
+    assert(adsp->gpr_initiator==1 && adsp->glink_delay_ms==8000 && adsp->glink_observe_ms==100);return step();
 }
 int main(int argc,char **argv) {
     assert(argc==5);FILE *f=fopen(argv[1],"rb");assert(f);fseek(f,0,SEEK_END);long n=ftell(f);assert(n>0 && n<=0x8000000);rewind(f);

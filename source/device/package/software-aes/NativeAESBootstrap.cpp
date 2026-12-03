@@ -3,8 +3,58 @@
 // Same late-constructor contract as the qualified sheng/nezha HID provider.
 #include "OriginalAESABI.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/nvram/IONVRAMController.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <string.h>
+
+class NezhaRamNVRAMController : public IONVRAMController {
+    OSDeclareDefaultStructors(NezhaRamNVRAMController)
+    static constexpr uint32_t kMaxBanks = 4;
+    static constexpr uint32_t kBankBytes = 8192;
+    uint8_t _banks[kMaxBanks][kBankBytes];
+    uint32_t _curBank;
+public:
+    bool init(OSDictionary *dict = nullptr) override {
+        if (!IONVRAMController::init(dict)) return false;
+        memset(_banks, 0, sizeof(_banks));
+        _curBank = 0;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *proxy = OSDynamicCast(OSData, chosen->getProperty("nvram-proxy-data"));
+            if (proxy && proxy->getBytesNoCopy()) {
+                uint32_t n = proxy->getLength();
+                if (n > kBankBytes) n = kBankBytes;
+                memcpy(_banks[0], proxy->getBytesNoCopy(), n);
+            }
+            chosen->release();
+        }
+        return true;
+    }
+    IOReturn select(uint32_t bank) override {
+        if (bank >= kMaxBanks) return kIOReturnBadArgument;
+        _curBank = bank;
+        return kIOReturnSuccess;
+    }
+    IOReturn eraseBank(void) override {
+        memset(_banks[_curBank], 0, kBankBytes);
+        return kIOReturnSuccess;
+    }
+    IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) override {
+        if (!buffer || offset > kBankBytes || length > kBankBytes - offset) return kIOReturnBadArgument;
+        memcpy(buffer, _banks[_curBank] + offset, length);
+        return kIOReturnSuccess;
+    }
+    IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) override {
+        if (!buffer || offset > kBankBytes || length > kBankBytes - offset) return kIOReturnBadArgument;
+        memcpy(_banks[_curBank] + offset, buffer, length);
+        return kIOReturnSuccess;
+    }
+    void sync(void) override {}
+};
+OSDefineMetaClassAndStructors(NezhaRamNVRAMController, IONVRAMController)
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -80,5 +130,16 @@ bool NativeAESBootstrap::start(IOService *provider)
     native_aes_bootstrap_status = kIOReturnSuccess;
     native_aes_bootstrap_stage = 11;
     IOLog("SoftwareAES: original parent ABI verified; CBC provider started\n");
+    {
+        auto *nv = new NezhaRamNVRAMController;
+        if (nv && nv->init() && nv->attach(provider) && nv->start(provider)) {
+            nv->setName("NezhaRamNVRAMController");
+            nv->registerService();
+            IOLog("NEZHA NVRAM: volatile RAM IONVRAMController registered (8192B x 4 banks, zero flash writes)\n");
+        } else {
+            if (nv) nv->release();
+            IOLog("NEZHA NVRAM: volatile RAM IONVRAMController registration failed\n");
+        }
+    }
     return true;
 }

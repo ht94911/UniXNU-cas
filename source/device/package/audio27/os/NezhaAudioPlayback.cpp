@@ -149,7 +149,7 @@ extern "C" int na_native_playback_prepare(NaNativePlayback *s,const NaNativePlay
     // Carry the actual037 channel-opening path and diagnostic timing into
     // this first playback candidate; do not silently change DSP bring-up.
     s->assembly.adsp.gpr_initiator=1;
-    s->assembly.adsp.glink_delay_ms=20000;
+    s->assembly.adsp.glink_delay_ms=8000;
     s->assembly.adsp.glink_observe_ms=100;
     r=na_resource_owner_ipcc(&s->inputs.resources,&s->assembly.adsp);if (r) return failed(s,r);
     s->ready=1;return NA_OK;
