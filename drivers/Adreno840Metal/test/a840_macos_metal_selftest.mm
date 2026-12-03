@@ -931,13 +931,9 @@ int main(int argc, const char **argv)
             using FnRetFn = MTLType *(*)(id, SEL);
             SEL selArgs = sel_registerName("arguments");
             SEL selRet = sel_registerName("returnType");
-            id<MTLFunction> csReflFn = [libA newFunctionWithName:@"cs_scale"];
-            REQUIRE(csReflFn != nil, "wave33 fetch cs_scale");
-            FnArgsFn fnArgs = (FnArgsFn)[(id)csReflFn methodForSelector:selArgs];
-            NSArray *csArgs = fnArgs ? fnArgs((id)csReflFn, selArgs) : nil;
-            REQUIRE(csArgs != nil && csArgs.count >= 1u, "wave33 cs_scale -arguments returns buffer binding");
             id<MTLFunction> stitchFn = [libA newFunctionWithName:@"ci_wave33_stitch"];
             REQUIRE(stitchFn != nil, "wave33 fetch [[stitchable]] ci_wave33_stitch");
+            FnArgsFn fnArgs = (FnArgsFn)[(id)stitchFn methodForSelector:selArgs];
             NSArray *stArgs = fnArgs ? fnArgs((id)stitchFn, selArgs) : nil;
             FnRetFn fnRet = (FnRetFn)[(id)stitchFn methodForSelector:selRet];
             MTLType *stRet = fnRet ? fnRet((id)stitchFn, selRet) : nil;
@@ -946,7 +942,10 @@ int main(int argc, const char **argv)
                         (unsigned long)(stRet ? stRet.dataType : 0u));
             REQUIRE(stArgs != nil && stArgs.count == 3u && stRet != nil && stRet.dataType == MTLDataTypeHalf4,
                     "wave33 [[stitchable]] ci_wave33_stitch returns 3 AIR arguments + Half4 returnType");
-            csReflFn = nil;
+            REQUIRE([((MTLArgument *)stArgs[0]).name isEqualToString:@"pixel"] &&
+                    [((MTLArgument *)stArgs[1]).name isEqualToString:@"gain"] &&
+                    [((MTLArgument *)stArgs[2]).name isEqualToString:@"tex"],
+                    "wave33 [[stitchable]] ci_wave33_stitch preserves exact argument names");
             stitchFn = nil;
             cpsoRefl = nil;
             rpsoRefl = nil;
