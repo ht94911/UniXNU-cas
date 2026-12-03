@@ -1612,7 +1612,7 @@
     "source/soc/patches/xnu/native-smp-wide-affinity.patch": "205e59d62e1123d30338138fed02cd10d7b82c73186a05d769e00f98071ae7e0",
     "source/soc/patches/xnu/series": "7e1ac05b1646f56697dd81e628e0c8c74cae7fbc0f7e64fadf9a12424fe0fcfe",
     "source/soc/soc.toml": "9cebcadf2d5a271ceb44ee5fc378ed739cff0e7e5a940007164a9917042fd92f",
-    "source/soc/src/Sm8850Resources.c": "9718722083e19c8ba8dd3b75ae64930f5b0b576ef292c692e665faac055a7c2b",
+    "source/soc/src/Sm8850Resources.c": "d16f253b7a9e6aaed6c46cf60fd92c44fcb1143474d191ca3f8570184a86f3fb",
     "source/soc/src/Sm8850ResourcesNative.cpp": "0f3b7453cf11c59d50ab2cec923699af791f1510d0f6fe95b0f7413e4201b36a",
     "source/soc/tests/dsi-fifo-budget.c": "174b21bf7ef8e78d7c832ea41940da8284c3cdad2ab29353afabc91b544f72ff",
     "source/soc/tests/dsi-fifo-budget.py": "a5c5b322345f797c62d556c9876318091b57c9ad217f36d27e5e0e9f3b6e05d4",
