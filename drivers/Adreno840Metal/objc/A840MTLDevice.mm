@@ -278,6 +278,12 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     std::atomic<uint64_t> _fusedRejectFlush;
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (NSUInteger)gpuCoreCount { return 8u; }
+- (BOOL)isBuiltIn { return YES; }
+- (uint64_t)cmdBufArgsSize { return 48u; }
+- (NSUInteger)featureProfile { return 0u; }
+- (BOOL)supportsVertexAmplification { return NO; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1u; }
 
 + (void)initialize
 {

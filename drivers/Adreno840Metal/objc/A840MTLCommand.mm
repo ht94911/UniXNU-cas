@@ -388,6 +388,11 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     BOOL _executionEnabled;
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bg {
+    _gpuPriority = priority;
+    _backgroundGpuPriority = bg;
+    return YES;
+}
 @synthesize label = _label;
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
@@ -622,8 +627,16 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     uint32_t _mkBlitCount;
     uint32_t _mkCompCount;
     char _mkLastPipe[24];
+    NSMutableDictionary *_userDictionary;
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+- (NSMutableDictionary *)userDictionary {
+    @synchronized(self) {
+        if (!_userDictionary) _userDictionary = [NSMutableDictionary dictionary];
+        return _userDictionary;
+    }
+}
+- (NSDictionary *)profilingResults { return @{}; }
 @synthesize label = _label;
 
 - (instancetype)initWithQueue:(A840MTLCommandQueue *)queue

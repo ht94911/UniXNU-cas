@@ -910,6 +910,11 @@ int main(int argc, const char **argv)
                     [(id)tcb respondsToSelector:@selector(globalTraceObjectID)],
                     "wave31 globalTraceObjectID selector present on encoder/device/cb");
             [tcenc endEncoding];
+            NSMutableDictionary *ud = [(id)tcb userDictionary];
+            REQUIRE(ud != nil && [ud isKindOfClass:[NSMutableDictionary class]], "wave32 userDictionary non-nil mutable");
+            ud[@"wave32_key"] = @"ok";
+            REQUIRE([[(id)tcb userDictionary][@"wave32_key"] isEqualToString:@"ok"], "wave32 userDictionary persists state");
+            REQUIRE([(id)dev gpuCoreCount] == 8u, "wave32 gpuCoreCount == 8");
             cpsoRefl = nil;
             rpsoRefl = nil;
             camHeap = nil;
