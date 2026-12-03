@@ -14,7 +14,7 @@
       "reason": "native-only CI; actual prelink runs locally with reviewed matcher"
     }
   },
-  "device_revision": "091bb3c926ac3aace3dc61f1335ae340f718520c",
+  "device_revision": "e2b882a87e3ac01dbe817e61f9aead2ccb3fa5e2",
   "soc_revision": "unified-cam155-sm8850+spmiV8",
   "xcode": "26.6",
   "files": {
@@ -237,7 +237,7 @@
     "source/device/package/BootWatchdogPolicy.c": "5c8b127ff565181f36802df55f33e11897190e82e9f446e4b96e38d9024983f2",
     "source/device/package/KeyStoreProbe.cpp": "35ff8e97c56fd438158b1fe929c53e52dd027bc18f1b4e0eac8a2fdf662fd933",
     "source/device/package/Kit.toml": "2fb74aad2bd3aea4c81cd640918d1ee3eea3b768fcfbd04c087c5bf5a27918f3",
-    "source/device/package/LegacyDisplayProbe.cpp": "afc6777ce4478d6e06da5779fa6eda54c454c7908caf4cfb45bb332e6fff3972",
+    "source/device/package/LegacyDisplayProbe.cpp": "e2c2840320f920c420469078fa6b2b34c0803a871c578e605d0b941397ab0e8e",
     "source/device/package/Nezha27UsbControl.c": "e98626e8deac532a10020957b2a64540f5092d7751804752e06d2d8715e9982c",
     "source/device/package/NezhaIOS27Pmgr.cpp": "dc943bd7a202d650fceacc0522619e6f7649570c2d11ec32c44ebc4547e89fbe",
     "source/device/package/NezhaJointResources.h": "ccb901c0ed6cefff1ff2e87946cd6992d181547e90ae7541546be991080ed951",
@@ -495,7 +495,7 @@
     "source/device/package/audio27/platform/AudioPdMapper.h": "8e1ad9fffe3fed0c1d7d0349b406250c59836014e2e166ef7fd5f0d0fb838424",
     "source/device/package/audio27/platform/AudioPlaybackInputs.c": "cc08c15f4fefc1f6ab168f1540d798932ecc6026fa8ecbf2cf0760aa4b0d3d8e",
     "source/device/package/audio27/platform/AudioPlaybackInputs.h": "719b9e095cea2b3349bf0b4bcec7a7816b243c405d72501c521ac0442703d1a4",
-    "source/device/package/audio27/platform/AudioResourceOwner.c": "5641a12cec5887710db4ce03fc0c222b7ab0625018c7f31c1390ddcfee15d6ea",
+    "source/device/package/audio27/platform/AudioResourceOwner.c": "1de77f0cef76964cb0413dd0f64162abbbd6330bb4234de5949813f6251f8d32",
     "source/device/package/audio27/platform/AudioResourceOwner.h": "ba78d958bd6ebda1d3557d1365ff8a4a40458972e2c49ec9eb1d03d62c286b73",
     "source/device/package/audio27/platform/AudioResourceProbe.c": "0f75748e62e77fcefdba443cd8399450c23eda6f4f0bee9adc27f7f7de09cd49",
     "source/device/package/audio27/platform/AudioResourceProbe.h": "dfbbea451791c28f4ec3dcbfa80bfbb336fc404246c059410b5d2b44a3cb63f3",

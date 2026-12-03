@@ -405,6 +405,14 @@ extern "C" unsigned native_legacy_state_words(char *out,unsigned cap) {
         words[0],words[1],words[2],words[3],native_legacy_pm_stage,native_legacy_pm_calls,native_legacy_pm_callbacks,(unsigned)native_legacy_pm_status);
     return n>0?(unsigned)n<cap?(unsigned)n:cap-1:0;
 }
+extern "C" int nezha_display_screen_state(uint32_t *out) {
+    if (!out) return -1;
+    const unsigned char *object=reinterpret_cast<const unsigned char *>(native_legacy_object);
+    if (!object || native_legacy_stage!=10 || native_legacy_released) return -1;
+    const uint32_t powered=__atomic_load_n(reinterpret_cast<const uint32_t *>(object+0x1c10),__ATOMIC_ACQUIRE);
+    *out=powered?1u:0u;
+    return 0;
+}
 extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     unsigned at=0;out[0]=0;
     for(unsigned c=0;c<seenClientCount && at+120<cap;++c) {

@@ -39,6 +39,25 @@ int na_resource_owner_smmu(NaResourceOwner *o,NaSmmuOwner *smmu) {
     smmu->config_context=o;smmu->enter=enter;smmu->leave=leave;
     return NA_OK;
 }
+static int enter_sensor(void *v,uint64_t lease) {
+    NaResourceOwner *o=v;
+    if (o->error || lease!=o->sensor_smmu_lease) return NA_OWNERSHIP;
+    int r=sm8850_resource_enter(o->common,NaResourceSensorSmmu,AUDIO_OWNER,lease);if (r) return error(r);
+    if (!o->sensor_smmu_attempted) {
+        r=sm8850_smmu_check_assignment(o->common,&o->sensor_assignment);
+        if (r) {sm8850_resource_leave(o->common);return fail(o,r);}
+        o->sensor_smmu_attempted=1;
+    }
+    return NA_OK;
+}
+int na_resource_owner_sensor_smmu(NaResourceOwner *o,NaSmmuOwner *smmu) {
+    if (!o || !o->common || !smmu || o->sensor_smmu_lease || o->error) return NA_ARGUMENT;
+    int r=sm8850_resource_acquire(o->common,NaResourceSensorSmmu,AUDIO_OWNER,&o->sensor_smmu_lease);if (r) return error(r);
+    smmu->lease=o->sensor_smmu_lease;smmu->bank=o->sensor_assignment.bank;smmu->asid=o->sensor_assignment.asid;
+    memcpy(smmu->stream_slot,o->sensor_assignment.slot,sizeof smmu->stream_slot);
+    smmu->config_context=o;smmu->enter=enter_sensor;smmu->leave=leave;
+    return NA_OK;
+}
 static int acquire(void *v,uint32_t kind,uint64_t *lease) {
     NaResourceOwner *o=v;
     if (!lease || kind>NaPowerTcs || o->error) return NA_OWNERSHIP;
