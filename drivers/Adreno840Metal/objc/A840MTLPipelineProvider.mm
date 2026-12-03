@@ -1513,13 +1513,35 @@ static NSArray *a840ReflArguments(NSArray *bindings)
     os_unfair_lock_lock(&_argLock);
     if (!_argumentsRead) {
         NSData *libData = _ownerLibrary.metallibData;
-        bool found = false;
-        NSDictionary *pub = a840PublicFunctionArguments(
-            static_cast<const uint8_t *>(libData.bytes), libData.length,
-            _sourceName ?: _specializedName, &found);
-        if (found && pub) {
-            if (pub[@"bindings"]) _argumentList = a840ReflArguments(pub[@"bindings"]);
-            _publicReturnType = a840PublicMetaType(pub[@"returnType"]);
+        NSString *fnName = _sourceName ?: _specializedName;
+        if (libData.length > 0u && fnName.length > 0u) {
+            const uint8_t *rawBytes = static_cast<const uint8_t *>(libData.bytes);
+            size_t sliceOff = 0u, sliceLen = libData.length;
+            if (!nmb_extract_air_slice(rawBytes, libData.length, &sliceOff, &sliceLen)) {
+                sliceOff = 0u;
+                sliceLen = libData.length;
+            }
+            bool found = false;
+            NSDictionary *pub = a840PublicFunctionArguments(
+                rawBytes + sliceOff, sliceLen, fnName, &found);
+            if (found && pub) {
+                if (pub[@"bindings"]) _argumentList = a840ReflArguments(pub[@"bindings"]);
+                _publicReturnType = a840PublicMetaType(pub[@"returnType"]);
+            } else if (!found) {
+                /* Wave 33: fall back to AIR !air.visible stitching metadata + resource reflection
+                 * (required by CoreImage CIKernelReflection::consolidate in PortraitFilters / cameracaptured). */
+                char *jsonStr = nmb_reflect_function_json(rawBytes, libData.length, fnName.UTF8String);
+                if (jsonStr) {
+                    NSData *jdata = [NSData dataWithBytes:jsonStr length:std::strlen(jsonStr)];
+                    nmb_string_free(jsonStr);
+                    id parsed = [NSJSONSerialization JSONObjectWithData:jdata options:0 error:nil];
+                    if ([parsed isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *dict = (NSDictionary *)parsed;
+                        if (dict[@"bindings"]) _argumentList = a840ReflArguments(dict[@"bindings"]);
+                        if (dict[@"returnType"]) _publicReturnType = a840PublicMetaType(dict[@"returnType"]);
+                    }
+                }
+            }
         }
         _argumentsRead = YES;
     }

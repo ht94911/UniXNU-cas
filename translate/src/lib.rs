@@ -3343,6 +3343,468 @@ pub unsafe extern "C" fn nmb_reflect_render_json(
     })
 }
 
+
+/* Wave 33: AIR !air.visible stitching metadata + fallback per-function resource reflection
+ * (fixes CoreImage CIKernelReflection::consolidate SIGTRAP in cameracaptured / PortraitFilters). */
+mod air_fn_meta {
+    use super::json_push_str;
+    use metal2vulkan_air::{
+        budget::{Budget, Meter},
+        container::{self, FunctionStage, Library},
+        ir::{Const, FuncId, Md, MdId, Module},
+    };
+    use std::fmt::Write;
+
+    enum TypeDesc {
+        Scalar(u64),
+        Texture {
+            element_type: u64,
+            texture_type: u64,
+            access: u64,
+            depth: bool,
+        },
+        Struct {
+            type_name: String,
+            members: Vec<StructField>,
+        },
+        Pointer {
+            element_type: u64,
+            access: u64,
+            alignment: u64,
+            size: u64,
+            arg_buf: bool,
+            element: Box<TypeDesc>,
+        },
+    }
+
+    struct StructField {
+        name: String,
+        offset: u64,
+        data_type: u64,
+        details: TypeDesc,
+    }
+
+    impl TypeDesc {
+        fn data_type(&self) -> u64 {
+            match self {
+                TypeDesc::Scalar(k) => *k,
+                TypeDesc::Texture { .. } => 58,
+                TypeDesc::Struct { .. } => 1,
+                TypeDesc::Pointer { .. } => 60,
+            }
+        }
+
+        fn push_attach_field(&self, out: &mut String) {
+            match self {
+                TypeDesc::Struct { .. } => {
+                    out.push_str(",\"struct\":");
+                    self.push_json(out);
+                }
+                TypeDesc::Texture { .. } => {
+                    out.push_str(",\"texture\":");
+                    self.push_json(out);
+                }
+                TypeDesc::Pointer { .. } => {
+                    out.push_str(",\"pointer\":");
+                    self.push_json(out);
+                }
+                TypeDesc::Scalar(_) => {}
+            }
+        }
+
+        fn push_json(&self, out: &mut String) {
+            match self {
+                TypeDesc::Scalar(k) => {
+                    let _ = write!(out, "{{\"dataType\":{}}}", k);
+                }
+                TypeDesc::Texture {
+                    element_type,
+                    texture_type,
+                    access,
+                    depth,
+                } => {
+                    let _ = write!(
+                        out,
+                        "{{\"dataType\":58,\"elementType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}",
+                        element_type,
+                        texture_type,
+                        access,
+                        if *depth { "true" } else { "false" }
+                    );
+                }
+                TypeDesc::Struct { type_name, members } => {
+                    out.push_str("{\"dataType\":1,\"typeName\":");
+                    json_push_str(out, type_name);
+                    out.push_str(",\"members\":[");
+                    for (i, m) in members.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str("{\"name\":");
+                        json_push_str(out, &m.name);
+                        let _ = write!(
+                            out,
+                            ",\"offset\":{},\"dataType\":{},\"argumentIndex\":0,\"details\":",
+                            m.offset, m.data_type
+                        );
+                        m.details.push_json(out);
+                        m.details.push_attach_field(out);
+                        out.push('}');
+                    }
+                    out.push_str("]}");
+                }
+                TypeDesc::Pointer {
+                    element_type,
+                    access,
+                    alignment,
+                    size,
+                    arg_buf,
+                    element,
+                } => {
+                    let _ = write!(
+                        out,
+                        "{{\"dataType\":60,\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}",
+                        element_type,
+                        access,
+                        alignment,
+                        size,
+                        if *arg_buf { "true" } else { "false" }
+                    );
+                    element.push_attach_field(out);
+                    out.push('}');
+                }
+            }
+        }
+    }
+
+    fn md_node(module: &Module, id: MdId) -> Result<&[Option<MdId>], String> {
+        match module.md(id) {
+            Some(Md::Node { ops, .. }) => Ok(ops),
+            _ => Err("function metadata is not a node".into()),
+        }
+    }
+
+    fn md_child(ops: &[Option<MdId>], index: usize) -> Result<MdId, String> {
+        ops.get(index)
+            .copied()
+            .flatten()
+            .ok_or_else(|| "function metadata operand missing".into())
+    }
+
+    fn md_str<'a>(module: &'a Module, id: MdId) -> Result<&'a str, String> {
+        match module.md(id) {
+            Some(Md::String(symbol)) => std::str::from_utf8(
+                module
+                    .symbols()
+                    .get(*symbol)
+                    .ok_or("metadata symbol missing")?,
+            )
+            .map_err(|_| "function metadata string is not UTF-8".into()),
+            _ => Err("function metadata is not a string".into()),
+        }
+    }
+
+    fn md_int(module: &Module, id: MdId) -> Result<u64, String> {
+        match module.md(id) {
+            Some(Md::Value(value)) => match module.consts().get(*value).map(|c| &c.value) {
+                Some(Const::Int(v)) => Ok(*v),
+                _ => Err("function metadata is not an integer".into()),
+            },
+            _ => Err("function metadata is not a value".into()),
+        }
+    }
+
+    fn scalar_kind(tag: &str) -> Option<u64> {
+        Some(match tag {
+            "air.float_type" => 3,
+            "air.half_type" => 16,
+            "air.int_type" => 29,
+            "air.uint_type" => 33,
+            "air.short_type" => 37,
+            "air.ushort_type" => 41,
+            "air.char_type" => 45,
+            "air.uchar_type" => 49,
+            "air.bool_type" => 53,
+            "air.long_type" => 81,
+            "air.ulong_type" => 85,
+            "air.sampler_type" => 59,
+            _ => return None,
+        })
+    }
+
+    fn parse_descriptor(
+        module: &Module,
+        id: MdId,
+        meter: &mut Meter,
+        depth: u64,
+    ) -> Result<TypeDesc, String> {
+        meter.tick(1).map_err(|e| e.to_string())?;
+        if depth > 64 {
+            return Err("function type nesting exceeds AIR layout limit".into());
+        }
+        let ops = md_node(module, id)?;
+        let tag = md_str(module, md_child(ops, 0)?)?;
+        let size = md_int(module, md_child(ops, 1)?)?;
+        let alignment = md_int(module, md_child(ops, 2)?)?;
+        if let Some(kind) = scalar_kind(tag) {
+            return Ok(TypeDesc::Scalar(kind));
+        }
+        if tag == "air.vector_type" || tag == "air.matrix_type" {
+            let element = parse_descriptor(module, md_child(ops, 4)?, meter, depth + 1)?;
+            let kind = element.data_type();
+            let columns = md_int(module, md_child(ops, 5)?)?;
+            let value = if tag == "air.vector_type" {
+                if !(2..=4).contains(&columns)
+                    || !matches!(kind, 3 | 16 | 29 | 33 | 37 | 41 | 45 | 49 | 53 | 81 | 85)
+                {
+                    return Err("function vector type is unsupported".into());
+                }
+                kind + columns - 1
+            } else {
+                let rows = md_int(module, md_child(ops, 6)?)?;
+                if !(2..=4).contains(&columns) || !(2..=4).contains(&rows) || !matches!(kind, 3 | 16)
+                {
+                    return Err("function matrix type is unsupported".into());
+                }
+                (if kind == 3 { 7 } else { 20 }) + (columns - 2) * 3 + rows - 2
+            };
+            return Ok(TypeDesc::Scalar(value));
+        }
+        if tag == "air.texture_2d_type" || tag == "air.texture_1d_type" || tag == "air.texture_3d_type" || tag == "air.texture_cube_type" {
+            let element = parse_descriptor(module, md_child(ops, 4)?, meter, depth + 1)?;
+            let access = match md_str(module, md_child(ops, 5)?)? {
+                "sample" | "read" => 0,
+                "write" => 1,
+                "read_write" => 2,
+                _ => return Err("function texture access is unsupported".into()),
+            };
+            let tex_type = match tag {
+                "air.texture_1d_type" => 0,
+                "air.texture_2d_type" => 2,
+                "air.texture_cube_type" => 5,
+                "air.texture_3d_type" => 7,
+                _ => 2,
+            };
+            return Ok(TypeDesc::Texture {
+                element_type: element.data_type(),
+                texture_type: tex_type,
+                access,
+                depth: false,
+            });
+        }
+        if tag == "air.struct_type" {
+            let name = md_str(module, md_child(ops, 4)?)?.to_string();
+            let fields = md_node(module, md_child(ops, 5)?)?;
+            let mut members = Vec::new();
+            for fid in fields.iter().copied().flatten() {
+                meter.tick(1).map_err(|e| e.to_string())?;
+                let field = md_node(module, fid)?;
+                if md_str(module, md_child(field, 0)?)? != "air.record_field" {
+                    return Err("function struct field unsupported".into());
+                }
+                let offset = md_int(module, md_child(field, 1)?)?;
+                let details = parse_descriptor(module, md_child(field, 3)?, meter, depth + 1)?;
+                let fname = md_str(module, md_child(field, 4)?)?.to_string();
+                let dt = details.data_type();
+                members.push(StructField {
+                    name: fname,
+                    offset,
+                    data_type: dt,
+                    details,
+                });
+            }
+            return Ok(TypeDesc::Struct {
+                type_name: name,
+                members,
+            });
+        }
+        if tag == "air.lvalue_reference_type" {
+            let elem_id = md_child(ops, 4)?;
+            let element = parse_descriptor(module, elem_id, meter, depth + 1)?;
+            let elem_ops = md_node(module, elem_id)?;
+            let elem_size = md_int(module, md_child(elem_ops, 1)?)?;
+            let elem_align = md_int(module, md_child(elem_ops, 2)?)?;
+            let et = element.data_type();
+            return Ok(TypeDesc::Pointer {
+                element_type: et,
+                access: 0,
+                alignment: elem_align,
+                size: elem_size,
+                arg_buf: false,
+                element: Box::new(element),
+            });
+        }
+        if tag == "air.imageblock_type" {
+            let element = parse_descriptor(module, md_child(ops, 5)?, meter, depth + 1)?;
+            return Ok(TypeDesc::Pointer {
+                element_type: 1,
+                access: 0,
+                alignment,
+                size,
+                arg_buf: false,
+                element: Box::new(element),
+            });
+        }
+        Err(format!("unsupported function type descriptor {tag}"))
+    }
+
+    fn parse_stitching_type(module: &Module, id: MdId, meter: &mut Meter) -> Result<TypeDesc, String> {
+        let ops = md_node(module, id)?;
+        if md_str(module, md_child(ops, 0)?)? != "air.stitching_type" {
+            return Err("function stitching type missing".into());
+        }
+        parse_descriptor(module, md_child(ops, 1)?, meter, 0)
+    }
+
+    fn md_func_id(module: &Module, id: MdId) -> Option<FuncId> {
+        match module.md(id)? {
+            Md::Value(c) => match module.consts().get(*c)?.value {
+                Const::FuncAddr(f) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn visible_stitching_json(bytes: &[u8], name: &str) -> Result<Option<String>, String> {
+        let Library::Metallib(library) = container::parse(bytes).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let matches: Vec<_> = library.functions.iter().filter(|f| f.name == name).collect();
+        if matches.len() != 1 {
+            return Ok(None);
+        }
+        let function = matches[0];
+        if function.stage != FunctionStage::Visible {
+            return Ok(None);
+        }
+        let budget = Budget::standard();
+        let mut meter = Meter::new(&budget);
+        let decoded = metal2vulkan_air::decode(function.bitcode, &mut meter).map_err(|e| e.to_string())?;
+        let module = &decoded.module;
+        for list in module.named_md() {
+            if module.symbols().get(list.name) != Some(b"air.visible".as_slice()) {
+                continue;
+            }
+            for id in list.ops.iter().copied() {
+                let entry = md_node(module, id)?;
+                let Some(f) = entry.first().copied().flatten().and_then(|i| md_func_id(module, i)) else {
+                    continue;
+                };
+                if module.func(f).and_then(|fn_def| module.symbols().get(fn_def.name))
+                    != Some(name.as_bytes())
+                {
+                    continue;
+                }
+                let Some(stitch_id) = entry.get(3).copied().flatten() else {
+                    return Ok(None);
+                };
+                let stitching = md_node(module, stitch_id)?;
+                if md_str(module, md_child(stitching, 0)?)? != "air.stitching_info" {
+                    return Err("function stitching metadata missing".into());
+                }
+                let mut out = String::from("{");
+                if let Some(ret_id) = stitching.get(1).copied().flatten() {
+                    let rt = parse_stitching_type(module, ret_id, &mut meter)?;
+                    out.push_str("\"returnType\":");
+                    rt.push_json(&mut out);
+                    out.push(',');
+                }
+                out.push_str("\"bindings\":[");
+                for (arg_idx, arg_id) in stitching.iter().skip(2).copied().flatten().enumerate() {
+                    if arg_idx > 0 {
+                        out.push(',');
+                    }
+                    let argument = md_node(module, arg_id)?;
+                    if md_str(module, md_child(argument, 0)?)? != "air.stitching_argument" {
+                        return Err("function stitching argument missing".into());
+                    }
+                    let kind = parse_stitching_type(module, md_child(argument, 1)?, &mut meter)?;
+                    let arg_name = argument
+                        .get(2)
+                        .copied()
+                        .flatten()
+                        .map(|i| md_str(module, i))
+                        .transpose()?
+                        .unwrap_or("");
+                    out.push_str("{\"name\":");
+                    json_push_str(&mut out, arg_name);
+                    match &kind {
+                        TypeDesc::Texture {
+                            element_type,
+                            texture_type,
+                            access,
+                            depth,
+                        } => {
+                            let _ = write!(
+                                out,
+                                ",\"type\":2,\"index\":0,\"access\":{},\"used\":true,\"argument\":false,\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":1}},\"publicType\":",
+                                access,
+                                texture_type,
+                                element_type,
+                                if *depth { "true" } else { "false" }
+                            );
+                        }
+                        TypeDesc::Scalar(59) => {
+                            out.push_str(",\"type\":3,\"index\":0,\"access\":0,\"used\":true,\"argument\":false,\"publicType\":");
+                        }
+                        TypeDesc::Pointer { .. } => {
+                            out.push_str(",\"type\":28,\"index\":0,\"access\":0,\"used\":true,\"argument\":false,\"publicType\":");
+                        }
+                        TypeDesc::Struct { .. } => {
+                            out.push_str(",\"type\":29,\"index\":0,\"access\":0,\"used\":true,\"argument\":false,\"publicType\":");
+                        }
+                        _ => {
+                            out.push_str(",\"type\":18,\"index\":0,\"access\":0,\"used\":true,\"argument\":false,\"publicType\":");
+                        }
+                    }
+                    kind.push_json(&mut out);
+                    out.push('}');
+                }
+                out.push_str("]}");
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// # Safety
+/// `bytes` holds `len` bytes, `fn_name` is a NUL-terminated C string.
+/// Pointer returned must be freed with `nmb_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_reflect_function_json(
+    bytes: *const u8,
+    len: usize,
+    fn_name: *const c_char,
+) -> *mut c_char {
+    ffi(ptr::null_mut(), || {
+        if bytes.is_null() || len == 0 {
+            return Err(c"metallib bytes are required".into());
+        }
+        let name = unsafe { name_arg(fn_name) }?;
+        let raw = unsafe { slice::from_raw_parts(bytes, len) };
+        let (off, slen) = air_slice(raw).unwrap_or((0, raw.len()));
+        let slice_bytes = &raw[off..off + slen];
+        if let Ok(Some(json)) = air_fn_meta::visible_stitching_json(slice_bytes, name) {
+            return Ok(cstring_into_raw(json)?);
+        }
+        let library = Library::parse(slice_bytes).map_err(|_| c"function reflection library parse failed")?;
+        let function = library.function(name).map_err(|_| c"function reflection lookup failed")?;
+        let budget = Budget::default();
+        let Some(refl) = function
+            .reflection(&budget)
+            .map_err(|_| c"function reflection failed")?
+        else {
+            return Ok(ptr::null_mut());
+        };
+        let mut json = String::from("{\"bindings\":");
+        json_push_bindings(&mut json, refl.bindings());
+        json.push('}');
+        Ok(cstring_into_raw(json)?)
+    })
+}
+
 /// # Safety
 /// Must be NULL or a pointer previously returned by `nmb_reflect_*_json`.
 #[no_mangle]

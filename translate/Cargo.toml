@@ -9,3 +9,4 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 metal2vulkan = { path = "/home/hua/nezha-work/ios27/adreno840-native/.cache/refs/metal2vulkan-v2/crates/metal2vulkan", default-features = false }
+metal2vulkan-air = { path = "/home/hua/nezha-work/ios27/adreno840-native/.cache/refs/metal2vulkan-v2/crates/metal2vulkan-air" }

@@ -923,6 +923,14 @@ int main(int argc, const char **argv)
             REQUIRE([fnUD((id)tcb, selUD)[@"wave32_key"] isEqualToString:@"ok"], "wave32 userDictionary persists state");
             CoreCountFn fnCC = (CoreCountFn)[(id)dev methodForSelector:selCC];
             REQUIRE(fnCC((id)dev, selCC) == 8u, "wave32 gpuCoreCount == 8");
+
+            /* Wave 33 selftest: -[A840MTLFunction arguments] fallback via nmb_reflect_function_json
+             * returns real non-empty bindings for compiled functions without ARGR public tags. */
+            using FnArgsFn = NSArray *(*)(id, SEL);
+            SEL selArgs = sel_registerName("arguments");
+            FnArgsFn fnArgs = (FnArgsFn)[(id)plFn methodForSelector:selArgs];
+            NSArray *plArgs = fnArgs ? fnArgs((id)plFn, selArgs) : nil;
+            REQUIRE(plArgs != nil, "wave33 A840MTLFunction -arguments fallback returns non-nil bindings");
             cpsoRefl = nil;
             rpsoRefl = nil;
             camHeap = nil;

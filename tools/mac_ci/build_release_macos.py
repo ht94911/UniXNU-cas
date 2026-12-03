@@ -815,8 +815,14 @@ def build_rust_translate(repo: Path, m2v_dir: Path, work: Path, target: str,
     cargo_toml = build_src / "Cargo.toml"
     text = cargo_toml.read_text(encoding="utf-8")
     crate_path = (m2v_dir / "crates/metal2vulkan").resolve()
+    air_crate_path = (m2v_dir / "crates/metal2vulkan-air").resolve()
     text = re.sub(
-        r"metal2vulkan\s*=\s*\{[^}]*\}",
+        r"metal2vulkan-air\s*=\s*\{[^}]*\}",
+        f'metal2vulkan-air = {{ path = {json.dumps(str(air_crate_path))} }}',
+        text,
+    )
+    text = re.sub(
+        r"(?<!-)metal2vulkan\s*=\s*\{[^}]*\}",
         f'metal2vulkan = {{ path = {json.dumps(str(crate_path))}, default-features = false }}',
         text,
     )

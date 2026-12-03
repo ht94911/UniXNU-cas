@@ -1515,6 +1515,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     BOOL _dirtyFullPass;
     BOOL _passHasUavWrite;
     BOOL _mkIsolateMsaa;
+    BOOL _mkDidSplitSysmem;
     BOOL _mkOrigHasResolve;
     uint8_t _mkOrigColorStore[A840_MAX_COLOR_TARGETS];
 }
@@ -2102,8 +2103,18 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
         a840_rt_render_destroy(_native);
         _native = nullptr;
     }
-    if (__builtin_expect(_mkIsolateMsaa && _mkOrigHasResolve && _drawCount > 0u, 0) && self.command.wantsRaw) {
+    /* Wave 33: only run deferred MSAA resolve when SYSMEM single-draw isolation actually split the pass!
+     * Wave 31 left draw-splitting inside isMapKitProcess() while enabling _mkIsolateMsaa globally, which
+     * caused non-MapKit GMEM MSAA passes (e.g. MercuryPosterExtension lockscreen wallpaper) to run a
+     * second CLEAR(black) pass that overwrote the resolved wallpaper texture with solid black. */
+    if (__builtin_expect(_mkDidSplitSysmem && _mkOrigHasResolve && _drawCount > 0u, 0) && self.command.wantsRaw) {
         _pendingPassDesc.has_msaa_resolve = true;
+        for (uint32_t ci = 0u; ci < A840_MAX_COLOR_TARGETS; ++ci) {
+            _pendingPassDesc.color_clear[ci] = false;
+            if (_pendingPassDesc.color_targets[ci]) {
+                _pendingPassDesc.color_load_action[ci] = A840_RT_LOAD_LOAD;
+            }
+        }
         std::memcpy(_pendingPassDesc.color_store_action, _mkOrigColorStore, sizeof(_mkOrigColorStore));
         if ([self ensureNativePassStartedForDraw:NO isFetchedColor:NO] && _native) {
             (void)a840_rt_render_end_pass(_native);
@@ -2990,7 +3001,9 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
                                   ? ((A840MTLRenderPipelineState *)_pipeline).label.UTF8String
                                   : nullptr;
             [self.command noteMkDrawIndexed:(draw.index_type != A840_INDEX_NONE) label:lbl];
-            if (_mkIsolateMsaa && _native && !a840_rt_render_is_gmem(_native)) {
+        }
+        if (__builtin_expect(_mkIsolateMsaa, 0) && _native && !a840_rt_render_is_gmem(_native)) {
+            _mkDidSplitSysmem = YES;
                 if (_mkOrigHasResolve) {
                     for (uint32_t ci = 0u; ci < _colorTextureCount && ci < A840_MAX_COLOR_TARGETS; ++ci) {
                         (void)a840_rt_render_set_color_store_action(_native, ci, A840_RT_STORE_STORE);
@@ -3016,9 +3029,8 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
                 _pendingPassDesc.depth_clear = false;
                 if (_pendingPassDesc.depth_target) _pendingPassDesc.depth_load_action = A840_RT_LOAD_LOAD;
                 _pendingPassDesc.stencil_clear = false;
-                if (_pendingPassDesc.stencil_target) _pendingPassDesc.stencil_load_action = A840_RT_LOAD_LOAD;
-                _pendingPassDesc.has_msaa_resolve = false;
-            }
+            if (_pendingPassDesc.stencil_target) _pendingPassDesc.stencil_load_action = A840_RT_LOAD_LOAD;
+            _pendingPassDesc.has_msaa_resolve = false;
         }
         if (__builtin_expect(a840diag::isIconServicesProcess(), 0) && _drawCount == 0u) {
             static std::atomic<uint32_t> sIcoLog{0u};

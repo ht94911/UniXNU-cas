@@ -394,6 +394,9 @@ char *nmb_reflect_render_json(const NmbDevice *dev,
                               size_t fs_constant_count,
                               const NmbRenderPipelineDescV3 *desc);
 
+/* Wave 33: Per-function reflection JSON (AIR !air.visible stitching metadata + fallback resource reflection). */
+char *nmb_reflect_function_json(const uint8_t *bytes, size_t len, const char *fn_name);
+
 void nmb_string_free(char *text);
 
 #ifdef __cplusplus
