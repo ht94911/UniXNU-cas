@@ -910,11 +910,19 @@ int main(int argc, const char **argv)
                     [(id)tcb respondsToSelector:@selector(globalTraceObjectID)],
                     "wave31 globalTraceObjectID selector present on encoder/device/cb");
             [tcenc endEncoding];
-            NSMutableDictionary *ud = [(id)tcb userDictionary];
+            using UserDictFn = NSMutableDictionary *(*)(id, SEL);
+            using CoreCountFn = NSUInteger (*)(id, SEL);
+            SEL selUD = @selector(userDictionary);
+            SEL selCC = @selector(gpuCoreCount);
+            REQUIRE([(id)tcb respondsToSelector:selUD], "wave32 userDictionary selector present");
+            REQUIRE([(id)dev respondsToSelector:selCC], "wave32 gpuCoreCount selector present");
+            UserDictFn fnUD = (UserDictFn)[(id)tcb methodForSelector:selUD];
+            NSMutableDictionary *ud = fnUD((id)tcb, selUD);
             REQUIRE(ud != nil && [ud isKindOfClass:[NSMutableDictionary class]], "wave32 userDictionary non-nil mutable");
             ud[@"wave32_key"] = @"ok";
-            REQUIRE([[(id)tcb userDictionary][@"wave32_key"] isEqualToString:@"ok"], "wave32 userDictionary persists state");
-            REQUIRE([(id)dev gpuCoreCount] == 8u, "wave32 gpuCoreCount == 8");
+            REQUIRE([fnUD((id)tcb, selUD)[@"wave32_key"] isEqualToString:@"ok"], "wave32 userDictionary persists state");
+            CoreCountFn fnCC = (CoreCountFn)[(id)dev methodForSelector:selCC];
+            REQUIRE(fnCC((id)dev, selCC) == 8u, "wave32 gpuCoreCount == 8");
             cpsoRefl = nil;
             rpsoRefl = nil;
             camHeap = nil;
