@@ -1331,7 +1331,7 @@
     "source/device/package/power27/vendor/qcom/power_qcom_prefix.h": "418b6f6a10a44717c7fd0530871a6503d2e4d0f8461260a7bfba97d9186c0cb3",
     "source/device/package/power27/vendor/usb/QcomUsbDiagnostic.h": "f2d71382fed5f6b763ac89912c4245344ad7bac0f0e88721cd08d02d28d28c1f",
     "source/device/package/power27/vendor/usb/provenance.json": "a83431b012cc59cc234f51277197568ecc66d4026c7ac3d34aa067b8c43521d0",
-    "source/device/package/software-aes/NativeAESBootstrap.cpp": "de40e87bfcdfbe66a58e0e29687588240c54d9cb23e85962dda420e4ae12a2bc",
+    "source/device/package/software-aes/NativeAESBootstrap.cpp": "47d7dac96a58d61c118959081e15a61b38d939e5958e8adcfc1bfe3384cf6d0e",
     "source/device/patches/xnu-12377/appsync-arm64-default-jop.patch": "18ad02bb13da54677b2a1382eb83f12fd192baefd2c9b257e9a473844b4b654c",
     "source/device/patches/xnu-12377/appsync-arm64-user-jop.patch": "09904a9e97a5f5885bb65a7adcb087aea133d1308f5f10da386c729973fef8e2",
     "source/device/patches/xnu-12377/appsync-data-volume.patch": "786e9ab7bf1259d5d721b13186e292c7c76513993d9462bf72df5c964befafcc",

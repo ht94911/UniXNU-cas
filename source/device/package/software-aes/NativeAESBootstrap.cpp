@@ -10,46 +10,47 @@
 #include <mach/kmod.h>
 #include <string.h>
 
+static constexpr uint32_t kNezhaRamNvramMaxBanks = 4;
+static constexpr uint32_t kNezhaRamNvramBankBytes = 8192;
+static uint8_t gNezhaRamNvramBanks[kNezhaRamNvramMaxBanks][kNezhaRamNvramBankBytes];
+
 class NezhaRamNVRAMController : public IONVRAMController {
     OSDeclareDefaultStructors(NezhaRamNVRAMController)
-    static constexpr uint32_t kMaxBanks = 4;
-    static constexpr uint32_t kBankBytes = 8192;
-    uint8_t _banks[kMaxBanks][kBankBytes];
     uint32_t _curBank;
 public:
     bool init(OSDictionary *dict = nullptr) override {
         if (!IONVRAMController::init(dict)) return false;
-        memset(_banks, 0, sizeof(_banks));
+        memset(gNezhaRamNvramBanks, 0, sizeof(gNezhaRamNvramBanks));
         _curBank = 0;
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
         if (chosen) {
             OSData *proxy = OSDynamicCast(OSData, chosen->getProperty("nvram-proxy-data"));
             if (proxy && proxy->getBytesNoCopy()) {
                 uint32_t n = proxy->getLength();
-                if (n > kBankBytes) n = kBankBytes;
-                memcpy(_banks[0], proxy->getBytesNoCopy(), n);
+                if (n > kNezhaRamNvramBankBytes) n = kNezhaRamNvramBankBytes;
+                memcpy(gNezhaRamNvramBanks[0], proxy->getBytesNoCopy(), n);
             }
             chosen->release();
         }
         return true;
     }
     IOReturn select(uint32_t bank) override {
-        if (bank >= kMaxBanks) return kIOReturnBadArgument;
+        if (bank >= kNezhaRamNvramMaxBanks) return kIOReturnBadArgument;
         _curBank = bank;
         return kIOReturnSuccess;
     }
     IOReturn eraseBank(void) override {
-        memset(_banks[_curBank], 0, kBankBytes);
+        memset(gNezhaRamNvramBanks[_curBank], 0, kNezhaRamNvramBankBytes);
         return kIOReturnSuccess;
     }
     IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) override {
-        if (!buffer || offset > kBankBytes || length > kBankBytes - offset) return kIOReturnBadArgument;
-        memcpy(buffer, _banks[_curBank] + offset, length);
+        if (!buffer || offset > kNezhaRamNvramBankBytes || length > kNezhaRamNvramBankBytes - offset) return kIOReturnBadArgument;
+        memcpy(buffer, gNezhaRamNvramBanks[_curBank] + offset, length);
         return kIOReturnSuccess;
     }
     IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) override {
-        if (!buffer || offset > kBankBytes || length > kBankBytes - offset) return kIOReturnBadArgument;
-        memcpy(_banks[_curBank] + offset, buffer, length);
+        if (!buffer || offset > kNezhaRamNvramBankBytes || length > kNezhaRamNvramBankBytes - offset) return kIOReturnBadArgument;
+        memcpy(gNezhaRamNvramBanks[_curBank] + offset, buffer, length);
         return kIOReturnSuccess;
     }
     void sync(void) override {}
