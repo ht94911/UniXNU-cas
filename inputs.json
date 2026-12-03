@@ -14,7 +14,7 @@
       "reason": "native-only CI; actual prelink runs locally with reviewed matcher"
     }
   },
-  "device_revision": "cd029a68bc095bd883c25c38446f8dc235d7d745",
+  "device_revision": "4651f4ebb4d9760fba422e5f0a57668b97257281",
   "soc_revision": "unified-cam155-sm8850+spmiV8",
   "xcode": "26.6",
   "files": {
@@ -1623,7 +1623,7 @@
     "source/software-aes/README.md": "fb6af9b196316b4a39aa504e3ff92ebbaa7b6a0bb005c35f27bc360490dd52a4",
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
     "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-trim-dev-tests.patch": "152feb9004c3be5c4f79f054b5c41e51ad4a76c66946ad4cac4dbe2501d45917"
+    "source/device/patches/xnu-12377/zzzzzz-nezha-trim-dev-tests.patch": "fefac5cad2f4cec0e36716691ef72c96865177094e224d2c2d210f38ed1ce07d"
   },
   "artifacts_source": "ht94911/UniXNU-cas@tmp/nezha-metal-plugin-018-20261028:ci/xnu/artifacts.py",
   "artifacts_sha256": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
