@@ -881,6 +881,26 @@ int main(int argc, const char **argv)
             hd.resourceOptions = (MTLResourceOptions)(MTLResourceStorageModePrivate | 0x600000u);
             id<MTLHeap> camHeap = [dev newHeapWithDescriptor:hd];
             REQUIRE(camHeap != nil && (camHeap.resourceOptions & 0x600000u) == 0u, "wave29 heap masks 0x600000 granularity hints");
+            MTLAutoreleasedComputePipelineReflection csRefl = nil;
+            NSError *csReflErr = nil;
+            id<MTLComputePipelineState> cpsoRefl = [dev newComputePipelineStateWithFunction:csFn
+                options:(MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)
+                reflection:&csRefl error:&csReflErr];
+            REQUIRE(cpsoRefl != nil && csReflErr == nil && csRefl != nil && csRefl.arguments != nil && csRefl.arguments.count >= 1u,
+                    "wave30 compute pipeline reflection returns non-nil arguments (CCPortrait UniKernel.m:253)");
+            MTLAutoreleasedRenderPipelineReflection rpRefl = nil;
+            NSError *rpReflErr = nil;
+            MTLRenderPipelineDescriptor *rpdRefl = [MTLRenderPipelineDescriptor new];
+            rpdRefl.vertexFunction = vsFn;
+            rpdRefl.fragmentFunction = fsFn;
+            rpdRefl.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            id<MTLRenderPipelineState> rpsoRefl = [dev newRenderPipelineStateWithDescriptor:rpdRefl
+                options:(MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)
+                reflection:&rpRefl error:&rpReflErr];
+            REQUIRE(rpsoRefl != nil && rpReflErr == nil && rpRefl != nil && rpRefl.vertexArguments != nil && rpRefl.fragmentArguments != nil,
+                    "wave30 render pipeline reflection returns non-nil vertex/fragment arguments");
+            cpsoRefl = nil;
+            rpsoRefl = nil;
             camHeap = nil;
         }
         if (surface) CFRelease(surface);

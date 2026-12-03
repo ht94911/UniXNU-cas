@@ -1236,7 +1236,7 @@ static MTLType *a840PublicMetaType(NSDictionary *json);
 - (MTLDataType)elementType { return (MTLDataType)a840ReflVal(_json, @"elementType"); }
 - (NSUInteger)arrayLength { return a840ReflVal(_json, @"length"); }
 - (NSUInteger)stride { return a840ReflVal(_json, @"stride"); }
-- (NSUInteger)argumentIndexStride { return 0u; }
+- (NSUInteger)argumentIndexStride { return a840ReflVal(_json, @"argumentIndexStride"); }
 - (MTLStructType *)elementStructType { return (MTLStructType *)a840ReflStruct(_json[@"struct"]); }
 - (MTLArrayType *)elementArrayType { return (MTLArrayType *)a840ReflArray(_json[@"array"]); }
 - (MTLPointerType *)elementPointerType { return (MTLPointerType *)a840ReflPointer(_json[@"pointer"]); }
@@ -1359,6 +1359,8 @@ static MTLType *a840PublicMetaType(NSDictionary *json)
     return _madeStruct;
 }
 - (MTLPointerType *)bufferPointerType { return a840ReflPointer(_json[@"buffer"][@"pointer"]); }
+- (NSUInteger)threadgroupMemoryAlignment { return a840ReflVal(_json[@"threadgroup"], @"alignment"); }
+- (NSUInteger)threadgroupMemoryDataSize { return a840ReflVal(_json[@"threadgroup"], @"size"); }
 - (MTLTextureType)textureType { return (MTLTextureType)a840ReflVal(_json[@"texture"], @"textureType"); }
 - (MTLDataType)textureDataType { return (MTLDataType)a840ReflVal(_json[@"texture"], @"dataType"); }
 - (BOOL)isDepthTexture { return [_json[@"texture"][@"depth"] boolValue]; }
@@ -1381,6 +1383,32 @@ static NSArray *a840ReflArguments(NSArray *bindings)
     }
     return out;
 }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface A840MTLComputePipelineReflection : MTLComputePipelineReflection
+@property(nonatomic, strong) NSArray *argumentList;
+@end
+@implementation A840MTLComputePipelineReflection
+- (NSArray *)arguments { return _argumentList ?: @[]; }
+- (NSArray *)bindings { return _argumentList ?: @[]; }
+@end
+
+@interface A840MTLRenderPipelineReflection : MTLRenderPipelineReflection
+@property(nonatomic, strong) NSArray *vertexList;
+@property(nonatomic, strong) NSArray *fragmentList;
+@end
+@implementation A840MTLRenderPipelineReflection
+- (NSArray *)vertexArguments { return _vertexList ?: @[]; }
+- (NSArray *)fragmentArguments { return _fragmentList ?: @[]; }
+- (NSArray *)tileArguments { return @[]; }
+- (NSArray *)vertexBindings { return _vertexList ?: @[]; }
+- (NSArray *)fragmentBindings { return _fragmentList ?: @[]; }
+- (NSArray *)tileBindings { return @[]; }
+- (NSArray *)objectBindings { return @[]; }
+- (NSArray *)meshBindings { return @[]; }
+@end
+#pragma clang diagnostic pop
 
 @interface A840MTLFunctionConstant : NSObject
 @property(nonatomic, copy) NSString *name;
@@ -3550,6 +3578,135 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     auto *fn = static_cast<A840MTLFunction *>(function);
     return [self compileComputeFunction:fn linkedFunctions:nil localSize:MTLSizeMake(1, 1, 1)
                               forDevice:device descriptor:descriptor];
+}
+
+- (MTLComputePipelineReflection *)reflectComputeWithDescriptor:(MTLComputePipelineDescriptor *)pipelineDescriptor
+{
+    A840MTLComputePipelineReflection *refl = [A840MTLComputePipelineReflection new];
+    refl.argumentList = @[];
+    if (!pipelineDescriptor || ![pipelineDescriptor.computeFunction isKindOfClass:[A840MTLFunction class]]) {
+        return refl;
+    }
+    auto *fn = static_cast<A840MTLFunction *>(pipelineDescriptor.computeFunction);
+    const auto *lib = static_cast<const NmbLibrary *>([fn.ownerLibrary parsedNmbLibrary]);
+    const char *entry = fn.sourceName.UTF8String ?: fn.name.UTF8String;
+    if (!lib || !entry) return refl;
+    std::vector<NmbFunctionConstant> ffiConsts;
+    [fn fillFfiConstants:ffiConsts];
+    A840LinkedFfiStorage ffiLinked;
+    fillLinkedFfi(pipelineDescriptor.linkedFunctions, ffiLinked);
+    char *raw = nmb_reflect_compute_json(
+        lib, entry,
+        ffiConsts.empty() ? nullptr : ffiConsts.data(), ffiConsts.size(),
+        ffiLinked.entries.empty() ? nullptr : ffiLinked.entries.data(), ffiLinked.entries.size(),
+        fn.isSpecialized ? 1u : 0u);
+    if (raw) {
+        NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+        nmb_string_free(raw);
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            NSArray *args = a840ReflArguments(json[@"bindings"]);
+            if (args) refl.argumentList = args;
+        }
+    }
+    return refl;
+}
+
+- (MTLRenderPipelineReflection *)reflectRenderWithDescriptor:(MTLRenderPipelineDescriptor *)pipeline
+{
+    A840MTLRenderPipelineReflection *refl = [A840MTLRenderPipelineReflection new];
+    refl.vertexList = @[];
+    refl.fragmentList = @[];
+    if (!pipeline || ![pipeline.vertexFunction isKindOfClass:[A840MTLFunction class]] || !_translator) {
+        return refl;
+    }
+    auto *vsFn = static_cast<A840MTLFunction *>(pipeline.vertexFunction);
+    auto *fsFn = [pipeline.fragmentFunction isKindOfClass:[A840MTLFunction class]]
+                     ? static_cast<A840MTLFunction *>(pipeline.fragmentFunction)
+                     : nil;
+    const auto *vsLib = static_cast<const NmbLibrary *>([vsFn.ownerLibrary parsedNmbLibrary]);
+    const auto *fsLib = fsFn ? static_cast<const NmbLibrary *>([fsFn.ownerLibrary parsedNmbLibrary]) : nullptr;
+    const char *vsName = vsFn.sourceName.UTF8String ?: vsFn.name.UTF8String;
+    const char *fsName = fsFn ? (fsFn.sourceName.UTF8String ?: fsFn.name.UTF8String) : nullptr;
+    if (!vsLib || !vsName) return refl;
+
+    NmbRenderPipelineDescV3 rdescV3{};
+    NmbRenderPipelineDesc &rdesc = rdescV3.base;
+    rdesc.sample_count = pipeline.rasterSampleCount ? static_cast<uint32_t>(pipeline.rasterSampleCount) : 1u;
+    rdesc.depth_mtl_format = static_cast<uint32_t>(pipeline.depthAttachmentPixelFormat);
+    rdesc.stencil_mtl_format = static_cast<uint32_t>(pipeline.stencilAttachmentPixelFormat);
+    rdescV3.has_color_states = 1u;
+    rdescV3.rasterization_enabled = pipeline.isRasterizationEnabled ? 1u : 0u;
+    rdescV3.alpha_to_coverage_enabled = pipeline.isAlphaToCoverageEnabled ? 1u : 0u;
+    rdescV3.alpha_to_one_enabled = pipeline.isAlphaToOneEnabled ? 1u : 0u;
+    rdescV3.input_primitive_topology = static_cast<uint32_t>(pipeline.inputPrimitiveTopology);
+    rdescV3.vs_specialized = vsFn.isSpecialized ? 1u : 0u;
+    rdescV3.fs_specialized = (fsFn && fsFn.isSpecialized) ? 1u : 0u;
+    for (NSUInteger i = 0; i < NMB_MAX_COLORS; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor *att = pipeline.colorAttachments[i];
+        if (!att || att.pixelFormat == MTLPixelFormatInvalid) continue;
+        rdesc.color_mtl_formats[i] = static_cast<uint32_t>(att.pixelFormat);
+        if (i + 1u > rdesc.color_attachment_count) rdesc.color_attachment_count = static_cast<uint32_t>(i + 1u);
+        NmbColorAttachmentDesc &cs = rdescV3.color_states[i];
+        cs.pixel_format = static_cast<uint32_t>(att.pixelFormat);
+        cs.write_mask = static_cast<uint32_t>(att.writeMask);
+        cs.blending_enabled = att.isBlendingEnabled ? 1u : 0u;
+        cs.src_rgb_factor = static_cast<uint32_t>(att.sourceRGBBlendFactor);
+        cs.dst_rgb_factor = static_cast<uint32_t>(att.destinationRGBBlendFactor);
+        cs.rgb_blend_op = static_cast<uint32_t>(att.rgbBlendOperation);
+        cs.src_alpha_factor = static_cast<uint32_t>(att.sourceAlphaBlendFactor);
+        cs.dst_alpha_factor = static_cast<uint32_t>(att.destinationAlphaBlendFactor);
+        cs.alpha_blend_op = static_cast<uint32_t>(att.alphaBlendOperation);
+    }
+    if (pipeline.vertexDescriptor) {
+        MTLVertexDescriptor *vd = pipeline.vertexDescriptor;
+        for (NSUInteger a = 0; a < 31u && rdesc.vertex_attribute_count < NMB_MAX_VERTEX_ATTRIBUTES; ++a) {
+            MTLVertexAttributeDescriptor *ad = vd.attributes[a];
+            if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+            NmbVertexAttribute &out = rdesc.vertex_attributes[rdesc.vertex_attribute_count++];
+            out.attribute_index = static_cast<uint32_t>(a);
+            out.format = static_cast<uint32_t>(ad.format);
+            out.offset = static_cast<uint32_t>(ad.offset);
+            out.buffer_index = static_cast<uint32_t>(ad.bufferIndex);
+        }
+        for (NSUInteger l = 0; l < 31u && rdesc.vertex_layout_count < NMB_MAX_VERTEX_LAYOUTS; ++l) {
+            MTLVertexBufferLayoutDescriptor *ld = vd.layouts[l];
+            if (!ld || ld.stride == 0u) continue;
+            NmbVertexLayout &out = rdesc.vertex_layouts[rdesc.vertex_layout_count++];
+            out.buffer_index = static_cast<uint32_t>(l);
+            out.stride = static_cast<uint32_t>(ld.stride);
+            out.step_function = static_cast<uint32_t>(ld.stepFunction);
+            out.step_rate = static_cast<uint32_t>(ld.stepRate);
+        }
+    }
+    std::vector<NmbFunctionConstant> vsConsts, fsConsts;
+    [vsFn fillFfiConstants:vsConsts];
+    if (fsFn) [fsFn fillFfiConstants:fsConsts];
+    A840LinkedFfiStorage vsLinked, fsLinked;
+    fillLinkedFfi(pipeline.vertexLinkedFunctions, vsLinked);
+    fillLinkedFfi(pipeline.fragmentLinkedFunctions, fsLinked);
+    rdescV3.vs_linked = vsLinked.entries.empty() ? nullptr : vsLinked.entries.data();
+    rdescV3.vs_linked_count = vsLinked.entries.size();
+    rdescV3.fs_linked = fsLinked.entries.empty() ? nullptr : fsLinked.entries.data();
+    rdescV3.fs_linked_count = fsLinked.entries.size();
+
+    char *raw = nmb_reflect_render_json(
+        _translator,
+        vsLib, vsName, vsConsts.empty() ? nullptr : vsConsts.data(), vsConsts.size(),
+        fsLib, fsName, fsConsts.empty() ? nullptr : fsConsts.data(), fsConsts.size(),
+        &rdescV3);
+    if (raw) {
+        NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+        nmb_string_free(raw);
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            NSArray *va = a840ReflArguments(json[@"vertex"]);
+            NSArray *fa = a840ReflArguments(json[@"fragment"]);
+            if (va) refl.vertexList = va;
+            if (fa) refl.fragmentList = fa;
+        }
+    }
+    return refl;
 }
 
 - (id)prepareComputeWithDescriptor:(MTLComputePipelineDescriptor *)pipelineDescriptor

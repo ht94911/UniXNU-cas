@@ -953,19 +953,25 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                                error:(NSError **)error
 {
-    (void)options;
     if (reflection) *reflection = nil;
     if (!descriptor || !descriptor.computeFunction) {
         if (error) *error = a840_metal_error(A840_RT_INVALID_ARG, @"Compute descriptor missing function");
         return nil;
     }
+    const BOOL wantRefl = reflection != nullptr &&
+                          ((options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)) != 0u);
     if ([_pipelineProvider respondsToSelector:@selector(prepareComputeWithDescriptor:forDevice:descriptor:)]) {
         A840RtComputePipelineDesc desc{};
         id plan;
         plan = [_pipelineProvider prepareComputeWithDescriptor:descriptor forDevice:self descriptor:&desc];
         A840MTLComputePipelineState *pipeline = [[A840MTLComputePipelineState alloc]
             initWithOwner:self function:descriptor.computeFunction descriptor:&desc plan:plan];
-        if (pipeline.nativeDescriptor) return pipeline;
+        if (pipeline.nativeDescriptor) {
+            if (wantRefl && [_pipelineProvider respondsToSelector:@selector(reflectComputeWithDescriptor:)]) {
+                *reflection = [_pipelineProvider reflectComputeWithDescriptor:descriptor];
+            }
+            return pipeline;
+        }
         if (plan) {
             char msg[128] = {};
             snprintf(msg, sizeof(msg), "A840PIPE cs-nodesc %.40s",
@@ -975,7 +981,11 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
         if (error) *error = a840_metal_error(A840_RT_UNSUPPORTED, @"Native compute pipeline compilation failed");
         return nil;
     }
-    return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+    id<MTLComputePipelineState> fallbackPso = [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+    if (fallbackPso && wantRefl && [_pipelineProvider respondsToSelector:@selector(reflectComputeWithDescriptor:)]) {
+        *reflection = [_pipelineProvider reflectComputeWithDescriptor:descriptor];
+    }
+    return fallbackPso;
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -1051,9 +1061,14 @@ static inline dispatch_queue_t a840AsyncCompileQueueDev(void)
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                                              error:(NSError **)error
 {
-    (void)options;
     if (reflection) *reflection = nil;
-    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    if (pso && reflection &&
+        ((options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)) != 0u) &&
+        [_pipelineProvider respondsToSelector:@selector(reflectRenderWithDescriptor:)]) {
+        *reflection = [_pipelineProvider reflectRenderWithDescriptor:descriptor];
+    }
+    return pso;
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function
@@ -1061,9 +1076,16 @@ static inline dispatch_queue_t a840AsyncCompileQueueDev(void)
                                                         reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                              error:(NSError **)error
 {
-    (void)options;
     if (reflection) *reflection = nil;
-    return [self newComputePipelineStateWithFunction:function error:error];
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:function error:error];
+    if (pso && reflection &&
+        ((options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)) != 0u) &&
+        [_pipelineProvider respondsToSelector:@selector(reflectComputeWithDescriptor:)]) {
+        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+        cd.computeFunction = function;
+        *reflection = [_pipelineProvider reflectComputeWithDescriptor:cd];
+    }
+    return pso;
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function

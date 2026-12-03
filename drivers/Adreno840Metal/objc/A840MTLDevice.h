@@ -75,6 +75,8 @@
                  diskHits:(uint64_t *)diskHits diskMisses:(uint64_t *)diskMisses
                  seedHits:(uint64_t *)seedHits stageRamHits:(uint64_t *)stageRamHits;
 - (uint64_t)fullPlanSeedHits;
+- (MTLComputePipelineReflection *)reflectComputeWithDescriptor:(MTLComputePipelineDescriptor *)descriptor;
+- (MTLRenderPipelineReflection *)reflectRenderWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor;
 @end
 
 @interface A840MTLSurfaceBoBox : NSObject

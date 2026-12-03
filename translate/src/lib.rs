@@ -3059,6 +3059,299 @@ pub unsafe extern "C" fn nmb_spirv_result_free(res: *mut NmbSpirvResult) {
         Ok(())
     });
 }
+
+/* ---- Wave 30: Compute & Render Pipeline Reflection JSON (pure metal2vulkan AIR) ---- */
+fn json_push_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_push_texture_ref(out: &mut String, t: &metal2vulkan::reflection::TextureReferenceType) {
+    use std::fmt::Write;
+    let _ = write!(
+        out,
+        "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}",
+        t.texture_data_type() as u32,
+        t.texture_type() as u32,
+        t.access() as u32,
+        if t.is_depth_texture() { "true" } else { "false" }
+    );
+}
+
+fn json_push_pointer(out: &mut String, p: &metal2vulkan::reflection::PointerType) {
+    use std::fmt::Write;
+    let _ = write!(
+        out,
+        "{{\"elementType\":{},\"access\":{},\"alignment\":{},\"size\":{},\"argumentBuffer\":{}",
+        p.element_type() as u32,
+        p.access() as u32,
+        p.alignment(),
+        p.data_size(),
+        if p.element_is_argument_buffer() { "true" } else { "false" }
+    );
+    if let Some(st) = p.element_struct_type() {
+        out.push_str(",\"struct\":");
+        json_push_struct(out, st);
+    }
+    if let Some(arr) = p.element_array_type() {
+        out.push_str(",\"array\":");
+        json_push_array(out, arr);
+    }
+    out.push('}');
+}
+
+fn json_push_array(out: &mut String, a: &metal2vulkan::reflection::ArrayType) {
+    use std::fmt::Write;
+    let _ = write!(
+        out,
+        "{{\"elementType\":{},\"length\":{},\"stride\":{},\"argumentIndexStride\":{}",
+        a.element_type() as u32,
+        a.array_length(),
+        a.stride(),
+        a.argument_index_stride()
+    );
+    if let Some(st) = a.element_struct_type() {
+        out.push_str(",\"struct\":");
+        json_push_struct(out, st);
+    }
+    if let Some(arr) = a.element_array_type() {
+        out.push_str(",\"array\":");
+        json_push_array(out, arr);
+    }
+    if let Some(ptr) = a.element_pointer_type() {
+        out.push_str(",\"pointer\":");
+        json_push_pointer(out, ptr);
+    }
+    if let Some(tex) = a.element_texture_reference_type() {
+        out.push_str(",\"texture\":");
+        json_push_texture_ref(out, tex);
+    }
+    out.push('}');
+}
+
+fn json_push_struct(out: &mut String, st: &metal2vulkan::reflection::StructType) {
+    use std::fmt::Write;
+    out.push_str("{\"members\":[");
+    for (idx, m) in st.members().iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        json_push_str(out, m.name());
+        let _ = write!(
+            out,
+            ",\"offset\":{},\"dataType\":{},\"argumentIndex\":{}",
+            m.offset(),
+            m.data_type() as u32,
+            m.argument_index()
+        );
+        if let Some(sub) = m.struct_type() {
+            out.push_str(",\"struct\":");
+            json_push_struct(out, sub);
+        }
+        if let Some(arr) = m.array_type() {
+            out.push_str(",\"array\":");
+            json_push_array(out, arr);
+        }
+        if let Some(ptr) = m.pointer_type() {
+            out.push_str(",\"pointer\":");
+            json_push_pointer(out, ptr);
+        }
+        if let Some(tex) = m.texture_reference_type() {
+            out.push_str(",\"texture\":");
+            json_push_texture_ref(out, tex);
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+}
+
+fn json_push_bindings(out: &mut String, bindings: &[metal2vulkan::reflection::Binding]) {
+    use std::fmt::Write;
+    out.push('[');
+    for (idx, b) in bindings.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        json_push_str(out, b.name());
+        let _ = write!(
+            out,
+            ",\"type\":{},\"access\":{},\"index\":{},\"used\":{},\"argument\":{}",
+            b.binding_type() as u32,
+            b.access() as u32,
+            b.index(),
+            if b.is_used() { "true" } else { "false" },
+            if b.is_argument() { "true" } else { "false" }
+        );
+        if let Some(buf) = b.buffer() {
+            let _ = write!(
+                out,
+                ",\"buffer\":{{\"alignment\":{},\"size\":{},\"dataType\":{}",
+                buf.buffer_alignment(),
+                buf.buffer_data_size(),
+                buf.buffer_data_type() as u32
+            );
+            if let Some(st) = buf.buffer_struct_type() {
+                out.push_str(",\"struct\":");
+                json_push_struct(out, st);
+            }
+            if let Some(ptr) = buf.buffer_pointer_type() {
+                out.push_str(",\"pointer\":");
+                json_push_pointer(out, ptr);
+            }
+            out.push('}');
+        }
+        if let Some(tg) = b.threadgroup() {
+            let _ = write!(
+                out,
+                ",\"threadgroup\":{{\"alignment\":{},\"size\":{}}}",
+                tg.threadgroup_memory_alignment(),
+                tg.threadgroup_memory_data_size()
+            );
+        }
+        if let Some(tex) = b.texture() {
+            let _ = write!(
+                out,
+                ",\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}",
+                tex.texture_type() as u32,
+                tex.texture_data_type() as u32,
+                if tex.is_depth_texture() { "true" } else { "false" },
+                tex.array_length()
+            );
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
+fn cstring_into_raw(s: String) -> Result<*mut c_char, CString> {
+    CString::new(s)
+        .map(CString::into_raw)
+        .map_err(|_| c"reflection JSON contained NUL".into())
+}
+
+/// # Safety
+/// Pointer returned must be freed with `nmb_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_reflect_compute_json(
+    lib: *const NmbLibrary,
+    fn_name: *const c_char,
+    constants: *const NmbFunctionConstant,
+    constant_count: usize,
+    linked: *const NmbLinkedFunction,
+    linked_count: usize,
+    specialized: u32,
+) -> *mut c_char {
+    ffi(ptr::null_mut(), || {
+        let lib = unsafe { borrowed(lib, c"library is required") }?;
+        let name = unsafe { name_arg(fn_name) }?;
+        let func = lib.function(name, FunctionStage::Kernel)?;
+        let mut fdesc = FunctionDescriptor::new(func.clone());
+        fdesc.constants = unsafe { parse_function_constants(constants, constant_count) }?;
+        fdesc.specialized = specialized != 0 || constant_count > 0;
+        fdesc.linked = unsafe { parse_linked_functions(linked, linked_count) }?;
+        let desc = ComputePipelineDescriptor::new(StageSource::Function(fdesc));
+        let budget = Budget::default();
+        let mut json = String::from("{\"bindings\":");
+        match desc.reflection(&budget) {
+            Ok(refl) => json_push_bindings(&mut json, refl.bindings()),
+            Err(_) => match func.reflection(&budget) {
+                Ok(Some(frefl)) => json_push_bindings(&mut json, frefl.bindings()),
+                _ => json.push_str("[]"),
+            },
+        }
+        json.push('}');
+        Ok(cstring_into_raw(json)?)
+    })
+}
+
+/// # Safety
+/// Pointer returned must be freed with `nmb_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_reflect_render_json(
+    dev: *const NmbDevice,
+    vs_lib: *const NmbLibrary,
+    vertex_fn: *const c_char,
+    vs_constants: *const NmbFunctionConstant,
+    vs_constant_count: usize,
+    fs_lib: *const NmbLibrary,
+    fragment_fn: *const c_char,
+    fs_constants: *const NmbFunctionConstant,
+    fs_constant_count: usize,
+    input: *const NmbRenderPipelineDescV3,
+) -> *mut c_char {
+    ffi(ptr::null_mut(), || {
+        let dev = unsafe { borrowed(dev, c"device is required") }?;
+        let vs_lib = unsafe { borrowed(vs_lib, c"vertex library is required") }?;
+        let input = unsafe { borrowed(input, c"render descriptor v3 is required") }?;
+        let vertex = vs_lib.function(unsafe { name_arg(vertex_fn) }?, FunctionStage::Vertex)?;
+        let mut vs_desc = FunctionDescriptor::new(vertex);
+        vs_desc.constants = unsafe { parse_function_constants(vs_constants, vs_constant_count) }?;
+        vs_desc.specialized = input.vs_specialized != 0 || vs_constant_count > 0;
+        vs_desc.linked = unsafe { parse_linked_functions(input.vs_linked, input.vs_linked_count) }?;
+
+        let mut desc = RenderPipelineDescriptor::new(StageSource::Function(vs_desc));
+        if !fragment_fn.is_null() {
+            let fs_lib_ref = if fs_lib.is_null() {
+                vs_lib
+            } else {
+                unsafe { borrowed(fs_lib, c"fragment library is required") }?
+            };
+            let fragment =
+                fs_lib_ref.function(unsafe { name_arg(fragment_fn) }?, FunctionStage::Fragment)?;
+            let mut fs_desc = FunctionDescriptor::new(fragment);
+            fs_desc.constants =
+                unsafe { parse_function_constants(fs_constants, fs_constant_count) }?;
+            fs_desc.specialized = input.fs_specialized != 0 || fs_constant_count > 0;
+            fs_desc.linked =
+                unsafe { parse_linked_functions(input.fs_linked, input.fs_linked_count) }?;
+            desc.fragment = Some(StageSource::Function(fs_desc));
+        }
+
+        let translator = dev.extended()?;
+        let _ = set_render_desc(translator, &mut desc, &input.base);
+        let _ = apply_color_states(&mut desc, input);
+        let budget = Budget::default();
+        let mut json = String::from("{\"vertex\":");
+        match desc.reflection(&budget) {
+            Ok(refl) => {
+                json_push_bindings(&mut json, refl.vertex_bindings());
+                json.push_str(",\"fragment\":");
+                json_push_bindings(&mut json, refl.fragment_bindings());
+            }
+            Err(_) => {
+                json.push_str("[],\"fragment\":[]");
+            }
+        }
+        json.push('}');
+        Ok(cstring_into_raw(json)?)
+    })
+}
+
+/// # Safety
+/// Must be NULL or a pointer previously returned by `nmb_reflect_*_json`.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_string_free(text: *mut c_char) {
+    if !text.is_null() {
+        drop(unsafe { CString::from_raw(text) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

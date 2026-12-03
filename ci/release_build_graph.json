@@ -24,7 +24,7 @@
   "scanned_source_count": 97,
   "schema_version": 1,
   "status": "PASS",
-  "strict_merged": false,
+  "strict_merged": true,
   "target_triple": "arm64e-apple-ios27.0",
   "targets": {
     "Adreno840Emit": {

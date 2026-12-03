@@ -373,6 +373,29 @@ NmbSpirvResult *nmb_compile_render_spirv_v3(const NmbDevice *dev,
                                             size_t fs_constant_count,
                                             const NmbRenderPipelineDescV3 *desc);
 
+
+/* Wave 30: Pipeline reflection JSON (zero-Vulkan AIR reflection via metal2vulkan). */
+char *nmb_reflect_compute_json(const NmbLibrary *lib,
+                               const char *fn_name,
+                               const NmbFunctionConstant *constants,
+                               size_t constant_count,
+                               const NmbLinkedFunction *linked,
+                               size_t linked_count,
+                               uint32_t specialized);
+
+char *nmb_reflect_render_json(const NmbDevice *dev,
+                              const NmbLibrary *vs_lib,
+                              const char *vertex_fn,
+                              const NmbFunctionConstant *vs_constants,
+                              size_t vs_constant_count,
+                              const NmbLibrary *fs_lib,
+                              const char *fragment_fn,
+                              const NmbFunctionConstant *fs_constants,
+                              size_t fs_constant_count,
+                              const NmbRenderPipelineDescV3 *desc);
+
+void nmb_string_free(char *text);
+
 #ifdef __cplusplus
 }
 #endif
