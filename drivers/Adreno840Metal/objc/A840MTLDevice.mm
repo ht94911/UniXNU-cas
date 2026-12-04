@@ -394,7 +394,7 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
             const unsigned long flags = strong->_memPressureSource
                 ? dispatch_source_get_data(strong->_memPressureSource)
                 : 0ul;
-            const BOOL isComp = (strong->_processRole == A840_SYS_ROLE_COMPOSITOR);
+            const BOOL isComp = (strong->_processRole == A840_SYS_ROLE_RENDER_SERVER);
             if ((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0ul) {
                 [strong purgeIdleSurfaceBoCache];
                 if (strong->_runtime) {
@@ -899,7 +899,7 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
         box.activeUsers = box.activeUsers - 1u;
     }
     if (box.activeUsers == 0u) {
-        const BOOL isComp = (_processRole == A840_SYS_ROLE_COMPOSITOR);
+        const BOOL isComp = (_processRole == A840_SYS_ROLE_RENDER_SERVER);
         const NSUInteger maxEntries = isComp ? kA840SurfaceIdleMaxEntries : 16u;
         const uint64_t maxSingle = isComp ? kA840SurfaceIdleMaxSingleBytes : (UINT64_C(16) << 20);
         const uint64_t maxTotal = isComp ? kA840SurfaceIdleMaxTotalBytes : (UINT64_C(32) << 20);
