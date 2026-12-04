@@ -350,6 +350,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     BOOL _hasRowShadowSeed;
     BOOL _rowShadowGpuDirty;
     BOOL _isYcbcr2Plane;
+    BOOL _isYcbcrGpuBacked;
     uint32_t _ycbcrMtlFormat;
     uint32_t _ycbcrOsType;
     uint32_t _ycbcrMatrix;
@@ -566,7 +567,11 @@ static uint32_t a840MapTextureType(MTLTextureType t)
         _b3a8Shadow = nullptr;
     }
     if (orig) {
-        a840_rt_texture_release(orig);
+        if (_isYcbcr2Plane && _isYcbcrGpuBacked && !_parentTexture && self.owner) {
+            [self.owner recyclePooledYcbcrTexture:orig];
+        } else {
+            a840_rt_texture_release(orig);
+        }
     }
     if (_surfaceBoBox) {
         [self.owner releaseSurfaceBoBox:_surfaceBoBox];
@@ -590,6 +595,7 @@ static std::atomic<uint64_t> gA840YcbcrCommitEpoch{1u};
 - (BOOL)isB3a8Plane0 { return _isB3a8Plane0; }
 - (BOOL)isRowShadow { return _isRowShadow; }
 - (BOOL)isYcbcr2Plane { return _isYcbcr2Plane; }
+- (BOOL)isYcbcrGpuBacked { return _isYcbcrGpuBacked; }
 
 - (void)configureB3a8Plane0Offset:(size_t)plane0Offset
                         plane0Row:(size_t)plane0Row
@@ -718,8 +724,10 @@ static std::atomic<uint64_t> gA840YcbcrCommitEpoch{1u};
                       chromaOffset:(size_t)chromaOffset
                          chromaRow:(size_t)chromaRow
                             matrix:(uint32_t)matrix
+                         gpuBacked:(BOOL)gpuBacked
 {
     _isYcbcr2Plane = YES;
+    _isYcbcrGpuBacked = gpuBacked;
     _ycbcrMtlFormat = mtlFormat;
     _ycbcrOsType = ostype;
     _ycbcrMatrix = matrix;
@@ -730,6 +738,83 @@ static std::atomic<uint64_t> gA840YcbcrCommitEpoch{1u};
     _lastYcbcrSeed = 0u;
     _lastYcbcrEpoch = 0u;
     _hasYcbcrConverted = NO;
+}
+
+- (BOOL)claimYcbcrGpuConvertParams:(A840YcbcrGpuParams *)outParams
+{
+    if (!_isYcbcr2Plane || !_isYcbcrGpuBacked || !_iosurface || !_native || !self.surfaceBoBox || !self.surfaceBoBox.native) {
+        return NO;
+    }
+    const uint32_t seed = IOSurfaceGetSeed(_iosurface);
+    const uint64_t epoch = gA840YcbcrCommitEpoch.load(std::memory_order_acquire);
+    os_unfair_lock_lock(&_shadowLock);
+    if (_hasYcbcrConverted && seed == _lastYcbcrSeed && epoch == _lastYcbcrEpoch) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return NO;
+    }
+    const uint32_t w = _native->width;
+    const uint32_t h = _native->height;
+    if (!w || !h || !_ycbcrLumaRow || !_ycbcrChromaRow) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return NO;
+    }
+    const uint32_t f = _ycbcrMtlFormat;
+    const bool isCodes = (f >= 540u && f <= 548u);
+    const bool isSrgb = (f >= 520u && f <= 530u);
+    const bool is10Bit = (f >= 505u && f <= 510u) || (f >= 525u && f <= 530u) || (f >= 543u && f <= 548u);
+    const bool isPacked10 = (f >= 508u && f <= 510u) || (f >= 528u && f <= 530u) || (f >= 546u && f <= 548u);
+    const uint32_t bitsMode = !is10Bit ? 0u : (isPacked10 ? 2u : 1u);
+    uint32_t sub = 0u;
+    if (f == 502u || f == 506u || f == 509u || f == 522u || f == 526u || f == 529u ||
+        f == 541u || f == 544u || f == 547u) {
+        sub = 1u;
+    } else if (f == 503u || f == 507u || f == 510u || f == 523u || f == 527u || f == 530u ||
+               f == 542u || f == 545u || f == 548u) {
+        sub = 2u;
+    }
+    const uint32_t chromaW = (sub == 2u) ? w : ((w + 1u) >> 1u);
+    const uint32_t chromaH = (sub == 0u) ? ((h + 1u) >> 1u) : h;
+    const uint32_t os = _ycbcrOsType;
+    const bool isFull =
+        os == 0x34323066u || os == 0x34323266u || os == 0x34343466u ||
+        os == 0x78663230u || os == 0x78663232u || os == 0x78663434u ||
+        os == 0x70663230u || os == 0x70663232u || os == 0x70663434u ||
+        os == 0x26663230u || os == 0x26663232u || os == 0x26663434u;
+    const uint32_t outputCode = isCodes ? 2u : (isSrgb ? 1u : 0u);
+    int32_t kb_r, kr_r, kb_g, kr_g, kb_b, kr_b;
+    if (_ycbcrMatrix == 1u) {
+        if (isFull) { kb_r = -1; kr_r = 12900; kb_g = -1534; kr_g = -3835; kb_b = 15201; kr_b = 1; }
+        else        { kb_r = -1; kr_r = 14743; kb_g = -1753; kr_g = -4383; kb_b = 17373; kr_b = 1; }
+    } else if (_ycbcrMatrix == 2u) {
+        if (isFull) { kb_r = 0;  kr_r = 12080; kb_g = -1348; kr_g = -4680; kb_b = 15412; kr_b = -1; }
+        else        { kb_r = 0;  kr_r = 13806; kb_g = -1540; kr_g = -5349; kb_b = 17614; kr_b = -1; }
+    } else {
+        if (isFull) { kb_r = -8; kr_r = 11483; kb_g = -2816; kr_g = -5850; kb_b = 14518; kr_b = 8; }
+        else        { kb_r = -9; kr_r = 13123; kb_g = -3218; kr_g = -6686; kb_b = 16591; kr_b = 9; }
+    }
+    if (outParams) {
+        outParams->width = w;
+        outParams->height = h;
+        outParams->luma_offset = (uint32_t)_ycbcrLumaOffset;
+        outParams->luma_row_bytes = (uint32_t)_ycbcrLumaRow;
+        outParams->chroma_offset = (uint32_t)_ycbcrChromaOffset;
+        outParams->chroma_row_bytes = (uint32_t)_ycbcrChromaRow;
+        outParams->chroma_w = chromaW;
+        outParams->chroma_h = chromaH;
+        outParams->flags = bitsMode | (sub << 2u) | ((isFull ? 1u : 0u) << 4u) | (outputCode << 5u);
+        outParams->kb_r = kb_r;
+        outParams->kr_r = kr_r;
+        outParams->kb_g = kb_g;
+        outParams->kr_g = kr_g;
+        outParams->kb_b = kb_b;
+        outParams->kr_b = kr_b;
+        outParams->pad = 0u;
+    }
+    _lastYcbcrSeed = seed;
+    _lastYcbcrEpoch = epoch;
+    _hasYcbcrConverted = YES;
+    os_unfair_lock_unlock(&_shadowLock);
+    return YES;
 }
 
 static inline uint32_t a840YcbcrReadCode(const uint8_t *row, uint32_t idx, uint32_t bitsMode)
@@ -912,7 +997,7 @@ static inline uint32_t a840ClampU8(int32_t v)
 {
     if (_parentTexture) [_parentTexture syncCpuShadowIfNeeded];
     if (_isB3a8Plane0) [self syncB3a8CpuContentIfNeeded];
-    if (_isYcbcr2Plane) [self syncYcbcr2PlaneIfNeeded];
+    if (_isYcbcr2Plane && !_isYcbcrGpuBacked) [self syncYcbcr2PlaneIfNeeded];
     if (_isRowShadow) [self syncRowShadowIfNeeded];
 }
 

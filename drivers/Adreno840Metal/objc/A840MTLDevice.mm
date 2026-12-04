@@ -7,10 +7,14 @@
 #import "A840MTLScanoutBridge.h"
 #import "A840MTLSystemSPI.h"
 #import "A840MTLDiagnostics.h"
+#ifdef A840_HAS_YCBCR_METALLIB
+#include "a840_ycbcr_metallib.h"
+#endif
 #import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <atomic>
+#include <vector>
 #include <mutex>
 #include <time.h>
 #include <stdlib.h>
@@ -276,6 +280,12 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     std::atomic<uint64_t> _fusedRejectTarget;
     std::atomic<uint64_t> _fusedRejectAction;
     std::atomic<uint64_t> _fusedRejectFlush;
+    os_unfair_lock _ycbcrLock;
+    std::vector<A840RtTexture *> _ycbcrTexPool;
+    id _ycbcrPlan;
+    A840RtComputePipelineDesc _ycbcrDesc;
+    BOOL _ycbcrReady;
+    BOOL _ycbcrInitFailed;
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (NSUInteger)gpuCoreCount { return 8u; }
@@ -396,6 +406,9 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
         dispatch_resume(_memPressureSource);
     }
 
+    _ycbcrLock = OS_UNFAIR_LOCK_INIT;
+    _ycbcrReady = NO;
+    _ycbcrInitFailed = NO;
     _scanoutBridge = [[A840MTLScanoutBridge alloc] initWithDevice:self];
     a840FillBaseLimits(self);
     return self;
@@ -447,6 +460,16 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
         [b releaseNativeNow];
     }
 
+    std::vector<A840RtTexture *> ycbcrDrain;
+    os_unfair_lock_lock(&_ycbcrLock);
+    ycbcrDrain.swap(_ycbcrTexPool);
+    _ycbcrPlan = nil;
+    _ycbcrReady = NO;
+    os_unfair_lock_unlock(&_ycbcrLock);
+    for (A840RtTexture *t : ycbcrDrain) {
+        if (t) a840_rt_texture_release(t);
+    }
+
     if (_systemFrontend) {
         a840_sys_frontend_destroy(_systemFrontend);
         _systemFrontend = nullptr;
@@ -480,6 +503,108 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     for (A840MTLSurfaceBoBox *b in expired) {
         [b releaseNativeNow];
     }
+}
+
+- (A840RtTexture *)acquirePooledYcbcrTextureWidth:(uint32_t)width
+                                          height:(uint32_t)height
+                                          format:(uint32_t)mtlFormat
+{
+    if (!_runtime || !width || !height) return nullptr;
+    os_unfair_lock_lock(&_ycbcrLock);
+    for (size_t i = _ycbcrTexPool.size(); i > 0u; --i) {
+        A840RtTexture *cand = _ycbcrTexPool[i - 1u];
+        if (cand && cand->width == width && cand->height == height &&
+            cand->mtl_pixel_format == mtlFormat) {
+            _ycbcrTexPool.erase(_ycbcrTexPool.begin() + static_cast<ptrdiff_t>(i - 1u));
+            os_unfair_lock_unlock(&_ycbcrLock);
+            return cand;
+        }
+    }
+    os_unfair_lock_unlock(&_ycbcrLock);
+
+    A840RtTextureDesc rtdesc{};
+    rtdesc.mtl_pixel_format = mtlFormat;
+    rtdesc.tex_type = A840_TEX_2D;
+    rtdesc.width = width;
+    rtdesc.height = height;
+    rtdesc.depth = 1u;
+    rtdesc.array_layers = 1u;
+    rtdesc.mip_levels = 1u;
+    rtdesc.samples = 1u;
+    rtdesc.tile_mode = A840_TILE_LINEAR;
+    rtdesc.pitch_bytes = 0u;
+    rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_SHADER_WRITE;
+    A840RtTexture *tex = nullptr;
+    if (a840_rt_texture_create(_runtime, &rtdesc, &tex) != A840_RT_OK) return nullptr;
+    return tex;
+}
+
+- (void)recyclePooledYcbcrTexture:(A840RtTexture *)texture
+{
+    if (!texture) return;
+    A840RtTexture *evicted = nullptr;
+    os_unfair_lock_lock(&_ycbcrLock);
+    if (_tornDown || texture->alloc_bytes > (UINT64_C(16) << 20)) {
+        evicted = texture;
+    } else {
+        _ycbcrTexPool.push_back(texture);
+        if (_ycbcrTexPool.size() > 16u) {
+            evicted = _ycbcrTexPool.front();
+            _ycbcrTexPool.erase(_ycbcrTexPool.begin());
+        }
+    }
+    os_unfair_lock_unlock(&_ycbcrLock);
+    if (evicted) a840_rt_texture_release(evicted);
+}
+
+- (BOOL)ensureYcbcrComputePlan:(id __autoreleasing *)outPlan
+                    descriptor:(A840RtComputePipelineDesc *)outDesc
+{
+#ifdef A840_HAS_YCBCR_METALLIB
+    os_unfair_lock_lock(&_ycbcrLock);
+    if (_ycbcrReady && _ycbcrPlan) {
+        if (outPlan) *outPlan = _ycbcrPlan;
+        if (outDesc) *outDesc = _ycbcrDesc;
+        os_unfair_lock_unlock(&_ycbcrLock);
+        return YES;
+    }
+    if (_ycbcrInitFailed || _tornDown || !_pipelineProvider) {
+        os_unfair_lock_unlock(&_ycbcrLock);
+        return NO;
+    }
+    os_unfair_lock_unlock(&_ycbcrLock);
+
+    /* Compile embedded ycbcr_convert.metallib once outside _ycbcrLock (no device retain cycle). */
+    dispatch_data_t data = dispatch_data_create(
+        kA840YcbcrConvertMetallib, kA840YcbcrConvertMetallibSize,
+        nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *err = nil;
+    id<MTLLibrary> lib = data ? [self newLibraryWithData:data error:&err] : nil;
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ycbcr_convert"] : nil;
+    A840RtComputePipelineDesc desc{};
+    id plan = fn ? [_pipelineProvider prepareCompute:fn forDevice:self descriptor:&desc] : nil;
+
+    os_unfair_lock_lock(&_ycbcrLock);
+    if (!_tornDown && plan && desc.stage) {
+        if (!_ycbcrReady) {
+            _ycbcrPlan = plan;
+            _ycbcrDesc = desc;
+            _ycbcrReady = YES;
+        }
+        if (outPlan) *outPlan = _ycbcrPlan;
+        if (outDesc) *outDesc = _ycbcrDesc;
+        os_unfair_lock_unlock(&_ycbcrLock);
+        return YES;
+    }
+    _ycbcrInitFailed = YES;
+    os_unfair_lock_unlock(&_ycbcrLock);
+    a840diag::reportText("A840YCBCR gpu_init_failed");
+    return NO;
+#else
+    (void)outPlan;
+    (void)outDesc;
+    return NO;
+#endif
 }
 
 - (void)purgeIdleSurfaceBoCache

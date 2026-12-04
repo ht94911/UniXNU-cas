@@ -133,6 +133,12 @@
                                                     outStatus:(A840RtStatus *)outStatus;
 - (void)releaseSurfaceBoBox:(A840MTLSurfaceBoBox *)box;
 - (void)purgeIdleSurfaceBoCache;
+- (A840RtTexture *)acquirePooledYcbcrTextureWidth:(uint32_t)width
+                                          height:(uint32_t)height
+                                          format:(uint32_t)mtlFormat;
+- (void)recyclePooledYcbcrTexture:(A840RtTexture *)texture;
+- (BOOL)ensureYcbcrComputePlan:(id __autoreleasing *)outPlan
+                    descriptor:(A840RtComputePipelineDesc *)outDesc;
 - (void)surfaceIdleCacheStatsHits:(uint64_t *)hits
                            misses:(uint64_t *)misses
                       cachedBytes:(uint64_t *)cachedBytes;

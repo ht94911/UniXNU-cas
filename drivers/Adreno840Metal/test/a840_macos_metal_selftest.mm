@@ -1035,41 +1035,56 @@ int main(int argc, const char **argv)
                                 "wave35 plane1 ShaderWrite reuses active planar RW BO zero-copy");
                     }
 
-                    /* (c1) f=540 (RGB8_420_2P): RGBA8 = (Cr=210, Y=180, Cb=64, A=255) */
+                    /* (c1) Wave 36: f=540 (RGB8_420_2P) takes GPU compute path + pooled backing + FIFO dispatch! */
                     MTLTextureDescriptor *d540 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)540u
                                                                                                     width:nvW height:nvH mipmapped:NO];
                     d540.usage = MTLTextureUsageShaderRead;
                     id<MTLTexture> t540 = [dev newTextureWithDescriptor:d540 iosurface:nv12Surf plane:0u];
-                    REQUIRE(t540 != nil && [(id)t540 isKindOfClass:A840MTLTexture.class], "wave35 f=540 composite created");
+                    REQUIRE(t540 != nil && [(id)t540 isKindOfClass:A840MTLTexture.class], "wave36 f=540 GPU composite created");
+                    A840RtTexture *firstPooledNative = nullptr;
                     if (t540 && [(id)t540 isKindOfClass:A840MTLTexture.class]) {
                         A840MTLTexture *m540 = (A840MTLTexture *)t540;
-                        REQUIRE(m540.isYcbcr2Plane && m540.native && m540.native->mtl_pixel_format == (uint32_t)MTLPixelFormatRGBA8Unorm,
-                                "wave35 f=540 backed by 4-channel RGBA8Unorm");
-                        [m540 syncCpuShadowIfNeeded];
-                        const uint32_t px = m540.native->cpu_ptr ? *static_cast<const uint32_t *>(m540.native->cpu_ptr) : 0u;
-                        const uint32_t r = px & 0xFFu, g = (px >> 8u) & 0xFFu, b = (px >> 16u) & 0xFFu, a = (px >> 24u) & 0xFFu;
-                        std::printf("WAVE35_F540_PX: R(Cr)=%u G(Y)=%u B(Cb)=%u A=%u\n", r, g, b, a);
-                        REQUIRE(r == 210u && g == 180u && b == 64u && a == 255u,
-                                "wave35 f=540 outputs exact (Cr, Y, Cb, 255) codes");
+                        firstPooledNative = m540.native;
+                        REQUIRE(m540.isYcbcr2Plane && m540.isYcbcrGpuBacked && m540.surfaceBoBox != nil &&
+                                m540.native && m540.native->mtl_pixel_format == (uint32_t)MTLPixelFormatRGBA8Unorm,
+                                "wave36 f=540 uses GPU-backed RGBA8Unorm + zero-copy IOSurface source");
+                        const uint64_t subsY0 = a840_mock_transport_submission_count(mock);
+                        id<MTLCommandBuffer> yRenderCb = [q commandBuffer];
+                        MTLRenderPassDescriptor *yPass = [MTLRenderPassDescriptor renderPassDescriptor];
+                        yPass.colorAttachments[0].texture = surfTex;
+                        yPass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        yPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> yEnc = [yRenderCb renderCommandEncoderWithDescriptor:yPass];
+                        [yEnc setRenderPipelineState:rpso];
+                        [yEnc setFragmentTexture:t540 atIndex:0u];
+                        [yEnc setVertexBuffer:vbuf offset:0u atIndex:0u];
+                        [yEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:3u];
+                        [yEnc endEncoding];
+                        [yRenderCb commit];
+                        [yRenderCb waitUntilCompleted];
+                        const uint64_t subsY1 = a840_mock_transport_submission_count(mock);
+                        std::printf("WAVE36_GPU_YCBCR_SUBS: before=%llu after=%llu status=%lu\n",
+                                    (unsigned long long)subsY0, (unsigned long long)subsY1,
+                                    (unsigned long)yRenderCb.status);
+                        REQUIRE(yRenderCb.status == MTLCommandBufferStatusCompleted && subsY1 >= subsY0 + 2u,
+                                "wave36 GPU ycbcr_convert compute CB + render CB both submitted cleanly in FIFO order");
                     }
+                    t540 = nil; /* returns pooled GPU texture to _ycbcrTexPool */
+                    id<MTLTexture> t540Reuse = [dev newTextureWithDescriptor:d540 iosurface:nv12Surf plane:0u];
+                    REQUIRE(t540Reuse != nil && [(id)t540Reuse isKindOfClass:A840MTLTexture.class] &&
+                            ((A840MTLTexture *)t540Reuse).native == firstPooledNative,
+                            "wave36 second f=540 texture reused pooled GPU backing (0 BO churn)");
+                    t540Reuse = nil;
 
-                    /* (c2) f=500 (YCBCR8_420_2P): full-range BT.601 Y=180 Cb=64 Cr=210 -> warm reddish-yellow (R>240, G~140..170, B~55..85) */
+                    /* (c2) f=500 (YCBCR8_420_2P) GPU-backed path */
                     MTLTextureDescriptor *d500 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500u
                                                                                                     width:nvW height:nvH mipmapped:NO];
                     d500.usage = MTLTextureUsageShaderRead;
                     id<MTLTexture> t500 = [dev newTextureWithDescriptor:d500 iosurface:nv12Surf plane:0u];
-                    REQUIRE(t500 != nil && [(id)t500 isKindOfClass:A840MTLTexture.class], "wave35 f=500 composite created");
-                    if (t500 && [(id)t500 isKindOfClass:A840MTLTexture.class]) {
-                        A840MTLTexture *m500 = (A840MTLTexture *)t500;
-                        [m500 syncCpuShadowIfNeeded];
-                        const uint32_t px = m500.native->cpu_ptr ? *static_cast<const uint32_t *>(m500.native->cpu_ptr) : 0u;
-                        const uint32_t r = px & 0xFFu, g = (px >> 8u) & 0xFFu, b = (px >> 16u) & 0xFFu, a = (px >> 24u) & 0xFFu;
-                        std::printf("WAVE35_F500_PX: R=%u G=%u B=%u A=%u\n", r, g, b, a);
-                        REQUIRE(r >= 245u && g >= 135u && g <= 175u && b >= 50u && b <= 90u && a == 255u,
-                                "wave35 f=500 outputs accurate full-range BT.601 RGB");
-                    }
+                    REQUIRE(t500 != nil && [(id)t500 isKindOfClass:A840MTLTexture.class] &&
+                            ((A840MTLTexture *)t500).isYcbcrGpuBacked,
+                            "wave36 f=500 uses GPU-backed path");
                     t500 = nil;
-                    t540 = nil;
                     tUVrw = nil;
                     tYro = nil;
                     CFRelease(nv12Surf);

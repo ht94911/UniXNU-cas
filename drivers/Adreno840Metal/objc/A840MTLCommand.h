@@ -26,6 +26,9 @@
 @property(nonatomic, strong, readonly) A840MTLDevice *owner;
 @property(nonatomic, readonly) A840RtCmdBuffer *native;
 @property(nonatomic, readonly) BOOL wantsRaw;
+@property(nonatomic, assign) BOOL isInternalYcbcrConvert;
+- (void)recordYcbcrInputTexture:(id<MTLTexture>)texture;
+- (void)commitSyncSubmitOnly;
 - (BOOL)beginEncoder;
 - (void)finishEncoder;
 - (void)abandonEncoder;

@@ -359,6 +359,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     if (!cb.wantsRaw || !size.width || !size.height) return;
     if ([(id)src isKindOfClass:A840MTLTexture.class]) {
         [(A840MTLTexture *)src syncCpuShadowIfNeeded];
+        [cb recordYcbcrInputTexture:src];
     }
     auto *s = nativeTexture(src, cb.owner), *d = nativeTexture(dst, cb.owner);
     if (so.z || dsto.z || size.depth != 1 ||
@@ -627,6 +628,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (!cb.wantsRaw || !sourceSize.width || !sourceSize.height) return;
     if ([(id)sourceTexture isKindOfClass:A840MTLTexture.class]) {
         [(A840MTLTexture *)sourceTexture syncCpuShadowIfNeeded];
+        [cb recordYcbcrInputTexture:sourceTexture];
     }
     auto *st = nativeTexture(sourceTexture, cb.owner);
     auto *db = nativeBuffer(destinationBuffer, cb.owner);
@@ -947,7 +949,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
     if ([(id)texture isKindOfClass:A840MTLTexture.class]) {
-        [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
+        if (!self.command.isInternalYcbcrConvert) {
+            [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
+            [self.command recordYcbcrInputTexture:texture];
+        }
     }
     if (![self checkActive]) return;
     [self.command useResource:texture];
@@ -955,7 +960,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     /* Only mark shader-writable compute textures as GPU write targets so read-only
      * CPU-drawn 'b3a8' textures stay on their decoded shadow instead of reverting to raw XR10. */
     const MTLTextureUsage csUsage = texture ? texture.usage : MTLTextureUsageUnknown;
-    if (texture && (csUsage == MTLTextureUsageUnknown || (csUsage & MTLTextureUsageShaderWrite) != 0u)) {
+    if (texture && (self.command.isInternalYcbcrConvert || csUsage == MTLTextureUsageUnknown ||
+                    (csUsage & MTLTextureUsageShaderWrite) != 0u)) {
         [self.command useWrittenResource:texture];
     } else {
         [self.command useResource:texture];
@@ -2594,6 +2600,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
 {
     if ([(id)texture isKindOfClass:A840MTLTexture.class]) {
         [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
+        [self.command recordYcbcrInputTexture:texture];
     }
     [self setTexture:texture index:index fragment:NO];
 }
@@ -2625,6 +2632,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
 {
     if ([(id)texture isKindOfClass:A840MTLTexture.class]) {
         [(A840MTLTexture *)texture syncCpuShadowIfNeeded];
+        [self.command recordYcbcrInputTexture:texture];
     }
     [self setTexture:texture index:index fragment:YES];
 }

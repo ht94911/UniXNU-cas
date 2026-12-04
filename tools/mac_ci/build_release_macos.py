@@ -923,6 +923,176 @@ def _compile_ios_units(repo: Path, rel_paths: list[str], out_dir: Path,
 
 
 
+YCBCR_CONVERT_METAL_SRC = """// SPDX-License-Identifier: MIT
+// Wave 36 native Adreno 840 two-plane YCbCr / RGB8_420_2P GPU compute converter.
+#include <metal_stdlib>
+using namespace metal;
+
+struct YCbCrParams {
+    uint width;
+    uint height;
+    uint luma_offset;
+    uint luma_row_bytes;
+    uint chroma_offset;
+    uint chroma_row_bytes;
+    uint chroma_w;
+    uint chroma_h;
+    uint flags;
+    int kb_r;
+    int kr_r;
+    int kb_g;
+    int kr_g;
+    int kb_b;
+    int kr_b;
+    uint _pad;
+};
+
+static __attribute__((always_inline)) inline uint load_u8(device const uint *src, uint addr) {
+    return (src[addr >> 2u] >> ((addr & 3u) * 8u)) & 0xFFu;
+}
+
+static __attribute__((always_inline)) inline uint load_u16(device const uint *src, uint addr) {
+    if ((addr & 1u) == 0u) {
+        return (src[addr >> 2u] >> ((addr & 2u) * 8u)) & 0xFFFFu;
+    }
+    return load_u8(src, addr) | (load_u8(src, addr + 1u) << 8u);
+}
+
+static __attribute__((always_inline)) inline uint load_u32(device const uint *src, uint addr) {
+    if ((addr & 3u) == 0u) {
+        return src[addr >> 2u];
+    }
+    uint lo = src[addr >> 2u];
+    uint hi = src[(addr >> 2u) + 1u];
+    uint sh = (addr & 3u) * 8u;
+    return (lo >> sh) | (hi << (32u - sh));
+}
+
+static __attribute__((always_inline)) inline uint read_code(device const uint *src, uint row_base, uint index, uint bits_mode) {
+    if (bits_mode == 0u) {
+        return load_u8(src, row_base + index);
+    }
+    if (bits_mode == 1u) {
+        return load_u16(src, row_base + (index << 1u)) >> 6u;
+    }
+    uint word = load_u32(src, row_base + (index / 3u) * 4u);
+    return (word >> ((index % 3u) * 10u)) & 0x3FFu;
+}
+
+static __attribute__((always_inline)) inline uint2 read_chroma_pair(device const uint *src, uint chroma_offset, uint chroma_row_bytes,
+                                     uint cx, uint cy, uint bits_mode) {
+    uint row = chroma_offset + cy * chroma_row_bytes;
+    uint base = cx << 1u;
+    return uint2(read_code(src, row, base, bits_mode),
+                 read_code(src, row, base + 1u, bits_mode));
+}
+
+static __attribute__((always_inline)) inline float srgb_to_linear(float c) {
+    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+kernel void ycbcr_convert(
+    device const uint *src [[buffer(0)]],
+    constant YCbCrParams &p [[buffer(1)]],
+    texture2d<float, access::write> dst [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.width || gid.y >= p.height) {
+        return;
+    }
+    uint bits_mode = p.flags & 3u;
+    uint subsampling = (p.flags >> 2u) & 3u;
+    uint range = (p.flags >> 4u) & 1u;
+    uint output = (p.flags >> 5u) & 7u;
+
+    uint y_code = read_code(src, p.luma_offset + gid.y * p.luma_row_bytes, gid.x, bits_mode);
+
+    uint2 cbcr;
+    if (subsampling == 0u) {
+        uint cx0 = min(gid.x >> 1u, p.chroma_w - 1u);
+        uint cx1 = (gid.x & 1u) != 0u ? min(cx0 + 1u, p.chroma_w - 1u) : (cx0 > 0u ? cx0 - 1u : 0u);
+        uint cy0 = min(gid.y >> 1u, p.chroma_h - 1u);
+        uint cy1 = (gid.y & 1u) != 0u ? min(cy0 + 1u, p.chroma_h - 1u) : (cy0 > 0u ? cy0 - 1u : 0u);
+        uint2 c00 = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx0, cy0, bits_mode);
+        uint2 c10 = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx1, cy0, bits_mode);
+        uint2 c01 = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx0, cy1, bits_mode);
+        uint2 c11 = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx1, cy1, bits_mode);
+        cbcr = (9u * c00 + 3u * c10 + 3u * c01 + c11 + 8u) >> 4u;
+    } else if (subsampling == 1u) {
+        uint cx0 = min(gid.x >> 1u, p.chroma_w - 1u);
+        uint cx1 = (gid.x & 1u) != 0u ? min(cx0 + 1u, p.chroma_w - 1u) : (cx0 > 0u ? cx0 - 1u : 0u);
+        uint cy0 = min(gid.y, p.chroma_h - 1u);
+        uint2 c0 = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx0, cy0, bits_mode);
+        uint2 c1 = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx1, cy0, bits_mode);
+        cbcr = (3u * c0 + c1 + 2u) >> 2u;
+    } else {
+        uint cx0 = min(gid.x, p.chroma_w - 1u);
+        uint cy0 = min(gid.y, p.chroma_h - 1u);
+        cbcr = read_chroma_pair(src, p.chroma_offset, p.chroma_row_bytes, cx0, cy0, bits_mode);
+    }
+
+    uint bits = (bits_mode == 0u) ? 8u : 10u;
+    uint max_code = (1u << bits) - 1u;
+    float3 rgb;
+
+    if (output == 2u) {
+        float inv = 1.0f / float(max_code);
+        rgb = float3(float(cbcr.y) * inv, float(y_code) * inv, float(cbcr.x) * inv);
+    } else {
+        uint up = 10u - bits;
+        int luma = (range == 0u)
+            ? (9576 * (int(y_code << up) - 64))
+            : (256 * int((y_code * 32768u + (max_code >> 1u)) / max_code));
+        int cb_s = int(cbcr.x << up) - 512;
+        int cr_s = int(cbcr.y << up) - 512;
+        int tr = luma + p.kb_r * cb_s + p.kr_r * cr_s;
+        int tg = luma + p.kb_g * cb_s + p.kr_g * cr_s;
+        int tb = luma + p.kb_b * cb_s + p.kr_b * cr_s;
+        if (output == 0u) {
+            rgb = float3(
+                float(clamp((tr + 2048) >> 12, 0, 2048)) * (1.0f / 2048.0f),
+                float(clamp((tg + 2048) >> 12, 0, 2048)) * (1.0f / 2048.0f),
+                float(clamp((tb + 2048) >> 12, 0, 2048)) * (1.0f / 2048.0f));
+        } else {
+            float r = float(clamp((tr + 512) >> 10, 0, 8192)) * (1.0f / 8192.0f);
+            float g = float(clamp((tg + 512) >> 10, 0, 8192)) * (1.0f / 8192.0f);
+            float b = float(clamp((tb + 512) >> 10, 0, 8192)) * (1.0f / 8192.0f);
+            rgb = float3(srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
+        }
+    }
+
+    dst.write(float4(rgb, 1.0f), gid);
+}
+"""
+
+
+def ensure_ycbcr_metallib_header(work: Path) -> Path:
+    gen_dir = work / "generated"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    hdr = gen_dir / "a840_ycbcr_metallib.h"
+    if hdr.is_file():
+        return gen_dir
+    src = gen_dir / "a840_ycbcr_convert.metal"
+    air = gen_dir / "a840_ycbcr_convert.air"
+    mlib = gen_dir / "a840_ycbcr_convert.metallib"
+    src.write_text(YCBCR_CONVERT_METAL_SRC, encoding="utf-8")
+    run(["xcrun", "--sdk", "iphoneos", "metal", "-std=metal3.0", "-O2", "-c", src, "-o", air])
+    run(["xcrun", "--sdk", "iphoneos", "metallib", air, "-o", mlib])
+    raw = mlib.read_bytes()
+    lines = ["/* Auto-generated Wave 36 YCbCr compute metallib. */",
+             "#pragma once",
+             "#include <stddef.h>",
+             "#include <stdint.h>",
+             f"static const uint8_t kA840YcbcrConvertMetallib[{len(raw)}] = {{"]
+    for i in range(0, len(raw), 16):
+        chunk = ", ".join(f"0x{b:02x}" for b in raw[i:i + 16])
+        lines.append(f"    {chunk},")
+    lines.append("};")
+    lines.append(f"static const size_t kA840YcbcrConvertMetallibSize = {len(raw)}u;")
+    hdr.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return gen_dir
+
+
 def run_macos_host_selftest(repo: Path, mesa: Path, m2v: Path, meson: Path,
                             work: Path, out: Path, jobs: int,
                             mesa_cache: Path | None, rust_cache: Path | None) -> dict[str, Any]:
@@ -934,8 +1104,9 @@ def run_macos_host_selftest(repo: Path, mesa: Path, m2v: Path, meson: Path,
     host_translate = build_rust_translate(repo, m2v, work, "host", rust_cache=rust_cache)
 
     macos_sdk = read_tool(["xcrun", "--sdk", "macosx", "--show-sdk-path"])
-    inc = [f"-I{repo / d}" for d in INCLUDE_DIRS]
-    host_flags = ["-isysroot", macos_sdk, "-mmacosx-version-min=14.0", "-D_DARWIN_C_SOURCE=1",
+    gen_inc = ensure_ycbcr_metallib_header(work)
+    inc = [f"-I{gen_inc}", *[f"-I{repo / d}" for d in INCLUDE_DIRS]]
+    host_flags = ["-isysroot", macos_sdk, "-mmacosx-version-min=14.0", "-D_DARWIN_C_SOURCE=1", "-DA840_HAS_YCBCR_METALLIB=1",
                   "-O2", "-g", "-Wall", "-Wextra", "-Werror"]
 
     host_obj_dir = work / "obj-host-selftest"
@@ -1050,8 +1221,9 @@ def run_macos_release_build(repo: Path, mesa: Path, m2v: Path, meson: Path,
         raise RuntimeError("metal2vulkan public commit mismatch")
 
     sdk = read_tool(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"])
-    inc = [f"-I{repo / d}" for d in INCLUDE_DIRS]
-    ios_flags = ["-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-D_DARWIN_C_SOURCE=1",
+    gen_inc = ensure_ycbcr_metallib_header(work)
+    inc = [f"-I{gen_inc}", *[f"-I{repo / d}" for d in INCLUDE_DIRS]]
+    ios_flags = ["-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-D_DARWIN_C_SOURCE=1", "-DA840_HAS_YCBCR_METALLIB=1",
                  "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong"]
 
     metallibs: dict[str, dict[str, Any]] = {}

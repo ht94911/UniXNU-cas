@@ -82,7 +82,27 @@
 @property(nonatomic, readonly) NSUInteger iosurfacePlane;
 @property(nonatomic, readonly) BOOL isB3a8Plane0;
 @property(nonatomic, readonly) BOOL isRowShadow;
+typedef struct A840YcbcrGpuParams {
+    uint32_t width;
+    uint32_t height;
+    uint32_t luma_offset;
+    uint32_t luma_row_bytes;
+    uint32_t chroma_offset;
+    uint32_t chroma_row_bytes;
+    uint32_t chroma_w;
+    uint32_t chroma_h;
+    uint32_t flags;
+    int32_t kb_r;
+    int32_t kr_r;
+    int32_t kb_g;
+    int32_t kr_g;
+    int32_t kb_b;
+    int32_t kr_b;
+    uint32_t pad;
+} A840YcbcrGpuParams;
+
 @property(nonatomic, readonly) BOOL isYcbcr2Plane;
+@property(nonatomic, readonly) BOOL isYcbcrGpuBacked;
 @property(nonatomic, strong) A840MTLSurfaceBoBox *surfaceBoBox;
 - (BOOL)isCompressed;
 - (void)configureB3a8Plane0Offset:(size_t)plane0Offset
@@ -95,7 +115,9 @@
                            lumaRow:(size_t)lumaRow
                       chromaOffset:(size_t)chromaOffset
                          chromaRow:(size_t)chromaRow
-                            matrix:(uint32_t)matrix;
+                            matrix:(uint32_t)matrix
+                         gpuBacked:(BOOL)gpuBacked;
+- (BOOL)claimYcbcrGpuConvertParams:(A840YcbcrGpuParams *)outParams;
 - (void)configureRowShadowPlaneOffset:(size_t)planeOffset rowBytes:(size_t)rowBytes;
 - (void)syncB3a8CpuContentIfNeeded;
 - (void)syncYcbcr2PlaneIfNeeded;

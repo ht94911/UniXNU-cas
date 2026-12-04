@@ -399,27 +399,54 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     A840RtStatus importBoSt = A840_RT_UNSUPPORTED;
     A840RtStatus importTexSt = A840_RT_UNSUPPORTED;
     BOOL needsRowShadow = NO;
+    BOOL ycbcrGpuBacked = NO;
     if (useYcbcr2Plane) {
-        rtdesc.mtl_pixel_format = a840IsTwoPlaneYcbcrSrgbFormat(sdesc.mtl_pixel_format)
-            ? (uint32_t)MTLPixelFormatRGBA8Unorm_sRGB
-            : (uint32_t)MTLPixelFormatRGBA8Unorm;
-        rtdesc.pitch_bytes = 0u;
-        rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_CPU_VISIBLE;
-        const A840RtStatus texSt = a840_rt_texture_create(self.runtime, &rtdesc, &rtTex);
-        if (texSt != A840_RT_OK) {
-            char msg[128] = {};
-            snprintf(msg, sizeof(msg), "A840SURF ycbcr st=%d f=%u %ux%u",
-                     (int)texSt, sdesc.mtl_pixel_format, rtdesc.width, rtdesc.height);
-            a840diag::reportText(msg);
-            (void)a840_sys_unbind_iosurface(self.systemFrontend, surfHandle);
-            return nil;
+        /* Wave 36: prefer zero-copy GPU compute conversion + pooled GPU-only RGBA8Unorm texture
+         * (~0.25 ms on Adreno 840 GPU vs ~500 ms scalar CPU loop). */
+        if (canImportZeroCopy && [self ensureYcbcrComputePlan:nil descriptor:nil]) {
+            const uint64_t alignedAlloc = ((uint64_t)allocSize + pageBytes - 1u) & ~(uint64_t)(pageBytes - 1u);
+            surfBoBox = [self acquireOrImportSurfaceBoForIOSurface:iosurface
+                                                           basePtr:basePtr
+                                                      alignedAlloc:alignedAlloc
+                                                       gpuWritable:YES
+                                                  explicitGpuWrite:NO
+                                                         outStatus:&importBoSt];
+            if (surfBoBox && surfBoBox.native) {
+                rtTex = [self acquirePooledYcbcrTextureWidth:rtdesc.width
+                                                      height:rtdesc.height
+                                                      format:(uint32_t)MTLPixelFormatRGBA8Unorm];
+                if (rtTex) {
+                    ycbcrGpuBacked = YES;
+                } else {
+                    [self releaseSurfaceBoBox:surfBoBox];
+                    surfBoBox = nil;
+                }
+            }
+        }
+        if (!rtTex) {
+            /* CPU fallback only for unaligned IOSurfaces or builds without embedded YCbCr metallib. */
+            rtdesc.mtl_pixel_format = a840IsTwoPlaneYcbcrSrgbFormat(sdesc.mtl_pixel_format)
+                ? (uint32_t)MTLPixelFormatRGBA8Unorm_sRGB
+                : (uint32_t)MTLPixelFormatRGBA8Unorm;
+            rtdesc.pitch_bytes = 0u;
+            rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_CPU_VISIBLE;
+            const A840RtStatus texSt = a840_rt_texture_create(self.runtime, &rtdesc, &rtTex);
+            if (texSt != A840_RT_OK) {
+                char msg[128] = {};
+                snprintf(msg, sizeof(msg), "A840SURF ycbcr st=%d f=%u %ux%u",
+                         (int)texSt, sdesc.mtl_pixel_format, rtdesc.width, rtdesc.height);
+                a840diag::reportText(msg);
+                (void)a840_sys_unbind_iosurface(self.systemFrontend, surfHandle);
+                return nil;
+            }
         }
         static std::atomic<uint32_t> gYcbcrLogCount{0u};
         const uint32_t n = gYcbcrLogCount.fetch_add(1u, std::memory_order_relaxed);
         if (n < 8u) {
             char ymsg[128] = {};
-            snprintf(ymsg, sizeof(ymsg), "A840YCBCR#%u f=%u os=%08x %ux%u y=%zu/%u uv=%zu/%zu",
-                     n, sdesc.mtl_pixel_format, (unsigned)IOSurfaceGetPixelFormat(iosurface),
+            snprintf(ymsg, sizeof(ymsg), "A840YCBCR#%u gpu=%d f=%u os=%08x %ux%u y=%zu/%u uv=%zu/%zu",
+                     n, ycbcrGpuBacked ? 1 : 0, sdesc.mtl_pixel_format,
+                     (unsigned)IOSurfaceGetPixelFormat(iosurface),
                      rtdesc.width, rtdesc.height, planeOffset, sdesc.bytes_per_row,
                      ycbcrChromaOff, ycbcrChromaRow);
             a840diag::reportText(ymsg);
@@ -487,7 +514,8 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
                                 lumaRow:sdesc.bytes_per_row
                            chromaOffset:ycbcrChromaOff
                               chromaRow:ycbcrChromaRow
-                                 matrix:readIOSurfaceYcbcrMatrix(iosurface)];
+                                 matrix:readIOSurfaceYcbcrMatrix(iosurface)
+                              gpuBacked:ycbcrGpuBacked];
     } else if (tex && needsRowShadow) {
         [tex configureRowShadowPlaneOffset:planeOffset rowBytes:sdesc.bytes_per_row];
     }

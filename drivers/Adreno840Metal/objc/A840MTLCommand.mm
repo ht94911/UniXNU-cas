@@ -604,6 +604,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     BOOL _activeEncoder, _scheduled, _callbacksDone;
     NSMutableOrderedSet<id<MTLResource>> *_resources;
     NSMutableOrderedSet<id<MTLResource>> *_writtenResources;
+    NSMutableArray<A840MTLTexture *> *_ycbcrInputs;
     NSMutableOrderedSet<id<MTLHeap>> *_heaps;
     NSMutableArray<A840PendingSignalOp *> *_waitOps;
     NSMutableArray<A840PendingSignalOp *> *_signalOps;
@@ -649,6 +650,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     /* sys025 (Switch 2f29f78f/59017bfa): keep rarely-used CB collections lazy (nil until first use). */
     _resources = [NSMutableOrderedSet new];
     _writtenResources = nil;
+    _ycbcrInputs = nil;
     _heaps = nil;
     _waitOps = nil;
     _signalOps = nil;
@@ -1409,6 +1411,109 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     }
 }
 
+- (void)recordYcbcrInputTexture:(id<MTLTexture>)texture
+{
+    if (_isInternalYcbcrConvert || !texture) return;
+    if (![(id)texture isKindOfClass:A840MTLTexture.class]) return;
+    A840MTLTexture *t = (A840MTLTexture *)texture;
+    while (t.parentTexture && [(id)t.parentTexture isKindOfClass:A840MTLTexture.class]) {
+        t = (A840MTLTexture *)t.parentTexture;
+    }
+    if (!t.isYcbcr2Plane || !t.isYcbcrGpuBacked) return;
+    if (!_ycbcrInputs) _ycbcrInputs = [NSMutableArray arrayWithCapacity:2u];
+    if ([_ycbcrInputs indexOfObjectIdenticalTo:t] == NSNotFound) {
+        [_ycbcrInputs addObject:t];
+    }
+}
+
+- (void)commitSyncSubmitOnly
+{
+    [self flushParkedRenderEncoder];
+    BOOL shouldSubmit = NO;
+    [_changed lock];
+    if (_status < MTLCommandBufferStatusCommitted) {
+        if (_activeEncoder && !_recordingError)
+            _recordingError = a840_metal_error(A840_RT_STATE_ERROR, @"Active command encoder at commit");
+        _status = MTLCommandBufferStatusCommitted;
+        shouldSubmit = YES;
+    }
+    [_changed unlock];
+    if (!shouldSubmit) return;
+    if (_recordingError) {
+        [self signalPendingEvents];
+        [self releaseCommandSurfaces];
+        [self publishCompletion:_recordingError];
+        return;
+    }
+    A840RtStatus status = A840_RT_OK;
+    A840RtWaitInfo waitInfo{};
+    pthread_mutex_t *sLock = [_queue submitLockPtr];
+    if (sLock) (void)pthread_mutex_lock(sLock);
+    status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
+        a840_rt_cb_encode_barrier(_native, 0, false, true);
+    if (status == A840_RT_OK) status = a840_rt_cb_commit(_native);
+    if (status == A840_RT_OK) status = a840_rt_cb_get_wait_info(_native, &waitInfo);
+    if (status == A840_RT_OK && _queue) {
+        [self publishScheduled];
+        [_queue dispatchRetireBlock:^{
+            @autoreleasepool {
+                [self finishRetireWithWaitInfo:waitInfo];
+            }
+        }];
+    }
+    if (sLock) (void)pthread_mutex_unlock(sLock);
+    if (status != A840_RT_OK) {
+        [self signalPendingEvents];
+        [self releaseCommandSurfaces];
+        [self publishCompletion:a840_metal_error(status, @"YCbCr compute submission failed")];
+    }
+}
+
+- (void)dispatchPendingYcbcrConversions
+{
+    if (_isInternalYcbcrConvert || !_ycbcrInputs || _ycbcrInputs.count == 0u || !_owner || !_queue) return;
+    id ycbcrPlan = nil;
+    A840RtComputePipelineDesc ycbcrDesc{};
+    if (![_owner ensureYcbcrComputePlan:&ycbcrPlan descriptor:&ycbcrDesc]) return;
+    A840MTLComputePipelineState *pso = [[A840MTLComputePipelineState alloc]
+        initWithOwner:_owner function:nil descriptor:&ycbcrDesc plan:ycbcrPlan];
+    if (!pso) return;
+
+    A840MTLCommandBuffer *ycb = nil;
+    id<MTLComputeCommandEncoder> enc = nil;
+    for (A840MTLTexture *tex in _ycbcrInputs) {
+        A840YcbcrGpuParams params{};
+        if (![tex claimYcbcrGpuConvertParams:&params]) continue;
+        A840RtBuffer *srcRt = tex.surfaceBoBox ? tex.surfaceBoBox.native : nullptr;
+        if (!srcRt) continue;
+        a840_rt_buffer_retain(srcRt);
+        A840MTLBuffer *srcBuf = [[A840MTLBuffer alloc] initWithOwner:_owner
+                                                              native:srcRt
+                                                             options:MTLResourceStorageModeShared];
+        if (!srcBuf) {
+            a840_rt_buffer_release(srcRt);
+            continue;
+        }
+        if (!ycb) {
+            ycb = [[A840MTLCommandBuffer alloc] initWithQueue:_queue];
+            if (!ycb) break;
+            ycb.isInternalYcbcrConvert = YES;
+            enc = [ycb computeCommandEncoder];
+            if (!enc) { ycb = nil; break; }
+            [enc setComputePipelineState:pso];
+        }
+        [enc setBuffer:srcBuf offset:0u atIndex:0u];
+        [enc setBytes:&params length:sizeof(params) atIndex:1u];
+        [enc setTexture:tex atIndex:0u];
+        const NSUInteger gx = ((NSUInteger)params.width + 15u) / 16u;
+        const NSUInteger gy = ((NSUInteger)params.height + 15u) / 16u;
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1u)
+            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    }
+    if (enc) [enc endEncoding];
+    if (ycb) [ycb commitSyncSubmitOnly];
+}
+
 - (void)flushWrittenRowShadows
 {
     for (id<MTLResource> res in _writtenResources) {
@@ -1468,6 +1573,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     }
     @try {
         if (waitEvents) [self waitForPendingEvents];
+        [self dispatchPendingYcbcrConversions];
         [self flushImportedHostMemoryWrittenOnly:NO];
         A840RtStatus status = A840_RT_OK;
         uint64_t fence = 0u;
@@ -1554,6 +1660,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         [self publishCompletion:_recordingError];
         return;
     }
+    [self dispatchPendingYcbcrConversions];
     [self flushImportedHostMemoryWrittenOnly:NO];
     A840RtStatus status = A840_RT_OK;
     A840RtWaitInfo waitInfo{};
