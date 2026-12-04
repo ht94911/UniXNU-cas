@@ -9,6 +9,8 @@
 #import "A840MTLResource.h"
 #import "A840MTLPipelineProvider.h"
 #import "A840MTLDiagnostics.h"
+#include <cstdlib>
+#include <cstring>
 #include <stdio.h>
 
 #include "../core/a840_system_frontend_core.h"
@@ -131,6 +133,21 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
             caller.dli_fname && strstr(caller.dli_fname, "/RenderBox.framework/")) {
             return NO;
         }
+    }
+    /* Unlock GLES 3.0 / WebGL 2.0 (Apple4 + Common3 + Mac1/2) for WebKit/Safari ANGLE processes
+     * without affecting QuartzCore/RenderBox/SpringBoard scanout paths. */
+    static bool sIsWebKit = false;
+    static dispatch_once_t sWkOnce;
+    dispatch_once(&sWkOnce, ^{
+        const char *pn = getprogname();
+        sIsWebKit = pn && (strncmp(pn, "com.apple.WebKit", 16) == 0 ||
+                           strcmp(pn, "MobileSafari") == 0 ||
+                           strcmp(pn, "SafariViewService") == 0);
+    });
+    if (sIsWebKit) {
+        return (fam == 1001 || fam == 1002 || fam == 1003 || fam == 1004 ||
+                fam == 2001 || fam == 2002 ||
+                fam == 3001 || fam == 3002 || fam == 3003) ? YES : NO;
     }
     /* Match proven iOS 27 QuartzCore/SpringBoard compatibility set (Apple1..3, Common1..2).
      * Advertising Apple4+ causes QuartzCore to select XR10/YCbCr12/tile paths unsupported on 8-bit GOP scanout. */
@@ -724,6 +741,12 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     A840MTLSharedEvent *existing = [A840MTLSharedEvent lookupSharedEventForHandle:sharedEventHandle];
     if (existing) return existing;
     return [[A840MTLSharedEvent alloc] initWithOwner:self handle:sharedEventHandle];
+}
+- (id<MTLSharedEvent>)newSharedEventWithMachPort:(uint32_t)machPort
+{
+    A840MTLSharedEvent *existing = [A840MTLSharedEvent lookupSharedEventForPort:machPort];
+    if (existing) return existing;
+    return [[A840MTLSharedEvent alloc] initWithOwner:self initialValue:0u machPort:machPort];
 }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
 - (NSArray<id<MTLCounterSet>> *)counterSets { return @[]; }

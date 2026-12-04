@@ -132,6 +132,8 @@ uint32_t a840_canonical_backing_pixel_format_plane(uint32_t mtl_pixel_format, ui
     case 551u: /* MTLPixelFormatRGB10A8_2P_XR10_sRGB */
     case 555u: /* MTLPixelFormatBGR10_XR_sRGB */
         return (uint32_t)MTLPixelFormatBGRA8Unorm_sRGB;
+    case 261u: /* MTLPixelFormatX32_Stencil8 (ANGLE stencil view of Depth32Float_Stencil8) */
+        return (uint32_t)MTLPixelFormatStencil8;
     case 552u: /* MTLPixelFormatBGRA10_XR (8 B/px) */
     case 553u: /* MTLPixelFormatBGRA10_XR_sRGB (8 B/px) */
         return (uint32_t)MTLPixelFormatRGBA16Float;
@@ -1116,13 +1118,32 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX) {
         return nil;
     }
+    static std::atomic<uint32_t> sTexFailDiag{0u};
     if (!a840_sys_supports_sample_count((uint32_t)(descriptor.sampleCount ? descriptor.sampleCount : 1u))) {
+        if (sTexFailDiag.fetch_add(1u, std::memory_order_relaxed) < 10u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840TEX fail %.12s msaa=%lu f=%lu %lux%lu",
+                     getprogname() ?: "?", (unsigned long)descriptor.sampleCount,
+                     (unsigned long)descriptor.pixelFormat,
+                     (unsigned long)descriptor.width, (unsigned long)descriptor.height);
+            a840diag::reportText(msg);
+        }
         return nil;
     }
     if (descriptor.pixelFormat > UINT32_MAX) return nil;
     const uint32_t backingFmt = a840_canonical_backing_pixel_format((uint32_t)descriptor.pixelFormat);
     const A840FormatCaps *format = a840_format_caps_lookup(backingFmt);
-    if (!format) return nil;
+    if (!format) {
+        if (sTexFailDiag.fetch_add(1u, std::memory_order_relaxed) < 10u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840TEX fail %.12s nofmt f=%lu t=%lu %lux%lu",
+                     getprogname() ?: "?", (unsigned long)descriptor.pixelFormat,
+                     (unsigned long)descriptor.textureType,
+                     (unsigned long)descriptor.width, (unsigned long)descriptor.height);
+            a840diag::reportText(msg);
+        }
+        return nil;
+    }
 
     const BOOL isMemoryless = (descriptor.storageMode == MTLStorageModeMemoryless);
     const BOOL isDepthStencil = ((format->flags & (A840_FORMAT_DEPTH | A840_FORMAT_STENCIL)) != 0u);
@@ -1186,7 +1207,16 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
 
     A840RtTexture *texture = nullptr;
     const A840RtStatus status = a840_rt_texture_create(_runtime, &desc, &texture);
-    if (status != A840_RT_OK) return nil;
+    if (status != A840_RT_OK) {
+        if (sTexFailDiag.fetch_add(1u, std::memory_order_relaxed) < 10u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840TEX fail %.12s rt=%d f=%u t=%u %ux%ux%u s=%u",
+                     getprogname() ?: "?", (int)status, desc.mtl_pixel_format, (unsigned)desc.tex_type,
+                     desc.width, desc.height, desc.depth, desc.samples);
+            a840diag::reportText(msg);
+        }
+        return nil;
+    }
     return [[A840MTLTexture alloc] initWithOwner:self native:texture descriptor:descriptor];
 }
 
@@ -1333,7 +1363,19 @@ static inline dispatch_queue_t a840AsyncCompileQueueDev(void)
     plan = [_pipelineProvider prepareRender:configuration forDevice:self descriptor:&desc];
     A840MTLRenderPipelineState *pipeline = [[A840MTLRenderPipelineState alloc]
         initWithOwner:self configuration:configuration descriptor:&desc plan:plan];
-    if (pipeline.nativeDescriptor) return pipeline;
+    if (pipeline.nativeDescriptor) {
+        static std::atomic<uint32_t> sWkRps{0u};
+        const char *pn = getprogname();
+        if (pn && strncmp(pn, "com.apple.WebKit", 16) == 0 &&
+            sWkRps.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840WK rps ok %.24s/%.24s",
+                     configuration.vertexFunction.name.UTF8String ?: "?",
+                     configuration.fragmentFunction.name.UTF8String ?: "-");
+            a840diag::reportText(msg);
+        }
+        return pipeline;
+    }
     if (plan) {
         a840diag::reportText("A840PIPE rps-nodesc");
     }

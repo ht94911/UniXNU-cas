@@ -3,6 +3,8 @@
  * Native Adreno 840 Heap, SharedEvent, DepthStencilState, and ICB wrappers. */
 #import "A840MTLHeapAndEvents.h"
 #import "A840MTLDiagnostics.h"
+#include <cstdlib>
+#include <cstdio>
 #include <atomic>
 #import <objc/message.h>
 #include <mach/mach.h>
@@ -376,6 +378,15 @@ static std::atomic<uint64_t> gA840NextSharedEventTraceID{1u};
     return _traceID;
 }
 
++ (A840MTLSharedEvent *)lookupSharedEventForPort:(uint32_t)port
+{
+    if (port == 0u) return nil;
+    std::lock_guard<std::mutex> g(gA840SharedEventPortLock);
+    auto it = gA840SharedEventPorts.find(port);
+    if (it == gA840SharedEventPorts.end()) return nil;
+    return it->second.target;
+}
+
 + (A840MTLSharedEvent *)lookupSharedEventForHandle:(MTLSharedEventHandle *)handle
 {
     if (!handle) return nil;
@@ -384,11 +395,7 @@ static std::atomic<uint64_t> gA840NextSharedEventTraceID{1u};
     if ([handle respondsToSelector:selPort]) {
         port = ((uint32_t (*)(id, SEL))objc_msgSend)(handle, selPort);
     }
-    if (port == 0u) return nil;
-    std::lock_guard<std::mutex> g(gA840SharedEventPortLock);
-    auto it = gA840SharedEventPorts.find(port);
-    if (it == gA840SharedEventPorts.end()) return nil;
-    return it->second.target;
+    return [self lookupSharedEventForPort:port];
 }
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
@@ -442,10 +449,19 @@ static std::atomic<uint64_t> gA840NextSharedEventTraceID{1u};
      * (matching upstream AdrenoMetal for ANGLE/WebKit.GPU/Dawn same-process sharing). */
     Class cls = NSClassFromString(@"MTLSharedEventHandle");
     SEL initSel = NSSelectorFromString(@"initWithSharedEvent:");
-    if (!cls || ![cls instancesRespondToSelector:initSel] || ![self eventPort]) {
-        return nil;
+    const uint32_t port = [self eventPort];
+    MTLSharedEventHandle *handle = (cls && [cls instancesRespondToSelector:initSel] && port)
+        ? ((MTLSharedEventHandle *(*)(id, SEL, id))objc_msgSend)([cls alloc], initSel, self)
+        : nil;
+    static std::atomic<uint32_t> sEvhDiag{0u};
+    if (!handle && sEvhDiag.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840EVH fail %.16s cls=%u sel=%u port=%u",
+                 getprogname() ?: "?", cls ? 1u : 0u,
+                 (cls && [cls instancesRespondToSelector:initSel]) ? 1u : 0u, port);
+        a840diag::reportText(msg);
     }
-    return ((MTLSharedEventHandle *(*)(id, SEL, id))objc_msgSend)([cls alloc], initSel, self);
+    return handle;
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
 {

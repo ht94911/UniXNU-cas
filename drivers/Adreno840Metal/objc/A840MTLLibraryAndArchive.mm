@@ -407,9 +407,11 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         return nil;
     }
     if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+        NSArray<NSString *> *fns = [lib functionNames];
+        const char *fn0 = (fns.count > 0u) ? (fns[0].UTF8String ?: "?") : "-";
         char msg[128] = {};
-        snprintf(msg, sizeof(msg), "A840SRC ok %.16s len=%zu warn=%u",
-                 pn, (size_t)metallib.length, warnings.length ? 1u : 0u);
+        snprintf(msg, sizeof(msg), "A840SRC ok %.14s len=%zu n=%lu %.24s",
+                 pn, (size_t)metallib.length, (unsigned long)fns.count, fn0);
         a840diag::reportText(msg);
     }
     /* Do NOT populate *error with MTLLibraryErrorCompileWarning when lib != nil:

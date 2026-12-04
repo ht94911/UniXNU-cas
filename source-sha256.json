@@ -764,8 +764,8 @@
       "sha256": "cdddb653f9402f65183f0dafe781aea9e26c2a5ad1ac93a15de3588db912d998"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.mm": {
-      "bytes": 65919,
-      "sha256": "3d35b7546d4a4d6704fb349c28d189f5ef1fb4ff9182141b110a7cd1e062fd10"
+      "bytes": 68049,
+      "sha256": "46cede06d756a5e174a4ad1652bfcaebdee3f1b0c288b38df77058d17187bc7a"
     },
     "drivers/Adreno840Metal/objc/A840MTLDiagnostics.h": {
       "bytes": 9068,
@@ -780,28 +780,28 @@
       "sha256": "01a3f064cfea8d2939270753e12d0355ab85a5b10f801063a56bbba0d0222882"
     },
     "drivers/Adreno840Metal/objc/A840MTLHeapAndEvents.h": {
-      "bytes": 2281,
-      "sha256": "7b35bd7073376708149dcdbc76343f81ade254edb2901fcfcf5a8c97e302cdcf"
+      "bytes": 2346,
+      "sha256": "44741e25ba77c5e20a9219f50cb9f044ee0aff983b69fefdd68a074aca3df769"
     },
     "drivers/Adreno840Metal/objc/A840MTLHeapAndEvents.mm": {
-      "bytes": 25211,
-      "sha256": "2b20f214a391098f2d725e0994ff543d7eba0e45d0f1d026925102aee4ef3a3d"
+      "bytes": 25838,
+      "sha256": "ed320b3c17ea6f37c58dfec4dc21d283255676b6353001e9adf523b2e4aa3955"
     },
     "drivers/Adreno840Metal/objc/A840MTLLibraryAndArchive.h": {
       "bytes": 1314,
       "sha256": "53ae4bedc10662984f61ee76dd556973d1dc206a88ee77fe004c74c2cd5ac05d"
     },
     "drivers/Adreno840Metal/objc/A840MTLLibraryAndArchive.mm": {
-      "bytes": 25102,
-      "sha256": "9bee5978f7cf305db08a7e5d6a1546f971ca5a8236e66f32f7e83c1d3bcd4b2f"
+      "bytes": 25245,
+      "sha256": "bb1da746508661830e1a82e1e5fa4dd3e2b48410566b51b091f8e6c8fd9d749b"
     },
     "drivers/Adreno840Metal/objc/A840MTLPipelineProvider.h": {
       "bytes": 2425,
       "sha256": "a4120443fcc3707eb23ee706604651307a91e4198b270ed3f6890a9d0bd5ea3e"
     },
     "drivers/Adreno840Metal/objc/A840MTLPipelineProvider.mm": {
-      "bytes": 261057,
-      "sha256": "96372f25cd8ac2dfdd305be9969ae9e9f2c1ddcd2a76e1c7ef46f3de9c9438a8"
+      "bytes": 271542,
+      "sha256": "43c0b4f7841db252ad252d0c36eb874fc8ba118c70615b8b08e5883aaf83ec53"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.h": {
       "bytes": 8212,
@@ -824,8 +824,8 @@
       "sha256": "54e31c29a9519ff21c21cb4ddc09d4906a628b1c69e51c1327da50ee832c1a8c"
     },
     "drivers/Adreno840Metal/objc/A840MTLSystemSPI.mm": {
-      "bytes": 42851,
-      "sha256": "973300039cdc9d131699f9be299e6b3bff20ee32d27efb2180f3a3b8cb4497ae"
+      "bytes": 43923,
+      "sha256": "156200368548503e99851d64d64716af477fff13b9fa91010c610dee229eced3"
     },
     "drivers/Adreno840Metal/test/a840_macos_metal_selftest.mm": {
       "bytes": 71789,

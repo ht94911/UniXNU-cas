@@ -30,6 +30,7 @@
                      machPort:(uint32_t)machPort;
 - (instancetype)initWithOwner:(A840MTLDevice *)owner handle:(MTLSharedEventHandle *)handle;
 + (A840MTLSharedEvent *)lookupSharedEventForHandle:(MTLSharedEventHandle *)handle;
++ (A840MTLSharedEvent *)lookupSharedEventForPort:(uint32_t)port;
 @end
 
 @interface A840MTLDepthStencilState : NSObject <MTLDepthStencilState>
