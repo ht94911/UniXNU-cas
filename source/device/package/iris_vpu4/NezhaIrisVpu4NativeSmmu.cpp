@@ -12,6 +12,7 @@
 #include <IOKit/IOLib.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
 #include <vm/pmap.h>
 #include <arm/caches_internal.h>
 
@@ -101,7 +102,7 @@ static bool alloc_contig_block(uint32_t bytes, vm_offset_t *out_va, uint64_t *ou
     if (!pa) {
         return false;
     }
-    flush_dcache64((addr64_t)pa, bytes, TRUE);
+    FlushPoC_DcacheRegion(va, bytes);
     *out_va = va;
     *out_pa = pa;
     return true;
@@ -247,7 +248,7 @@ extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
         printf("NEZHA IRIS SMMU: ArmSmmu4KBuild failed st=%d chunks=%u\n", (int)st, g_smmu.chunk_count);
         return -22;
     }
-    flush_dcache64((addr64_t)g_smmu.table_pa, (unsigned)(g_smmu.tables.table_pages * PageBytes), TRUE);
+    CleanPoC_DcacheRegion(g_smmu.table_va, g_smmu.tables.table_pages * PageBytes);
 
     g_smmu.context = {};
     g_smmu.context.lower = &g_smmu.cfg;
@@ -335,7 +336,7 @@ extern "C" void nezha_iris_smmu_sync_for_device(uint32_t iova, uint32_t bytes)
             if (cur >= c.iova && cur < c.iova + c.bytes) {
                 uint32_t off = cur - c.iova;
                 uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                flush_dcache64((addr64_t)(c.pa + off), step, TRUE);
+                CleanPoC_DcacheRegion(c.va + off, step);
                 cur += step;
                 rem -= step;
                 found = true;
@@ -360,7 +361,7 @@ extern "C" void nezha_iris_smmu_sync_for_cpu(uint32_t iova, uint32_t bytes)
             if (cur >= c.iova && cur < c.iova + c.bytes) {
                 uint32_t off = cur - c.iova;
                 uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                invalidate_dcache64((addr64_t)(c.pa + off), step, TRUE);
+                FlushPoC_DcacheRegion(c.va + off, step);
                 cur += step;
                 rem -= step;
                 found = true;
@@ -383,8 +384,6 @@ extern "C" uint32_t nezha_iris_smmu_fault_status(uint64_t *out_far)
     return f;
 }
 
-extern "C" int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
-extern "C" int copyout(const void *kaddr, user_addr_t uaddr, size_t len);
 
 extern "C" int nezha_iris_smmu_copy_from_user(uint32_t iova, uint64_t user_addr, uint32_t bytes)
 {

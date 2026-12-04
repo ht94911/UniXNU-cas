@@ -9,7 +9,7 @@
 
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
-#include <kern/locks.h>
+#include <IOKit/IOLocks.h>
 #include <sys/systm.h>
 #include <string.h>
 
@@ -82,7 +82,6 @@ struct IrisCore {
     uint32_t irq_readback;
     uint64_t irq_route;
     volatile uint64_t irq_count;
-    volatile uint32_t irq_seen;
 
     uint32_t boot_stage;
     int32_t  boot_error;
@@ -98,8 +97,9 @@ struct IrisCore {
     uint8_t  msg_pkt[NEZHA_HFI_MAX_PKT_BYTES];
 };
 
-static LCK_GRP_DECLARE(g_iris_lck_grp, "nezha-iris-vpu4");
-static LCK_MTX_DECLARE(g_iris_lock, &g_iris_lck_grp);
+static IOLock *g_iris_lock = nullptr;
+static void iris_lock_enter(void) { if (!g_iris_lock) g_iris_lock = IOLockAlloc(); if (g_iris_lock) IOLockLock(g_iris_lock); }
+static void iris_lock_leave(void) { if (g_iris_lock) IOLockUnlock(g_iris_lock); }
 static IrisCore g_core;
 
 static uint32_t mmio_read32(void *ctx, uint32_t offset)
@@ -139,7 +139,6 @@ static void iris_irq_handler(void *)
 {
     iris_clear_interrupt();
     __atomic_add_fetch(&g_core.irq_count, 1ULL, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_core.irq_seen, 1u, __ATOMIC_RELEASE);
 }
 
 static uint64_t now_ms(void)
@@ -388,8 +387,8 @@ static int copy_nv12_to_user(const IrisSession &s, uint32_t base_iova, uint32_t 
 
 extern "C" int nezha_iris_core_boot(void)
 {
-    lck_mtx_lock(&g_iris_lock);
-    if (g_core.ready) { lck_mtx_unlock(&g_iris_lock); return 0; }
+    iris_lock_enter();
+    if (g_core.ready) { iris_lock_leave(); return 0; }
     g_core.boot_stage = 1u;
     g_core.boot_error = 0;
     strlcpy(g_core.fw_version, "uninitialized", sizeof(g_core.fw_version));
@@ -402,7 +401,7 @@ extern "C" int nezha_iris_core_boot(void)
         printf("NEZHA IRIS VPU4: firmware slot empty or invalid magic=%#llx len=%u\n",
             (unsigned long long)hdr->magic, hdr->payload_bytes);
         g_core.boot_error = -2;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -2;
     }
     const uint8_t *fw_elf = nezha_iris_vpu_fw_slot + NEZHA_IRIS_FW_HEADER_BYTES;
@@ -410,11 +409,11 @@ extern "C" int nezha_iris_core_boot(void)
     if (fw_elf[0] != 0x7fu || fw_elf[1] != 'E' || fw_elf[2] != 'L' || fw_elf[3] != 'F') {
         printf("NEZHA IRIS VPU4: firmware payload is not ELF\n");
         g_core.boot_error = -22;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -22;
     }
     printf("NEZHA IRIS VPU4: validated __neziris ELF payload %zu bytes\n", fw_len);
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
 
     for (unsigned wait_i = 0; wait_i < 400u && !sm8850_usb_domain_ready(); ++wait_i) {
         IOSleep(50);
@@ -425,7 +424,7 @@ extern "C" int nezha_iris_core_boot(void)
         return -110;
     }
 
-    lck_mtx_lock(&g_iris_lock);
+    iris_lock_enter();
     g_core.boot_stage = 2u;
     g_core.vpu_base = reinterpret_cast<volatile uint8_t *>(ml_io_map(NEZHA_IRIS_VPU_PA, NEZHA_IRIS_VPU_SIZE));
     g_core.vcc_base = reinterpret_cast<volatile uint8_t *>(ml_io_map(NEZHA_IRIS_VIDEO_CC_PA, NEZHA_IRIS_VIDEO_CC_SIZE));
@@ -433,7 +432,7 @@ extern "C" int nezha_iris_core_boot(void)
     if (!g_core.vpu_base || !g_core.vcc_base || !g_core.gcc_base) {
         printf("NEZHA IRIS VPU4: MMIO map failed\n");
         g_core.boot_error = -12;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -12;
     }
     g_core.vpu_io = { const_cast<uint8_t *>(g_core.vpu_base), mmio_read32, mmio_write32, mmio_delay_us };
@@ -447,7 +446,7 @@ extern "C" int nezha_iris_core_boot(void)
     if (rc) {
         printf("NEZHA IRIS VPU4: video_cc/GDSC power-on failed rc=%d\n", rc);
         g_core.boot_error = rc;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return rc;
     }
     nezha_iris_apply_vpu_presets(&g_core.vpu_io);
@@ -458,14 +457,14 @@ extern "C" int nezha_iris_core_boot(void)
     if (rc) {
         printf("NEZHA IRIS VPU4: SMMU setup failed rc=%d\n", rc);
         g_core.boot_error = rc;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return rc;
     }
     rc = nezha_hfi_iface_init(&g_core.hfi, g_core.pool.uc_va, g_core.pool.uc_iova, g_core.pool.uc_bytes);
     if (rc) {
         printf("NEZHA IRIS VPU4: HFI iface init failed rc=%d\n", rc);
         g_core.boot_error = rc;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return rc;
     }
     nezha_iris_smmu_sync_for_device(g_core.pool.uc_iova, g_core.pool.uc_bytes);
@@ -476,7 +475,7 @@ extern "C" int nezha_iris_core_boot(void)
     if (rc) {
         printf("NEZHA IRIS VPU4: PAS auth_and_reset failed rc=%d\n", rc);
         g_core.boot_error = rc;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return rc;
     }
     int mp_rc = nezha_iris_mem_protect_video(NEZHA_IRIS_CP_START, NEZHA_IRIS_CP_SIZE,
@@ -500,7 +499,7 @@ extern "C" int nezha_iris_core_boot(void)
         printf("NEZHA IRIS VPU4: boot_firmware_regs failed rc=%d ctrl_status=%#x smmu_fsr=%#x far=%#llx\n",
             rc, ctrl_status, fsr, (unsigned long long)far);
         g_core.boot_error = rc;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return rc;
     }
     printf("NEZHA IRIS VPU4: firmware booted ctrl_status=%#x\n", ctrl_status);
@@ -511,7 +510,7 @@ extern "C" int nezha_iris_core_boot(void)
     if (rc) {
         printf("NEZHA IRIS VPU4: HFI_CMD_INIT send failed rc=%d\n", rc);
         g_core.boot_error = rc;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return rc;
     }
 
@@ -526,7 +525,7 @@ extern "C" int nezha_iris_core_boot(void)
         printf("NEZHA IRIS VPU4: HFI_CMD_INIT timeout irq=%llu smmu_fsr=%#x far=%#llx\n",
             (unsigned long long)g_core.irq_count, fsr, (unsigned long long)far);
         g_core.boot_error = -110;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -110;
     }
 
@@ -543,7 +542,7 @@ extern "C" int nezha_iris_core_boot(void)
     g_core.ready = true;
     printf("NEZHA IRIS VPU4: READY version=%s ctrl=%#x irq=%llu codecs=AVC|HEVC|VP9|AV1\n",
         g_core.fw_version, ctrl_status, (unsigned long long)g_core.irq_count);
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
     return 0;
 }
 
@@ -551,7 +550,7 @@ extern "C" void nezha_iris_core_get_info(struct nezha_iris_info *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    lck_mtx_lock(&g_iris_lock);
+    iris_lock_enter();
     out->abi_version = NEZHA_IRIS_ABI_VERSION;
     out->ready = g_core.ready ? 1u : 0u;
     out->boot_stage = g_core.boot_stage;
@@ -565,7 +564,7 @@ extern "C" void nezha_iris_core_get_info(struct nezha_iris_info *out)
     out->frames_decoded = g_core.frames_decoded;
     out->irq_count = g_core.irq_count;
     strlcpy(out->fw_version, g_core.fw_version, sizeof(out->fw_version));
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
 }
 
 extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
@@ -574,9 +573,9 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
     uint32_t codec_hfi = abi_to_hfi_codec(req->codec);
     if (!codec_hfi) { req->status = -22; return -22; }
 
-    lck_mtx_lock(&g_iris_lock);
-    if (!g_core.ready) { req->status = -19; lck_mtx_unlock(&g_iris_lock); return -19; }
-    if (g_core.session.active) { req->status = -16; lck_mtx_unlock(&g_iris_lock); return -16; }
+    iris_lock_enter();
+    if (!g_core.ready) { req->status = -19; iris_lock_leave(); return -19; }
+    if (g_core.session.active) { req->status = -16; iris_lock_leave(); return -16; }
 
     IrisSession &s = g_core.session;
     memset(&s, 0, sizeof(s));
@@ -611,7 +610,7 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
             rc, (unsigned)open_ack, s.last_hfi_error);
         s.active = false;
         req->status = -5;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -5;
     }
 
@@ -651,7 +650,7 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
     req->status = 0;
     printf("NEZHA IRIS VPU4: session %u opened codec=%u %ux%u\n",
         s.handle, s.codec_abi, s.width, s.height);
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
     return 0;
 }
 
@@ -659,25 +658,25 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
 {
     if (!req) return -22;
 
-    lck_mtx_lock(&g_iris_lock);
-    if (!g_core.ready) { req->out_status = NEZHA_IRIS_STATUS_NOT_READY; lck_mtx_unlock(&g_iris_lock); return -19; }
+    iris_lock_enter();
+    if (!g_core.ready) { req->out_status = NEZHA_IRIS_STATUS_NOT_READY; iris_lock_leave(); return -19; }
     IrisSession &s = g_core.session;
     if (!s.active || s.handle != req->handle) {
         req->out_status = NEZHA_IRIS_STATUS_ERROR;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -22;
     }
 
     uint32_t bs_slot_cap = g_core.pool.bitstream_bytes / 2u;
     if (req->src_len > bs_slot_cap) {
         req->out_status = NEZHA_IRIS_STATUS_ERROR;
-        lck_mtx_unlock(&g_iris_lock);
+        iris_lock_leave();
         return -28;
     }
 
     if (req->src_len > 0u) {
         int cerr = nezha_iris_smmu_copy_from_user(g_core.pool.bitstream_iova, req->src_addr, req->src_len);
-        if (cerr) { req->out_status = NEZHA_IRIS_STATUS_ERROR; lck_mtx_unlock(&g_iris_lock); return -cerr; }
+        if (cerr) { req->out_status = NEZHA_IRIS_STATUS_ERROR; iris_lock_leave(); return -cerr; }
         nezha_iris_smmu_sync_for_device(g_core.pool.bitstream_iova, req->src_len);
 
         struct nezha_hfi_buffer hb{};
@@ -693,7 +692,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
         if (hfi_send_pkt(n)) {
             s.input_busy = false;
             req->out_status = NEZHA_IRIS_STATUS_ERROR;
-            lck_mtx_unlock(&g_iris_lock);
+            iris_lock_leave();
             return -5;
         }
     }
@@ -712,7 +711,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
             if (prc != 0) {
                 req->out_status = NEZHA_IRIS_STATUS_ERROR;
                 req->hfi_error = prc;
-                lck_mtx_unlock(&g_iris_lock);
+                iris_lock_leave();
                 return prc;
             }
             continue;
@@ -720,7 +719,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
         if (s.session_error) {
             req->out_status = NEZHA_IRIS_STATUS_ERROR;
             req->hfi_error = (int32_t)s.last_hfi_error;
-            lck_mtx_unlock(&g_iris_lock);
+            iris_lock_leave();
             return -5;
         }
         if (s.ready_count > 0u) {
@@ -732,7 +731,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
                     if (cp_rc != 0) {
                         req->out_status = NEZHA_IRIS_STATUS_ERROR;
                         req->hfi_error = cp_rc;
-                        lck_mtx_unlock(&g_iris_lock);
+                        iris_lock_leave();
                         return cp_rc;
                     }
                     g_core.frames_decoded++;
@@ -742,13 +741,13 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
                     req->out_crop_x = s.crop_x; req->out_crop_y = s.crop_y;
                     req->out_flags = qf.flags; req->out_pts = qf.timestamp;
                     req->hfi_error = 0;
-                    lck_mtx_unlock(&g_iris_lock);
+                    iris_lock_leave();
                     return 0;
                 }
                 if (qf.index < s.out_slot_count) (void)queue_output_slot(s, qf.index);
                 if (qf.flags & HFI_BUF_FW_FLAG_LAST) {
                     req->out_status = NEZHA_IRIS_STATUS_EOS;
-                    lck_mtx_unlock(&g_iris_lock);
+                    iris_lock_leave();
                     return 0;
                 }
             }
@@ -763,7 +762,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
             req->out_width = s.crop_w ? s.crop_w : s.width;
             req->out_height = s.crop_h ? s.crop_h : s.height;
             req->hfi_error = 0;
-            lck_mtx_unlock(&g_iris_lock);
+            iris_lock_leave();
             return 0;
         }
         IOSleep(1);
@@ -771,17 +770,17 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
 
     req->out_status = s.input_busy ? NEZHA_IRIS_STATUS_ERROR : NEZHA_IRIS_STATUS_NEED_MORE_INPUT;
     req->hfi_error = s.input_busy ? -110 : 0;
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
     return s.input_busy ? -110 : 0;
 }
 
 extern "C" int nezha_iris_core_session_flush(struct nezha_iris_session_ctl *req)
 {
     if (!req) return -22;
-    lck_mtx_lock(&g_iris_lock);
+    iris_lock_enter();
     IrisSession &s = g_core.session;
     if (!g_core.ready || !s.active || s.handle != req->handle) {
-        req->status = -22; lck_mtx_unlock(&g_iris_lock); return -22;
+        req->status = -22; iris_lock_leave(); return -22;
     }
     uint32_t n = nezha_hfi_build_session_cmd(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
         s.session_id, HFI_CMD_DRAIN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
@@ -802,17 +801,17 @@ extern "C" int nezha_iris_core_session_flush(struct nezha_iris_session_ctl *req)
     s.ready_head = s.ready_tail = s.ready_count = 0u;
     s.input_busy = false;
     req->status = 0;
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
     return 0;
 }
 
 extern "C" int nezha_iris_core_session_close(struct nezha_iris_session_ctl *req)
 {
     if (!req) return -22;
-    lck_mtx_lock(&g_iris_lock);
+    iris_lock_enter();
     IrisSession &s = g_core.session;
     if (!s.active || (req->handle && s.handle != req->handle)) {
-        req->status = 0; lck_mtx_unlock(&g_iris_lock); return 0;
+        req->status = 0; iris_lock_leave(); return 0;
     }
 
     uint32_t n = nezha_hfi_build_session_cmd(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
@@ -839,7 +838,7 @@ extern "C" int nezha_iris_core_session_close(struct nezha_iris_session_ctl *req)
     printf("NEZHA IRIS VPU4: session %u closed ack=%u\n", s.handle, (unsigned)close_ack);
     memset(&s, 0, sizeof(s));
     req->status = 0;
-    lck_mtx_unlock(&g_iris_lock);
+    iris_lock_leave();
     return 0;
 }
 

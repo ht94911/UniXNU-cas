@@ -167,6 +167,32 @@ int nezha_iris_videocc_set_hwmode(const NezhaIrisMmioIo *vcc, bool hw_mode, uint
     return 0;
 }
 
+/* canoe_reg_preset_table from SM8850 msm_video.ko (15 entries) */
+struct nezha_iris_reg_preset {
+    uint32_t reg;
+    uint32_t val;
+    uint32_t mask;
+};
+
+static const struct nezha_iris_reg_preset nezha_iris_canoe_presets[] = {
+    { 0x0b0088u, 0x00000000u, 0xffffffffu },
+    { 0x013030u, 0x33332211u, 0xffffffffu },
+    { 0x013034u, 0x44444444u, 0xffffffffu },
+    { 0x013038u, 0x00001001u, 0xffffffffu },
+    { 0x013040u, 0x00000000u, 0xffffffffu },
+    { 0x013048u, 0x0000ffffu, 0xffffffffu },
+    { 0x013430u, 0x33332211u, 0xffffffffu },
+    { 0x013434u, 0x44444444u, 0xffffffffu },
+    { 0x013438u, 0x00001001u, 0xffffffffu },
+    { 0x013440u, 0x00000000u, 0xffffffffu },
+    { 0x013448u, 0x0000ffffu, 0xffffffffu },
+    { 0x013830u, 0x33332211u, 0xffffffffu },
+    { 0x013834u, 0x44444444u, 0xffffffffu },
+    { 0x013838u, 0x00001010u, 0xffffffffu },
+    { 0x0a013cu, 0x00000099u, 0xffffffffu },
+};
+
+
 void nezha_iris_apply_vpu_presets(const NezhaIrisMmioIo *vpu)
 {
     unsigned i;

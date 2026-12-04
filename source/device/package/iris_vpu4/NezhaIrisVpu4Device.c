@@ -10,6 +10,7 @@
 #include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include <sys/stat.h>
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
 
@@ -137,7 +138,7 @@ void nezha27_iris_vpu_start(void)
     g_iris_enabled = true;
     g_iris_major = cdevsw_add(-1, &g_iris_cdevsw);
     if (g_iris_major >= 0) {
-        g_iris_devnode = devfs_make_node(makedev(g_iris_major, 0), DEVFS_CHAR,
+        g_iris_devnode = devfs_make_node(makedev((uint32_t)g_iris_major, 0), DEVFS_CHAR,
             501, 501, 0666, "nezha_iris0");
     }
     printf("NEZHA IRIS VPU4: nv=1 enabled major=%d node=%u, starting bringup thread\n",
