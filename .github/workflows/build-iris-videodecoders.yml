@@ -15,7 +15,6 @@ jobs:
         run: python3 ci/build_videodecoders.py
       - name: Seal outputs with owner public certificate
         run: |
-          mkdir -p sealed
           python3 ci/artifacts.py seal \
             --recipient ci/artifact-recipient.pem \
             --out sealed \
