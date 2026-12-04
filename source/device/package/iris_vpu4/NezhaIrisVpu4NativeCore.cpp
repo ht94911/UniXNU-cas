@@ -441,11 +441,12 @@ extern "C" int nezha_iris_core_boot(void)
     g_core.gcc_io = { const_cast<uint8_t *>(g_core.gcc_base), mmio_read32, mmio_write32, mmio_delay_us };
 
     g_core.boot_stage = 3u;
-    int rc = nezha_iris_videocc_init_static(&g_core.vcc_io);
+    int rc = nezha_iris_videocc_init_static(&g_core.gcc_io, &g_core.vcc_io);
     if (!rc) rc = nezha_iris_videocc_power_on_controller(&g_core.gcc_io, &g_core.vcc_io);
     if (!rc) rc = nezha_iris_videocc_power_on_hardware(&g_core.gcc_io, &g_core.vcc_io, 0u);
     if (rc) {
-        printf("NEZHA IRIS VPU4: video_cc/GDSC power-on failed rc=%d\n", rc);
+        printf("NEZHA IRIS VPU4: video_cc/GDSC power-on failed rc=%d step=%u reg=0x%x val=0x%x\n",
+            rc, g_nezha_iris_clk_step, g_nezha_iris_clk_reg, g_nezha_iris_clk_val);
         g_core.boot_error = rc;
         iris_lock_leave();
         return rc;

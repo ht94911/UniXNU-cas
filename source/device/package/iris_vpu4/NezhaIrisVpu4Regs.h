@@ -43,6 +43,7 @@
 
 /* GCC video clock & reset offsets (relative to NEZHA_GCC_PHYS) */
 #define GCC_VIDEO_BCR                   0x32000u
+#define GCC_VIDEO_AHB_CBCR              0x32004u  /* critical AHB clock for video_cc */
 #define GCC_QMIP_VIDEO_CVP_AHB_CBCR     0x32008u
 #define GCC_QMIP_VIDEO_VCODEC_AHB_CBCR  0x3200Cu
 #define GCC_QMIP_VIDEO_V_CPU_AHB_CBCR   0x32010u
