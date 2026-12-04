@@ -100,6 +100,29 @@ static void frame_ready(void *context)
         CFDictionarySetValue(metadata,key,number);
         CFRelease(key);CFRelease(number);
     }
+    if (((header.sensor>>24)&0xffu)==0xafu && header.focus<=4095u) {
+        const uint32_t af_min=header.sensor & 0xfffu;
+        const uint32_t af_max=(header.sensor>>12) & 0xfffu;
+        if (af_min<af_max && af_max<=4095u) {
+            static unsigned af_seen;
+            if (__atomic_fetch_add(&af_seen,1u,__ATOMIC_RELAXED)<2)
+                fprintf(stderr,"nezha-camera: AF feedback active pos=%u range=%u..%u\n",
+                    header.focus,af_min,af_max);
+            const char *af_names[]={"FocusPosition","FocusRangeMin","FocusRangeMax"};
+            const double af_vals[]={(double)header.focus,(double)af_min,(double)af_max};
+            for (unsigned i=0;i<3u;++i) {
+                CFStringRef key=CFStringCreateWithCString(NULL,af_names[i],kCFStringEncodingUTF8);
+                CFNumberRef number=CFNumberCreate(NULL,kCFNumberDoubleType,&af_vals[i]);
+                if (!key || !number) {
+                    if (key) CFRelease(key);
+                    if (number) CFRelease(number);
+                    CFRelease(metadata);goto failed;
+                }
+                CFDictionarySetValue(metadata,key,number);
+                CFRelease(key);CFRelease(number);
+            }
+        }
+    }
     failure_step="enqueue";
     status=nezha_camera_fig_stream_enqueue(reader.stream,&geometry,reader.frame+sizeof(header),
 
@@ -185,6 +208,20 @@ static int exposure(void *context,const struct hakios_camera_command *command)
     return result;
 }
 
+static int focus(void *context,const struct hakios_camera_command *command)
+{
+    (void)context;
+    if (!command || command->command!=HAKIOS_CAMERA_FOCUS || command->bytes || command->b || command->c || command->d)
+        return Unavailable;
+    __block int result=Unavailable;
+    dispatch_sync(reader.queue,^{
+        if (reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        if (!ioctl(reader.fd,NEZHA_CAMERA_EXPOSURE_IOCTL,command)) result=0;
+        else if (errno==EBUSY) result=-12781;
+    });
+    return result;
+}
+
 static int bind_stream(void *context,NezhaFigObject stream)
 {
     (void)context;
@@ -204,7 +241,7 @@ int nezha_camera_device_backend_bind(void)
     if (!reader.frame) return Unavailable;
     reader.queue=dispatch_queue_create("org.unixnu.nezha.camera.reader",DISPATCH_QUEUE_SERIAL);
     if (!reader.queue) { free(reader.frame);reader.frame=NULL;return Unavailable; }
-    const struct NezhaCameraFigBackend backend={.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure};
+    const struct NezhaCameraFigBackend backend={.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus};
     const int status=nezha_camera_factory_bind(&backend,ready);
     if (status) { dispatch_release(reader.queue);reader.queue=NULL;free(reader.frame);reader.frame=NULL;return status; }
     reader.bound=true;

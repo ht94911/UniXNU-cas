@@ -22,6 +22,8 @@ struct NezhaCameraFigBackend {
     /* Queue one original HakiOS exposure command on the frame descriptor.
      * A successful return acknowledges queueing, not hardware application. */
     NezhaFigStatus (*exposure)(void *, const struct hakios_camera_command *);
+    /* Optional closed-loop AF command on the same frame descriptor. */
+    NezhaFigStatus (*focus)(void *, const struct hakios_camera_command *);
 };
 
 /* Create one rear-wide stream for the already qualified main-sensor

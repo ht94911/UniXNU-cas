@@ -15,6 +15,19 @@ enum { Invalid = -12780, Unsupported = -12782, Unavailable = -12783 };
 static const char queue_key;
 static const char *const output_names[] = {"PrimaryScaler", "SecondaryScaler", "StillImage"};
 
+enum { AfWatch, AfSteady, AfClimb, AfSweep, AfFineSearch, AfSettle };
+struct NezhaAfState {
+    int state;
+    bool initialized, locked, now, sweep, turned;
+    uint32_t minimum, maximum, at, target, start, best, fine_to;
+    uint32_t coarse_step, fine_step, max_ramp;
+    int way;
+    unsigned worse, wait_frames, watch_skip, unlike, steady, steps, measured;
+    float best_sharpness, min_sharpness, sharpness, level;
+    float last_sharpness, last_level, sum_sharpness, sum_level;
+    float window[4];
+    double mode;
+};
 struct Stream {
     dispatch_queue_t queue;
     struct NezhaCameraFigBackend backend;
@@ -25,6 +38,7 @@ struct Stream {
     CFDictionaryRef supported;
     unsigned stills, generation;
     uint64_t delivered[3], first_time[3], last_time[3];
+    struct NezhaAfState af;
     bool collecting, running, invalid, bound;
 };
 struct Device { NezhaFigObject stream; CFArrayRef streams; CFDictionaryRef supported; };
@@ -253,6 +267,267 @@ static NezhaFigStatus refresh_outputs(struct Stream *stream)
     return 0;
 }
 
+static double af_dict_number(CFDictionaryRef d, const char *name, double fallback)
+{
+    CFStringRef k=CFStringCreateWithCString(NULL,name,kCFStringEncodingUTF8);
+    if (!k) return fallback;
+    CFTypeRef v=CFDictionaryGetValue(d,k);
+    CFRelease(k);
+    double n=fallback;
+    if (v && CFGetTypeID(v)==CFNumberGetTypeID() &&
+        CFNumberGetValue(v,kCFNumberDoubleType,&n) && isfinite(n)) return n;
+    return fallback;
+}
+
+static void af_reset_window(struct NezhaAfState *af)
+{
+    af->window[0]=0.3f; af->window[1]=0.3f;
+    af->window[2]=0.7f; af->window[3]=0.7f;
+}
+
+static void af_parse_window(struct NezhaAfState *af, CFTypeRef value)
+{
+    CFDictionaryRef w=NULL;
+    if (value && CFGetTypeID(value)==CFArrayGetTypeID() && CFArrayGetCount(value)>0)
+        w=CFArrayGetValueAtIndex(value,0);
+    else if (value && CFGetTypeID(value)==CFDictionaryGetTypeID())
+        w=(CFDictionaryRef)value;
+    double width=0, height=0;
+    if (!w || CFGetTypeID(w)!=CFDictionaryGetTypeID() ||
+        (width=af_dict_number(w,"width",0))<=0 ||
+        (height=af_dict_number(w,"height",0))<=0) {
+        af_reset_window(af);
+        return;
+    }
+    double x0=af_dict_number(w,"hStart",0)/1000.0;
+    double y0=af_dict_number(w,"vStart",0)/1000.0;
+    width/=1000.0; height/=1000.0;
+    if (width<0.1) { x0-=(0.1-width)*0.5; width=0.1; }
+    if (height<0.1) { y0-=(0.1-height)*0.5; height=0.1; }
+    if (width>1.0) width=1.0;
+    if (height>1.0) height=1.0;
+    if (x0<0.0) x0=0.0;
+    if (x0+width>1.0) x0=1.0-width;
+    if (y0<0.0) y0=0.0;
+    if (y0+height>1.0) y0=1.0-height;
+    af->window[0]=(float)x0; af->window[1]=(float)y0;
+    af->window[2]=(float)(x0+width); af->window[3]=(float)(y0+height);
+}
+
+static void af_reset_session(struct NezhaAfState *af)
+{
+    float saved_win[4]={af->window[0],af->window[1],af->window[2],af->window[3]};
+    double saved_mode=af->mode;
+    memset(af,0,sizeof(*af));
+    if (saved_win[2]>saved_win[0] && saved_win[3]>saved_win[1]) {
+        memcpy(af->window,saved_win,sizeof(saved_win));
+    } else {
+        af_reset_window(af);
+    }
+    af->mode=saved_mode;
+}
+
+static void af_go(struct Stream *s, uint32_t target)
+{
+    struct NezhaAfState *af=&s->af;
+    if (!s->backend.focus || af->maximum<=af->minimum) return;
+    if (target<af->minimum) target=af->minimum;
+    if (target>af->maximum) target=af->maximum;
+    af->target=target;
+    uint32_t next=target;
+    if (af->at<target && target-af->at>af->max_ramp) next=af->at+af->max_ramp;
+    else if (af->at>target && af->at-target>af->max_ramp) next=af->at-af->max_ramp;
+    struct hakios_camera_command cmd={.command=HAKIOS_CAMERA_FOCUS,.a=next};
+    if (s->backend.focus(s->backend.context,&cmd)) return;
+    af->at=next;
+    af->wait_frames=0;
+    af->steps++;
+    af->sum_sharpness=0; af->sum_level=0; af->measured=0;
+}
+
+static void af_start_sweep(struct Stream *s, const char *reason)
+{
+    struct NezhaAfState *af=&s->af;
+    af->state=AfSweep;
+    af->now=false; af->sweep=false; af->turned=false;
+    af->best=af->at;
+    af->best_sharpness=-1.0f;
+    af->min_sharpness=1e9f;
+    af->worse=0; af->steps=0; af->watch_skip=0;
+    af->way=(af->at-af->minimum<=af->maximum-af->at) ? 1 : -1;
+    const uint32_t edge=af->way>0 ? af->minimum : af->maximum;
+    fprintf(stderr,"nezha-camera: AF sweep start reason=%s at=%u edge=%u range=%u..%u step=%u/%u win=%.2f,%.2f-%.2f,%.2f\n",
+        reason,af->at,edge,af->minimum,af->maximum,af->coarse_step,af->fine_step,
+        af->window[0],af->window[1],af->window[2],af->window[3]);
+    af_go(s,edge);
+}
+
+static void af_start_fine(struct Stream *s)
+{
+    struct NezhaAfState *af=&s->af;
+    af->state=AfFineSearch;
+    const uint32_t span=af->fine_step*2u;
+    const uint32_t lo=(af->best>af->minimum+span) ? af->best-span : af->minimum;
+    af->fine_to=(af->best+span<=af->maximum) ? af->best+span : af->maximum;
+    af->best_sharpness=-1.0f;
+    af_go(s,lo);
+}
+
+static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame *frame,
+    const uint8_t *raw, const struct hakios_camera_frame *actual, CFDictionaryRef metadata)
+{
+    if (!s->backend.focus) return;
+    const double pos_d=af_dict_number(metadata,"FocusPosition",-1.0);
+    const double min_d=af_dict_number(metadata,"FocusRangeMin",-1.0);
+    const double max_d=af_dict_number(metadata,"FocusRangeMax",-1.0);
+    if (pos_d<0.0 || pos_d>4095.0 || min_d<0.0 || max_d>4095.0 || min_d>=max_d) return;
+    const uint32_t actual_focus=(uint32_t)(pos_d+0.5);
+    const uint32_t af_min=(uint32_t)(min_d+0.5);
+    const uint32_t af_max=(uint32_t)(max_d+0.5);
+    struct NezhaAfState *af=&s->af;
+    af->minimum=af_min; af->maximum=af_max;
+    const uint32_t range=af_max-af_min;
+    uint32_t cstep=range/14u;
+    if (cstep<24u) cstep=24u;
+    if (cstep>256u) cstep=256u;
+    uint32_t fstep=cstep/4u;
+    if (fstep<8u) fstep=8u;
+    if (fstep>48u) fstep=48u;
+    uint32_t ramp=range/4u;
+    if (ramp<200u) ramp=200u;
+    if (ramp>600u) ramp=600u;
+    af->coarse_step=cstep; af->fine_step=fstep; af->max_ramp=ramp;
+    if (!af->initialized) {
+        af->initialized=true;
+        af->at=af->target=actual_focus;
+        af_start_sweep(s,"init");
+        return;
+    }
+    if (af->now) {
+        af->at=actual_focus;
+        af_start_sweep(s,"tap");
+        return;
+    }
+    if (actual_focus!=af->at) {
+        if (++af->wait_frames>12u) {
+            af->wait_frames=0;
+            struct hakios_camera_command retry={.command=HAKIOS_CAMERA_FOCUS,.a=af->at};
+            (void)s->backend.focus(s->backend.context,&retry);
+        }
+        return;
+    }
+    af->wait_frames=0;
+    if (af->at!=af->target) {
+        af_go(s,af->target);
+        return;
+    }
+    if (af->state==AfWatch) {
+        if (af->locked) return;
+        if (++af->watch_skip<3u) return;
+        af->watch_skip=0;
+    }
+    struct hakios_camera_frame f_hdr={0};
+    f_hdr.width=frame->width; f_hdr.height=frame->height;
+    f_hdr.stride=frame->stride; f_hdr.bayer=frame->bayer; f_hdr.black=frame->black;
+    float level=0.0f;
+    float sharpness=isp_sharpness(&f_hdr,raw,af->window[0],af->window[1],af->window[2],af->window[3],&level);
+    const unsigned needed=(actual && actual->gain_unity && actual->gain>=16u*actual->gain_unity) ? 2u : 1u;
+    if (af->state!=AfWatch && needed>1u) {
+        af->sum_sharpness+=sharpness; af->sum_level+=level;
+        if (++af->measured<needed) return;
+        sharpness=af->sum_sharpness/(float)af->measured;
+        level=af->sum_level/(float)af->measured;
+        af->sum_sharpness=0; af->sum_level=0; af->measured=0;
+    }
+    switch (af->state) {
+    case AfWatch:
+        if (af->sharpness>0.0f && sharpness>af->sharpness*0.65f && sharpness<af->sharpness*1.6f &&
+            level>af->level*0.70f && level<af->level*1.40f) {
+            af->unlike=0;
+            return;
+        }
+        if (af->sharpness>0.0f && ++af->unlike<3u) return;
+        af->sweep=(af->sharpness<=0.0f || sharpness<af->sharpness*0.35f);
+        af->state=AfSteady;
+        af->steady=0;
+        af->last_sharpness=sharpness;
+        af->last_level=level;
+        return;
+    case AfSteady:
+        if (fabsf(sharpness-af->last_sharpness)<0.15f*(af->last_sharpness>1e-6f ? af->last_sharpness : 1e-6f) &&
+            fabsf(level-af->last_level)<0.10f*(af->last_level>1.0f ? af->last_level : 1.0f)) {
+            af->steady++;
+        } else {
+            af->steady=0;
+        }
+        af->last_sharpness=sharpness; af->last_level=level;
+        if (af->steady<4u) return;
+        if (af->sweep) {
+            af_start_sweep(s,"scene-big");
+            return;
+        }
+        af->state=AfClimb;
+        af->best=af->start=af->at;
+        af->best_sharpness=sharpness;
+        af->way=(af->at+af->coarse_step>af->maximum) ? -1 : 1;
+        af->turned=false; af->worse=0; af->steps=0;
+        af_go(s,(uint32_t)((int)af->at+af->way*(int)af->coarse_step));
+        return;
+    case AfClimb: {
+        const int next=(int)af->at+af->way*(int)af->coarse_step;
+        const bool end=(next<(int)af->minimum || next>(int)af->maximum);
+        if (sharpness>af->best_sharpness*1.02f) {
+            af->best=af->at; af->best_sharpness=sharpness; af->worse=0;
+        } else {
+            af->worse++;
+        }
+        if (af->worse<2u && !end) { af_go(s,(uint32_t)next); return; }
+        const int rev=(int)af->best-af->way*(int)af->coarse_step;
+        if (!af->turned && af->best==af->start && rev>=(int)af->minimum && rev<=(int)af->maximum) {
+            af->turned=true; af->way=-af->way; af->worse=0;
+            af_go(s,(uint32_t)rev);
+            return;
+        }
+        af_start_fine(s);
+        return;
+    }
+    case AfSweep: {
+        if (sharpness<af->min_sharpness) af->min_sharpness=sharpness;
+        if (sharpness>af->best_sharpness) {
+            af->best=af->at; af->best_sharpness=sharpness; af->worse=0;
+        } else if (af->best_sharpness>af->min_sharpness*1.40f && sharpness<af->best_sharpness*0.80f) {
+            af->worse++;
+        }
+        const int next=(int)af->at+af->way*(int)af->coarse_step;
+        if (af->worse<2u && next>=(int)af->minimum && next<=(int)af->maximum) {
+            af_go(s,(uint32_t)next);
+            return;
+        }
+        af_start_fine(s);
+        return;
+    }
+    case AfFineSearch:
+        if (sharpness>af->best_sharpness) {
+            af->best=af->at; af->best_sharpness=sharpness;
+        }
+        if (af->at+af->fine_step<=af->fine_to) {
+            af_go(s,af->at+af->fine_step);
+            return;
+        }
+        af->state=AfSettle;
+        af_go(s,af->best);
+        return;
+    case AfSettle:
+        af->state=AfWatch;
+        af->sharpness=sharpness; af->level=level;
+        af->unlike=0; af->watch_skip=0;
+        fprintf(stderr,"nezha-camera: AF locked dac=%u range=%u..%u moves=%u sharpness=%.4f level=%.1f win=%.2f,%.2f-%.2f,%.2f\n",
+            af->at,af->minimum,af->maximum,af->steps,sharpness,level,
+            af->window[0],af->window[1],af->window[2],af->window[3]);
+        return;
+    }
+}
+
 static NezhaFigStatus begin(struct Stream *s, bool graph)
 {
     if (s->invalid) return Unavailable;
@@ -264,6 +539,7 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
     }
     if (graph) {
         nezha_camera_preview_init(&s->preview);
+        af_reset_session(&s->af);
         memset(s->delivered,0,sizeof(s->delivered));
         memset(s->first_time,0,sizeof(s->first_time));
         memset(s->last_time,0,sizeof(s->last_time));
@@ -370,6 +646,8 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"VideoOutputConfigurations")) value=CFRetain(s->configurations);
         else if (key_is(key,"VideoOutputsEnabled")) value=CFRetain(s->enabled);
         else if (key_is(key,"VideoOutputsColorInfo")) value=CFRetain(s->colors);
+        else if (key_is(key,"AutoFocusMode")) value=number(s->af.mode);
+        else if (key_is(key,"AFWindowParams")) value=CFArrayCreate(NULL,NULL,0,&kCFTypeArrayCallBacks);
     });
     *(CFTypeRef *)out=value;
     const NezhaFigStatus status=value ? 0 : Unavailable;
@@ -420,6 +698,41 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                     !value ? "none" : CFGetTypeID(value)==CFDictionaryGetTypeID() ? "dictionary" : "other",
                     result,(unsigned long long)s->preview.completed_sequence,s->generation,s->stills);
             report_output_state(s,"StillImageCaptureNow",result);
+            return;
+        }
+        if (key_is(key,"AutoFocusNow") || key_is(key,"ContinuousAutoFocusNow") ||
+            key_is(key,"FocusNow") || key_is(key,"PeakTrackingFocusNow") ||
+            key_is(key,"LockAFNow") || key_is(key,"ManualFocusNow") ||
+            key_is(key,"AFWindowParams") || key_is(key,"AutoFocusMode")) {
+            if (key_is(key,"AFWindowParams")) {
+                af_parse_window(&s->af,value);
+            } else if (key_is(key,"AutoFocusMode")) {
+                double mode=0;
+                if (value && CFGetTypeID(value)==CFNumberGetTypeID() &&
+                    CFNumberGetValue(value,kCFNumberDoubleType,&mode) && isfinite(mode))
+                    s->af.mode=mode;
+            } else if (key_is(key,"LockAFNow")) {
+                bool lock=true;
+                if (value && CFGetTypeID(value)==CFBooleanGetTypeID()) lock=CFBooleanGetValue(value)!=0;
+                s->af.locked=lock;
+            } else if (key_is(key,"ManualFocusNow")) {
+                double lp=-1.0;
+                if (value && CFGetTypeID(value)==CFNumberGetTypeID())
+                    (void)CFNumberGetValue(value,kCFNumberDoubleType,&lp);
+                else if (value && CFGetTypeID(value)==CFDictionaryGetTypeID())
+                    lp=af_dict_number((CFDictionaryRef)value,"LensPosition",-1.0);
+                s->af.locked=true;
+                if (s->af.initialized && isfinite(lp) && lp>=0.0 && lp<=1.0) {
+                    const uint32_t dac=s->af.minimum+(uint32_t)(lp*(double)(s->af.maximum-s->af.minimum)+0.5);
+                    s->af.state=AfWatch;
+                    af_go(s,dac);
+                }
+            } else {
+                s->af.locked=false;
+                s->af.now=true;
+                s->af.sweep=true;
+            }
+            result=0;
             return;
         }
         if (key_is(key,"DeferAdditionOfAttachments")) {
@@ -571,7 +884,12 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"MaximumFrameRate","Number","ReadWrite"},{"MaximumAllowedFrameRate","Number","ReadWrite"},
         {"VideoOutputConfigurations","Collection","ReadWrite"},{"VideoOutputsEnabled","Collection","ReadWrite"},
         {"VideoOutputHandlers","Collection","WriteOnly"},{"VideoOutputsColorInfo","Collection","ReadWrite"},
+        {"HasAutoFocusPositionSensor","Boolean","ReadOnly"},
         {"DeferAdditionOfAttachments","Boolean","ReadWrite"},{"StillImageCaptureNow","Collection","WriteOnly"},
+        {"AutoFocusNow","Collection","WriteOnly"},{"ContinuousAutoFocusNow","Collection","WriteOnly"},
+        {"FocusNow","Collection","WriteOnly"},{"PeakTrackingFocusNow","Collection","WriteOnly"},
+        {"LockAFNow","Boolean","WriteOnly"},{"ManualFocusNow","Collection","WriteOnly"},
+        {"AFWindowParams","Collection","ReadWrite"},{"AutoFocusMode","Number","ReadWrite"},
     };
     static const char *const device_props[][3]={{"StreamArray","Collection","ReadOnly"},
         {"Clock","Clock","ReadOnly"},{"ClientIsActive","Boolean","ReadWrite"}};
@@ -580,6 +898,7 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
     if (status) return status;
     struct Stream *s=stream_of(stream);
     s->backend=*backend;s->formats=CFRetain(formats);
+    af_reset_window(&s->af);
     s->queue=dispatch_queue_create("org.unixnu.nezha.camera.main",DISPATCH_QUEUE_SERIAL);
     s->configurations=dictionary();s->handlers=dictionary();s->enabled=dictionary();s->colors=dictionary();
     s->supported=supported(props,sizeof(props)/sizeof(props[0]));
@@ -659,6 +978,20 @@ static CFDictionaryRef rendered_metadata(const struct Stream *s, CFDictionaryRef
     if (!generation) { CFRelease(result);return NULL; }
     CFDictionarySetValue(result,CFSTR("NezhaCameraGraphGeneration"),generation);
     CFRelease(generation);
+    if (s->af.initialized && s->af.maximum>s->af.minimum) {
+        const double lp=(double)(s->af.at>s->af.minimum ? s->af.at-s->af.minimum : 0u)/
+            (double)(s->af.maximum-s->af.minimum);
+        CFNumberRef af_st=number(0);
+        CFNumberRef af_lp=number(lp>1.0 ? 1.0 : lp);
+        if (!af_st || !af_lp) {
+            if (af_st) CFRelease(af_st);
+            if (af_lp) CFRelease(af_lp);
+            CFRelease(result);return NULL;
+        }
+        CFDictionarySetValue(result,CFSTR("AFStatus"),af_st); CFRelease(af_st);
+        CFDictionarySetValue(result,CFSTR("LensPosition"),af_lp); CFRelease(af_lp);
+        CFDictionarySetValue(result,CFSTR("AFLocked"),s->af.locked ? kCFBooleanTrue : kCFBooleanFalse);
+    }
     static unsigned geometry_reports[2];
     const unsigned report=__atomic_fetch_add(&geometry_reports[complete?1:0],1u,__ATOMIC_RELAXED);
     if (report<2 || (report && report%300==0))
@@ -732,6 +1065,7 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 s->preview.processing.asked_frame_lines=previous.asked_frame_lines;
             }
         }
+        if (s->backend.focus) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata);
         CFDictionaryRef attached=rendered_metadata(s,metadata,frame,&actual,complete,&statistics);
         if (!attached) { result=Unavailable;return; }
         for (unsigned i=0;i<3 && s->running && s->generation==generation;++i) {
