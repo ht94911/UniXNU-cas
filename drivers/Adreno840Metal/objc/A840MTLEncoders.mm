@@ -737,9 +737,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
 {
+    (void)texture;
     (void)slice;
     (void)level;
-    [self synchronizeResource:texture];
+    if (![self checkActive]) return;
+    if (_native) {
+        (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
+    }
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
@@ -2444,7 +2448,9 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
 }
 - (void)textureBarrier
 {
-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+    /* MTLBarrierScopeRenderTargets (1 << 2) is marked API_UNAVAILABLE(ios) in iOS SDK headers;
+     * invoke memoryBarrierWithScope with raw scope value 4u | MTLBarrierScopeTextures. */
+    [self memoryBarrierWithScope:(MTLBarrierScope)(MTLBarrierScopeTextures | (1u << 2))
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
 }
