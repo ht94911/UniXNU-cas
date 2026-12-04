@@ -1,3 +1,4 @@
+#include <objc/message.h>
 /* SPDX-License-Identifier: MIT */
 /* Apple SDK and arm64e linkage are qualified by Mac CI.
  * Wave 12 iOS 27 System Metal Device SPI implementation (zero fallback). */
@@ -21,6 +22,27 @@
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 
 /* A840MTLSurfaceBoBox and bounded coherent RO IOSurface idle LRU live on A840MTLDevice. */
+
+static NSUInteger readTextureDescriptorRotation(MTLTextureDescriptor *descriptor)
+{
+    if (!descriptor) return 0u;
+    SEL rotSel = NSSelectorFromString(@"rotation");
+    if ([descriptor respondsToSelector:rotSel]) {
+        const NSUInteger r = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, rotSel);
+        if (r <= 4u) return r;
+    }
+    /* iOS 27 MTLTextureDescriptorInternal descriptorPrivate+0x48 (verified in sensors016). */
+    SEL privSel = NSSelectorFromString(@"descriptorPrivate");
+    if ([descriptor respondsToSelector:privSel]) {
+        const uint8_t *priv = ((const uint8_t *(*)(id, SEL))objc_msgSend)(descriptor, privSel);
+        if (priv) {
+            uint64_t r = 0u;
+            memcpy(&r, priv + 0x48, sizeof(r));
+            if (r <= 4u) return (NSUInteger)r;
+        }
+    }
+    return 0u;
+}
 
 static bool isB3a8Surface(IOSurfaceRef surface)
 {
@@ -398,9 +420,55 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 
     A840RtStatus importBoSt = A840_RT_UNSUPPORTED;
     A840RtStatus importTexSt = A840_RT_UNSUPPORTED;
+    const NSUInteger descRotation = readTextureDescriptorRotation(descriptor);
     BOOL needsRowShadow = NO;
     BOOL ycbcrGpuBacked = NO;
-    if (useYcbcr2Plane) {
+    BOOL rotatedGpuBacked = NO;
+    uint32_t rotStoredW = rtdesc.width;
+    uint32_t rotStoredH = rtdesc.height;
+    if (!useYcbcr2Plane && descRotation >= 1u && descRotation <= 4u && plane == 0u && planeCount <= 1u &&
+        canImportZeroCopy && [self ensureRotateComputePlan:nil descriptor:nil]) {
+        const A840FormatCaps *rfc = a840_format_caps_lookup(backingFmt);
+        const uint32_t rbpp = (rfc && (rfc->flags & A840_FORMAT_COMPRESSED) == 0u) ? (rfc->block_bits / 8u) : 0u;
+        const bool quarterTurn = (descRotation == 1u || descRotation == 3u || descRotation == 4u);
+        rotStoredW = quarterTurn ? rtdesc.height : rtdesc.width;
+        rotStoredH = quarterTurn ? rtdesc.width : rtdesc.height;
+        if ((rbpp == 4u || rbpp == 8u || rbpp == 16u) &&
+            (planeOffset & 3u) == 0u && (sdesc.bytes_per_row & 3u) == 0u &&
+            sdesc.bytes_per_row >= rotStoredW * rbpp &&
+            planeOffset + (size_t)rotStoredH * (size_t)sdesc.bytes_per_row <= allocSize) {
+            const uint64_t alignedAlloc = ((uint64_t)allocSize + pageBytes - 1u) & ~(uint64_t)(pageBytes - 1u);
+            surfBoBox = [self acquireOrImportSurfaceBoForIOSurface:iosurface
+                                                           basePtr:basePtr
+                                                      alignedAlloc:alignedAlloc
+                                                       gpuWritable:YES
+                                                  explicitGpuWrite:YES
+                                                         outStatus:&importBoSt];
+            if (surfBoBox && surfBoBox.native) {
+                rtTex = [self acquirePooledRotatedTextureWidth:rtdesc.width
+                                                        height:rtdesc.height
+                                                        format:backingFmt];
+                if (rtTex) {
+                    rotatedGpuBacked = YES;
+                    static std::atomic<uint32_t> gRotLogCount{0u};
+                    const uint32_t rn = gRotLogCount.fetch_add(1u, std::memory_order_relaxed);
+                    if (rn < 8u) {
+                        char rmsg[128] = {};
+                        snprintf(rmsg, sizeof(rmsg), "A840ROT#%u rot=%u %ux%u -> %ux%u r=%u f=%u",
+                                 rn, (unsigned)descRotation, rtdesc.width, rtdesc.height,
+                                 rotStoredW, rotStoredH, sdesc.bytes_per_row, backingFmt);
+                        a840diag::reportText(rmsg);
+                    }
+                } else {
+                    [self releaseSurfaceBoBox:surfBoBox];
+                    surfBoBox = nil;
+                }
+            }
+        }
+    }
+    if (rotatedGpuBacked) {
+        /* Handled by zero-copy IOSurface BO + pooled LINEAR GPU backing + rotate_surface compute. */
+    } else if (useYcbcr2Plane) {
         /* Wave 36: prefer zero-copy GPU compute conversion + pooled GPU-only RGBA8Unorm texture
          * (~0.25 ms on Adreno 840 GPU vs ~500 ms scalar CPU loop). */
         if (canImportZeroCopy && [self ensureYcbcrComputePlan:nil descriptor:nil]) {
@@ -516,6 +584,12 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
                               chromaRow:ycbcrChromaRow
                                  matrix:readIOSurfaceYcbcrMatrix(iosurface)
                               gpuBacked:ycbcrGpuBacked];
+    } else if (tex && rotatedGpuBacked) {
+        [tex configureRotatedSurfaceRotation:descRotation
+                                 planeOffset:planeOffset
+                                    rowBytes:sdesc.bytes_per_row
+                                 storedWidth:rotStoredW
+                                storedHeight:rotStoredH];
     } else if (tex && needsRowShadow) {
         [tex configureRowShadowPlaneOffset:planeOffset rowBytes:sdesc.bytes_per_row];
     }

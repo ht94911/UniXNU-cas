@@ -126,6 +126,19 @@ typedef struct A840YcbcrGpuParams {
 - (void)markGpuWriteTarget;
 - (void)flushRowShadowToSurfaceIfNeeded;
 + (void)bumpYcbcrCommitEpoch;
+@property(nonatomic, readonly) NSUInteger iosurfaceRotation;
+@property(nonatomic, readonly) BOOL isRotatedSurface;
+@property(nonatomic, readonly) size_t rotatedPlaneOffset;
+@property(nonatomic, readonly) size_t rotatedRowBytes;
+@property(nonatomic, readonly) uint32_t rotatedStoredWidth;
+@property(nonatomic, readonly) uint32_t rotatedStoredHeight;
+@property(nonatomic, assign) BOOL rotatedGpuDirtyFromSurface;
+- (NSUInteger)rotation;
+- (void)configureRotatedSurfaceRotation:(NSUInteger)rotation
+                            planeOffset:(size_t)planeOffset
+                               rowBytes:(size_t)rowBytes
+                            storedWidth:(uint32_t)storedW
+                           storedHeight:(uint32_t)storedH;
 @end
 
 @interface A840MTLSamplerState : NSObject <MTLSamplerState>

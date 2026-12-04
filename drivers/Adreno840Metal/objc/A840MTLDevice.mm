@@ -286,6 +286,11 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     A840RtComputePipelineDesc _ycbcrDesc;
     BOOL _ycbcrReady;
     BOOL _ycbcrInitFailed;
+    std::vector<A840RtTexture *> _rotTexPool;
+    id _rotPlan;
+    A840RtComputePipelineDesc _rotDesc;
+    BOOL _rotReady;
+    BOOL _rotInitFailed;
 }
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
 - (NSUInteger)gpuCoreCount { return 8u; }
@@ -409,6 +414,8 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     _ycbcrLock = OS_UNFAIR_LOCK_INIT;
     _ycbcrReady = NO;
     _ycbcrInitFailed = NO;
+    _rotReady = NO;
+    _rotInitFailed = NO;
     _scanoutBridge = [[A840MTLScanoutBridge alloc] initWithDevice:self];
     a840FillBaseLimits(self);
     return self;
@@ -461,12 +468,19 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     }
 
     std::vector<A840RtTexture *> ycbcrDrain;
+    std::vector<A840RtTexture *> rotDrain;
     os_unfair_lock_lock(&_ycbcrLock);
     ycbcrDrain.swap(_ycbcrTexPool);
+    rotDrain.swap(_rotTexPool);
     _ycbcrPlan = nil;
     _ycbcrReady = NO;
+    _rotPlan = nil;
+    _rotReady = NO;
     os_unfair_lock_unlock(&_ycbcrLock);
     for (A840RtTexture *t : ycbcrDrain) {
+        if (t) a840_rt_texture_release(t);
+    }
+    for (A840RtTexture *t : rotDrain) {
         if (t) a840_rt_texture_release(t);
     }
 
@@ -599,6 +613,123 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
     _ycbcrInitFailed = YES;
     os_unfair_lock_unlock(&_ycbcrLock);
     a840diag::reportText("A840YCBCR gpu_init_failed");
+    return NO;
+#else
+    (void)outPlan;
+    (void)outDesc;
+    return NO;
+#endif
+}
+
+- (A840RtTexture *)acquirePooledRotatedTextureWidth:(uint32_t)width
+                                             height:(uint32_t)height
+                                             format:(uint32_t)mtlFormat
+{
+    if (!_runtime || !width || !height) return nullptr;
+    os_unfair_lock_lock(&_ycbcrLock);
+    for (size_t i = _rotTexPool.size(); i > 0u; --i) {
+        A840RtTexture *cand = _rotTexPool[i - 1u];
+        if (cand && cand->width == width && cand->height == height &&
+            cand->mtl_pixel_format == mtlFormat && cand->backing_buffer != nullptr) {
+            _rotTexPool.erase(_rotTexPool.begin() + static_cast<ptrdiff_t>(i - 1u));
+            os_unfair_lock_unlock(&_ycbcrLock);
+            return cand;
+        }
+    }
+    os_unfair_lock_unlock(&_ycbcrLock);
+
+    const A840FormatCaps *fc = a840_format_caps_lookup(mtlFormat);
+    if (!fc || (fc->flags & A840_FORMAT_COMPRESSED) != 0u) return nullptr;
+    const uint32_t bpp = fc->block_bits / 8u;
+    if (bpp != 4u && bpp != 8u && bpp != 16u) return nullptr;
+    const uint32_t pitch = ((width * bpp) + 63u) & ~63u;
+    const uint64_t rawBytes = (uint64_t)pitch * (uint64_t)height;
+    const uint64_t allocBytes = (rawBytes + (A840_RT_PAGE_BYTES - 1u)) & ~((uint64_t)A840_RT_PAGE_BYTES - 1u);
+
+    A840RtBufferDesc bdesc{};
+    bdesc.size_bytes = allocBytes ? allocBytes : A840_RT_PAGE_BYTES;
+    bdesc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_WRITE;
+    A840RtBuffer *buf = nullptr;
+    if (a840_rt_buffer_create(_runtime, &bdesc, &buf) != A840_RT_OK || !buf) return nullptr;
+
+    A840RtTextureDesc rtdesc{};
+    rtdesc.mtl_pixel_format = mtlFormat;
+    rtdesc.tex_type = A840_TEX_2D;
+    rtdesc.width = width;
+    rtdesc.height = height;
+    rtdesc.depth = 1u;
+    rtdesc.array_layers = 1u;
+    rtdesc.mip_levels = 1u;
+    rtdesc.samples = 1u;
+    rtdesc.tile_mode = A840_TILE_LINEAR;
+    rtdesc.pitch_bytes = pitch;
+    rtdesc.usage_flags = A840_TEX_USAGE_RENDER_TARGET | A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_SHADER_WRITE;
+    A840RtTexture *tex = nullptr;
+    const A840RtStatus st = a840_rt_texture_create_on_buffer(_runtime, buf, 0u, &rtdesc, &tex);
+    a840_rt_buffer_release(buf);
+    if (st != A840_RT_OK) return nullptr;
+    return tex;
+}
+
+- (void)recyclePooledRotatedTexture:(A840RtTexture *)texture
+{
+    if (!texture) return;
+    A840RtTexture *evicted = nullptr;
+    os_unfair_lock_lock(&_ycbcrLock);
+    if (_tornDown || texture->alloc_bytes > (UINT64_C(32) << 20)) {
+        evicted = texture;
+    } else {
+        _rotTexPool.push_back(texture);
+        if (_rotTexPool.size() > 8u) {
+            evicted = _rotTexPool.front();
+            _rotTexPool.erase(_rotTexPool.begin());
+        }
+    }
+    os_unfair_lock_unlock(&_ycbcrLock);
+    if (evicted) a840_rt_texture_release(evicted);
+}
+
+- (BOOL)ensureRotateComputePlan:(id __autoreleasing *)outPlan
+                     descriptor:(A840RtComputePipelineDesc *)outDesc
+{
+#ifdef A840_HAS_YCBCR_METALLIB
+    os_unfair_lock_lock(&_ycbcrLock);
+    if (_rotReady && _rotPlan) {
+        if (outPlan) *outPlan = _rotPlan;
+        if (outDesc) *outDesc = _rotDesc;
+        os_unfair_lock_unlock(&_ycbcrLock);
+        return YES;
+    }
+    if (_rotInitFailed || _tornDown || !_pipelineProvider) {
+        os_unfair_lock_unlock(&_ycbcrLock);
+        return NO;
+    }
+    os_unfair_lock_unlock(&_ycbcrLock);
+
+    dispatch_data_t data = dispatch_data_create(
+        kA840YcbcrConvertMetallib, kA840YcbcrConvertMetallibSize,
+        nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *err = nil;
+    id<MTLLibrary> lib = data ? [self newLibraryWithData:data error:&err] : nil;
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"rotate_surface"] : nil;
+    A840RtComputePipelineDesc desc{};
+    id plan = fn ? [_pipelineProvider prepareCompute:fn forDevice:self descriptor:&desc] : nil;
+
+    os_unfair_lock_lock(&_ycbcrLock);
+    if (!_tornDown && plan && desc.stage) {
+        if (!_rotReady) {
+            _rotPlan = plan;
+            _rotDesc = desc;
+            _rotReady = YES;
+        }
+        if (outPlan) *outPlan = _rotPlan;
+        if (outDesc) *outDesc = _rotDesc;
+        os_unfair_lock_unlock(&_ycbcrLock);
+        return YES;
+    }
+    _rotInitFailed = YES;
+    os_unfair_lock_unlock(&_ycbcrLock);
+    a840diag::reportText("A840ROT gpu_init_failed");
     return NO;
 #else
     (void)outPlan;

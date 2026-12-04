@@ -1063,6 +1063,40 @@ kernel void ycbcr_convert(
 
     dst.write(float4(rgb, 1.0f), gid);
 }
+
+struct RotateParams {
+    uint dst_width;
+    uint dst_height;
+    uint src_offset_words;
+    uint src_pitch_words;
+    uint dst_offset_words;
+    uint dst_pitch_words;
+    uint words_per_pixel;
+    int  m00;
+    int  m01;
+    int  m02;
+    int  m10;
+    int  m11;
+    int  m12;
+};
+
+kernel void rotate_surface(
+    device const uint *src [[buffer(0)]],
+    device uint *dst [[buffer(1)]],
+    constant RotateParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.dst_width || gid.y >= p.dst_height) {
+        return;
+    }
+    int sx = p.m00 * int(gid.x) + p.m01 * int(gid.y) + p.m02;
+    int sy = p.m10 * int(gid.x) + p.m11 * int(gid.y) + p.m12;
+    uint src_idx = p.src_offset_words + uint(sy) * p.src_pitch_words + uint(sx) * p.words_per_pixel;
+    uint dst_idx = p.dst_offset_words + gid.y * p.dst_pitch_words + gid.x * p.words_per_pixel;
+    for (uint w = 0u; w < p.words_per_pixel; ++w) {
+        dst[dst_idx + w] = src[src_idx + w];
+    }
+}
 """
 
 
@@ -1070,7 +1104,7 @@ def ensure_ycbcr_metallib_header(work: Path) -> Path:
     gen_dir = work / "generated"
     gen_dir.mkdir(parents=True, exist_ok=True)
     hdr = gen_dir / "a840_ycbcr_metallib.h"
-    if hdr.is_file():
+    if hdr.is_file() and "Wave 37" in hdr.read_text(encoding="utf-8", errors="ignore"):
         return gen_dir
     src = gen_dir / "a840_ycbcr_convert.metal"
     air = gen_dir / "a840_ycbcr_convert.air"
@@ -1079,7 +1113,7 @@ def ensure_ycbcr_metallib_header(work: Path) -> Path:
     run(["xcrun", "--sdk", "iphoneos", "metal", "-std=metal3.0", "-O2", "-c", src, "-o", air])
     run(["xcrun", "--sdk", "iphoneos", "metallib", air, "-o", mlib])
     raw = mlib.read_bytes()
-    lines = ["/* Auto-generated Wave 36 YCbCr compute metallib. */",
+    lines = ["/* Auto-generated Wave 37 YCbCr + Rotate compute metallib. */",
              "#pragma once",
              "#include <stddef.h>",
              "#include <stdint.h>",

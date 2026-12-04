@@ -605,6 +605,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     NSMutableOrderedSet<id<MTLResource>> *_resources;
     NSMutableOrderedSet<id<MTLResource>> *_writtenResources;
     NSMutableArray<A840MTLTexture *> *_ycbcrInputs;
+    BOOL _isInternalRotate;
     NSMutableOrderedSet<id<MTLHeap>> *_heaps;
     NSMutableArray<A840PendingSignalOp *> *_waitOps;
     NSMutableArray<A840PendingSignalOp *> *_signalOps;
@@ -1048,9 +1049,209 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
 {
     return [self computeCommandEncoderWithDispatchType:descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial];
 }
+typedef struct A840RotateGpuParams {
+    uint32_t dst_width;
+    uint32_t dst_height;
+    uint32_t src_offset_words;
+    uint32_t src_pitch_words;
+    uint32_t dst_offset_words;
+    uint32_t dst_pitch_words;
+    uint32_t words_per_pixel;
+    int32_t  m00;
+    int32_t  m01;
+    int32_t  m02;
+    int32_t  m10;
+    int32_t  m11;
+    int32_t  m12;
+} A840RotateGpuParams;
+
+static void a840FillRotateAffine(NSUInteger rot, uint32_t logicalW, uint32_t logicalH,
+                                 BOOL intoLogical, A840RotateGpuParams *p)
+{
+    const int32_t w = (int32_t)logicalW;
+    const int32_t h = (int32_t)logicalH;
+    /* Exact Apple Metal rotation map verified on nezha iOS 27 in sensors016 (rotate_texels.rs):
+     *   rot 1 (90 CW):  logical(x,y) -> stored(H-1-y, x)
+     *   rot 2 (180):    logical(x,y) -> stored(W-1-x, H-1-y)
+     *   rot 3 (270 CW): logical(x,y) -> stored(y, W-1-x)
+     *   rot 4 (90 alt): store as rot 1; load from stored(y, x). */
+    if (rot == 1u) {
+        if (intoLogical) { p->m00 = 0; p->m01 = -1; p->m02 = h - 1; p->m10 = 1; p->m11 = 0; p->m12 = 0; }
+        else             { p->m00 = 0; p->m01 = 1;  p->m02 = 0;     p->m10 = -1; p->m11 = 0; p->m12 = h - 1; }
+    } else if (rot == 4u) {
+        if (intoLogical) { p->m00 = 0; p->m01 = 1;  p->m02 = 0;     p->m10 = 1; p->m11 = 0; p->m12 = 0; }
+        else             { p->m00 = 0; p->m01 = 1;  p->m02 = 0;     p->m10 = -1; p->m11 = 0; p->m12 = h - 1; }
+    } else if (rot == 2u) {
+        p->m00 = -1; p->m01 = 0; p->m02 = w - 1; p->m10 = 0; p->m11 = -1; p->m12 = h - 1;
+    } else if (rot == 3u) {
+        if (intoLogical) { p->m00 = 0; p->m01 = 1;  p->m02 = 0;     p->m10 = -1; p->m11 = 0; p->m12 = w - 1; }
+        else             { p->m00 = 0; p->m01 = -1; p->m02 = w - 1; p->m10 = 1;  p->m11 = 0; p->m12 = 0; }
+    } else {
+        p->m00 = 1; p->m01 = 0; p->m02 = 0; p->m10 = 0; p->m11 = 1; p->m12 = 0;
+    }
+}
+
+- (void)encodeRotatedSurfaceList:(NSArray<A840MTLTexture *> *)list intoLogical:(BOOL)intoLogical
+{
+    if (_isInternalRotate || _isInternalYcbcrConvert || !list || list.count == 0u || !_owner || !_native) return;
+    id rotPlan = nil;
+    A840RtComputePipelineDesc rotDesc{};
+    if (![_owner ensureRotateComputePlan:&rotPlan descriptor:&rotDesc]) return;
+    A840MTLComputePipelineState *pso = [[A840MTLComputePipelineState alloc]
+        initWithOwner:_owner function:nil descriptor:&rotDesc plan:rotPlan];
+    if (!pso) return;
+
+    _isInternalRotate = YES;
+    @try {
+        if (!intoLogical) {
+            (void)a840_rt_cb_encode_barrier(
+                _native, A840_RT_CACHE_CCU_RESOLVE_CLEAN | A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV,
+                true, true);
+        }
+        id<MTLComputeCommandEncoder> enc = [self computeCommandEncoder];
+        if (enc) {
+            [enc setComputePipelineState:pso];
+            for (A840MTLTexture *tex in list) {
+                A840RtTexture *rt = tex.native;
+                A840RtBuffer *surfBo = tex.surfaceBoBox ? tex.surfaceBoBox.native : nullptr;
+                A840RtBuffer *texBo = (rt && rt->backing_buffer) ? rt->backing_buffer : nullptr;
+                if (!rt || !rt->format_caps || !surfBo || !texBo) continue;
+                const uint32_t bpp = rt->format_caps->block_bits / 8u;
+                if (bpp != 4u && bpp != 8u && bpp != 16u) continue;
+                if ((rt->pitch_bytes & 3u) != 0u || (tex.rotatedRowBytes & 3u) != 0u ||
+                    (tex.rotatedPlaneOffset & 3u) != 0u) continue;
+
+                a840_rt_buffer_retain(surfBo);
+                A840MTLBuffer *surfBuf = [[A840MTLBuffer alloc] initWithOwner:_owner
+                                                                       native:surfBo
+                                                                      options:MTLResourceStorageModeShared];
+                if (!surfBuf) { a840_rt_buffer_release(surfBo); continue; }
+                a840_rt_buffer_retain(texBo);
+                A840MTLBuffer *texBuf = [[A840MTLBuffer alloc] initWithOwner:_owner
+                                                                      native:texBo
+                                                                     options:MTLResourceStorageModePrivate];
+                if (!texBuf) { a840_rt_buffer_release(texBo); continue; }
+
+                A840RotateGpuParams params{};
+                params.words_per_pixel = bpp / 4u;
+                a840FillRotateAffine(tex.iosurfaceRotation, rt->width, rt->height, intoLogical, &params);
+                if (intoLogical) {
+                    params.dst_width = rt->width;
+                    params.dst_height = rt->height;
+                    params.src_offset_words = (uint32_t)(tex.rotatedPlaneOffset / 4u);
+                    params.src_pitch_words = (uint32_t)(tex.rotatedRowBytes / 4u);
+                    params.dst_offset_words = (uint32_t)(rt->backing_offset / 4u);
+                    params.dst_pitch_words = rt->pitch_bytes / 4u;
+                    [enc setBuffer:surfBuf offset:0u atIndex:0u];
+                    [enc setBuffer:texBuf offset:0u atIndex:1u];
+                } else {
+                    params.dst_width = tex.rotatedStoredWidth;
+                    params.dst_height = tex.rotatedStoredHeight;
+                    params.src_offset_words = (uint32_t)(rt->backing_offset / 4u);
+                    params.src_pitch_words = rt->pitch_bytes / 4u;
+                    params.dst_offset_words = (uint32_t)(tex.rotatedPlaneOffset / 4u);
+                    params.dst_pitch_words = (uint32_t)(tex.rotatedRowBytes / 4u);
+                    [enc setBuffer:texBuf offset:0u atIndex:0u];
+                    [enc setBuffer:surfBuf offset:0u atIndex:1u];
+                }
+                [enc setBytes:&params length:sizeof(params) atIndex:2u];
+                const NSUInteger gx = ((NSUInteger)params.dst_width + 15u) / 16u;
+                const NSUInteger gy = ((NSUInteger)params.dst_height + 15u) / 16u;
+                [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+            }
+            [enc endEncoding];
+        }
+        if (intoLogical) {
+            (void)a840_rt_cb_encode_barrier(
+                _native, A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_CCU_INV_COLOR | A840_CACHE_UCHE_INV,
+                true, true);
+        } else {
+            (void)a840_rt_cb_encode_barrier(
+                _native, A840_RT_CACHE_UCHE_CLEAN | A840_CACHE_UCHE_INV,
+                true, true);
+        }
+    } @finally {
+        _isInternalRotate = NO;
+    }
+}
+
+- (void)encodePendingRotatedSurfaceLoadsForPass:(MTLRenderPassDescriptor *)descriptor
+{
+    if (_isInternalRotate || _isInternalYcbcrConvert || !descriptor) return;
+    NSMutableArray<A840MTLTexture *> *loads = nil;
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
+        if (!att || !att.texture || ![(id)att.texture isKindOfClass:A840MTLTexture.class]) continue;
+        A840MTLTexture *t = (A840MTLTexture *)att.texture;
+        while (t.parentTexture && [(id)t.parentTexture isKindOfClass:A840MTLTexture.class]) {
+            t = (A840MTLTexture *)t.parentTexture;
+        }
+        if (!t.isRotatedSurface) continue;
+        if (att.loadAction == MTLLoadActionLoad && t.rotatedGpuDirtyFromSurface) {
+            if (!loads) loads = [NSMutableArray arrayWithCapacity:2u];
+            if ([loads indexOfObjectIdenticalTo:t] == NSNotFound) [loads addObject:t];
+            t.rotatedGpuDirtyFromSurface = NO;
+        } else {
+            t.rotatedGpuDirtyFromSurface = NO;
+        }
+    }
+    if (loads && loads.count > 0u) {
+        [self flushParkedRenderEncoder];
+        [self encodeRotatedSurfaceList:loads intoLogical:YES];
+    }
+}
+
+- (void)encodePendingRotatedSurfaceFlushes
+{
+    if (_isInternalRotate || _isInternalYcbcrConvert || !_writtenResources || _writtenResources.count == 0u) return;
+    NSMutableArray<A840MTLTexture *> *flushes = nil;
+    for (id<MTLResource> res in _writtenResources) {
+        if (![(id)res isKindOfClass:A840MTLTexture.class]) continue;
+        A840MTLTexture *t = (A840MTLTexture *)res;
+        while (t.parentTexture && [(id)t.parentTexture isKindOfClass:A840MTLTexture.class]) {
+            t = (A840MTLTexture *)t.parentTexture;
+        }
+        if (!t.isRotatedSurface) continue;
+        t.rotatedGpuDirtyFromSurface = NO;
+        if (!flushes) flushes = [NSMutableArray arrayWithCapacity:2u];
+        if ([flushes indexOfObjectIdenticalTo:t] == NSNotFound) [flushes addObject:t];
+    }
+    if (flushes && flushes.count > 0u) {
+        [self encodeRotatedSurfaceList:flushes intoLogical:NO];
+    }
+}
+
+- (void)dispatchPendingRotatedSurfaceReads
+{
+    if (_isInternalRotate || _isInternalYcbcrConvert || !_resources || _resources.count == 0u || !_owner || !_queue) return;
+    NSMutableArray<A840MTLTexture *> *loads = nil;
+    [_changed lock];
+    for (id<MTLResource> res in _resources) {
+        if (![(id)res isKindOfClass:A840MTLTexture.class]) continue;
+        A840MTLTexture *t = (A840MTLTexture *)res;
+        while (t.parentTexture && [(id)t.parentTexture isKindOfClass:A840MTLTexture.class]) {
+            t = (A840MTLTexture *)t.parentTexture;
+        }
+        if (!t.isRotatedSurface || !t.rotatedGpuDirtyFromSurface) continue;
+        if (!loads) loads = [NSMutableArray arrayWithCapacity:2u];
+        if ([loads indexOfObjectIdenticalTo:t] == NSNotFound) [loads addObject:t];
+        t.rotatedGpuDirtyFromSurface = NO;
+    }
+    [_changed unlock];
+    if (!loads || loads.count == 0u) return;
+    [self flushImportedHostMemoryWrittenOnly:NO];
+    A840MTLCommandBuffer *rcb = [[A840MTLCommandBuffer alloc] initWithQueue:_queue];
+    if (!rcb) return;
+    [rcb encodeRotatedSurfaceList:loads intoLogical:YES];
+    rcb.isInternalYcbcrConvert = YES;
+    [rcb commitSyncSubmitOnly];
+}
+
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
     if (!descriptor) { [self flushParkedRenderEncoder]; return nil; }
+    [self encodePendingRotatedSurfaceLoadsForPass:descriptor];
     if (__builtin_expect(a840diag::isMapKitProcess(), 0)) _mkRpCount++;
     return [[A840MTLRenderEncoder alloc] initWithCommand:self pass:descriptor];
 }
@@ -1069,6 +1270,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)commit
 {
     [self flushParkedRenderEncoder];
+    [self encodePendingRotatedSurfaceFlushes];
     BOOL shouldSubmit = NO;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {
@@ -1574,6 +1776,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     @try {
         if (waitEvents) [self waitForPendingEvents];
         [self dispatchPendingYcbcrConversions];
+    [self dispatchPendingRotatedSurfaceReads];
+        [self dispatchPendingRotatedSurfaceReads];
         [self flushImportedHostMemoryWrittenOnly:NO];
         A840RtStatus status = A840_RT_OK;
         uint64_t fence = 0u;
@@ -1641,6 +1845,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)commitAndWaitSync
 {
     [self flushParkedRenderEncoder];
+    [self encodePendingRotatedSurfaceFlushes];
     BOOL shouldSubmit = NO;
     [_changed lock];
     if (_status < MTLCommandBufferStatusCommitted) {

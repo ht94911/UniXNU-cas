@@ -351,6 +351,13 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     BOOL _rowShadowGpuDirty;
     BOOL _isYcbcr2Plane;
     BOOL _isYcbcrGpuBacked;
+    NSUInteger _iosurfaceRotation;
+    BOOL _isRotatedSurface;
+    size_t _rotatedPlaneOffset;
+    size_t _rotatedRowBytes;
+    uint32_t _rotatedStoredWidth;
+    uint32_t _rotatedStoredHeight;
+    BOOL _rotatedGpuDirtyFromSurface;
     uint32_t _ycbcrMtlFormat;
     uint32_t _ycbcrOsType;
     uint32_t _ycbcrMatrix;
@@ -569,6 +576,8 @@ static uint32_t a840MapTextureType(MTLTextureType t)
     if (orig) {
         if (_isYcbcr2Plane && _isYcbcrGpuBacked && !_parentTexture && self.owner) {
             [self.owner recyclePooledYcbcrTexture:orig];
+        } else if (_isRotatedSurface && !_parentTexture && self.owner) {
+            [self.owner recyclePooledRotatedTexture:orig];
         } else {
             a840_rt_texture_release(orig);
         }
@@ -590,6 +599,31 @@ static std::atomic<uint64_t> gA840YcbcrCommitEpoch{1u};
 + (void)bumpYcbcrCommitEpoch
 {
     gA840YcbcrCommitEpoch.fetch_add(1u, std::memory_order_release);
+}
+
+- (NSUInteger)iosurfaceRotation { return _iosurfaceRotation; }
+- (NSUInteger)rotation { return _parentTexture ? [_parentTexture rotation] : _iosurfaceRotation; }
+- (BOOL)isRotatedSurface { return _isRotatedSurface && _surfaceBoBox != nil; }
+- (size_t)rotatedPlaneOffset { return _rotatedPlaneOffset; }
+- (size_t)rotatedRowBytes { return _rotatedRowBytes; }
+- (uint32_t)rotatedStoredWidth { return _rotatedStoredWidth; }
+- (uint32_t)rotatedStoredHeight { return _rotatedStoredHeight; }
+- (BOOL)rotatedGpuDirtyFromSurface { return _rotatedGpuDirtyFromSurface; }
+- (void)setRotatedGpuDirtyFromSurface:(BOOL)dirty { _rotatedGpuDirtyFromSurface = dirty; }
+
+- (void)configureRotatedSurfaceRotation:(NSUInteger)rotation
+                            planeOffset:(size_t)planeOffset
+                               rowBytes:(size_t)rowBytes
+                            storedWidth:(uint32_t)storedW
+                           storedHeight:(uint32_t)storedH
+{
+    _iosurfaceRotation = rotation;
+    _isRotatedSurface = (rotation >= 1u && rotation <= 4u);
+    _rotatedPlaneOffset = planeOffset;
+    _rotatedRowBytes = rowBytes;
+    _rotatedStoredWidth = storedW;
+    _rotatedStoredHeight = storedH;
+    _rotatedGpuDirtyFromSurface = YES;
 }
 
 - (BOOL)isB3a8Plane0 { return _isB3a8Plane0; }
