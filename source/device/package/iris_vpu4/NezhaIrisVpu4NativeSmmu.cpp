@@ -16,7 +16,9 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include <vm/pmap.h>
+extern "C" {
 #include <arm/caches_internal.h>
+}
 
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *),
     void *, uint32_t *, uint64_t *);
