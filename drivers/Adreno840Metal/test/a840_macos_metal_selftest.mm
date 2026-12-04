@@ -7,6 +7,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
