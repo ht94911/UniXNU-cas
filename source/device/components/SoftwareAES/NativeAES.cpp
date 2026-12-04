@@ -27,7 +27,7 @@ public:
     return IOService::callPlatformFunction(name, wait, a, b, c, d);
   }
   const char *getAlgorithmName() override { return "AES-CBC"; }
-  bool isKeySupported(unsigned selector) override { return selector == 0; }
+  bool isKeySupported(unsigned selector) override { return selector == 0 || selector == 0x8a4u; }
   unsigned getSupportedOptions() override { return 1; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                      IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;
@@ -160,9 +160,24 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
 {
   if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
       (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
-  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
+  if ((key->selector != 0 && key->selector != 0x8a4u) ||
+      (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
     __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
     return kIOReturnUnsupported;
+  }
+  IOAESKeyData effectiveKey = *key;
+  if (key->selector == 0x8a4u) {
+    static const unsigned char kImg4NonceKey[32] = {
+      0x4e,0x45,0x5a,0x48,0x41,0x2d,0x49,0x4d,0x47,0x34,0x2d,0x4e,0x4f,0x4e,0x43,0x45,
+      0x2d,0x45,0x4e,0x54,0x41,0x4e,0x47,0x4c,0x45,0x2d,0x30,0x78,0x38,0x41,0x34,0x21
+    };
+    memcpy(effectiveKey.bytes, kImg4NonceKey, sizeof(effectiveKey.bytes));
+    effectiveKey.selector = 0;
+    static uint32_t logged8a4 = 0;
+    uint32_t exp0 = 0;
+    if (__atomic_compare_exchange_n(&logged8a4, &exp0, 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      IOLog("SoftwareAES: handled AppleImage4 nonce entangle selector 0x8a4 (software key)\n");
+    }
   }
   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
       outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
@@ -184,7 +199,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   for (unsigned long long done = 0; done < bytes; ) {
     size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
     if (input->readBytes(inputOffset + done, buffer, count) != count ||
-        cbc(buffer, buffer, count, chaining, *key, operation) ||
+        cbc(buffer, buffer, count, chaining, effectiveKey, operation) ||
         output->writeBytes(outputOffset + done, buffer, count) != count) {
       result = kIOReturnIOError;
       break;
@@ -198,6 +213,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   cc_clear(4096, buffer);
   IOFree(buffer, 4096);
   cc_clear(sizeof(chaining), chaining);
+  cc_clear(sizeof(effectiveKey), &effectiveKey);
   output->complete();
   input->complete();
   if (callback) {
