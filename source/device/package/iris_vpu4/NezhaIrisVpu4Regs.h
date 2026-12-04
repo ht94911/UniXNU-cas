@@ -15,6 +15,15 @@
 #define NEZHA_VIDEO_CC_SIZE             0x00010000ULL
 #define NEZHA_GCC_PHYS                  0x00100000ULL
 
+/* Aliases matching NezhaIrisVpu4NativeCore.cpp physical address names */
+#define NEZHA_IRIS_VPU_PA               NEZHA_IRIS_VPU_PHYS
+#define NEZHA_IRIS_VIDEO_CC_PA          NEZHA_VIDEO_CC_PHYS
+#define NEZHA_IRIS_VIDEO_CC_SIZE        NEZHA_VIDEO_CC_SIZE
+#define NEZHA_IRIS_GCC_PA               NEZHA_GCC_PHYS
+#define NEZHA_IRIS_GCC_SIZE             0x001F0000ULL
+#define NEZHA_IRIS_FW_CARVEOUT_PA       NEZHA_IRIS_FW_PHYS
+#define NEZHA_IRIS_FW_CARVEOUT_SIZE     NEZHA_IRIS_FW_SIZE
+
 /* Firmware carveout & QTEE PAS (vpu40_2v.mbn -> vfw-4.0) */
 #define NEZHA_IRIS_FW_PHYS              0x9A600000ULL
 #define NEZHA_IRIS_FW_SIZE              0x00800000ULL  /* 8 MiB */

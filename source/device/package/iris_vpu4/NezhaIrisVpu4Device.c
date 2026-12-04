@@ -63,7 +63,7 @@ static int iris_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct
     }
 }
 
-static struct cdevsw g_iris_cdevsw = {
+static const struct cdevsw g_iris_cdevsw = {
     .d_open     = iris_dev_open,
     .d_close    = iris_dev_close,
     .d_read     = eno_rdwrt,
@@ -71,12 +71,9 @@ static struct cdevsw g_iris_cdevsw = {
     .d_ioctl    = iris_dev_ioctl,
     .d_stop     = eno_stop,
     .d_reset    = eno_reset,
-    .d_ttys     = NULL,
     .d_select   = eno_select,
     .d_mmap     = eno_mmap,
     .d_strategy = eno_strat,
-    .d_getc     = eno_getc,
-    .d_putc     = eno_putc,
     .d_type     = 0
 };
 
