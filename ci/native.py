@@ -349,7 +349,7 @@ def collect(framework, work, sealed):
                 if path.suffix in ('.log', '.json', '.o'):
                     add(path, 'usb-attempts/' + attempt.parent.name + '/' + path.name)
         for name in ('nezha27-wifi', 'nezha27-bluetooth', 'software-aes',
-                     'nezha27-als', 'nezha27-shared', 'nezha27-audio', 'nezha27-baseband',
+                     'nezha27-als', 'nezha27-sensors', 'nezha27-shared', 'nezha27-audio', 'nezha27-baseband',
                      'nezha27-haptics', 'nezha27-power', 'nezha27-camera-core', 'apple-key-store-state'):
             for path in sorted((tree / 'build' / name).glob('*')):
                 if path.is_file() and path.suffix in ('.a', '.o', '.json', '.log', '.d', '.S', '.h', '.cpp', '.c', '.txt'):

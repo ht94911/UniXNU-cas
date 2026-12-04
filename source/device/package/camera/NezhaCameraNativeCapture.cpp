@@ -54,6 +54,9 @@ struct Capture {
     bool delivery_active{};
     NezhaCameraFrameStatus copy_service_status{NezhaFramesOk};
     NezhaCameraNativeFrameWork work{};
+    bool af_ready{};
+    uint16_t af_min_dac{}, af_max_dac{}, af_infinity_dac{}, af_macro_dac{};
+    uint16_t af_current_dac{}, af_park_dac{};
 };
 
 Capture state;
@@ -383,6 +386,41 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
     // stopped. Capture resources still keep the VFE register page powered.
     if (!restore_vfe_bus(s)) return false;
     result.cleanup_step = NezhaNativeRestorePins;
+    if (s.af_ready && s.cci_touched) {
+        /* OEM 0.6 exponential soft-parking (pure integer) before VAF shutdown. */
+        unsigned at = s.af_current_dac;
+        const unsigned target = s.af_park_dac;
+        for (unsigned step = 0; step < 16u && at != target; ++step) {
+            unsigned next = target;
+            if (at < target) {
+                const unsigned rem = target - at;
+                if (rem > 10u) {
+                    next = target - (rem * 6u) / 10u;
+                    if (next - at < 10u) next = at + 10u;
+                    if (next > target) next = target;
+                }
+            } else {
+                const unsigned rem = at - target;
+                if (rem > 10u) {
+                    next = target + (rem * 6u) / 10u;
+                    if (at - next < 10u) next = at - 10u;
+                    if (next < target) next = target;
+                }
+            }
+            NezhaCameraAk7316Result mv{};
+            if (nezha_camera_ak7316_set_position(&s.reg[Cci], (uint16_t)next, &mv) != NezhaCciOk)
+                break;
+            at = mv.position_dac;
+            s.af_current_dac = (uint16_t)at;
+            wait(nullptr, 10);
+        }
+        NezhaCameraAk7316Result deinit{};
+        (void)nezha_camera_ak7316_deinitialize(&s.reg[Cci], &deinit);
+        NezhaCameraCciObservation stby{};
+        (void)nezha_camera_cci_write_reg8_byte(&s.reg[Cci], 1, 0x0c, 2, 0x40, &stby);
+        wait(nullptr, 3);
+        s.af_ready = false;
+    }
     if (!restore_cci(s)) return false;
     if (s.pins.reset_held && !nezha_camera_main_restore_pins(&gpio, &mclk, &rails, &s.pins)) return false;
     result.cleanup_step = NezhaNativeReleaseResources;
@@ -418,6 +456,9 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
     __atomic_store_n(&state.used, true, __ATOMIC_RELEASE);
     state.stopped = 0;
     state.cancelled = false;
+    state.af_ready = false;
+    state.af_min_dac = state.af_max_dac = state.af_infinity_dac = state.af_macro_dac = 0;
+    state.af_current_dac = state.af_park_dac = 0;
     state.completed_time = 0;
     state.replacement_time = 0;
     state.replacement_pending = false;
@@ -560,6 +601,76 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     result->status=result->AF_position_status;
                     break;
                 }
+            } else if (request->AF_enable) {
+                NezhaCameraEepromAfRead af_eeprom{};
+                const auto eeprom_st = nezha_camera_eeprom_read_af(&cci, &af_eeprom);
+                result->AF_eeprom_status = eeprom_st;
+                result->AF_eeprom = af_eeprom;
+                uint16_t inf_dac = 0, mac_dac = 0, af_min = 0, af_max = 0;
+                bool have_bounds = false;
+                if (eeprom_st == NezhaCciOk && af_eeprom.AF_checksum_valid) {
+                    inf_dac = af_eeprom.infinity_dac;
+                    mac_dac = af_eeprom.macro_dac;
+                    const int diff = (int)mac_dac - (int)inf_dac;
+                    const unsigned dist = (unsigned)(diff < 0 ? -diff : diff);
+                    const int margin = (int)(dist / 10u);
+                    int first = (int)inf_dac + (inf_dac ? -margin : margin);
+                    int last = (int)mac_dac + (mac_dac ? margin : -margin);
+                    if (first < 0) first = 0;
+                    if (first > NezhaCameraAk7316MaxDac) first = NezhaCameraAk7316MaxDac;
+                    if (last < 0) last = 0;
+                    if (last > NezhaCameraAk7316MaxDac) last = NezhaCameraAk7316MaxDac;
+                    if (first != last) {
+                        af_min = (uint16_t)(first < last ? first : last);
+                        af_max = (uint16_t)(first < last ? last : first);
+                        have_bounds = true;
+                    }
+                }
+                if (!have_bounds) {
+                    printf("NEZHA CAMERA: AF EEPROM unavailable status=%u bytes=%u checksum=%u (non-fatal)\n",
+                        (unsigned)eeprom_st, af_eeprom.bytes_read, (unsigned)af_eeprom.AF_checksum_valid);
+                } else {
+                    NezhaCameraAk7316Result af_init{};
+                    const auto init_st = nezha_camera_ak7316_initialize(&cci, &af_init);
+                    result->AF_position_status = init_st;
+                    result->AF_position = af_init;
+                    if (init_st == NezhaCciOk && af_init.position_read) {
+                        int init_target = (int)inf_dac + ((int)mac_dac - (int)inf_dac) / 5;
+                        if (init_target < (int)af_min) init_target = (int)af_min;
+                        if (init_target > (int)af_max) init_target = (int)af_max;
+                        uint16_t cur = af_init.position_dac;
+                        bool move_ok = true;
+                        for (unsigned step = 0; step < 12u && cur != (uint16_t)init_target; ++step) {
+                            const int delta = init_target - (int)cur;
+                            uint16_t step_to = (uint16_t)init_target;
+                            if (delta > 400) step_to = (uint16_t)(cur + 400u);
+                            else if (delta < -400) step_to = (uint16_t)(cur - 400u);
+                            NezhaCameraAk7316Result mv{};
+                            if (nezha_camera_ak7316_set_position(&cci, step_to, &mv) != NezhaCciOk) {
+                                move_ok = false;
+                                break;
+                            }
+                            cur = mv.position_dac;
+                            if (cur != (uint16_t)init_target) wait(nullptr, 2);
+                        }
+                        state.af_ready = move_ok;
+                        state.af_infinity_dac = inf_dac;
+                        state.af_macro_dac = mac_dac;
+                        state.af_min_dac = af_min;
+                        state.af_max_dac = af_max;
+                        state.af_current_dac = cur;
+                        state.af_park_dac = inf_dac;
+                        printf("NEZHA CAMERA: AF AK7316 ready=%u infinity=%u macro=%u range=%u..%u init=%u\n",
+                            (unsigned)state.af_ready, inf_dac, mac_dac, af_min, af_max, cur);
+                        if (state.af_ready && request->controls && request->controls->focus_state) {
+                            request->controls->focus_state(request->controls->context,
+                                true, af_min, af_max, cur, 0);
+                        }
+                    } else {
+                        printf("NEZHA CAMERA: AF AK7316 init failed status=%u ctrl=%#x raw=%#x (non-fatal)\n",
+                            (unsigned)init_st, af_init.control, af_init.register_value);
+                    }
+                }
             }
         }
         uint32_t reset;
@@ -653,6 +764,32 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     break;
                 }
                 if (request->controls && client_continuing(client.context)) {
+                    if (state.af_ready && request->controls->take_focus) {
+                        uint16_t focus_target = 0;
+                        if (request->controls->take_focus(request->controls->context, &focus_target)) {
+                            if (focus_target < state.af_min_dac) focus_target = state.af_min_dac;
+                            if (focus_target > state.af_max_dac) focus_target = state.af_max_dac;
+                            NezhaCameraAk7316Result mv{};
+                            const auto fstatus = nezha_camera_ak7316_set_position(
+                                &state.reg[Cci], focus_target, &mv);
+                            if (fstatus == NezhaCciOk && mv.position_read) {
+                                state.af_current_dac = mv.position_dac;
+                                if (request->controls->focus_state) {
+                                    request->controls->focus_state(request->controls->context,
+                                        true, state.af_min_dac, state.af_max_dac,
+                                        mv.position_dac, state.capture.completed_frames);
+                                }
+                            } else {
+                                printf("NEZHA CAMERA: AF move failed target=%u status=%u (disabling AF)\n",
+                                    focus_target, (unsigned)fstatus);
+                                state.af_ready = false;
+                                if (request->controls->focus_state) {
+                                    request->controls->focus_state(request->controls->context,
+                                        false, 0, 0, 0, 0);
+                                }
+                            }
+                        }
+                    }
                     /* Initial settings were actually read after loading
                      * the mode, while DMA and the sensor were stopped.
                      * Qualify that unchanged snapshot only after a real

@@ -2,6 +2,7 @@
 #include "NezhaAudioPlayback.h"
 #ifdef NEZHA_ALS_NATIVE_OWNER
 #include "../NezhaAlsNativeCaller.h"
+#include "NezhaSensorNativeCaller.h"
 #endif
 #include "NezhaAudioService.h"
 #include <Sm8850ResourcesNative.h>
@@ -192,6 +193,7 @@ extern "C" int na_native_playback_start_step(NaNativePlaybackStart *s,uint64_t n
     } else if (!r && s->phase==3) {
 #ifdef NEZHA_ALS_NATIVE_OWNER
         (void)nezha_als_native_install(&s->playback.assembly.adsp,&s->playback.assembly.driver,1,100000);
+        (void)nezha_sensors_native_install(&s->playback.assembly.adsp,&s->playback.assembly.driver,1);
         nezha_audio_set_sensor_poll(sensor_poll_unified,&s->playback);
 #endif
         r=nezha_audio_worker_start(&s->playback.assembly.driver);

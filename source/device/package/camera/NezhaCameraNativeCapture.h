@@ -28,6 +28,10 @@ struct NezhaCameraNativeControlConsumer {
      * The frame adapter still waits two more boundaries before publishing. */
     void (*readback)(void *, const struct NezhaCameraOvxControlReadback *,
         uint32_t qualified_after);
+    /* Optional closed-loop AF callbacks on the same capture worker. */
+    bool (*take_focus)(void *, uint16_t *);
+    void (*focus_state)(void *, bool ready, uint16_t min_dac, uint16_t max_dac,
+        uint16_t current_dac, uint32_t applied_after);
 };
 
 struct NezhaCameraNativeCaptureRequest {
@@ -59,6 +63,8 @@ struct NezhaCameraNativeCaptureRequest {
      * DMA starts. Read only EEPROM prefix68 and programmed actuator DAC.
      * This never writes the actuator, advertises AF or sets framefocus. */
     bool AF_readonly_probe;
+    /* Enable closed-loop AK7316 VCM autofocus using real EEPROM calibration. */
+    bool AF_enable;
 };
 
 enum NezhaCameraNativeCaptureStep {

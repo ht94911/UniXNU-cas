@@ -3,6 +3,7 @@
 #include "AdspLink.h"
 #ifdef NEZHA_ALS_NATIVE_OWNER
 #include "../NezhaAlsNativeCaller.h"
+#include "NezhaSensorNativeCaller.h"
 #endif
 #include <string.h>
 #include <limits.h>
@@ -73,6 +74,7 @@ static int failed(NaAdsp *a,int r) {
     r=r<0 ? r:NA_IO;a->stage=NaAdspFailed;a->error=r;
 #ifdef NEZHA_ALS_NATIVE_OWNER
     nezha_als_native_lost(a,r);
+    nezha_sensors_native_lost(a,r);
 #endif
     if (a->transport.channel) na_transport_lost(&a->transport);
     /* PAS/firmware/proxy resources remain owned. Generic failure is never a
@@ -105,6 +107,7 @@ static int setup_glink(NaAdsp *a) {
     if (!r) a->glink_initialized=1;
 #ifdef NEZHA_ALS_NATIVE_OWNER
     if (!r) r=nezha_als_native_prepared(a);
+    if (!r) (void)nezha_sensors_native_prepared(a);
 #endif
     return r;
 }
@@ -221,7 +224,10 @@ int na_adsp_poll(NaAdsp *a,uint64_t now) {
             int tr=na_transport_poll(&a->transport);
             int wait=checkpoint(a,NaAdspGlinkReturn,tr,now);if (tr<0) return failed(a,tr);
 #ifdef NEZHA_ALS_NATIVE_OWNER
-            if (wait!=NA_PENDING) nezha_als_native_after_receive(a);
+            if (wait!=NA_PENDING) {
+                nezha_als_native_after_receive(a);
+                (void)nezha_sensors_native_after_receive(a);
+            }
 #endif
             if (wait!=NA_PENDING) {qr=na_pd_mapper_poll(&a->mapper);if (qr<0) return failed(a,qr);}
             }

@@ -52,6 +52,9 @@ static bool control_pending,control_inflight;
 static struct NezhaCameraOvxControlReadback observed_controls;
 static uint32_t controls_observed_after;
 static bool controls_observed;
+static bool af_ready,focus_pending;
+static uint16_t af_min_dac,af_max_dac,af_current_dac,af_prev_dac,pending_focus_dac;
+static uint32_t af_applied_after;
 extern void thread_terminate_self(void);
 extern volatile uint32_t native_source_storage_boot_state;
 extern volatile unsigned nezha27_usb_reset_owner_ready;
@@ -117,12 +120,63 @@ static void readback_controls(void *context,const struct NezhaCameraOvxControlRe
     lck_mtx_unlock(&camera_mutex);
 }
 
+static bool take_focus(void *context,uint16_t *out)
+{
+    (void)context;
+    lck_mtx_lock(&camera_mutex);
+    const bool take=opened && !failure && af_ready && focus_pending;
+    if (take) {
+        *out=pending_focus_dac;
+        focus_pending=false;
+    }
+    lck_mtx_unlock(&camera_mutex);
+    return take;
+}
+
+static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_t max_dac,
+    uint16_t current_dac,uint32_t applied_after)
+{
+    (void)context;
+    lck_mtx_lock(&camera_mutex);
+    if (ready) {
+        if (!af_ready) {
+            af_prev_dac=current_dac;
+        } else if (!af_applied_after || applied_after>af_applied_after+1u) {
+            af_prev_dac=af_current_dac;
+        }
+        af_min_dac=min_dac;af_max_dac=max_dac;
+        af_current_dac=current_dac;
+        af_applied_after=(af_ready && current_dac==af_prev_dac) ? 0 : applied_after;
+        af_ready=true;
+    } else {
+        af_ready=false;focus_pending=false;
+        af_min_dac=af_max_dac=af_current_dac=af_prev_dac=0;af_applied_after=0;
+    }
+    lck_mtx_unlock(&camera_mutex);
+}
+
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
     if (command!=NEZHA_CAMERA_EXPOSURE_IOCTL) return ENOTTY;
     if (!data) return EINVAL;
     const struct hakios_camera_command *input=(const void *)data;
+    if (input->command==HAKIOS_CAMERA_FOCUS) {
+        if (input->bytes || input->b || input->c || input->d || input->a>NezhaCameraAk7316MaxDac)
+            return EINVAL;
+        lck_mtx_lock(&camera_mutex);
+        int error=0;
+        if (!opened || !worker_active) error=ENXIO;
+        else if (failure) error=failure;
+        else if (!af_ready) error=ENODEV;
+        else if (input->a<af_min_dac || input->a>af_max_dac) error=EINVAL;
+        else {
+            pending_focus_dac=(uint16_t)input->a;
+            focus_pending=true;
+        }
+        lck_mtx_unlock(&camera_mutex);
+        return error;
+    }
     if (input->command!=HAKIOS_CAMERA_EXPOSURE || input->bytes || input->d) return EINVAL;
     struct NezhaCameraOvxControls controls={input->a,input->c,input->b};
     struct NezhaCameraOvxControlPlan plan;
@@ -163,6 +217,11 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
         completed.width=4096;completed.height=3072;completed.stride=5120;
         completed.format=1;completed.bayer=3;completed.black=64;
         completed.sequence=sequence;completed.time=ticks;completed.focus=HAKIOS_CAMERA_NO_FOCUS;
+        if (af_ready) {
+            const bool settled=!af_applied_after || sequence>af_applied_after+1u;
+            completed.focus=settled ? af_current_dac : af_prev_dac;
+            completed.sensor=(0xAFu<<24) | (((uint32_t)af_max_dac & 0xFFFu)<<12) | ((uint32_t)af_min_dac & 0xFFFu);
+        }
         if (controls_observed && !control_inflight && sequence>controls_observed_after) {
             /* Values read at this earlier completed-frame boundary. This
              * is a register snapshot; no per-frame exposure is fabricated. */
@@ -318,6 +377,8 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     staging_copies=staging_skipped=completed_reads=0;
     control_pending=control_inflight=false;
     controls_observed=false;controls_observed_after=0;
+    af_ready=focus_pending=false;
+    af_min_dac=af_max_dac=af_current_dac=af_prev_dac=pending_focus_dac=0;af_applied_after=0;
     bzero(&result,sizeof(result));
     bzero(&header,sizeof(header));last_read=mach_absolute_time();
     lck_mtx_unlock(&camera_mutex);
@@ -337,7 +398,7 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
 static int device_close(dev_t dev,int flags,int type,struct proc *process)
 {
     (void)dev;(void)flags;(void)type;(void)process;
-    lck_mtx_lock(&camera_mutex);opened=false;frame_ready=read_wanted=false;control_pending=false;lck_mtx_unlock(&camera_mutex);
+    lck_mtx_lock(&camera_mutex);opened=false;frame_ready=read_wanted=false;control_pending=false;focus_pending=false;lck_mtx_unlock(&camera_mutex);
     nezha_camera_native_capture_request_stop();wakeup(&frame_ready);
     const uint64_t start=mach_absolute_time();
     lck_mtx_lock(&camera_mutex);
@@ -404,11 +465,11 @@ bool nezha_camera_native_device_init(const uint8_t *profile,size_t profile_bytes
     staging=(uint8_t *)IOMallocData(FrameBytes);
     if (!staging) return false;
     static const struct NezhaCameraFrameConsumer consumer={NULL,continuing,delivered};
-    static const struct NezhaCameraNativeControlConsumer controls={NULL,take_controls,completed_controls,readback_controls};
+    static const struct NezhaCameraNativeControlConsumer controls={NULL,take_controls,completed_controls,readback_controls,take_focus,update_focus_state};
     request=(struct NezhaCameraNativeCaptureRequest){.profile=profile,.profile_bytes=profile_bytes,
         .isolated_sensor_votes=true,.slot=80,.bank=10,.asid=0xfc00,.cci_queue_words=NezhaCameraCciCanoeQueue0Words,
         .command_database=database,.database_bytes=database_bytes,.checkpoint=checkpoint,.consumer=&consumer,.controls=&controls,
-        .AF_readonly_probe=AF_readonly_probe};
+        .AF_readonly_probe=AF_readonly_probe,.AF_enable=true};
     const int major=cdevsw_add(-1,&device_methods);
     camera_dev=major>=0 ? makedev(major,0):0;
     made=major>=0 && devfs_make_node(camera_dev,DEVFS_CHAR,MobileUid,MobileGid,0600,"nezha-camera")!=NULL;
