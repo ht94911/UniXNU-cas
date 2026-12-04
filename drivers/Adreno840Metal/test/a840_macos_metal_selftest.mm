@@ -1048,8 +1048,7 @@ int main(int argc, const char **argv)
                         [m540 syncCpuShadowIfNeeded];
                         const uint32_t px = m540.native->cpu_ptr ? *static_cast<const uint32_t *>(m540.native->cpu_ptr) : 0u;
                         const uint32_t r = px & 0xFFu, g = (px >> 8u) & 0xFFu, b = (px >> 16u) & 0xFFu, a = (px >> 24u) & 0xFFu;
-                        std::printf("WAVE35_F540_PX: R(Cr)=%u G(Y)=%u B(Cb)=%u A=%u
-", r, g, b, a);
+                        std::printf("WAVE35_F540_PX: R(Cr)=%u G(Y)=%u B(Cb)=%u A=%u\n", r, g, b, a);
                         REQUIRE(r == 210u && g == 180u && b == 64u && a == 255u,
                                 "wave35 f=540 outputs exact (Cr, Y, Cb, 255) codes");
                     }
@@ -1065,8 +1064,7 @@ int main(int argc, const char **argv)
                         [m500 syncCpuShadowIfNeeded];
                         const uint32_t px = m500.native->cpu_ptr ? *static_cast<const uint32_t *>(m500.native->cpu_ptr) : 0u;
                         const uint32_t r = px & 0xFFu, g = (px >> 8u) & 0xFFu, b = (px >> 16u) & 0xFFu, a = (px >> 24u) & 0xFFu;
-                        std::printf("WAVE35_F500_PX: R=%u G=%u B=%u A=%u
-", r, g, b, a);
+                        std::printf("WAVE35_F500_PX: R=%u G=%u B=%u A=%u\n", r, g, b, a);
                         REQUIRE(r >= 245u && g >= 135u && g <= 175u && b >= 50u && b <= 90u && a == 255u,
                                 "wave35 f=500 outputs accurate full-range BT.601 RGB");
                     }

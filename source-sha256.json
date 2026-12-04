@@ -828,8 +828,8 @@
       "sha256": "e5dc63f2fcc76c88155aa626c9817e99be4f33b92c63e0615a7d6a9dc83335e7"
     },
     "drivers/Adreno840Metal/test/a840_macos_metal_selftest.mm": {
-      "bytes": 70700,
-      "sha256": "5a70c183cfba8a1579ddccf4b2ca6f14d1295a10c9ad3517908cf6e2a38cd92f"
+      "bytes": 70702,
+      "sha256": "41c36355b1c93f348739e2219458bd1d07d35f541fce76627bf24ae5ae1c17bd"
     },
     "drivers/Adreno840Metal/test/test_sys020_e2e.c": {
       "bytes": 11565,
@@ -1269,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "c1e5bd55b644903f1ca70643b855a4ed8ea811f7fce163e1b35cb4f70184c6c8",
+  "manifest_sha256": "1c71add67ebdd512e3bc5ee8b2bc497ff3623781b9f06e20685d81e7225c529d",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8554172,
+  "total_bytes": 8554174,
   "zero_turnip_verified": true
 }
