@@ -957,6 +957,126 @@ int main(int argc, const char **argv)
             REQUIRE(![(id)stitchFn respondsToSelector:selUnlisted], "wave34 respondsToSelector remains NO for unlisted SPI");
             id (*callUnlisted)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
             REQUIRE(callUnlisted((id)stitchFn, selUnlisted) == nil, "wave34 unlisted SPI returns nil instead of throwing");
+            /* Wave 35 selftest:
+             * (a) Packed f=53 (R32Uint) zero-copy on 2-plane NV12 '420f' IOSurface (Camera preview write path)
+             * (b) Planar ShaderRead -> ShaderWrite reuse without RO/RW alias conflict
+             * (c) 2-plane YCbCr composite sampling for f=540 (RGB8_420_2P codes) and f=500 (YCBCR8_420_2P)
+             * (d) A840MTLTexture -isCompressed */
+            {
+                const NSUInteger nvW = 128u, nvH = 64u, nvRow = 128u;
+                const NSUInteger uvW = 64u, uvH = 32u, uvRow = 128u;
+                const NSUInteger uvOff = nvRow * nvH;
+                const NSUInteger totalBytes = uvOff + uvRow * uvH;
+                NSArray *planeInfo = @[
+                    @{
+                        (__bridge NSString *)kIOSurfacePlaneWidth: @(nvW),
+                        (__bridge NSString *)kIOSurfacePlaneHeight: @(nvH),
+                        (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @1,
+                        (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(nvRow),
+                        (__bridge NSString *)kIOSurfacePlaneOffset: @0,
+                        (__bridge NSString *)kIOSurfacePlaneSize: @(uvOff),
+                    },
+                    @{
+                        (__bridge NSString *)kIOSurfacePlaneWidth: @(uvW),
+                        (__bridge NSString *)kIOSurfacePlaneHeight: @(uvH),
+                        (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @2,
+                        (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(uvRow),
+                        (__bridge NSString *)kIOSurfacePlaneOffset: @(uvOff),
+                        (__bridge NSString *)kIOSurfacePlaneSize: @(uvRow * uvH),
+                    },
+                ];
+                NSDictionary *nv12Props = @{
+                    (__bridge NSString *)kIOSurfaceWidth: @(nvW),
+                    (__bridge NSString *)kIOSurfaceHeight: @(nvH),
+                    (__bridge NSString *)kIOSurfacePixelFormat: @(0x34323066u /* '420f' */),
+                    (__bridge NSString *)kIOSurfaceAllocSize: @(totalBytes),
+                    (__bridge NSString *)kIOSurfacePlaneInfo: planeInfo,
+                };
+                IOSurfaceRef nv12Surf = IOSurfaceCreate((__bridge CFDictionaryRef)nv12Props);
+                REQUIRE(nv12Surf != nullptr, "wave35 create 2-plane 420f NV12 IOSurface");
+                if (nv12Surf) {
+                    IOSurfaceLock(nv12Surf, 0, nullptr);
+                    auto *yBase = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(nv12Surf, 0u));
+                    auto *uvBase = static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(nv12Surf, 1u));
+                    if (yBase && uvBase) {
+                        std::memset(yBase, 180, uvOff);
+                        for (size_t i = 0u; i + 1u < uvRow * uvH; i += 2u) {
+                            uvBase[i] = 64u;       /* Cb */
+                            uvBase[i + 1u] = 210u; /* Cr */
+                        }
+                    }
+                    IOSurfaceUnlock(nv12Surf, 0, nullptr);
+
+                    /* (a) Packed R32Uint (f=53): descriptor.width = 32 (32*4=128 == rowBytes) */
+                    MTLTextureDescriptor *r32Y = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                                    width:32u height:nvH mipmapped:NO];
+                    r32Y.usage = MTLTextureUsageShaderRead;
+                    id<MTLTexture> tYro = [dev newTextureWithDescriptor:r32Y iosurface:nv12Surf plane:0u];
+                    REQUIRE(tYro != nil && tYro.width == 32u && tYro.height == nvH,
+                            "wave35 packed f=53 R32Uint plane0 respects descriptor.width=32");
+                    if (tYro && [(id)tYro isKindOfClass:A840MTLTexture.class]) {
+                        A840MTLTexture *mt = (A840MTLTexture *)tYro;
+                        REQUIRE(!mt.isRowShadow && mt.native && mt.native->backing_buffer && mt.native->backing_buffer->imported,
+                                "wave35 packed f=53 plane0 is zero-copy (no RowShadow fallback)");
+                        REQUIRE(mt.surfaceBoBox != nil && mt.surfaceBoBox.writable,
+                                "wave35 planar IOSurface imports RW first to prevent RO/RW alias conflict");
+                        REQUIRE(![mt isCompressed], "wave35 A840MTLTexture isCompressed returns NO for R32Uint");
+                    }
+                    /* (b) Bind plane 1 with ShaderWrite while plane 0 ShaderRead is active -> hits same RW BO */
+                    MTLTextureDescriptor *r32UV = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                                     width:32u height:uvH mipmapped:NO];
+                    r32UV.usage = MTLTextureUsageShaderWrite;
+                    id<MTLTexture> tUVrw = [dev newTextureWithDescriptor:r32UV iosurface:nv12Surf plane:1u];
+                    REQUIRE(tUVrw != nil && tUVrw.width == 32u && tUVrw.height == uvH,
+                            "wave35 packed f=53 R32Uint plane1 ShaderWrite succeeds while plane0 active");
+                    if (tUVrw && [(id)tUVrw isKindOfClass:A840MTLTexture.class]) {
+                        A840MTLTexture *mtUv = (A840MTLTexture *)tUVrw;
+                        REQUIRE(!mtUv.isRowShadow && mtUv.surfaceBoBox == ((A840MTLTexture *)tYro).surfaceBoBox,
+                                "wave35 plane1 ShaderWrite reuses active planar RW BO zero-copy");
+                    }
+
+                    /* (c1) f=540 (RGB8_420_2P): RGBA8 = (Cr=210, Y=180, Cb=64, A=255) */
+                    MTLTextureDescriptor *d540 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)540u
+                                                                                                    width:nvW height:nvH mipmapped:NO];
+                    d540.usage = MTLTextureUsageShaderRead;
+                    id<MTLTexture> t540 = [dev newTextureWithDescriptor:d540 iosurface:nv12Surf plane:0u];
+                    REQUIRE(t540 != nil && [(id)t540 isKindOfClass:A840MTLTexture.class], "wave35 f=540 composite created");
+                    if (t540 && [(id)t540 isKindOfClass:A840MTLTexture.class]) {
+                        A840MTLTexture *m540 = (A840MTLTexture *)t540;
+                        REQUIRE(m540.isYcbcr2Plane && m540.native && m540.native->mtl_pixel_format == (uint32_t)MTLPixelFormatRGBA8Unorm,
+                                "wave35 f=540 backed by 4-channel RGBA8Unorm");
+                        [m540 syncCpuShadowIfNeeded];
+                        const uint32_t px = m540.native->cpu_ptr ? *static_cast<const uint32_t *>(m540.native->cpu_ptr) : 0u;
+                        const uint32_t r = px & 0xFFu, g = (px >> 8u) & 0xFFu, b = (px >> 16u) & 0xFFu, a = (px >> 24u) & 0xFFu;
+                        std::printf("WAVE35_F540_PX: R(Cr)=%u G(Y)=%u B(Cb)=%u A=%u
+", r, g, b, a);
+                        REQUIRE(r == 210u && g == 180u && b == 64u && a == 255u,
+                                "wave35 f=540 outputs exact (Cr, Y, Cb, 255) codes");
+                    }
+
+                    /* (c2) f=500 (YCBCR8_420_2P): full-range BT.601 Y=180 Cb=64 Cr=210 -> warm reddish-yellow (R>240, G~140..170, B~55..85) */
+                    MTLTextureDescriptor *d500 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500u
+                                                                                                    width:nvW height:nvH mipmapped:NO];
+                    d500.usage = MTLTextureUsageShaderRead;
+                    id<MTLTexture> t500 = [dev newTextureWithDescriptor:d500 iosurface:nv12Surf plane:0u];
+                    REQUIRE(t500 != nil && [(id)t500 isKindOfClass:A840MTLTexture.class], "wave35 f=500 composite created");
+                    if (t500 && [(id)t500 isKindOfClass:A840MTLTexture.class]) {
+                        A840MTLTexture *m500 = (A840MTLTexture *)t500;
+                        [m500 syncCpuShadowIfNeeded];
+                        const uint32_t px = m500.native->cpu_ptr ? *static_cast<const uint32_t *>(m500.native->cpu_ptr) : 0u;
+                        const uint32_t r = px & 0xFFu, g = (px >> 8u) & 0xFFu, b = (px >> 16u) & 0xFFu, a = (px >> 24u) & 0xFFu;
+                        std::printf("WAVE35_F500_PX: R=%u G=%u B=%u A=%u
+", r, g, b, a);
+                        REQUIRE(r >= 245u && g >= 135u && g <= 175u && b >= 50u && b <= 90u && a == 255u,
+                                "wave35 f=500 outputs accurate full-range BT.601 RGB");
+                    }
+                    t500 = nil;
+                    t540 = nil;
+                    tUVrw = nil;
+                    tYro = nil;
+                    CFRelease(nv12Surf);
+                }
+            }
             stitchFn = nil;
             cpsoRefl = nil;
             rpsoRefl = nil;

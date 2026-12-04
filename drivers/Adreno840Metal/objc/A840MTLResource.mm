@@ -8,6 +8,7 @@
 #import "A840MTLDiagnostics.h"
 
 #include <cmath>
+#include <atomic>
 #include <cstring>
 #include "NativeMetalTranslate.h"
 
@@ -348,6 +349,17 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     uint32_t _lastRowShadowSeed;
     BOOL _hasRowShadowSeed;
     BOOL _rowShadowGpuDirty;
+    BOOL _isYcbcr2Plane;
+    uint32_t _ycbcrMtlFormat;
+    uint32_t _ycbcrOsType;
+    uint32_t _ycbcrMatrix;
+    size_t _ycbcrLumaOffset;
+    size_t _ycbcrLumaRow;
+    size_t _ycbcrChromaOffset;
+    size_t _ycbcrChromaRow;
+    uint32_t _lastYcbcrSeed;
+    uint64_t _lastYcbcrEpoch;
+    BOOL _hasYcbcrConverted;
     os_unfair_lock _shadowLock;
 }
 
@@ -486,7 +498,9 @@ static uint32_t a840MapTextureType(MTLTextureType t)
     _shadowLock = OS_UNFAIR_LOCK_INIT;
     [parent syncCpuShadowIfNeeded];
     if (parent.native) {
-        const uint32_t backingFmt = a840_canonical_backing_pixel_format((uint32_t)pixelFormat);
+        const uint32_t backingFmt = (parent.isYcbcr2Plane && pixelFormat == parent.pixelFormat)
+            ? parent.native->mtl_pixel_format
+            : a840_canonical_backing_pixel_format((uint32_t)pixelFormat);
         const uint32_t a840Type = a840MapTextureType(textureType);
         const uint32_t swz[4] = {
             a840MapSwizzleChannel(swizzle.red, A840_SWIZZLE_R),
@@ -566,8 +580,16 @@ static uint32_t a840MapTextureType(MTLTextureType t)
 
 - (IOSurfaceRef)iosurface { return _iosurface; }
 - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+static std::atomic<uint64_t> gA840YcbcrCommitEpoch{1u};
+
++ (void)bumpYcbcrCommitEpoch
+{
+    gA840YcbcrCommitEpoch.fetch_add(1u, std::memory_order_release);
+}
+
 - (BOOL)isB3a8Plane0 { return _isB3a8Plane0; }
 - (BOOL)isRowShadow { return _isRowShadow; }
+- (BOOL)isYcbcr2Plane { return _isYcbcr2Plane; }
 
 - (void)configureB3a8Plane0Offset:(size_t)plane0Offset
                         plane0Row:(size_t)plane0Row
@@ -689,10 +711,208 @@ static uint32_t a840MapTextureType(MTLTextureType t)
     }
 }
 
+- (void)configureYcbcr2PlaneFormat:(uint32_t)mtlFormat
+                            ostype:(uint32_t)ostype
+                        lumaOffset:(size_t)lumaOffset
+                           lumaRow:(size_t)lumaRow
+                      chromaOffset:(size_t)chromaOffset
+                         chromaRow:(size_t)chromaRow
+                            matrix:(uint32_t)matrix
+{
+    _isYcbcr2Plane = YES;
+    _ycbcrMtlFormat = mtlFormat;
+    _ycbcrOsType = ostype;
+    _ycbcrMatrix = matrix;
+    _ycbcrLumaOffset = lumaOffset;
+    _ycbcrLumaRow = lumaRow;
+    _ycbcrChromaOffset = chromaOffset;
+    _ycbcrChromaRow = chromaRow;
+    _lastYcbcrSeed = 0u;
+    _lastYcbcrEpoch = 0u;
+    _hasYcbcrConverted = NO;
+}
+
+static inline uint32_t a840YcbcrReadCode(const uint8_t *row, uint32_t idx, uint32_t bitsMode)
+{
+    if (bitsMode == 0u) return row[idx];
+    if (bitsMode == 1u) {
+        const size_t off = (size_t)idx * 2u;
+        const uint32_t v = (uint32_t)row[off] | ((uint32_t)row[off + 1u] << 8u);
+        return v >> 6u;
+    }
+    const size_t wOff = ((size_t)(idx / 3u)) * 4u;
+    const uint32_t word = (uint32_t)row[wOff] | ((uint32_t)row[wOff + 1u] << 8u) |
+                          ((uint32_t)row[wOff + 2u] << 16u) | ((uint32_t)row[wOff + 3u] << 24u);
+    return (word >> ((idx % 3u) * 10u)) & 0x3FFu;
+}
+
+static inline uint32_t a840ClampU8(int32_t v)
+{
+    return (v <= 0) ? 0u : ((v >= 255) ? 255u : (uint32_t)v);
+}
+
+- (void)syncYcbcr2PlaneIfNeeded
+{
+    if (!_isYcbcr2Plane || !_iosurface || !_native || !_native->cpu_ptr) return;
+    const uint32_t seed = IOSurfaceGetSeed(_iosurface);
+    const uint64_t epoch = gA840YcbcrCommitEpoch.load(std::memory_order_acquire);
+    os_unfair_lock_lock(&_shadowLock);
+    if (_hasYcbcrConverted && seed == _lastYcbcrSeed && epoch == _lastYcbcrEpoch) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
+    }
+    void *basePtr = IOSurfaceGetBaseAddress(_iosurface);
+    const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
+    const uint32_t w = _native->width;
+    const uint32_t h = _native->height;
+    const uint32_t dstPitch = _native->pitch_bytes;
+    if (!basePtr || !w || !h || !_ycbcrLumaRow || !_ycbcrChromaRow ||
+        _ycbcrLumaOffset >= allocSize || _ycbcrChromaOffset >= allocSize) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
+    }
+
+    const uint32_t f = _ycbcrMtlFormat;
+    const bool isCodes = (f >= 540u && f <= 548u);
+    const bool is10Bit = (f >= 505u && f <= 510u) || (f >= 525u && f <= 530u) || (f >= 543u && f <= 548u);
+    const bool isPacked10 = (f >= 508u && f <= 510u) || (f >= 528u && f <= 530u) || (f >= 546u && f <= 548u);
+    const uint32_t bitsMode = !is10Bit ? 0u : (isPacked10 ? 2u : 1u);
+    /* Subsampling: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4 */
+    uint32_t sub = 0u;
+    if (f == 502u || f == 506u || f == 509u || f == 522u || f == 526u || f == 529u ||
+        f == 541u || f == 544u || f == 547u) {
+        sub = 1u;
+    } else if (f == 503u || f == 507u || f == 510u || f == 523u || f == 527u || f == 530u ||
+               f == 542u || f == 545u || f == 548u) {
+        sub = 2u;
+    }
+    const uint32_t chromaW = (sub == 2u) ? w : ((w + 1u) >> 1u);
+    const uint32_t chromaH = (sub == 0u) ? ((h + 1u) >> 1u) : h;
+    const size_t lumaUsed = (bitsMode == 0u) ? (size_t)w : ((bitsMode == 1u) ? (size_t)w * 2u : (((size_t)w + 2u) / 3u) * 4u);
+    const size_t chromaCodes = (size_t)chromaW * 2u;
+    const size_t chromaUsed = (bitsMode == 0u) ? chromaCodes : ((bitsMode == 1u) ? chromaCodes * 2u : ((chromaCodes + 2u) / 3u) * 4u);
+    const size_t lumaSpan = ((size_t)h - 1u) * _ycbcrLumaRow + lumaUsed;
+    const size_t chromaSpan = ((size_t)chromaH - 1u) * _ycbcrChromaRow + chromaUsed;
+    if (_ycbcrLumaOffset + lumaSpan > allocSize || _ycbcrChromaOffset + chromaSpan > allocSize ||
+        (size_t)h * dstPitch > _native->alloc_bytes) {
+        os_unfair_lock_unlock(&_shadowLock);
+        return;
+    }
+
+    auto *lumaBase = static_cast<uint8_t *>(basePtr) + _ycbcrLumaOffset;
+    auto *chromaBase = static_cast<uint8_t *>(basePtr) + _ycbcrChromaOffset;
+    /* Coherent readback of GPU-written IOSurface planes from cameracaptured/VideoToolbox. */
+    sys_dcache_flush(lumaBase, lumaSpan);
+    sys_dcache_flush(chromaBase, chromaSpan);
+
+    auto *dstBase = static_cast<uint8_t *>(_native->cpu_ptr);
+
+    /* Full range CoreVideo OSTypes: 420f/422f/444f/xf20/xf22/xf44/pf20/pf22/pf44/&f20/&f22/&f44 */
+    const uint32_t os = _ycbcrOsType;
+    const bool isFull =
+        os == 0x34323066u || os == 0x34323266u || os == 0x34343466u ||
+        os == 0x78663230u || os == 0x78663232u || os == 0x78663434u ||
+        os == 0x70663230u || os == 0x70663232u || os == 0x70663434u ||
+        os == 0x26663230u || os == 0x26663232u || os == 0x26663434u;
+    /* Exact fixed-point coefficients from upstream NativeMetalYCbCr.rs (scaled for 10-bit inputs). */
+    int32_t kb_r, kr_r, kb_g, kr_g, kb_b, kr_b;
+    if (_ycbcrMatrix == 1u) { /* BT.709 */
+        if (isFull) { kb_r = -1; kr_r = 12900; kb_g = -1534; kr_g = -3835; kb_b = 15201; kr_b = 1; }
+        else        { kb_r = -1; kr_r = 14743; kb_g = -1753; kr_g = -4383; kb_b = 17373; kr_b = 1; }
+    } else if (_ycbcrMatrix == 2u) { /* BT.2020 */
+        if (isFull) { kb_r = 0;  kr_r = 12080; kb_g = -1348; kr_g = -4680; kb_b = 15412; kr_b = -1; }
+        else        { kb_r = 0;  kr_r = 13806; kb_g = -1540; kr_g = -5349; kb_b = 17614; kr_b = -1; }
+    } else { /* BT.601 */
+        if (isFull) { kb_r = -8; kr_r = 11483; kb_g = -2816; kr_g = -5850; kb_b = 14518; kr_b = 8; }
+        else        { kb_r = -9; kr_r = 13123; kb_g = -3218; kr_g = -6686; kb_b = 16591; kr_b = 9; }
+    }
+
+    if (bitsMode == 0u && sub == 0u && isCodes) {
+        /* Fast path for f=540 (MTLPixelFormatRGB8_420_2P): RGBA8 = (Cr, Y, Cb, 255). */
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *yRow = lumaBase + (size_t)y * _ycbcrLumaRow;
+            const uint8_t *uvRow = chromaBase + (size_t)(y >> 1u) * _ycbcrChromaRow;
+            auto *dst = reinterpret_cast<uint32_t *>(dstBase + (size_t)y * dstPitch);
+            uint32_t x = 0u;
+            for (; x + 1u < w; x += 2u) {
+                const uint32_t cb = uvRow[x];
+                const uint32_t cr = uvRow[x + 1u];
+                const uint32_t baseChroma = cr | (cb << 16u) | 0xFF000000u;
+                dst[x]      = baseChroma | ((uint32_t)yRow[x] << 8u);
+                dst[x + 1u] = baseChroma | ((uint32_t)yRow[x + 1u] << 8u);
+            }
+            if (x < w) {
+                const uint32_t cx = (x >> 1u) < chromaW ? (x >> 1u) : (chromaW - 1u);
+                const uint32_t cb = uvRow[cx * 2u];
+                const uint32_t cr = uvRow[cx * 2u + 1u];
+                dst[x] = cr | ((uint32_t)yRow[x] << 8u) | (cb << 16u) | 0xFF000000u;
+            }
+        }
+    } else if (bitsMode == 0u && sub == 0u && !isCodes) {
+        /* Fast path for f=500/520 (YCBCR8_420_2P / _sRGB): integer YCbCr->RGBA8. */
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *yRow = lumaBase + (size_t)y * _ycbcrLumaRow;
+            const uint8_t *uvRow = chromaBase + (size_t)(y >> 1u) * _ycbcrChromaRow;
+            auto *dst = reinterpret_cast<uint32_t *>(dstBase + (size_t)y * dstPitch);
+            for (uint32_t x = 0u; x < w; ++x) {
+                const uint32_t y8 = yRow[x];
+                const uint32_t cx = (x >> 1u) < chromaW ? (x >> 1u) : (chromaW - 1u);
+                const int32_t cb_s = ((int32_t)uvRow[cx * 2u] << 2) - 512;
+                const int32_t cr_s = ((int32_t)uvRow[cx * 2u + 1u] << 2) - 512;
+                const int32_t luma = isFull
+                    ? (int32_t)(256u * ((y8 * 32768u + 127u) / 255u))
+                    : (9576 * (((int32_t)y8 << 2) - 64));
+                const uint32_t r = a840ClampU8((luma + kb_r * cb_s + kr_r * cr_s + 16384) >> 15);
+                const uint32_t g = a840ClampU8((luma + kb_g * cb_s + kr_g * cr_s + 16384) >> 15);
+                const uint32_t b = a840ClampU8((luma + kb_b * cb_s + kr_b * cr_s + 16384) >> 15);
+                dst[x] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+            }
+        }
+    } else {
+        /* General path: 8-bit 4:2:2/4:4:4 and 10-bit unpacked/packed YCbCr / RGB420. */
+        const uint32_t bits = (bitsMode == 0u) ? 8u : 10u;
+        const uint32_t maxCode = (1u << bits) - 1u;
+        const uint32_t up = 10u - bits;
+        const uint32_t shiftOut = bits - 8u;
+        for (uint32_t y = 0u; y < h; ++y) {
+            const uint8_t *yRow = lumaBase + (size_t)y * _ycbcrLumaRow;
+            const uint32_t cy = (sub == 0u) ? ((y >> 1u) < chromaH ? (y >> 1u) : (chromaH - 1u)) : y;
+            const uint8_t *uvRow = chromaBase + (size_t)cy * _ycbcrChromaRow;
+            auto *dst = reinterpret_cast<uint32_t *>(dstBase + (size_t)y * dstPitch);
+            for (uint32_t x = 0u; x < w; ++x) {
+                const uint32_t yc = a840YcbcrReadCode(yRow, x, bitsMode);
+                const uint32_t cx = (sub == 2u) ? x : (((x >> 1u) < chromaW) ? (x >> 1u) : (chromaW - 1u));
+                const uint32_t cb = a840YcbcrReadCode(uvRow, cx * 2u, bitsMode);
+                const uint32_t cr = a840YcbcrReadCode(uvRow, cx * 2u + 1u, bitsMode);
+                if (isCodes) {
+                    dst[x] = ((cr >> shiftOut) & 0xFFu) |
+                             (((yc >> shiftOut) & 0xFFu) << 8u) |
+                             (((cb >> shiftOut) & 0xFFu) << 16u) | 0xFF000000u;
+                } else {
+                    const int32_t luma = isFull
+                        ? (int32_t)(256u * ((yc * 32768u + (maxCode >> 1u)) / maxCode))
+                        : (9576 * ((int32_t)(yc << up) - 64));
+                    const int32_t cb_s = (int32_t)(cb << up) - 512;
+                    const int32_t cr_s = (int32_t)(cr << up) - 512;
+                    const uint32_t r = a840ClampU8((luma + kb_r * cb_s + kr_r * cr_s + 16384) >> 15);
+                    const uint32_t g = a840ClampU8((luma + kb_g * cb_s + kr_g * cr_s + 16384) >> 15);
+                    const uint32_t b = a840ClampU8((luma + kb_b * cb_s + kr_b * cr_s + 16384) >> 15);
+                    dst[x] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+                }
+            }
+        }
+    }
+    _lastYcbcrSeed = seed;
+    _lastYcbcrEpoch = epoch;
+    _hasYcbcrConverted = YES;
+    os_unfair_lock_unlock(&_shadowLock);
+}
+
 - (void)syncCpuShadowIfNeeded
 {
     if (_parentTexture) [_parentTexture syncCpuShadowIfNeeded];
     if (_isB3a8Plane0) [self syncB3a8CpuContentIfNeeded];
+    if (_isYcbcr2Plane) [self syncYcbcr2PlaneIfNeeded];
     if (_isRowShadow) [self syncRowShadowIfNeeded];
 }
 
@@ -805,6 +1025,7 @@ static uint32_t a840MapTextureType(MTLTextureType t)
 - (MTLTextureUsage)usage { return _descriptor.usage; }
 - (MTLStorageMode)storageMode { return _descriptor.storageMode; }
 - (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isCompressed { return (_native && _native->format_caps && _native->format_caps->block_width > 1u) ? YES : NO; }
 - (BOOL)allowGPUOptimizedContents { return _descriptor.allowGPUOptimizedContents; }
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 - (MTLResourceID)gpuResourceID

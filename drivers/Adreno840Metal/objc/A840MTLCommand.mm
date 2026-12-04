@@ -1438,6 +1438,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         if (status == A840_RT_OK) {
             [self flushWrittenRowShadows];
         }
+        [A840MTLTexture bumpYcbcrCommitEpoch];
         [self signalPendingEvents];
         if (status != A840_RT_OK) {
             error = a840_metal_error(status, @"Raw command buffer wait failed");

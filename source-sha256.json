@@ -756,8 +756,8 @@
       "sha256": "75c236f8ff81d754cb84fa53330c9c145c9ce321277dc937206e49852ef2e892"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.mm": {
-      "bytes": 59005,
-      "sha256": "f5211c7e9fa55c49e62e05571f6cbf732a9ed0f1099029439df036747c10633f"
+      "bytes": 59052,
+      "sha256": "db0402a20658a93b381b23344ad42cc71c36a0037f10fa1d4d5d6cfd8536c069"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.h": {
       "bytes": 8996,
@@ -804,12 +804,12 @@
       "sha256": "7ef5657e6d1796a4f6df05a7d8af414b623537a2c5312177f89d8bf9ab79357a"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.h": {
-      "bytes": 6393,
-      "sha256": "9526fa672104db7b1270ae122a8020bab227f34023b1d58fbca85dc1bf705879"
+      "bytes": 6903,
+      "sha256": "82b7ac6b833124cf0d0bbe25f0e971c5ab5735a03d6e812896df9b3622fe670a"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.mm": {
-      "bytes": 51138,
-      "sha256": "037109f955e40b0ea1b0ffc4ac199d606ab2a05a508dffd9d4ecdd8668e65236"
+      "bytes": 62337,
+      "sha256": "af57bc38c6cba796dd23eefa1330d49d1b7bbb7d12b41e30ceceadf72642fcb5"
     },
     "drivers/Adreno840Metal/objc/A840MTLScanoutBridge.h": {
       "bytes": 1604,
@@ -824,12 +824,12 @@
       "sha256": "54e31c29a9519ff21c21cb4ddc09d4906a628b1c69e51c1327da50ee832c1a8c"
     },
     "drivers/Adreno840Metal/objc/A840MTLSystemSPI.mm": {
-      "bytes": 32780,
-      "sha256": "b2c051e9fcb8596ca1458fa21236deee0fa76bb3be13dc4005575fb9fea1b022"
+      "bytes": 36786,
+      "sha256": "6652b54f03cc074a1cffdc8e7b56abcacc01f5238b67115a91f1a436304fdc7b"
     },
     "drivers/Adreno840Metal/test/a840_macos_metal_selftest.mm": {
-      "bytes": 61787,
-      "sha256": "69a6930188eb85380144acd139c7dc75ee6a559c7699e7781a5f6a2b892455be"
+      "bytes": 70700,
+      "sha256": "5a70c183cfba8a1579ddccf4b2ca6f14d1295a10c9ad3517908cf6e2a38cd92f"
     },
     "drivers/Adreno840Metal/test/test_sys020_e2e.c": {
       "bytes": 11565,
@@ -1269,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "635b4b7cb3e9e285f7fb0c75dcfffdbed0678a46b1bf2f4dbd0a99ab7fa1dd1a",
+  "manifest_sha256": "f8181b42545dd65ebe5c30eb44c30b71a80967e4e881b99c03e503ac52f41124",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8529507,
+  "total_bytes": 8554182,
   "zero_turnip_verified": true
 }

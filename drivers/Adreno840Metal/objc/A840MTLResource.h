@@ -82,17 +82,28 @@
 @property(nonatomic, readonly) NSUInteger iosurfacePlane;
 @property(nonatomic, readonly) BOOL isB3a8Plane0;
 @property(nonatomic, readonly) BOOL isRowShadow;
+@property(nonatomic, readonly) BOOL isYcbcr2Plane;
 @property(nonatomic, strong) A840MTLSurfaceBoBox *surfaceBoBox;
+- (BOOL)isCompressed;
 - (void)configureB3a8Plane0Offset:(size_t)plane0Offset
                         plane0Row:(size_t)plane0Row
                      plane1Offset:(size_t)plane1Offset
                         plane1Row:(size_t)plane1Row;
+- (void)configureYcbcr2PlaneFormat:(uint32_t)mtlFormat
+                            ostype:(uint32_t)ostype
+                        lumaOffset:(size_t)lumaOffset
+                           lumaRow:(size_t)lumaRow
+                      chromaOffset:(size_t)chromaOffset
+                         chromaRow:(size_t)chromaRow
+                            matrix:(uint32_t)matrix;
 - (void)configureRowShadowPlaneOffset:(size_t)planeOffset rowBytes:(size_t)rowBytes;
 - (void)syncB3a8CpuContentIfNeeded;
+- (void)syncYcbcr2PlaneIfNeeded;
 - (void)syncCpuShadowIfNeeded;
 - (void)markB3a8GpuWriteTarget;
 - (void)markGpuWriteTarget;
 - (void)flushRowShadowToSurfaceIfNeeded;
++ (void)bumpYcbcrCommitEpoch;
 @end
 
 @interface A840MTLSamplerState : NSObject <MTLSamplerState>

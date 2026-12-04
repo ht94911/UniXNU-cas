@@ -12,6 +12,7 @@
 
 #include "../core/a840_system_frontend_core.h"
 #include <dlfcn.h>
+#include <atomic>
 #include <string.h>
 
 #pragma clang diagnostic push
@@ -44,28 +45,57 @@ static bool computeB3a8Planes(IOSurfaceRef surface, size_t allocSize, size_t pla
     return true;
 }
 
+static bool a840IsTwoPlaneYcbcrFormat(uint32_t rawFmt)
+{
+    return (rawFmt >= 500u && rawFmt <= 510u) ||
+           (rawFmt >= 520u && rawFmt <= 530u) ||
+           (rawFmt >= 540u && rawFmt <= 548u);
+}
+
+static bool a840IsTwoPlaneYcbcrSrgbFormat(uint32_t rawFmt)
+{
+    return (rawFmt >= 520u && rawFmt <= 530u);
+}
+
+static uint32_t readIOSurfaceYcbcrMatrix(IOSurfaceRef surface)
+{
+    if (!surface) return 0u;
+    CFTypeRef val = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"));
+    if (!val) return 0u;
+    uint32_t matrix = 0u;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        CFStringRef s = (CFStringRef)val;
+        if (CFStringCompare(s, CFSTR("ITU_R_709_2"), 0) == kCFCompareEqualTo) {
+            matrix = 1u;
+        } else if (CFStringCompare(s, CFSTR("ITU_R_2020"), 0) == kCFCompareEqualTo) {
+            matrix = 2u;
+        }
+    }
+    CFRelease(val);
+    return matrix;
+}
+
 static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat requestedFormat)
 {
     if (!surface) return A840_YCBCR_NONE;
     const uint32_t rawFmt = (uint32_t)requestedFormat;
-    /* Two-plane 'b3a8' (RGB10A8_2P_XR10, 550/551) is extended-range RGB+A, NOT YCbCr. */
-    if (isB3a8Surface(surface) || (rawFmt >= 550u && rawFmt <= 555u)) {
+    /* Only multi-plane composite YCbCr / RGB420 pixel formats (500..548) are multi-plane YCbCr.
+     * Single-plane raw binds (R8Unorm, RG8Unorm, R32Uint f=53, R16Unorm, RG16Unorm) address one
+     * plane directly and must NOT trigger multi-plane even-dimension constraints. */
+    if (isB3a8Surface(surface) || !a840IsTwoPlaneYcbcrFormat(rawFmt)) {
         return A840_YCBCR_NONE;
     }
     const size_t planes = IOSurfaceGetPlaneCount(surface);
     if (planes < 2u) return A840_YCBCR_NONE;
     const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
     if (fourcc == 0x78343230u /* 'x420' */ || fourcc == 0x78663230u /* 'xf20' */ ||
-        fourcc == 0x70343230u /* 'p420' */ ||
-        requestedFormat == MTLPixelFormatR16Unorm || requestedFormat == MTLPixelFormatRG16Unorm) {
+        fourcc == 0x70343230u /* 'p420' */ || fourcc == 0x70663230u /* 'pf20' */ ||
+        (rawFmt >= 505u && rawFmt <= 510u) ||
+        (rawFmt >= 525u && rawFmt <= 530u) ||
+        (rawFmt >= 543u && rawFmt <= 548u)) {
         return A840_YCBCR_P010;
     }
-    if (fourcc == 0x34323076u /* '420v' */ || fourcc == 0x34323066u /* '420f' */ ||
-        fourcc == 0x79343230u /* 'y420' */ ||
-        requestedFormat == MTLPixelFormatR8Unorm || requestedFormat == MTLPixelFormatRG8Unorm) {
-        return A840_YCBCR_NV12;
-    }
-    return A840_YCBCR_NONE;
+    return A840_YCBCR_NV12;
 }
 
 @implementation A840MTLDevice (A840MTLSystemSPI)
@@ -261,10 +291,10 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     sdesc.plane_index = (uint32_t)plane;
     sdesc.mtl_pixel_format = (uint32_t)descriptor.pixelFormat;
     sdesc.ycbcr_format = detectIOSurfaceYcbcr(iosurface, descriptor.pixelFormat);
-    sdesc.width = (uint32_t)(planeCount > 0u ? IOSurfaceGetWidthOfPlane(iosurface, plane) : IOSurfaceGetWidth(iosurface));
-    sdesc.height = (uint32_t)(planeCount > 0u ? IOSurfaceGetHeightOfPlane(iosurface, plane) : IOSurfaceGetHeight(iosurface));
-    if (sdesc.width == 0u) sdesc.width = (uint32_t)descriptor.width;
-    if (sdesc.height == 0u) sdesc.height = (uint32_t)descriptor.height;
+    /* Metal descriptor.width/height are authoritative (VideoToolbox/CMCapture binds packed
+     * R32Uint f=53 over NV12 Y/UV planes with descriptor.width = planeWidth/4 or /2). */
+    sdesc.width = (uint32_t)descriptor.width;
+    sdesc.height = (uint32_t)descriptor.height;
     const size_t iosAllocSize = IOSurfaceGetAllocSize(iosurface);
     size_t b3a8Layout[4] = {};
     const bool hasB3a8Layout = computeB3a8Planes(iosurface, iosAllocSize, b3a8Layout);
@@ -344,15 +374,62 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     A840RtTexture *rtTex = nullptr;
     A840MTLSurfaceBoBox *surfBoBox = nil;
 
+    const MTLTextureUsage texUsage = descriptor.usage;
+    const BOOL explicitGpuWrite =
+        ((texUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
+
+    /* Two-plane YCbCr / RGB8_420_2P composite sampling (f=500..548, plane 0):
+     * QuartzCore/Camera samples plane 0 expecting 4-channel RGBA (converted RGB for 500..530,
+     * or raw (Cr, Y, Cb, 1) codes for 540..548). Back with a CPU-visible linear RGBA8 texture
+     * populated on demand from both IOSurface planes instead of single-channel R8Unorm. */
+    size_t ycbcrChromaOff = 0u;
+    size_t ycbcrChromaRow = 0u;
+    BOOL useYcbcr2Plane = NO;
+    if (plane == 0u && planeCount >= 2u && !explicitGpuWrite && hasValidCpuSurface &&
+        a840IsTwoPlaneYcbcrFormat(sdesc.mtl_pixel_format)) {
+        const uintptr_t p1Ptr = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(iosurface, 1u));
+        const size_t p1Row = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1u);
+        if (p1Ptr >= baseAddr && (p1Ptr - baseAddr) < allocSize && p1Row > 0u) {
+            ycbcrChromaOff = (size_t)(p1Ptr - baseAddr);
+            ycbcrChromaRow = p1Row;
+            useYcbcr2Plane = YES;
+        }
+    }
+
     A840RtStatus importBoSt = A840_RT_UNSUPPORTED;
     A840RtStatus importTexSt = A840_RT_UNSUPPORTED;
     BOOL needsRowShadow = NO;
-    if (canImportZeroCopy) {
+    if (useYcbcr2Plane) {
+        rtdesc.mtl_pixel_format = a840IsTwoPlaneYcbcrSrgbFormat(sdesc.mtl_pixel_format)
+            ? (uint32_t)MTLPixelFormatRGBA8Unorm_sRGB
+            : (uint32_t)MTLPixelFormatRGBA8Unorm;
+        rtdesc.pitch_bytes = 0u;
+        rtdesc.usage_flags = A840_TEX_USAGE_SHADER_READ | A840_TEX_USAGE_CPU_VISIBLE;
+        const A840RtStatus texSt = a840_rt_texture_create(self.runtime, &rtdesc, &rtTex);
+        if (texSt != A840_RT_OK) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840SURF ycbcr st=%d f=%u %ux%u",
+                     (int)texSt, sdesc.mtl_pixel_format, rtdesc.width, rtdesc.height);
+            a840diag::reportText(msg);
+            (void)a840_sys_unbind_iosurface(self.systemFrontend, surfHandle);
+            return nil;
+        }
+        static std::atomic<uint32_t> gYcbcrLogCount{0u};
+        const uint32_t n = gYcbcrLogCount.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 8u) {
+            char ymsg[128] = {};
+            snprintf(ymsg, sizeof(ymsg), "A840YCBCR#%u f=%u os=%08x %ux%u y=%zu/%u uv=%zu/%zu",
+                     n, sdesc.mtl_pixel_format, (unsigned)IOSurfaceGetPixelFormat(iosurface),
+                     rtdesc.width, rtdesc.height, planeOffset, sdesc.bytes_per_row,
+                     ycbcrChromaOff, (unsigned)ycbcrChromaRow);
+            a840diag::reportText(ymsg);
+        }
+    } else if (canImportZeroCopy) {
         const uint64_t alignedAlloc = ((uint64_t)allocSize + pageBytes - 1u) & ~(uint64_t)(pageBytes - 1u);
-        const MTLTextureUsage texUsage = descriptor.usage;
-        const BOOL explicitGpuWrite =
-            ((texUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
-        const BOOL gpuWritable = (texUsage == MTLTextureUsageUnknown) || explicitGpuWrite;
+        /* For multi-plane surfaces (Camera/VideoToolbox NV12/P010), import RW first so ShaderRead
+         * and ShaderWrite views on the same IOSurface share one RW BO without RO/RW aliasClass
+         * conflict (0xe00002c2 / bo=9), while keeping single-plane coherent RO idle LRU intact. */
+        const BOOL gpuWritable = (texUsage == MTLTextureUsageUnknown) || explicitGpuWrite || (planeCount >= 2u);
         surfBoBox = [self acquireOrImportSurfaceBoForIOSurface:iosurface
                                                        basePtr:basePtr
                                                   alignedAlloc:alignedAlloc
@@ -403,7 +480,15 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
     } else if (surfBoBox) {
         [self releaseSurfaceBoBox:surfBoBox];
     }
-    if (tex && needsRowShadow) {
+    if (tex && useYcbcr2Plane) {
+        [tex configureYcbcr2PlaneFormat:sdesc.mtl_pixel_format
+                                 ostype:IOSurfaceGetPixelFormat(iosurface)
+                             lumaOffset:planeOffset
+                                lumaRow:sdesc.bytes_per_row
+                           chromaOffset:ycbcrChromaOff
+                              chromaRow:ycbcrChromaRow
+                                 matrix:readIOSurfaceYcbcrMatrix(iosurface)];
+    } else if (tex && needsRowShadow) {
         [tex configureRowShadowPlaneOffset:planeOffset rowBytes:sdesc.bytes_per_row];
     }
     if (tex && plane == 0u && isB3a8Surface(iosurface) &&
