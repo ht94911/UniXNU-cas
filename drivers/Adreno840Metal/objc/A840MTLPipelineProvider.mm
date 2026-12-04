@@ -1718,7 +1718,6 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, 
 
     const int64_t delta = static_cast<int64_t>(newEntries.size()) - static_cast<int64_t>(fnSize);
     const size_t tailOff = entriesEnd;
-    const size_t tailLen = static_cast<size_t>(fileSize) - tailOff;
 
     std::vector<uint8_t> out;
     out.reserve(static_cast<size_t>(fileSize) + (delta > 0 ? static_cast<size_t>(delta) : 0u));
