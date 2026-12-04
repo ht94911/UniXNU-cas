@@ -1,0 +1,31 @@
+name: nezha Iris VPU4 iOS27 VideoDecoders
+
+on:
+  push:
+    branches:
+      - 'codex/ios27-iris-videodecoders-*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64e VideoToolbox plugins and CLI
+        run: python3 ci/build_videodecoders.py
+      - name: Seal outputs with owner public certificate
+        run: |
+          mkdir -p sealed
+          python3 ci/artifacts.py seal \
+            --certificate ci/artifact-recipient.pem \
+            --out sealed \
+            --root out \
+            out/AVD.videodecoder_ps \
+            out/HEVCH8.videodecoder \
+            out/nezha-iris-test \
+            out/build-manifest.json
+      - name: Upload sealed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nezha-iris-videodecoders-sealed
+          path: sealed
