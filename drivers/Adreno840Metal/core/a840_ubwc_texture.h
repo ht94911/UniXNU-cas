@@ -17,7 +17,7 @@ extern "C" {
 enum {
     A840_SCANOUT_CAP_UBWC6 = 1u << 0,
     A840_SCANOUT_FLAG_ELIGIBLE = 1u << 0,
-    A840_P3_MAX_PLANES = 2u
+    A840_P3_MAX_PLANES = 4u
 };
 
 /* Metal pixel format IDs used by Phase 3 multi-plane YCbCr and XR10 views. */

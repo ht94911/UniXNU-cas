@@ -3,6 +3,7 @@
  * Native Adreno 840 BinaryArchive & Library loader (data/file/source/stitched). */
 #import "A840MTLLibraryAndArchive.h"
 #import "A840MTLDiagnostics.h"
+#include <atomic>
 #import "A840MTLPipelineProvider.h"
 
 #import <CommonCrypto/CommonDigest.h>
@@ -186,8 +187,11 @@ static NSString *a840BuildCompileArguments(MTLCompileOptions *options)
             [args addObject:a840EscapeCompileArg([NSString stringWithFormat:@"-D%@=%@", name, value])];
         }];
     }
-    NSString *cacheDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"a840-msl-cache"];
-    [args addObject:a840EscapeCompileArg([@"-fmodules-cache-path=" stringByAppendingString:cacheDir])];
+    NSString *tmpDir = NSTemporaryDirectory();
+    if (tmpDir.length && access(tmpDir.UTF8String, W_OK) == 0) {
+        NSString *cacheDir = [tmpDir stringByAppendingPathComponent:@"a840-msl-cache"];
+        [args addObject:a840EscapeCompileArg([@"-fmodules-cache-path=" stringByAppendingString:cacheDir])];
+    }
     return [args componentsJoinedByString:@" "];
 }
 
@@ -375,10 +379,14 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
 
     NSString *warnings = nil, *failure = nil;
     NSData *metallib = a840SystemCodeGenRequest(13u, req, &warnings, &failure);
+    static std::atomic<uint32_t> sSrcDiagCount{0u};
+    const char *pn = getprogname() ?: "?";
     if (!metallib || metallib.length < 4u) {
-        char msg[128] = {};
-        snprintf(msg, sizeof(msg), "A840SRC fail %.72s", failure.UTF8String ?: "no-compiler");
-        a840diag::reportText(msg);
+        if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840SRC fail %.16s %.64s", pn, failure.UTF8String ?: "no-compiler");
+            a840diag::reportText(msg);
+        }
         if (error) {
             *error = [NSError errorWithDomain:MTLLibraryErrorDomain
                                          code:MTLLibraryErrorCompileFailure
@@ -386,12 +394,27 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         }
         return nil;
     }
-    id<MTLLibrary> lib = [[A840MTLLibrary alloc] initWithDevice:device data:metallib error:error];
-    if (lib && warnings.length && error && !*error) {
-        *error = [NSError errorWithDomain:MTLLibraryErrorDomain
-                                     code:MTLLibraryErrorCompileWarning
-                                 userInfo:@{NSLocalizedDescriptionKey: warnings}];
+    NSError *parseErr = nil;
+    id<MTLLibrary> lib = [[A840MTLLibrary alloc] initWithDevice:device data:metallib error:&parseErr];
+    if (!lib) {
+        if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840SRC parse-fail %.16s len=%zu %.48s",
+                     pn, (size_t)metallib.length, parseErr.localizedDescription.UTF8String ?: "err");
+            a840diag::reportText(msg);
+        }
+        if (error) *error = parseErr;
+        return nil;
     }
+    if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840SRC ok %.16s len=%zu warn=%u",
+                 pn, (size_t)metallib.length, warnings.length ? 1u : 0u);
+        a840diag::reportText(msg);
+    }
+    /* Do NOT populate *error with MTLLibraryErrorCompileWarning when lib != nil:
+     * WebKit ANGLE DisplayMtl.mm checks `if (err) return angle::Result::Stop;` even on warnings. */
+    if (error) *error = nil;
     return lib;
 }
 

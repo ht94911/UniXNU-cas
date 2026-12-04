@@ -1618,6 +1618,13 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
                                    _metallibData.length);
     if (!_parsedLib) {
         const char *msg = nmb_last_error();
+        static std::atomic<uint32_t> sLibFailCount{0u};
+        if (sLibFailCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+            char dmsg[128] = {};
+            snprintf(dmsg, sizeof(dmsg), "A840LIB fail %.16s len=%zu %.52s",
+                     getprogname() ?: "?", (size_t)_metallibData.length, (msg && msg[0]) ? msg : "parse");
+            a840diag::reportText(dmsg);
+        }
         if (error) {
             NSString *desc = msg && msg[0] ? [NSString stringWithUTF8String:msg] : @"Failed to parse metallib";
             *error = a840_metal_error(A840_RT_INVALID_ARG, desc);

@@ -3,6 +3,11 @@
  * Native Adreno 840 Heap, SharedEvent, DepthStencilState, and ICB wrappers. */
 #import "A840MTLHeapAndEvents.h"
 #import "A840MTLDiagnostics.h"
+#include <atomic>
+#import <objc/message.h>
+#include <mach/mach.h>
+#include <mutex>
+#include <unordered_map>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wprotocol"
@@ -316,8 +321,75 @@ static void sharedEventNotifyTrampoline(void *rawCtx, A840SysEventHandle handle,
     }
 }
 
-@implementation A840MTLSharedEvent
+@interface A840WeakSharedEventRef : NSObject
+@property(nonatomic, weak) A840MTLSharedEvent *target;
+@end
+@implementation A840WeakSharedEventRef
+@end
+
+static std::mutex gA840SharedEventPortLock;
+static std::unordered_map<uint32_t, A840WeakSharedEventRef *> gA840SharedEventPorts;
+static std::atomic<uint64_t> gA840NextSharedEventTraceID{1u};
+
+@implementation A840MTLSharedEvent {
+    mach_port_t _exportPort;
+    uint64_t _traceID;
+}
 - (uint64_t)globalTraceObjectID { return (uint64_t)(uintptr_t)self; }
+
+- (void)dealloc
+{
+    if (_exportPort != MACH_PORT_NULL) {
+        {
+            std::lock_guard<std::mutex> g(gA840SharedEventPortLock);
+            gA840SharedEventPorts.erase(_exportPort);
+        }
+        (void)mach_port_deallocate(mach_task_self(), _exportPort);
+        (void)mach_port_mod_refs(mach_task_self(), _exportPort, MACH_PORT_RIGHT_RECEIVE, -1);
+        _exportPort = MACH_PORT_NULL;
+    }
+}
+
+- (uint32_t)eventPort
+{
+    std::lock_guard<std::mutex> g(gA840SharedEventPortLock);
+    if (_exportPort != MACH_PORT_NULL) return _exportPort;
+    mach_port_t port = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS || port == MACH_PORT_NULL) {
+        return 0u;
+    }
+    if (mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+        (void)mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+        return 0u;
+    }
+    _exportPort = port;
+    _traceID = gA840NextSharedEventTraceID.fetch_add(1u, std::memory_order_relaxed);
+    A840WeakSharedEventRef *ref = [A840WeakSharedEventRef new];
+    ref.target = self;
+    gA840SharedEventPorts[port] = ref;
+    return _exportPort;
+}
+
+- (uint64_t)labelTraceID
+{
+    (void)[self eventPort];
+    return _traceID;
+}
+
++ (A840MTLSharedEvent *)lookupSharedEventForHandle:(MTLSharedEventHandle *)handle
+{
+    if (!handle) return nil;
+    uint32_t port = 0u;
+    SEL selPort = NSSelectorFromString(@"eventPort");
+    if ([handle respondsToSelector:selPort]) {
+        port = ((uint32_t (*)(id, SEL))objc_msgSend)(handle, selPort);
+    }
+    if (port == 0u) return nil;
+    std::lock_guard<std::mutex> g(gA840SharedEventPortLock);
+    auto it = gA840SharedEventPorts.find(port);
+    if (it == gA840SharedEventPorts.end()) return nil;
+    return it->second.target;
+}
 
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
                  initialValue:(uint64_t)initialValue
@@ -366,8 +438,14 @@ static void sharedEventNotifyTrampoline(void *rawCtx, A840SysEventHandle handle,
 
 - (MTLSharedEventHandle *)newSharedEventHandle
 {
-    /* Cross-process Mach capability handle requires KMD v3 shared-event broker. */
-    return nil;
+    /* Tier 4A intra-process handle backed by a local Mach port registered in gA840SharedEventPorts
+     * (matching upstream AdrenoMetal for ANGLE/WebKit.GPU/Dawn same-process sharing). */
+    Class cls = NSClassFromString(@"MTLSharedEventHandle");
+    SEL initSel = NSSelectorFromString(@"initWithSharedEvent:");
+    if (!cls || ![cls instancesRespondToSelector:initSel] || ![self eventPort]) {
+        return nil;
+    }
+    return ((MTLSharedEventHandle *(*)(id, SEL, id))objc_msgSend)([cls alloc], initSel, self);
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
 {

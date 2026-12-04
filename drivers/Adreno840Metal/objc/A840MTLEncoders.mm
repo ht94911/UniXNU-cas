@@ -735,6 +735,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         (void)a840_rt_blit_barrier(_native, A840_CACHE_CCU_FLUSH_COLOR | A840_CACHE_UCHE_INV, true, false);
     }
 }
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+    (void)slice;
+    (void)level;
+    [self synchronizeResource:texture];
+}
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
     if (![self checkActive]) return;
@@ -2435,6 +2441,12 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
     (void)stages;
     if (![self checkActive] || !heaps) return;
     for (NSUInteger i = 0u; i < count; ++i) [self.command useHeap:heaps[i]];
+}
+- (void)textureBarrier
+{
+    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope
                    afterStages:(MTLRenderStages)after

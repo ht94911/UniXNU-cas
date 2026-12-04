@@ -721,8 +721,12 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle
 {
     if (!sharedEventHandle) return nil;
+    A840MTLSharedEvent *existing = [A840MTLSharedEvent lookupSharedEventForHandle:sharedEventHandle];
+    if (existing) return existing;
     return [[A840MTLSharedEvent alloc] initWithOwner:self handle:sharedEventHandle];
 }
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { (void)samplingPoint; return NO; }
+- (NSArray<id<MTLCounterSet>> *)counterSets { return @[]; }
 
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount

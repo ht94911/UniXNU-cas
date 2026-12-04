@@ -394,13 +394,21 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
             const unsigned long flags = strong->_memPressureSource
                 ? dispatch_source_get_data(strong->_memPressureSource)
                 : 0ul;
+            const BOOL isComp = (strong->_processRole == A840_SYS_ROLE_COMPOSITOR);
             if ((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0ul) {
                 [strong purgeIdleSurfaceBoCache];
                 if (strong->_runtime) {
-                    a840_rt_device_trim_bo_cache(strong->_runtime, UINT64_C(64) << 20);
+                    a840_rt_device_trim_bo_cache(strong->_runtime, isComp ? (UINT64_C(64) << 20) : (UINT64_C(8) << 20));
+                }
+            } else if (!isComp) {
+                /* Non-compositor (e.g. WebKit.GPU 300 MiB ActiveSoft limit): aggressively release idle
+                 * surfaces and trim BO pool on WARN to prevent Jetsam/EXC_RESOURCE footprints. */
+                [strong purgeIdleSurfaceBoCache];
+                if (strong->_runtime) {
+                    a840_rt_device_trim_bo_cache(strong->_runtime, UINT64_C(24) << 20);
                 }
             } else {
-                /* Routine WARN: keep hot BO pool intact (trim gently to 160 MiB) to avoid
+                /* Compositor WARN: keep hot BO pool intact (trim gently to 160 MiB) to avoid
                  * re-inducing 10-12ms kernel wiring stalls observed in sys020. */
                 [strong sweepExpiredSurfaceBoCache];
                 if (strong->_runtime) {
@@ -891,16 +899,20 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
         box.activeUsers = box.activeUsers - 1u;
     }
     if (box.activeUsers == 0u) {
+        const BOOL isComp = (_processRole == A840_SYS_ROLE_COMPOSITOR);
+        const NSUInteger maxEntries = isComp ? kA840SurfaceIdleMaxEntries : 16u;
+        const uint64_t maxSingle = isComp ? kA840SurfaceIdleMaxSingleBytes : (UINT64_C(16) << 20);
+        const uint64_t maxTotal = isComp ? kA840SurfaceIdleMaxTotalBytes : (UINT64_C(32) << 20);
         const BOOL eligible = !_tornDown && box.coherentRo && box.cacheKey != nil &&
                               _surfaceBoMap[box.cacheKey] == box &&
-                              box.alignedAlloc <= kA840SurfaceIdleMaxSingleBytes;
+                              box.alignedAlloc <= maxSingle;
         if (eligible) {
             box.inIdleLru = YES;
             box.idleSinceNs = a840DeviceNowNs();
             [_idleSurfaceLru addObject:box];
             _idleSurfaceBytes += box.alignedAlloc;
-            while (_idleSurfaceLru.count > kA840SurfaceIdleMaxEntries ||
-                   _idleSurfaceBytes > kA840SurfaceIdleMaxTotalBytes) {
+            while (_idleSurfaceLru.count > maxEntries ||
+                   _idleSurfaceBytes > maxTotal) {
                 A840MTLSurfaceBoBox *victim = _idleSurfaceLru[0];
                 [_idleSurfaceLru removeObjectAtIndex:0u];
                 victim.inIdleLru = NO;
