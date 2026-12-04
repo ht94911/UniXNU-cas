@@ -17,13 +17,13 @@ jobs:
         run: |
           mkdir -p sealed
           python3 ci/artifacts.py seal \
-            --certificate ci/artifact-recipient.pem \
+            --recipient ci/artifact-recipient.pem \
             --out sealed \
             --root out \
-            out/AVD.videodecoder_ps \
-            out/HEVCH8.videodecoder \
-            out/nezha-iris-test \
-            out/build-manifest.json
+            --file AVD.videodecoder_ps \
+            --file HEVCH8.videodecoder \
+            --file nezha-iris-test \
+            --file build-manifest.json
       - name: Upload sealed artifact
         uses: actions/upload-artifact@v4
         with:
