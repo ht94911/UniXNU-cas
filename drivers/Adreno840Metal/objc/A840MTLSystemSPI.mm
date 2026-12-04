@@ -421,7 +421,7 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
             snprintf(ymsg, sizeof(ymsg), "A840YCBCR#%u f=%u os=%08x %ux%u y=%zu/%u uv=%zu/%zu",
                      n, sdesc.mtl_pixel_format, (unsigned)IOSurfaceGetPixelFormat(iosurface),
                      rtdesc.width, rtdesc.height, planeOffset, sdesc.bytes_per_row,
-                     ycbcrChromaOff, (unsigned)ycbcrChromaRow);
+                     ycbcrChromaOff, ycbcrChromaRow);
             a840diag::reportText(ymsg);
         }
     } else if (canImportZeroCopy) {
