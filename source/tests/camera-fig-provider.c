@@ -154,7 +154,7 @@ void CFDictionarySetValue(CFMutableDictionaryRef d,const void *key,const void *v
 {
     assert(d->h.type==Dictionary);unsigned i=0;
     while (i<d->count && !same(d->keys[i],key)) ++i;
-    assert(i<32);
+    assert(i<64);
     if (i==d->count) { d->keys[i]=CFRetain(key);++d->count; }
     else CFRelease(d->values[i]);
     d->values[i]=CFRetain(value);

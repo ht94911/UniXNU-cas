@@ -20,7 +20,7 @@
     "source/camera-memory-self.c": "9caf3474eb524e40c52e672c64c9f8f5acb59bdc465af933f6cf375567de2546",
     "source/make-camera-model.py": "acc5799c642bcbe523b939f48069eef91350d24658f0b2871e0b03c40a5c3b89",
     "source/probe.entitlements.plist": "88e1b971f4fb02d04416673b2a7fee641bc9c3dd4aae71efa253c48c661e1c5d",
-    "source/tests/camera-fig-provider.c": "8d4193b229dc42c46dc78ba4a52775ea53c50d61f62929b32e46f67f71545214",
+    "source/tests/camera-fig-provider.c": "0fcc75a7739dd73485041ba539b44890ce0a54c0591c1973bd8b64a65984e5be",
     "source/tests/camera-platform/CoreFoundation/CoreFoundation.h": "05ac21347bfd17e9d803a8d01f4e859e67c6c8799297859dad0585979116caa1",
     "source/tests/camera-platform/CoreMedia/CoreMedia.h": "75c683f8633d6724b9cde9c5d2649c372256f0b9779c7ace454dc011e74d80b9",
     "source/tests/camera-platform/CoreVideo/CoreVideo.h": "e8ce5e60949298258af6f2abbacdf65b9ad1dc57b725f4863d9fd812f630156f",
