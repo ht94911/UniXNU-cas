@@ -1011,7 +1011,7 @@
     "source/device/package/iris_vpu4/NezhaIrisVpu4NativeCore.h": "b9dfbf3ede32c2354507296277b1b77cf03307e3afbb361bcfa4fb015aca6071",
     "source/device/package/iris_vpu4/NezhaIrisVpu4NativeSmmu.cpp": "be156ca0737ef1eead47a27359736d30e5bf79e1787184f364c892bc0e551f72",
     "source/device/package/iris_vpu4/NezhaIrisVpu4NativeSmmu.h": "9153e8962f3f513b2c2295bd705569a551ea4a771f0c638dc3385d0282a3d3b0",
-    "source/device/package/iris_vpu4/NezhaIrisVpu4Regs.h": "fb407efd119c6841f009d0261e4a7be9a5219a88e1deb3e74ad8c1e60a48e0b2",
+    "source/device/package/iris_vpu4/NezhaIrisVpu4Regs.h": "a07f93a851bb5fad050c6b06488b4adfc58d5bd0f28785890c06fe5c3721229c",
     "source/device/package/iris_vpu4/NezhaIrisVpuFirmwareSlot.S": "5000ef8231f62691af70e4e151b448003d676f88e2da51406765922e3e2ff54e",
     "source/device/package/keystore013-source-lock.json": "038cbc4a515643176e2e975277bb4e3d0b3cb2c1170ae1daad86568d26e459d0",
     "source/device/package/legacy-display/KeyStoreProbe.cpp": "068ef978260969e3d67d743459802d72e5fad9e4a20c7c27828587a2dd9779d9",

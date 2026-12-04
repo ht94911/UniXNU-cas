@@ -193,7 +193,7 @@
 #define IRIS_INTR_A2HWD_BIT         (1u << 3)
 
 /* Firmware slot header (4096 bytes) injected locally into __DATA_CONST,__neziris */
-#define NEZHA_IRIS_FW_SLOT_MAGIC    0x303452495a4e534euULL  /* "NSNZIR40" */
+#define NEZHA_IRIS_FW_SLOT_MAGIC    0x303452495a4e534eULL  /* "NSNZIR40" */
 #define NEZHA_IRIS_FW_SLOT_BYTES    2621440u                /* 2.5 MiB */
 #define NEZHA_IRIS_FW_HEADER_BYTES  4096u
 
