@@ -10,6 +10,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <IOKit/IOLocks.h>
+#include <libkern/libkern.h>
 #include <sys/systm.h>
 #include <string.h>
 

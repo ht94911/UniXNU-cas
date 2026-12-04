@@ -10,6 +10,8 @@
 #include "Sm8850ResourcesNative.h"
 
 #include <IOKit/IOLib.h>
+#include <libkern/libkern.h>
+#include <string.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -94,7 +96,7 @@ static bool alloc_contig_block(uint32_t bytes, vm_offset_t *out_va, uint64_t *ou
 {
     vm_offset_t va = 0;
     kern_return_t kr = kmem_alloc_contig(kernel_map, &va, bytes, PAGE_MASK, 0, 0,
-        KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
+        static_cast<kma_flags_t>(KMA_DATA | KMA_ZERO | KMA_PERMANENT), (vm_tag_t)VM_KERN_MEMORY_IOKIT);
     if (kr != KERN_SUCCESS || !va) {
         return false;
     }
