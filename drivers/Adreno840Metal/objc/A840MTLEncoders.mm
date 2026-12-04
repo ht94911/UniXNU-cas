@@ -289,6 +289,7 @@ static A840RtTexture *nativeTexture(__unsafe_unretained id<MTLTexture> texture, 
 - (void)insertDebugSignpost:(NSString *)string { (void)string; (void)[self checkActive]; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; (void)[self checkActive]; }
 - (void)popDebugGroup { (void)[self checkActive]; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector(object_getClassName(self), sel_getName(selector));

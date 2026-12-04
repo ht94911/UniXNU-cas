@@ -580,6 +580,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     else if (_retireQueue) dispatch_sync(_retireQueue, ^{});
     if (_callbackExec) _callbackExec->barrier();
 }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLCommandQueue", sel_getName(selector));
@@ -1259,6 +1260,7 @@ static uint64_t a840ResourceBoHandle(id<MTLResource> res)
     [self commit];
     [self waitUntilScheduled];
 }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLCommandBuffer", sel_getName(selector));

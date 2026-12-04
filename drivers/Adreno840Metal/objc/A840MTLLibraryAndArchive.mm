@@ -316,6 +316,7 @@ static A840PipelineKey hashStringToPipelineKey(NSString *tag)
     return [json writeToURL:url options:NSDataWritingAtomic error:error];
 }
 - (NSUInteger)options { return 0u; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLBinaryArchive", sel_getName(selector));

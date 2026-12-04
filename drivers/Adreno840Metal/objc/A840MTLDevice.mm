@@ -758,6 +758,7 @@ static constexpr uint64_t kA840SurfaceIdleTtlNs = UINT64_C(1000) * 1000u * 1000u
 - (NSString *)name { return @"Adreno 840"; }
 - (NSString *)productName { return @"Adreno 840"; }
 - (NSString *)vendorName { return @"Qualcomm"; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLDevice", sel_getName(selector));

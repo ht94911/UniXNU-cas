@@ -1557,6 +1557,21 @@ static NSArray *a840ReflArguments(NSArray *bindings)
     os_unfair_lock_unlock(&_argLock);
     return rt;
 }
+/* Wave 34: explicit MTLFunctionSPI selectors required by CoreImage / CMCapture / PortraitFilters */
+- (NSArray *)importedLibraries { return @[]; }
+- (NSArray *)importedSymbols { return @[]; }
+- (NSArray *)relocations { return @[]; }
+- (void)setRelocations:(NSArray *)relocations { (void)relocations; }
+- (id)precompiledOutput { return nil; }
+- (NSString *)filePath { return nil; }
+- (NSString *)unpackedFilePath { return nil; }
+- (NSInteger)lineNumber { return 0; }
+- (NSUInteger)renderTargetArrayLength { return 0u; }
+- (NSData *)bitcodeData { return [self extractBitcodeData]; }
+- (id)reflectionWithOptions:(MTLPipelineOption)options { (void)options; return nil; }
+- (id)reflectionWithOptions:(MTLPipelineOption)options binaryArchives:(NSArray *)archives { (void)options; (void)archives; return nil; }
+- (id)functionHandle { return nil; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLFunction", sel_getName(selector));
@@ -1818,6 +1833,7 @@ static inline dispatch_queue_t a840AsyncCompileQueueLib(void)
         completionHandler(fn, err);
     });
 }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLLibrary", sel_getName(selector));

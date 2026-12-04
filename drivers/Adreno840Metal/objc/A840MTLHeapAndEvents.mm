@@ -242,6 +242,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
 {
     return [self newTextureWithDescriptor:desc offset:offset];
 }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLHeap", sel_getName(selector));
@@ -283,6 +284,7 @@ static A840StencilFace convertStencilFace(MTLStencilDescriptor *desc)
 }
 
 - (id<MTLDevice>)device { return _owner; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLEvent", sel_getName(selector));
@@ -421,6 +423,7 @@ static void sharedEventNotifyTrampoline(void *rawCtx, A840SysEventHandle handle,
 - (id<MTLDevice>)device { return _owner; }
 - (NSString *)label { return _label; }
 - (const A840DepthStencilVariantDesc *)nativeDesc { return &_desc; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLDepthStencilState", sel_getName(selector));

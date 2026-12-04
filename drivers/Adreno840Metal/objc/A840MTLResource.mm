@@ -167,6 +167,7 @@ static const uint8_t *a840B3a8Xr10Lut()
 {
     [A840MTLCommandBuffer waitForInFlightResource:self];
 }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector(object_getClassName(self), sel_getName(selector));
@@ -1144,6 +1145,7 @@ typedef struct A840SamplerLodKey {
 - (const uint32_t *)descriptorWords { return _words; }
 - (MTLSamplerDescriptor *)descriptor { return _descriptor; }
 - (NSUInteger)pixelFormat { return MTLPixelFormatInvalid; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLSamplerState", sel_getName(selector));
@@ -1163,6 +1165,7 @@ typedef struct A840SamplerLodKey {
     return self;
 }
 - (id<MTLDevice>)device { return _owner; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLFence", sel_getName(selector));
@@ -1207,6 +1210,7 @@ typedef struct A840SamplerLodKey {
 }
 - (BOOL)supportIndirectCommandBuffers { return YES; }
 - (const A840RtComputePipelineDesc *)nativeDescriptor { return _plan && _descriptor.stage ? &_descriptor : nullptr; }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLComputePipelineState", sel_getName(selector));
@@ -1252,6 +1256,7 @@ typedef struct A840SamplerLodKey {
 {
     return _plan && _descriptor.emit_desc.vs.stage && _descriptor.emit_desc.fs.stage ? &_descriptor : nullptr;
 }
+A840_SAFE_UNRECOGNIZED_FALLBACK
 - (void)doesNotRecognizeSelector:(SEL)selector
 {
     a840diag::recordMissingSelector("A840MTLRenderPipelineState", sel_getName(selector));

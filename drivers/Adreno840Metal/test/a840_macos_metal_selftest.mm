@@ -946,6 +946,16 @@ int main(int argc, const char **argv)
                     [((MTLArgument *)stArgs[1]).name isEqualToString:@"gain"] &&
                     [((MTLArgument *)stArgs[2]).name isEqualToString:@"tex"],
                     "wave33 [[stitchable]] ci_wave33_stitch preserves exact argument names");
+            /* Wave 34 selftest: MTLFunctionSPI importedLibraries + safe unlisted-SPI forwarding */
+            SEL selImp = sel_registerName("importedLibraries");
+            REQUIRE([(id)stitchFn respondsToSelector:selImp], "wave34 A840MTLFunction responds to importedLibraries");
+            NSArray *(*getImp)(id, SEL) = (NSArray *(*)(id, SEL))[(id)stitchFn methodForSelector:selImp];
+            NSArray *impLibs = getImp((id)stitchFn, selImp);
+            REQUIRE(impLibs != nil && impLibs.count == 0u, "wave34 importedLibraries returns empty NSArray");
+            SEL selUnlisted = sel_registerName("_wave34NonexistentSpiQuery");
+            REQUIRE(![(id)stitchFn respondsToSelector:selUnlisted], "wave34 respondsToSelector remains NO for unlisted SPI");
+            id (*callUnlisted)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+            REQUIRE(callUnlisted((id)stitchFn, selUnlisted) == nil, "wave34 unlisted SPI returns nil instead of throwing");
             stitchFn = nil;
             cpsoRefl = nil;
             rpsoRefl = nil;

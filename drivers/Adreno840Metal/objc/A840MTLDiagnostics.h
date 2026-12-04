@@ -192,6 +192,64 @@ inline void installExceptionHandler()
     NSSetUncaughtExceptionHandler(uncaughtExceptionHandler);
 }
 
+inline NSMethodSignature *fallbackMethodSignature(id selfObj, SEL selector)
+{
+    if (!selfObj || !selector) return nil;
+    const char *clsName = class_getName(object_getClass(selfObj));
+    const char *selName = sel_getName(selector);
+    recordMissingSelector(clsName ?: "A840MTL", selName ?: "?");
+    static const char *const kSpiProtos[] = {
+        "MTLFunctionSPI", "MTLLibrarySPI", "MTLDeviceSPI", "MTLCommandQueueSPI",
+        "MTLCommandBufferSPI", "MTLTextureSPI", "MTLBufferSPI", "MTLResourceSPI",
+        "MTLRenderCommandEncoderSPI", "MTLComputeCommandEncoderSPI", "MTLBlitCommandEncoderSPI",
+        "MTLComputePipelineStateSPI", "MTLRenderPipelineStateSPI", "MTLHeapSPI",
+        "MTLSharedEventSPI", "MTLSamplerStateSPI", "MTLBinaryArchiveSPI",
+        "MTLFunction", "MTLLibrary", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer",
+        "MTLTexture", "MTLBuffer", "MTLRenderCommandEncoder", "MTLComputeCommandEncoder",
+        "MTLBlitCommandEncoder", "MTLComputePipelineState", "MTLRenderPipelineState", "MTLHeap"
+    };
+    for (const char *pname : kSpiProtos) {
+        Protocol *proto = objc_getProtocol(pname);
+        if (!proto) continue;
+        struct objc_method_description d = protocol_getMethodDescription(proto, selector, YES, YES);
+        if (!d.types) d = protocol_getMethodDescription(proto, selector, NO, YES);
+        if (d.types && d.types[0]) {
+            NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:d.types];
+            if (sig) return sig;
+        }
+    }
+    char enc[32] = "@@:";
+    size_t pos = 3u;
+    if (selName) {
+        for (const char *p = selName; *p && pos + 1u < sizeof(enc); ++p) {
+            if (*p == ':') enc[pos++] = '@';
+        }
+    }
+    enc[pos] = '\0';
+    return [NSMethodSignature signatureWithObjCTypes:enc];
+}
+
+inline void fallbackForwardInvocation(NSInvocation *invocation)
+{
+    if (!invocation) return;
+    const NSUInteger len = invocation.methodSignature.methodReturnLength;
+    if (len > 0u && len <= 256u) {
+        alignas(16) unsigned char zero[256] = {};
+        [invocation setReturnValue:zero];
+    }
+}
+
 } /* namespace a840diag */
+
+#define A840_SAFE_UNRECOGNIZED_FALLBACK \
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector \
+{ \
+    NSMethodSignature *sig = [super methodSignatureForSelector:selector]; \
+    return sig ? sig : a840diag::fallbackMethodSignature(self, selector); \
+} \
+- (void)forwardInvocation:(NSInvocation *)invocation \
+{ \
+    a840diag::fallbackForwardInvocation(invocation); \
+}
 
 #endif /* A840_MTL_DIAGNOSTICS_H */
