@@ -37,7 +37,7 @@ index a9ef04a..6d225aa 100644
  	/* Reuse sheng's readonly system-path unions and original launchd cache. */
  	uint32_t bluetooth_enabled = 0;
  	if (PE_parse_boot_argn("nezha-bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
-@@ -8736,6 +8747,147 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8736,6 +8747,158 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d cache=%d/%d\n",
  		    bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status, bt_xpc_stage, bt_xpc_status);
  	}
@@ -181,6 +181,17 @@ index a9ef04a..6d225aa 100644
 +		native_gpu_addon_mount(p, scratch, 0x600, sa, sizeof(sa), ap, sizeof(ap),
 +		    "/Applications/Preferences.app/Info.plist", "/Applications/NezhaSensors.app/Info.plist", &as, &ar);
 +		printf("NEZHA SENSORS APP: bin=%d/%d app=%d/%d\n", bs, br, as, ar);
++	}
++	/* Hardware VideoToolbox decoders (/System/Library/VideoDecoders) when nv=1. */
++	unsigned iris_vpu_mode = 0;
++	if (PE_parse_boot_argn("nv", &iris_vpu_mode, sizeof(iris_vpu_mode)) && iris_vpu_mode == 1) {
++		static const char vd_src[] = "/private/var/ngpu/videodecoders";
++		static const char vd_pt[] = "/System/Library/VideoDecoders";
++		static volatile int vd_stage, vd_status;
++		native_gpu_addon_mount(p, scratch, 0x600, vd_src, sizeof(vd_src), vd_pt, sizeof(vd_pt),
++		    "/System/Library/VideoDecoders", "/System/Library/VideoDecoders/AVD.videodecoder_ps",
++		    &vd_stage, &vd_status);
++		printf("NEZHA IRIS VPU4: videodecoders=%d/%d\n", vd_stage, vd_status);
 +	}
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);

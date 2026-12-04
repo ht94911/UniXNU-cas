@@ -1,0 +1,239 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "NezhaIrisVpu4Clock.h"
+#include "NezhaIrisVpu4Regs.h"
+
+#define BIT(n)                  (1u << (n))
+#define CBCR_ENABLE             BIT(0)
+#define CBCR_CLK_OFF            BIT(31)
+#define GDSCR_SW_COLLAPSE       BIT(0)
+#define GDSCR_HW_CONTROL        BIT(1)
+#define GDSCR_RETAIN_FF         BIT(11)
+#define CFG_GDSCR_PWR_UP        BIT(16)
+#define RCG_CMD_UPDATE          BIT(0)
+#define PLL_MODE_OUTCTRL        BIT(0)
+#define PLL_MODE_RESET_N        BIT(2)
+#define PLL_MODE_LOCK_DET       BIT(31)
+
+static void set_bits(const NezhaIrisMmioIo *io, uint32_t reg, uint32_t bits)
+{
+    io->write32(io->ctx, reg, io->read32(io->ctx, reg) | bits);
+}
+
+static void clr_bits(const NezhaIrisMmioIo *io, uint32_t reg, uint32_t bits)
+{
+    io->write32(io->ctx, reg, io->read32(io->ctx, reg) & ~bits);
+}
+
+static int poll_bits(const NezhaIrisMmioIo *io, uint32_t reg, uint32_t mask, uint32_t expect, uint32_t max_us)
+{
+    for (uint32_t t = 0; t <= max_us; t += 10u) {
+        if ((io->read32(io->ctx, reg) & mask) == expect) return 0;
+        io->delay_us(io->ctx, 10u);
+    }
+    return -60; /* ETIMEDOUT */
+}
+
+static int enable_cbcr(const NezhaIrisMmioIo *io, uint32_t reg, bool wait_on)
+{
+    set_bits(io, reg, CBCR_ENABLE);
+    if (!wait_on) return 0;
+    return poll_bits(io, reg, CBCR_CLK_OFF, 0u, 2000u);
+}
+
+static int enable_gdsc(const NezhaIrisMmioIo *vcc, uint32_t gdscr)
+{
+    uint32_t cfg = gdscr + 4u;
+    if ((vcc->read32(vcc->ctx, cfg) & CFG_GDSCR_PWR_UP) == 0u) {
+        clr_bits(vcc, gdscr, GDSCR_SW_COLLAPSE);
+        int rc = poll_bits(vcc, cfg, CFG_GDSCR_PWR_UP, CFG_GDSCR_PWR_UP, 5000u);
+        if (rc) return rc;
+        vcc->delay_us(vcc->ctx, 100u);
+    }
+    set_bits(vcc, gdscr, GDSCR_RETAIN_FF);
+    return 0;
+}
+
+static int enable_taycan_pll(const NezhaIrisMmioIo *vcc, uint32_t base, uint32_t l_val, uint32_t alpha_val)
+{
+    if ((vcc->read32(vcc->ctx, base + 0x00u) & PLL_MODE_LOCK_DET) != 0u &&
+        (vcc->read32(vcc->ctx, base + 0x00u) & PLL_MODE_OUTCTRL) != 0u) {
+        return 0;
+    }
+    /* Configure Taycan Eko-T per videocc-kaanapali.c & NezhaCameraCamcc.c */
+    vcc->write32(vcc->ctx, base + 0x10u, (0x48u << 16) | l_val); /* L + CAL_L */
+    vcc->write32(vcc->ctx, base + 0x14u, alpha_val);             /* ALPHA */
+    vcc->write32(vcc->ctx, base + 0x20u, 0x25c400e7u);           /* CONFIG_CTL */
+    vcc->write32(vcc->ctx, base + 0x24u, 0x0a8062e0u);           /* CONFIG_CTL_HI */
+    vcc->write32(vcc->ctx, base + 0x28u, 0xf51dea20u);           /* CONFIG_CTL_HI1 */
+    vcc->write32(vcc->ctx, base + 0x18u, 0x00000008u);           /* USER_CTL */
+    vcc->write32(vcc->ctx, base + 0x1Cu, 0x00000002u);           /* USER_CTL_HI */
+    /* Reset-deassert & RUN */
+    set_bits(vcc, base + 0x00u, PLL_MODE_RESET_N);
+    vcc->write32(vcc->ctx, base + 0x04u, 0x1u);                  /* OPMODE = RUN */
+    int rc = poll_bits(vcc, base + 0x00u, PLL_MODE_LOCK_DET, PLL_MODE_LOCK_DET, 5000u);
+    if (rc) return rc;
+    set_bits(vcc, base + 0x00u, PLL_MODE_OUTCTRL);
+    return 0;
+}
+
+static int set_rcg2(const NezhaIrisMmioIo *vcc, uint32_t cmd_rcgr, uint32_t src_sel, uint32_t hid_div)
+{
+    uint32_t cfg = ((src_sel & 0x7u) << 8) | (hid_div & 0x1Fu);
+    vcc->write32(vcc->ctx, cmd_rcgr + 4u, cfg);
+    set_bits(vcc, cmd_rcgr, RCG_CMD_UPDATE);
+    return poll_bits(vcc, cmd_rcgr, RCG_CMD_UPDATE, 0u, 2000u);
+}
+
+int nezha_iris_videocc_init_static(const NezhaIrisMmioIo *vcc)
+{
+    /* clk_kaanapali_regs_configure() */
+    set_bits(vcc, VIDEO_CC_SPARE1, BIT(0));
+    set_bits(vcc, VIDEO_CC_MVS0A_GDSC_CFG3, VIDEO_CC_GDSC_ACCU_CFG_MASK);
+    set_bits(vcc, VIDEO_CC_MVS0_GDSC_CFG3, VIDEO_CC_GDSC_ACCU_CFG_MASK);
+    set_bits(vcc, VIDEO_CC_MVS0_VPP1_GDSC_CFG3, VIDEO_CC_GDSC_ACCU_CFG_MASK);
+    set_bits(vcc, VIDEO_CC_MVS0_VPP0_GDSC_CFG3, VIDEO_CC_GDSC_ACCU_CFG_MASK);
+    set_bits(vcc, VIDEO_CC_MVS0C_GDSC_CFG3, VIDEO_CC_GDSC_ACCU_CFG_MASK);
+
+    /* Critical CBCRs */
+    int rc;
+    if ((rc = set_rcg2(vcc, VIDEO_CC_AHB_CMD_RCGR, 0u, 1u))) return rc;
+    if ((rc = set_rcg2(vcc, VIDEO_CC_XO_CMD_RCGR, 0u, 1u))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_AHB_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_SLEEP_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_XO_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_TS_XO_CBCR, true))) return rc;
+
+    /* Lock PLL0 (360 MHz for mvs0c) and PLL1/2/3 (480 MHz for mvs0/mvs0a/mvs0b) */
+    if ((rc = enable_taycan_pll(vcc, VIDEO_CC_PLL0_OFFS, 0x12u, 0xc000u))) return rc;
+    if ((rc = enable_taycan_pll(vcc, VIDEO_CC_PLL1_OFFS, 0x19u, 0x0u))) return rc;
+    if ((rc = enable_taycan_pll(vcc, VIDEO_CC_PLL2_OFFS, 0x19u, 0x0u))) return rc;
+    if ((rc = enable_taycan_pll(vcc, VIDEO_CC_PLL3_OFFS, 0x19u, 0x0u))) return rc;
+
+    /* Safe nominal RCG2 rates (240 MHz = PLL / 2 -> hid_div = 3 => div = (3+1)/2 = 2) */
+    if ((rc = set_rcg2(vcc, VIDEO_CC_MVS0C_CMD_RCGR, 1u, 3u))) return rc; /* PLL0/2 = 180 MHz */
+    if ((rc = set_rcg2(vcc, VIDEO_CC_MVS0_CMD_RCGR,  1u, 3u))) return rc; /* PLL1/2 = 240 MHz */
+    if ((rc = set_rcg2(vcc, VIDEO_CC_MVS0A_CMD_RCGR, 1u, 3u))) return rc; /* PLL3/2 = 240 MHz */
+    if ((rc = set_rcg2(vcc, VIDEO_CC_MVS0B_CMD_RCGR, 1u, 3u))) return rc; /* PLL2/2 = 240 MHz */
+    return 0;
+}
+
+int nezha_iris_videocc_power_on_controller(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc)
+{
+    int rc;
+    if ((rc = enable_cbcr(gcc, GCC_QMIP_VIDEO_VCODEC_AHB_CBCR, false))) return rc;
+    if ((rc = enable_cbcr(gcc, GCC_QMIP_VIDEO_V_CPU_AHB_CBCR, false))) return rc;
+    if ((rc = enable_gdsc(vcc, VIDEO_CC_MVS0C_GDSCR))) return rc;
+    if ((rc = enable_cbcr(gcc, GCC_VIDEO_AXI1_CBCR, false))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0C_CBCR, true))) return rc;
+    return 0;
+}
+
+int nezha_iris_videocc_power_on_hardware(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc, uint32_t efuse)
+{
+    int rc;
+    if ((rc = enable_gdsc(vcc, VIDEO_CC_MVS0_GDSCR))) return rc;
+    if (!(efuse & BIT(29))) { if ((rc = enable_gdsc(vcc, VIDEO_CC_MVS0_VPP0_GDSCR))) return rc; }
+    if (!(efuse & BIT(28))) { if ((rc = enable_gdsc(vcc, VIDEO_CC_MVS0_VPP1_GDSCR))) return rc; }
+    if ((rc = enable_cbcr(gcc, GCC_VIDEO_AXI0_CBCR, false))) return rc;
+    set_bits(vcc, VIDEO_CC_MVS0_FREERUN_MEM_CBCR, CBCR_ENABLE);
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0_CBCR, true))) return rc;
+    if (!(efuse & BIT(29))) {
+        if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0_VPP0_FREERUN_CBCR, true))) return rc;
+        if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0_VPP0_CBCR, true))) return rc;
+    }
+    if (!(efuse & BIT(28))) {
+        if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0_VPP1_FREERUN_CBCR, true))) return rc;
+        if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0_VPP1_CBCR, true))) return rc;
+    }
+    if (!(efuse & BIT(27))) {
+        if ((rc = enable_gdsc(vcc, VIDEO_CC_MVS0A_GDSCR))) return rc;
+        if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0A_FREERUN_CBCR, true))) return rc;
+        if ((rc = enable_cbcr(vcc, VIDEO_CC_MVS0A_CBCR, true))) return rc;
+    }
+    return 0;
+}
+
+int nezha_iris_videocc_set_hwmode(const NezhaIrisMmioIo *vcc, bool hw_mode, uint32_t efuse)
+{
+    uint32_t gdscs[4] = { VIDEO_CC_MVS0_GDSCR, VIDEO_CC_MVS0_VPP0_GDSCR, VIDEO_CC_MVS0_VPP1_GDSCR, VIDEO_CC_MVS0A_GDSCR };
+    uint32_t dis_bits[4] = { 0u, BIT(29), BIT(28), BIT(27) };
+    for (int i = 0; i < 4; ++i) {
+        if (dis_bits[i] && (efuse & dis_bits[i])) continue;
+        if (hw_mode) set_bits(vcc, gdscs[i], GDSCR_HW_CONTROL);
+        else clr_bits(vcc, gdscs[i], GDSCR_HW_CONTROL);
+    }
+    return 0;
+}
+
+void nezha_iris_apply_vpu_presets(const NezhaIrisMmioIo *vpu)
+{
+    unsigned i;
+    if (!vpu || !vpu->read32 || !vpu->write32) {
+        return;
+    }
+    for (i = 0; i < (unsigned)(sizeof(nezha_iris_canoe_presets) / sizeof(nezha_iris_canoe_presets[0])); ++i) {
+        uint32_t r = nezha_iris_canoe_presets[i].reg;
+        uint32_t v = nezha_iris_canoe_presets[i].val;
+        uint32_t m = nezha_iris_canoe_presets[i].mask;
+        if (m == 0xffffffffu) {
+            vpu->write32(vpu->ctx, r, v);
+        } else {
+            uint32_t cur = vpu->read32(vpu->ctx, r);
+            vpu->write32(vpu->ctx, r, (cur & ~m) | (v & m));
+        }
+    }
+}
+
+int nezha_iris_boot_firmware_regs(const NezhaIrisMmioIo *vpu,
+                                  uint32_t uc_region_iova, uint32_t uc_region_size,
+                                  uint32_t qtbl_iova, uint32_t sfr_iova,
+                                  uint32_t *out_ctrl_status)
+{
+    uint32_t status = 0;
+    uint32_t mask_val;
+    unsigned tries;
+
+    if (!vpu || !vpu->read32 || !vpu->write32 || !vpu->delay_us) {
+        return -1;
+    }
+
+    vpu->write32(vpu->ctx, IRIS_UC_REGION_ADDR_REG, uc_region_iova);
+    vpu->write32(vpu->ctx, IRIS_UC_REGION_SIZE_REG, uc_region_size);
+    vpu->write32(vpu->ctx, IRIS_QTBL_ADDR_REG, qtbl_iova);
+    vpu->write32(vpu->ctx, IRIS_QTBL_INFO_REG, 1u);
+    if (sfr_iova) {
+        vpu->write32(vpu->ctx, IRIS_SFR_ADDR_REG, sfr_iova);
+        vpu->write32(vpu->ctx, IRIS_SFR_ADDR_V4_REG, sfr_iova);
+    }
+    vpu->write32(vpu->ctx, IRIS_WRAPPER_VPU_SPARE0_REG, 1u);
+
+    vpu->write32(vpu->ctx, IRIS_CTRL_INIT_REG, 1u);
+    vpu->write32(vpu->ctx, IRIS_CPU_CS_SCIACMDARG3_REG, 1u);
+
+    for (tries = 0; tries < 2000u; ++tries) {
+        status = vpu->read32(vpu->ctx, IRIS_CTRL_STATUS_REG);
+        if (status != 0u) {
+            break;
+        }
+        vpu->delay_us(vpu->ctx, 100u);
+    }
+    if (out_ctrl_status) {
+        *out_ctrl_status = status;
+    }
+    if (status == 0u) {
+        return -110;
+    }
+    if ((status & IRIS_CTRL_ERROR_MASK) != 0u) {
+        return -22;
+    }
+
+    vpu->write32(vpu->ctx, IRIS_CPU_CS_H2XSOFTINTEN_REG, 1u);
+    vpu->write32(vpu->ctx, IRIS_CPU_CS_X2RPMH_REG, 0u);
+
+    mask_val = vpu->read32(vpu->ctx, IRIS_WRAPPER_INTR_MASK_REG);
+    mask_val &= ~(IRIS_INTR_A2H_BIT | IRIS_INTR_A2HWD_BIT);
+    vpu->write32(vpu->ctx, IRIS_WRAPPER_INTR_MASK_REG, mask_val);
+    return 0;
+}

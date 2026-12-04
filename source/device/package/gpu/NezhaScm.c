@@ -439,3 +439,117 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 	}
 	return err;
 }
+
+/* Load a single-file ELF32 .mbn image already in kernel memory (e.g. __DATA_CONST,__neziris)
+ * into its physical carveout and authenticate/reset via QTEE PAS (IRIS_PAS_ID = 9). */
+int nezha_iris_pas_load_auth(const uint8_t *elf, size_t elf_len, unsigned pas,
+    uint64_t mem_pa, uint64_t mem_size);
+int
+nezha_iris_pas_load_auth(const uint8_t *elf, size_t elf_len, unsigned pas,
+    uint64_t mem_pa, uint64_t mem_size)
+{
+	if (!elf || elf_len < 52 || memcmp(elf, "\177ELF", 4) || elf[4] != 1) {
+		return EINVAL;
+	}
+	uint32_t phoff = 0;
+	memcpy(&phoff, elf + 28, 4);
+	uint32_t phnum = (uint32_t)elf[44] | ((uint32_t)elf[45] << 8);
+	if (phnum < 2 || phnum > 128 || (size_t)phoff + (size_t)phnum * sizeof(struct elf32_phdr) > elf_len) {
+		return EINVAL;
+	}
+	const struct elf32_phdr *ph = (const struct elf32_phdr *)(elf + phoff);
+	unsigned hash = 0;
+	uint64_t min = ~0ull, max = 0;
+	bool reloc = false;
+	for (unsigned i = 0; i < phnum; i++) {
+		if (!hash && i && (ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH) {
+			hash = i;
+		}
+		if (!mdt_loadable(&ph[i])) {
+			continue;
+		}
+		reloc |= (ph[i].p_flags & MDT_RELOCATABLE) != 0;
+		min = MIN(min, (uint64_t)ph[i].p_paddr);
+		max = MAX(max, ((uint64_t)ph[i].p_paddr + ph[i].p_memsz + 0xfff) & ~0xfffull);
+	}
+	if (!hash || ph[0].p_type == 1 || min == ~0ull || max - min > mem_size) {
+		printf("NEZHA SCM: iris ELF invalid hash=%u range=%#llx-%#llx\n", hash, min, max);
+		return EINVAL;
+	}
+	uint32_t ehdr_size = ph[0].p_filesz, hash_size = ph[hash].p_filesz;
+	if ((size_t)ehdr_size > elf_len || (size_t)ph[hash].p_offset + (size_t)hash_size > elf_len) {
+		return EINVAL;
+	}
+	uint64_t md_size = ((uint64_t)ehdr_size + hash_size + 0xfff) & ~0xfffull;
+	vm_offset_t md = 0;
+	if (kmem_alloc_contig(kernel_map, &md, (vm_size_t)md_size, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return ENOMEM;
+	}
+	uint64_t md_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)md));
+	memcpy((void *)md, elf, ehdr_size);
+	memcpy((void *)(md + ehdr_size), elf + ph[hash].p_offset, hash_size);
+	flush_dcache64((addr64_t)md_pa, (unsigned)md_size, TRUE);
+
+	struct scm_res r;
+	scm_smc(SCM_FN(2, 1), SCM_ARGS(2) | (SCM_RW << 6), pas, md_pa, 0, 0, &r);
+	printf("NEZHA SCM: iris pas %u init_image (%u B) -> a0 %#llx (%d) a1 %#llx\n",
+	    pas, ehdr_size + hash_size, r.a0, (int)(int32_t)r.a0, r.a1);
+	if (r.a0 || r.a1) {
+		return EIO;
+	}
+	if (reloc) {
+		scm_smc(SCM_FN(2, 2), SCM_ARGS(3), pas, mem_pa, max - min, 0, &r);
+		printf("NEZHA SCM: iris pas %u mem_setup %#llx+%#llx -> a0 %#llx a1 %#llx\n",
+		    pas, mem_pa, max - min, r.a0, r.a1);
+		if (r.a0 || r.a1) {
+			return EIO;
+		}
+	}
+
+	vm_offset_t mem = ad_map(mem_pa, mem_size, VM_WIMG_WCOMB);
+	if (!mem) {
+		return ENOMEM;
+	}
+	uint64_t reloc_base = reloc ? min : mem_pa, total = 0;
+	int err = 0;
+	for (unsigned i = 0; i < phnum && !err; i++) {
+		if (!mdt_loadable(&ph[i])) {
+			continue;
+		}
+		uint64_t off = (uint64_t)ph[i].p_paddr - reloc_base;
+		if ((int64_t)off < 0 || off + ph[i].p_memsz > mem_size || ph[i].p_filesz > ph[i].p_memsz ||
+		    (size_t)ph[i].p_offset + (size_t)ph[i].p_filesz > elf_len) {
+			err = EINVAL;
+			break;
+		}
+		if (ph[i].p_filesz) {
+			memcpy((void *)(mem + off), elf + ph[i].p_offset, ph[i].p_filesz);
+		}
+		if (ph[i].p_memsz > ph[i].p_filesz) {
+			bzero((void *)(mem + off + ph[i].p_filesz), ph[i].p_memsz - ph[i].p_filesz);
+		}
+		total += ph[i].p_filesz;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	ml_io_unmap(mem, (vm_size_t)((mem_size + 0xfff) & ~0xfffull));
+	if (err) {
+		return err;
+	}
+	printf("NEZHA SCM: iris loaded %llu bytes at %#llx\n", total, mem_pa);
+	return pas_auth(pas);
+}
+
+int nezha_iris_mem_protect_video(uint32_t cp_start, uint32_t cp_size,
+    uint32_t cp_nonpixel_start, uint32_t cp_nonpixel_size);
+int
+nezha_iris_mem_protect_video(uint32_t cp_start, uint32_t cp_size,
+    uint32_t cp_nonpixel_start, uint32_t cp_nonpixel_size)
+{
+	struct scm_res r;
+	/* QCOM_SCM_SVC_MP = 0x0c, QCOM_SCM_MP_VIDEO_VAR = 0x08, 4 value args */
+	scm_smc(SCM_FN(0x0c, 0x08), SCM_ARGS(4), cp_start, cp_size, cp_nonpixel_start, cp_nonpixel_size, &r);
+	printf("NEZHA SCM: mem_protect_video(%#x,%#x,%#x,%#x) -> a0 %#llx a1 %#llx\n",
+	    cp_start, cp_size, cp_nonpixel_start, cp_nonpixel_size, r.a0, r.a1);
+	return (r.a0 || r.a1) ? EIO : 0;
+}
