@@ -1165,7 +1165,6 @@ static inline uint32_t a840ClampU8(int32_t v)
 - (id<MTLBuffer>)buffer { return _backingBuffer; }
 - (NSUInteger)bufferOffset { return _bufferOffset; }
 - (NSUInteger)bufferBytesPerRow { return _bufferBytesPerRow; }
-- (NSUInteger)rotation { return 0u; }
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
 {

@@ -757,7 +757,7 @@
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.mm": {
       "bytes": 73617,
-      "sha256": "65816ff0f657efb54bb990eee84981bc6c301d9472e4619844bd628ede5400f7"
+      "sha256": "9a2df0522c05c720a987c8ad281d8640b3810caab3b56d7a4d446b477aa3eb0e"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.h": {
       "bytes": 9792,
@@ -808,8 +808,8 @@
       "sha256": "7a32c0e47e6238a8c16bd48f7209cc1ba94baed06a64b89429da8e3012bd309e"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.mm": {
-      "bytes": 67992,
-      "sha256": "4d4ed8ef55ac4e7e4e8d17312bceb02d8999f8947d46a69466219660f7b8a146"
+      "bytes": 67954,
+      "sha256": "bf0cd559012d4efe6f52755af161bb0ad3841ca878264fae3fdd2d0170561c67"
     },
     "drivers/Adreno840Metal/objc/A840MTLScanoutBridge.h": {
       "bytes": 1604,
@@ -824,8 +824,8 @@
       "sha256": "54e31c29a9519ff21c21cb4ddc09d4906a628b1c69e51c1327da50ee832c1a8c"
     },
     "drivers/Adreno840Metal/objc/A840MTLSystemSPI.mm": {
-      "bytes": 42537,
-      "sha256": "8bae8fb92fdf294c03b828a6a49e99c457d744cc19bc0ac8b49f274c8d4fdca4"
+      "bytes": 42547,
+      "sha256": "93ea18587cfc9126f356c63a5f5dfb635fadae1c1cfaa0b3f259495cdaeab850"
     },
     "drivers/Adreno840Metal/test/a840_macos_metal_selftest.mm": {
       "bytes": 71789,

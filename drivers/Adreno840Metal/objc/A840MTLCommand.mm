@@ -1776,7 +1776,6 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     @try {
         if (waitEvents) [self waitForPendingEvents];
         [self dispatchPendingYcbcrConversions];
-    [self dispatchPendingRotatedSurfaceReads];
         [self dispatchPendingRotatedSurfaceReads];
         [self flushImportedHostMemoryWrittenOnly:NO];
         A840RtStatus status = A840_RT_OK;
@@ -1866,6 +1865,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         return;
     }
     [self dispatchPendingYcbcrConversions];
+    [self dispatchPendingRotatedSurfaceReads];
     [self flushImportedHostMemoryWrittenOnly:NO];
     A840RtStatus status = A840_RT_OK;
     A840RtWaitInfo waitInfo{};

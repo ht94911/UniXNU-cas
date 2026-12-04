@@ -456,7 +456,7 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
                         char rmsg[128] = {};
                         snprintf(rmsg, sizeof(rmsg), "A840ROT#%u rot=%u %ux%u -> %ux%u r=%u f=%u",
                                  rn, (unsigned)descRotation, rtdesc.width, rtdesc.height,
-                                 rotStoredW, rotStoredH, sdesc.bytes_per_row, backingFmt);
+                                 rotStoredW, rotStoredH, (unsigned)sdesc.bytes_per_row, backingFmt);
                         a840diag::reportText(rmsg);
                     }
                 } else {
