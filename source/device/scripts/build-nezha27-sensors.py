@@ -63,7 +63,7 @@ records={False:json.loads((base/'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').r
          True:json.loads((base/'bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))}
 qrtr=ROOT/'kits/nezha/audio27/upstream'
 require(sha(qrtr/'QcomQrtr.h')=='665853eacbd6bf293ed16f02bce71f90a656da4feb02c5fe1da1d6eb032b2f5f','single existing owner QRTR header')
-source_dir=D/'package/sensors'
+source_dir=ROOT/'kits/nezha/sensors'
 sources=[source_dir/'NezhaSensorHid.cpp',source_dir/'NezhaSensors.c',source_dir/'NezhaSensorNativeCaller.cpp',
          source_dir/'NezhaSensorOrientation.c',source_dir/'NezhaSensorOrientationHid.cpp',
          *[COMP/'src'/name for name in ['QcomSscWire.c','QcomSscMath.c','QcomSscClient.c','QcomSscMotion.c']]]
