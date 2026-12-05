@@ -244,7 +244,7 @@ extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
     g_smmu.cfg.input_bits = 32u;
     g_smmu.cfg.output_bits = g_smmu.physical_bits;
     g_smmu.cfg.table_physical = g_smmu.table_pa;
-    g_smmu.cfg.leaf_budget = 16384u;  /* 55 MiB = 14080 4K pages */
+    g_smmu.cfg.leaf_budget = 32768u;  /* 71 MiB = 18176 4K pages; 32768 covers up to 128 MiB */
 
     ArmSmmu4KStatus st = ArmSmmu4KBuild(&g_smmu.cfg, ranges, g_smmu.chunk_count,
         reinterpret_cast<uint64_t *>(g_smmu.table_va), TablePages, &g_smmu.tables);
