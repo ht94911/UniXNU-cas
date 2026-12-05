@@ -378,6 +378,12 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
                      iosurface:nullptr plane:0u surfaceHandle:A840_SYS_INVALID_HANDLE];
 }
 
+static inline NSUInteger a840TextureTotalSlices(MTLTextureType t, NSUInteger arrayLength)
+{
+    const NSUInteger arr = arrayLength ? arrayLength : 1u;
+    return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? (arr * 6u) : arr;
+}
+
 - (instancetype)initWithOwner:(A840MTLDevice *)owner
                        native:(A840RtTexture *)texture
                    descriptor:(MTLTextureDescriptor *)descriptor
@@ -395,7 +401,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         _viewPixelFormat = descriptor.pixelFormat;
         _viewTextureType = descriptor.textureType;
         _viewLevelRange = NSMakeRange(0u, descriptor.mipmapLevelCount ?: 1u);
-        _viewSliceRange = NSMakeRange(0u, descriptor.arrayLength ?: 1u);
+        _viewSliceRange = NSMakeRange(0u, a840TextureTotalSlices(_viewTextureType, descriptor.arrayLength));
         _swizzle = descriptor.swizzle;
         _shadowLock = OS_UNFAIR_LOCK_INIT;
     }
@@ -421,7 +427,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         _viewPixelFormat = descriptor.pixelFormat;
         _viewTextureType = descriptor.textureType;
         _viewLevelRange = NSMakeRange(0u, descriptor.mipmapLevelCount ?: 1u);
-        _viewSliceRange = NSMakeRange(0u, descriptor.arrayLength ?: 1u);
+        _viewSliceRange = NSMakeRange(0u, a840TextureTotalSlices(_viewTextureType, descriptor.arrayLength));
         _swizzle = descriptor.swizzle;
     }
     return self;
@@ -447,7 +453,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         _viewPixelFormat = descriptor.pixelFormat;
         _viewTextureType = descriptor.textureType;
         _viewLevelRange = NSMakeRange(0u, descriptor.mipmapLevelCount ?: 1u);
-        _viewSliceRange = NSMakeRange(0u, descriptor.arrayLength ?: 1u);
+        _viewSliceRange = NSMakeRange(0u, a840TextureTotalSlices(_viewTextureType, descriptor.arrayLength));
         _swizzle = descriptor.swizzle;
     }
     return self;
@@ -1134,7 +1140,14 @@ static inline uint32_t a840ClampU8(int32_t v)
 - (NSUInteger)depth { return _descriptor.depth ?: 1u; }
 - (NSUInteger)mipmapLevelCount { return _viewLevelRange.length ?: 1u; }
 - (NSUInteger)sampleCount { return _descriptor.sampleCount ?: 1u; }
-- (NSUInteger)arrayLength { return _viewSliceRange.length ?: 1u; }
+- (NSUInteger)arrayLength
+{
+    const NSUInteger slices = _viewSliceRange.length ?: 1u;
+    if (_viewTextureType == MTLTextureTypeCube || _viewTextureType == MTLTextureTypeCubeArray) {
+        return (slices >= 6u) ? (slices / 6u) : 1u;
+    }
+    return slices;
+}
 - (NSUInteger)allocatedSize
 {
     if (_native) return (NSUInteger)_native->alloc_bytes;
@@ -1171,7 +1184,7 @@ static inline uint32_t a840ClampU8(int32_t v)
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:_viewTextureType
                                         levels:NSMakeRange(0u, self.mipmapLevelCount)
-                                        slices:NSMakeRange(0u, self.arrayLength)
+                                        slices:NSMakeRange(0u, _viewSliceRange.length ?: 1u)
                                        swizzle:_swizzle];
 }
 
@@ -1193,10 +1206,19 @@ static inline uint32_t a840ClampU8(int32_t v)
                                          slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-    if (!a840_sys_supports_pixel_format((uint32_t)pixelFormat)) return nil;
+    const NSUInteger maxSlices = _viewSliceRange.length ?: 1u;
+    if (!a840_sys_supports_pixel_format((uint32_t)pixelFormat)) {
+        a840diag::noteWkTexViewFail((uint32_t)pixelFormat, (uint32_t)textureType,
+                                    (uint32_t)sliceRange.location, (uint32_t)sliceRange.length,
+                                    (uint32_t)maxSlices, "fmt");
+        return nil;
+    }
     if (levelRange.location + levelRange.length > self.mipmapLevelCount ||
-        sliceRange.location + sliceRange.length > self.arrayLength ||
+        sliceRange.location + sliceRange.length > maxSlices ||
         levelRange.length == 0u || sliceRange.length == 0u) {
+        a840diag::noteWkTexViewFail((uint32_t)pixelFormat, (uint32_t)textureType,
+                                    (uint32_t)sliceRange.location, (uint32_t)sliceRange.length,
+                                    (uint32_t)maxSlices, "rng");
         return nil;
     }
     /* Pass ranges relative to self (self.native already points at _viewLevelRange/_viewSliceRange). */

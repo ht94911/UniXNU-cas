@@ -858,7 +858,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
                       res:(BOOL)hasRes gmem:(BOOL)gmem draws:(uint32_t)draws pipe:(const char *)pipe
 {
     if (!surface || _wkGlSurface) return;
-    if (a840diag::wkSnap().pxLogs.load(std::memory_order_relaxed) >= 16u) return;
+    if (a840diag::wkSnap().pxLogs.load(std::memory_order_relaxed) >= 32u) return;
     CFRetain(surface);
     _wkGlSurface = surface;
     _wkGlW = w; _wkGlH = h; _wkGlFmt = f; _wkGlDraws = draws;

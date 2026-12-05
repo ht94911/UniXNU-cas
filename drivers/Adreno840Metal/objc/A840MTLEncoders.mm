@@ -395,6 +395,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     }
     const A840Rect2D source{(uint32_t)so.x, (uint32_t)so.y, (uint32_t)size.width, (uint32_t)size.height};
     const A840Rect2D dest{(uint32_t)dsto.x, (uint32_t)dsto.y, (uint32_t)size.width, (uint32_t)size.height};
+    a840diag::noteWkBlit();
     const A840RtStatus st = a840_rt_blit_2d(_native, effS, &source, effD, &dest, A840_FILTER_NEAREST);
     if (st != A840_RT_OK) {
         [cb recordFailure:st
@@ -814,6 +815,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (!cb.wantsRaw) return;
     auto *tex = nativeTexture(texture, cb.owner);
     if (!tex || tex->mip_levels <= 1u) return;
+    a840diag::noteWkBlit();
     {
         for (uint32_t sl = 0u; sl < tex->array_layers; ++sl) {
             for (uint32_t lvl = 0u; lvl + 1u < tex->mip_levels; ++lvl) {
@@ -1348,7 +1350,9 @@ static BOOL attachmentShape(MTLRenderPassAttachmentDescriptor *attachment)
     id<MTLTexture> tex = attachment.texture;
     if (!tex) return YES;
     const NSUInteger mips = tex.mipmapLevelCount ? tex.mipmapLevelCount : 1u;
-    const NSUInteger layers = tex.arrayLength ? tex.arrayLength : 1u;
+    const NSUInteger arr = tex.arrayLength ? tex.arrayLength : 1u;
+    const MTLTextureType tt = tex.textureType;
+    const NSUInteger layers = (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray) ? (arr * 6u) : arr;
     return attachment.level < mips && attachment.slice < layers && attachment.depthPlane == 0u;
 }
 
@@ -2198,7 +2202,11 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
                                       static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
                                       static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]),
                                       _drawCount, wkPipe);
-                if (wkSurf && _drawCount > 0u && _passWidth >= 256u && _passHeight >= 256u) {
+                const bool wkIsGlPx = a840diag::isWebGlShaderName(wkPipe) ||
+                                      _pendingPassDesc.has_msaa_resolve ||
+                                      (_pendingPassDesc.sample_count > 1u) ||
+                                      (_pendingPassDesc.depth_target != nullptr);
+                if (wkSurf && wkIsGlPx && _drawCount > 0u && _passWidth >= 256u && _passHeight >= 256u) {
                     [self.command recordWkGlSurface:wkSurf width:_passWidth height:_passHeight
                                                 fmt:wkFmt res:_pendingPassDesc.has_msaa_resolve ? YES : NO
                                                gmem:realGmem draws:_drawCount pipe:wkPipe];
