@@ -441,6 +441,25 @@ extern "C" int nezha_iris_smmu_copy_to_user(uint32_t iova, uint64_t user_addr, u
     return 0;
 }
 
+extern "C" void nezha_iris_smmu_quiesce(void)
+{
+    if (!g_smmu.io.read32 || !g_smmu.io.write32 || !g_smmu.bank_base) {
+        return;
+    }
+    uint32_t sctlr = 0;
+    if (!g_smmu.io.read32(g_smmu.io.cookie, g_smmu.bank_base, &sctlr)) {
+        (void)g_smmu.io.write32(g_smmu.io.cookie, g_smmu.bank_base, sctlr & ~(1u | FaultInterrupt));
+        (void)g_smmu.io.barrier(g_smmu.io.cookie);
+    }
+    uint32_t fsr = 0;
+    if (!g_smmu.io.read32(g_smmu.io.cookie, g_smmu.bank_base + 0x58, &fsr) && (fsr & FaultMask)) {
+        (void)g_smmu.io.write32(g_smmu.io.cookie, g_smmu.bank_base + 0x58, fsr);
+        (void)g_smmu.io.barrier(g_smmu.io.cookie);
+    }
+    g_smmu.ready = false;
+    printf("NEZHA IRIS SMMU: bank=%u quiesced after boot error (fsr=%#x)\n", IrisBank, fsr);
+}
+
 extern "C" int nezha_iris_smmu_zero(uint32_t iova, uint32_t bytes)
 {
     uint32_t cur = iova;

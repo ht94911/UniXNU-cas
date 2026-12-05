@@ -336,7 +336,18 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
-    if(status)return status;
+    if(status) {
+#ifndef NATIVE_ADRENO_HOST_TEST
+        static uint32_t sMapErrLog=0;
+        if(status==kIOReturnBadArgument && __atomic_fetch_add(&sMapErrLog,1,__ATOMIC_RELAXED)<16u) {
+            IOLog("NEZHA GPU BOMAP 2c2: pid=%d iova=%#llx bytes=%#llx perm=%u wb=%u sh=%u coh=%u imp=%u ro=%u\n",
+                proc_selfpid(),(unsigned long long)request->iova,(unsigned long long)entry->memory.bytes(),
+                permissions,coherent?1u:request->writeback,coherent?3u:request->shareability,
+                coherent?1u:0u,entry->memory.imported()?1u:0u,entry->memory.readOnly()?1u:0u);
+        }
+#endif
+        return status;
+    }
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
     if(end>window_peak_)window_peak_=end;
     if(window_bytes_ && window_peak_>window_start_)clientStats(stats_slot_)[5]=(uint32_t)((window_peak_-window_start_)>>20);

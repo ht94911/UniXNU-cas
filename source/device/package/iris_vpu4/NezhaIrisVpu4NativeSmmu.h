@@ -39,6 +39,7 @@ int nezha_iris_smmu_zero(uint32_t iova, uint32_t bytes);
 void nezha_iris_smmu_sync_for_device(uint32_t iova, uint32_t bytes);
 void nezha_iris_smmu_sync_for_cpu(uint32_t iova, uint32_t bytes);
 uint32_t nezha_iris_smmu_fault_status(uint64_t *out_far);
+void nezha_iris_smmu_quiesce(void);
 
 #ifdef __cplusplus
 }

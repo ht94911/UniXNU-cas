@@ -252,16 +252,18 @@ int nezha_iris_boot_firmware_regs(const NezhaIrisMmioIo *vpu,
     vpu->write32(vpu->ctx, IRIS_UC_REGION_SIZE_REG, uc_region_size);
     vpu->write32(vpu->ctx, IRIS_QTBL_ADDR_REG, qtbl_iova);
     vpu->write32(vpu->ctx, IRIS_QTBL_INFO_REG, 1u);
+    /* Verified against Xiaomi 17 Ultra msm_video.ko __boot_firmware_iris4:
+     * SFR goes ONLY to 0xA0060 (0xA005C is debug/mmap config, NOT SFR),
+     * 0xB0078 = 1 for qcom,canoe-vidc-v2, and 0xA0048 = 1 triggers boot
+     * without touching 0xA0058. */
     if (sfr_iova) {
-        vpu->write32(vpu->ctx, IRIS_SFR_ADDR_REG, sfr_iova);
         vpu->write32(vpu->ctx, IRIS_SFR_ADDR_V4_REG, sfr_iova);
     }
     vpu->write32(vpu->ctx, IRIS_WRAPPER_VPU_SPARE0_REG, 1u);
 
     vpu->write32(vpu->ctx, IRIS_CTRL_INIT_REG, 1u);
-    vpu->write32(vpu->ctx, IRIS_CPU_CS_SCIACMDARG3_REG, 1u);
 
-    for (tries = 0; tries < 2000u; ++tries) {
+    for (tries = 0; tries < 1000u; ++tries) {
         status = vpu->read32(vpu->ctx, IRIS_CTRL_STATUS_REG);
         if (status != 0u) {
             break;

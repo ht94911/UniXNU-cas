@@ -88,22 +88,34 @@ ArmSmmu4KStatus NativeAdrenoVm::observeCheap()
 }
 IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status,uint32_t phase,uint64_t iova,uint64_t bytes)
 {
-    /* GPU032 failed in BoMap before any long fence timeout, so noteStall did
-     * not run. Read the existing four fault registers once before quarantine;
-     * retain the original failure/ownership behavior and never retry a write. */
+    /* Always read the four SMMU fault registers before quarantine so a non-trace
+     * build still reports the exact CB_FSR / CB_FAR / CB_FSYNR0 on any fault. */
     const bool trace=&native_gpu_trace_enabled && native_gpu_trace_enabled();
     uint32_t fault[4]={};
-    const IOReturn faultRead=trace?faultState(fault):kIOReturnNotReady;
+    const IOReturn faultRead=faultState(fault);
+    uint64_t ctx_offset=0;
+    for(const auto &region:regions_)if(region.state && region.state->context_offset)ctx_offset=region.state->context_offset;
+    const uint64_t far=((uint64_t)fault[2]<<32)|fault[1];
+#ifndef NATIVE_ADRENO_HOST_TEST
+    IOLog("NEZHA GPU VM FAIL: pid=%d fs=%u phase=%u st=%u fr=%#x fsr=%#x far=%#llx syn=%#x iova=%#llx bytes=%#llx\n",
+        proc_selfpid(),fault_streams_?1u:0u,phase,(unsigned)status,(unsigned)faultRead,
+        fault[0],(unsigned long long)far,fault[3],(unsigned long long)iova,(unsigned long long)bytes);
+#endif
     poisoned_=true;result_.operation=status;result_.complete=false;
     for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
     for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
     if(fault_streams_) {
         ArmSmmu4KStreamResult routes;
         result_.quarantine=ArmSmmu4KFaultStreams(&io_,streams_,&routes);
+    } else if(faultRead==kIOReturnSuccess && (fault[0]&0x800001feu) && ctx_offset && io_.write32 && io_.barrier) {
+        /* Per-process VM fault on shared TTBR0-switched Bank 0: clear latched CB_FSR so
+         * unrelated healthy processes (e.g. backboardd) do not inherit this client's fault. */
+        (void)io_.write32(io_.cookie,(size_t)ctx_offset+0x58,fault[0]);
+        (void)io_.barrier(io_.cookie);
     }
     if(trace)gpuTraceEvent(GpuTraceVmFailure,uint32_t(proc_selfpid()),
         phase,uint32_t(status),uint32_t(result_.quarantine),uint32_t(faultRead),
-        fault[0],(uint64_t(fault[2])<<32)|fault[1],fault[3],ttbr0(),iova,bytes,objects_,next_handle_);
+        fault[0],far,fault[3],ttbr0(),iova,bytes,objects_,next_handle_);
     return kIOReturnIOError;
 }
 IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *context,

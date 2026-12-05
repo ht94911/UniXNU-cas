@@ -19,6 +19,7 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *),
     void *, uint32_t *, uint64_t *);
 extern "C" int nezha_iris_pas_load_auth(const uint8_t *elf, size_t elf_len,
     unsigned pas, uint64_t mem_pa, uint64_t mem_size);
+extern "C" int nezha_iris_pas_shutdown(unsigned pas);
 extern "C" int nezha_iris_mem_protect_video(uint32_t cp_start, uint32_t cp_size,
     uint32_t cp_nonpixel_start, uint32_t cp_nonpixel_size);
 
@@ -480,9 +481,13 @@ extern "C" int nezha_iris_core_boot(void)
         iris_lock_leave();
         return rc;
     }
-    int mp_rc = nezha_iris_mem_protect_video(NEZHA_IRIS_CP_START, NEZHA_IRIS_CP_SIZE,
-                                             NEZHA_IRIS_CP_NONPXL_START, NEZHA_IRIS_CP_NONPXL_SIZE);
-    printf("NEZHA IRIS VPU4: PAS 9 auth OK, mem_protect_video rc=%d\n", mp_rc);
+    /* Match Xiaomi 17 Ultra msm_video.ko msm_vidc_mem_protect_video_regions_v2:
+     * two QCOM_SCM_MP_VIDEO_VAR calls configuring SECURE_NONPIXEL (type 1) and NON_SECURE (type 5). */
+    int mp_rc1 = nezha_iris_mem_protect_video(NEZHA_IRIS_CP_V2_TYPE_NONPXL, 0u,
+                                              NEZHA_IRIS_CP_NONPXL_START, NEZHA_IRIS_CP_NONPXL_SIZE);
+    int mp_rc2 = nezha_iris_mem_protect_video(NEZHA_IRIS_CP_V2_TYPE_NONSEC, 0u,
+                                              NEZHA_IRIS_CP_NONSEC_START, NEZHA_IRIS_CP_NONSEC_SIZE);
+    printf("NEZHA IRIS VPU4: PAS 9 auth OK, mem_protect_v2 rc=%d/%d\n", mp_rc1, mp_rc2);
 
     g_core.boot_stage = 6u;
     IOReturn irq_ret = armcpu_spi_attach(NEZHA_IRIS_GIC_SPI, false, iris_irq_handler, nullptr,
@@ -500,6 +505,10 @@ extern "C" int nezha_iris_core_boot(void)
         uint32_t fsr = nezha_iris_smmu_fault_status(&far);
         printf("NEZHA IRIS VPU4: boot_firmware_regs failed rc=%d ctrl_status=%#x smmu_fsr=%#x far=%#llx\n",
             rc, ctrl_status, fsr, (unsigned long long)far);
+        /* Immediately halt Xtensa via PAS 9 shutdown and quiesce Bank 11 so a fault storm
+         * never contends on the shared Apps SMMU or slows UFS boot blocks. */
+        (void)nezha_iris_pas_shutdown(NEZHA_IRIS_PAS_ID);
+        nezha_iris_smmu_quiesce();
         g_core.boot_error = rc;
         iris_lock_leave();
         return rc;
@@ -526,6 +535,8 @@ extern "C" int nezha_iris_core_boot(void)
         uint32_t fsr = nezha_iris_smmu_fault_status(&far);
         printf("NEZHA IRIS VPU4: HFI_CMD_INIT timeout irq=%llu smmu_fsr=%#x far=%#llx\n",
             (unsigned long long)g_core.irq_count, fsr, (unsigned long long)far);
+        (void)nezha_iris_pas_shutdown(NEZHA_IRIS_PAS_ID);
+        nezha_iris_smmu_quiesce();
         g_core.boot_error = -110;
         iris_lock_leave();
         return -110;

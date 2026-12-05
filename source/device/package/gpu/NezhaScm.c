@@ -540,6 +540,16 @@ nezha_iris_pas_load_auth(const uint8_t *elf, size_t elf_len, unsigned pas,
 	return pas_auth(pas);
 }
 
+int nezha_iris_pas_shutdown(unsigned pas);
+int
+nezha_iris_pas_shutdown(unsigned pas)
+{
+	struct scm_res r = {0, 0, 0, 0};
+	scm_smc(SCM_FN(2, 6), SCM_ARGS(1), pas, 0, 0, 0, &r);
+	printf("NEZHA SCM: iris pas %u shutdown -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
+	return (r.a0 || r.a1) ? EIO : 0;
+}
+
 int nezha_iris_mem_protect_video(uint32_t cp_start, uint32_t cp_size,
     uint32_t cp_nonpixel_start, uint32_t cp_nonpixel_size);
 int

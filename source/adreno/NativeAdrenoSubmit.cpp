@@ -399,12 +399,15 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
 {
     IOReturn status=kIOReturnSuccess;
     NativeAdrenoVm *vm=job.vm?job.vm:vm_;
-    for(size_t i=0;i<job.count;++i) {
-        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
-        if(retired)status=retired;else ++stats_.references_retired;
+    const bool secondary_poisoned=(vm && vm!=vm_ && vm->poisoned());
+    if(!secondary_poisoned) {
+        for(size_t i=0;i<job.count;++i) {
+            IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);
+            if(retired)status=retired;else ++stats_.references_retired;
+        }
+        if(status)return poison();
+        if(vm->acquireImported())return poison();
     }
-    if(status)return poison();
-    if(vm->acquireImported())return poison();
     {
         uint64_t start=0,end=0;
         NativeAdrenoRing *r=ringOfFence(job.fence);

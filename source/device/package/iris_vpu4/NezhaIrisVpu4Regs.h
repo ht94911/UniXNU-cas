@@ -159,11 +159,15 @@
 #define NEZHA_IRIS_IOVA_OUTPUT      0x28000000ULL  /* 32 MiB: NV12 DPB/output frame slots */
 #define NEZHA_IRIS_OUTPUT_SIZE      0x02000000ULL
 
-/* QTEE video CP boundaries (tz_cp_config_vpu3 / canoe_context_bank_table_v2) */
+/* QTEE video CP boundaries (msm_vidc_mem_protect_video_regions_v2 + canoe_context_bank_table_v2) */
+#define NEZHA_IRIS_CP_V2_TYPE_NONPXL 0x00000001u
+#define NEZHA_IRIS_CP_V2_TYPE_NONSEC 0x00000005u
 #define NEZHA_IRIS_CP_START         0x00000000u
 #define NEZHA_IRIS_CP_SIZE          0x25800000u
 #define NEZHA_IRIS_CP_NONPXL_START  0x01000000u
 #define NEZHA_IRIS_CP_NONPXL_SIZE   0x24800000u
+#define NEZHA_IRIS_CP_NONSEC_START  0x25800000u
+#define NEZHA_IRIS_CP_NONSEC_SIZE   0xda400000u
 
 /* Boot/IRQ registers verified against __boot_firmware_iris4 & __interrupt_init_iris4 */
 #ifndef IRIS_CPU_CS_BASE_OFFS
