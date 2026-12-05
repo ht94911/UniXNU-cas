@@ -59,10 +59,18 @@ struct IrisSession {
     uint32_t min_out_count;
     uint32_t out_slot_count;
     bool     output_started;
+    bool     dpb_queued;
     bool     psc_pending;
+    bool     opsc_pending;
     bool     input_busy;
     bool     session_error;
     uint32_t last_hfi_error;
+    uint32_t psc_prop_count;
+    struct nezha_hfi_psc_prop psc_props[NEZHA_HFI_MAX_PSC_PROPS];
+    uint32_t opsc_count;
+    uint32_t last_pkt_type;
+    uint32_t last_pkt_port;
+    uint32_t last_pkt_flags;
     uint32_t out_iova[MaxOutputSlots];
     bool     out_in_fw[MaxOutputSlots];
 
@@ -225,18 +233,39 @@ static unsigned hfi_drain_messages(bool *saw_open, bool *saw_close, bool *saw_st
                 printf("NEZHA IRIS VPU4: session %u error=%#x pkt_id=%u port=%u\n",
                        s.session_id, ev.session_error_type, ev.session_error_id, ev.session_error_port);
             }
+            if (ev.last_pkt_type) {
+                s.last_pkt_type = ev.last_pkt_type;
+                s.last_pkt_port = ev.last_pkt_port;
+                s.last_pkt_flags = ev.last_pkt_flags;
+            }
             if (ev.settings_change) {
                 s.psc_pending = true;
                 if (ev.psc_width && ev.psc_height) { s.width = ev.psc_width; s.height = ev.psc_height; }
-                if (ev.psc_crop_w && ev.psc_crop_h) {
-                    s.crop_x = ev.psc_crop_x; s.crop_y = ev.psc_crop_y;
-                    s.crop_w = ev.psc_crop_w; s.crop_h = ev.psc_crop_h;
+                if (ev.has_psc_crop && s.width > ev.psc_crop_x + ev.psc_crop_right &&
+                    s.height > ev.psc_crop_y + ev.psc_crop_bottom) {
+                    s.crop_x = ev.psc_crop_x;
+                    s.crop_y = ev.psc_crop_y;
+                    s.crop_w = s.width - ev.psc_crop_x - ev.psc_crop_right;
+                    s.crop_h = s.height - ev.psc_crop_y - ev.psc_crop_bottom;
                 } else {
                     s.crop_x = 0; s.crop_y = 0; s.crop_w = s.width; s.crop_h = s.height;
                 }
                 if (ev.psc_min_out_count) s.min_out_count = ev.psc_min_out_count;
-                printf("NEZHA IRIS VPU4: PSC %ux%u crop=(%u,%u %ux%u) min_out=%u\n",
-                    s.width, s.height, s.crop_x, s.crop_y, s.crop_w, s.crop_h, s.min_out_count);
+                if (ev.psc_prop_count > 0u) {
+                    s.psc_prop_count = ev.psc_prop_count;
+                    memcpy(s.psc_props, ev.psc_props, ev.psc_prop_count * sizeof(s.psc_props[0]));
+                }
+                printf("NEZHA IRIS VPU4: PSC %ux%u crop=(%u,%u %ux%u) min_out=%u props=%u\n",
+                    s.width, s.height, s.crop_x, s.crop_y, s.crop_w, s.crop_h,
+                    s.min_out_count, s.psc_prop_count);
+            }
+            if (ev.opsc_settings_change) {
+                s.opsc_pending = true;
+                s.opsc_count++;
+                if (ev.psc_prop_count > 0u) {
+                    s.psc_prop_count = ev.psc_prop_count;
+                    memcpy(s.psc_props, ev.psc_props, ev.psc_prop_count * sizeof(s.psc_props[0]));
+                }
             }
             if (ev.input_buf_done) s.input_busy = false;
             if (ev.output_buf_done) {
@@ -317,16 +346,96 @@ static int queue_dpb_slot(IrisSession &s, uint32_t idx, uint32_t iova, uint32_t 
     return hfi_send_pkt(n);
 }
 
+static bool psc_props_has(const IrisSession &s, uint32_t prop_type)
+{
+    for (uint32_t i = 0; i < s.psc_prop_count; ++i) {
+        if (s.psc_props[i].type == prop_type) return true;
+    }
+    return false;
+}
+
+static int echo_psc_props_to_raw(const IrisSession &s, uint32_t w, uint32_t h)
+{
+    uint32_t n;
+    for (uint32_t i = 0; i < s.psc_prop_count; ++i) {
+        const struct nezha_hfi_psc_prop &pp = s.psc_props[i];
+        if (!pp.type || (pp.plen != 4u && pp.plen != 8u)) continue;
+        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+            s.session_id, pp.type, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
+            pp.payload_info, pp.data, pp.plen);
+        if (hfi_send_pkt(n)) return -5;
+    }
+    if (!psc_props_has(s, HFI_PROP_BITSTREAM_RESOLUTION)) {
+        uint32_t res_packed = ((w & 0xffffu) << 16) | (h & 0xffffu);
+        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+            s.session_id, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
+            HFI_PAYLOAD_U32, &res_packed, sizeof(res_packed));
+        if (hfi_send_pkt(n)) return -5;
+    }
+    if (!psc_props_has(s, HFI_PROP_CROP_OFFSETS)) {
+        uint32_t right_off = (w >= s.crop_x + s.crop_w && s.crop_w) ? (w - (s.crop_x + s.crop_w)) : 0u;
+        uint32_t bottom_off = (h >= s.crop_y + s.crop_h && s.crop_h) ? (h - (s.crop_y + s.crop_h)) : 0u;
+        uint32_t crop_offsets[2] = {
+            ((s.crop_x & 0xffffu) << 16) | (s.crop_y & 0xffffu),
+            ((right_off & 0xffffu) << 16) | (bottom_off & 0xffffu)
+        };
+        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+            s.session_id, HFI_PROP_CROP_OFFSETS, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
+            HFI_PAYLOAD_64_PACKED, crop_offsets, sizeof(crop_offsets));
+        if (hfi_send_pkt(n)) return -5;
+    }
+    if (!psc_props_has(s, HFI_PROP_LUMA_CHROMA_BIT_DEPTH)) {
+        uint32_t bit_depth = 0x00080008u;
+        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+            s.session_id, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
+            HFI_PAYLOAD_U32, &bit_depth, sizeof(bit_depth));
+        if (hfi_send_pkt(n)) return -5;
+    }
+    if (!psc_props_has(s, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT)) {
+        uint32_t min_out = s.min_out_count ? s.min_out_count : 4u;
+        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+            s.session_id, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
+            HFI_PAYLOAD_U32, &min_out, sizeof(min_out));
+        if (hfi_send_pkt(n)) return -5;
+    }
+    if (s.codec_hfi == HFI_CODEC_DECODE_AVC && !psc_props_has(s, HFI_PROP_CODED_FRAMES)) {
+        uint32_t coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
+        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+            s.session_id, HFI_PROP_CODED_FRAMES, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
+            HFI_PAYLOAD_U32, &coded_frames, sizeof(coded_frames));
+        if (hfi_send_pkt(n)) return -5;
+    }
+    return 0;
+}
+
+static int handle_opsc(IrisSession &s)
+{
+    uint32_t w = s.width ? s.width : 1920u;
+    uint32_t h = s.height ? s.height : 1080u;
+    if (s.psc_prop_count > 0u) {
+        (void)echo_psc_props_to_raw(s, w, h);
+    }
+    uint32_t resume_reason = HFI_CMD_SETTINGS_CHANGE;
+    uint32_t n = nezha_hfi_build_session_cmd(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+        s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+        HFI_PORT_RAW, HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
+    if (hfi_send_pkt(n)) return -5;
+    s.opsc_pending = false;
+    printf("NEZHA IRIS VPU4: session %u OPSC #%u resumed props=%u\n",
+        s.handle, s.opsc_count, s.psc_prop_count);
+    return 0;
+}
+
 static int configure_output_and_resume_psc(IrisSession &s)
 {
     /* Exact Linux iris_vdec_streamon_output() + iris_process_streamon_output() +
-     * iris_hfi_gen2_session_start(CAPTURE) sequence for SM8850 VPU4x linear NV12 split-mode:
+     * iris_hfi_gen2_session_start(CAPTURE) + iris_hfi_gen2_session_resume_drc(OUTPUT):
      * 1) Set HFI_PORT_RAW config params: OPB_ENABLE=1, COLOR_FORMAT=NV12,
      *    LINEAR_STRIDE_SCANLINE (8-byte HFI_PAYLOAD_64_PACKED), HOST_MAX_COUNT=64.
-     * 2) Send HFI_CMD_RESUME(HFI_PORT_BITSTREAM, HFI_CMD_SETTINGS_CHANGE) w/ RESP|INTR.
-     * 3) Subscribe OPSC + echo PSC props on HFI_PORT_RAW, subscribe OUTPUT props,
-     *    then send HFI_CMD_START(HFI_PORT_RAW).
-     * 4) AFTER HFI_CMD_START(HFI_PORT_RAW), queue HFI_BUFFER_DPB (UBWC NV12) + HFI_BUFFER_RAW (linear NV12). */
+     * 2) Subscribe OPSC on HFI_PORT_RAW, verbatim-echo ALL captured IPSC properties onto
+     *    HFI_PORT_RAW (preventing spurious OPSC pause), subscribe OUTPUT props, START(RAW).
+     * 3) Queue HFI_BUFFER_DPB (UBWC NV12, once) + HFI_BUFFER_RAW (linear NV12, unqueued only).
+     * 4) LAST: send HFI_CMD_RESUME(HFI_PORT_BITSTREAM, HFI_CMD_SETTINGS_CHANGE) w/ RESP|INTR. */
     uint32_t w = s.width ? s.width : 1920u;
     uint32_t h = s.height ? s.height : 1080u;
     s.stride_y = nezha_iris_calc_nv12_stride(w);
@@ -360,53 +469,12 @@ static int configure_output_and_resume_psc(IrisSession &s)
         HFI_PAYLOAD_U32, &host_max_cnt, sizeof(host_max_cnt));
     if (hfi_send_pkt(n)) return -5;
 
-    uint32_t resume_reason = HFI_CMD_SETTINGS_CHANGE;
-    n = nezha_hfi_build_session_cmd(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-        s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
-        HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
-    if (hfi_send_pkt(n)) return -5;
-
     if (!s.output_started) {
         n = nezha_hfi_build_subscribe_psc_port(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
             s.session_id, s.codec_hfi, HFI_PORT_RAW);
         if (hfi_send_pkt(n)) return -5;
 
-        uint32_t res_packed = ((w & 0xffffu) << 16) | (h & 0xffffu);
-        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-            s.session_id, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
-            HFI_PAYLOAD_U32, &res_packed, sizeof(res_packed));
-        if (hfi_send_pkt(n)) return -5;
-
-        uint32_t right_off = (w >= s.crop_x + s.crop_w && s.crop_w) ? (w - (s.crop_x + s.crop_w)) : 0u;
-        uint32_t bottom_off = (h >= s.crop_y + s.crop_h && s.crop_h) ? (h - (s.crop_y + s.crop_h)) : 0u;
-        uint32_t crop_offsets[2] = {
-            ((s.crop_x & 0xffffu) << 16) | (s.crop_y & 0xffffu),
-            ((right_off & 0xffffu) << 16) | (bottom_off & 0xffffu)
-        };
-        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-            s.session_id, HFI_PROP_CROP_OFFSETS, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
-            HFI_PAYLOAD_64_PACKED, crop_offsets, sizeof(crop_offsets));
-        if (hfi_send_pkt(n)) return -5;
-
-        uint32_t bit_depth = 0x00080008u;
-        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-            s.session_id, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
-            HFI_PAYLOAD_U32, &bit_depth, sizeof(bit_depth));
-        if (hfi_send_pkt(n)) return -5;
-
-        uint32_t min_out = s.min_out_count ? s.min_out_count : 4u;
-        n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-            s.session_id, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
-            HFI_PAYLOAD_U32, &min_out, sizeof(min_out));
-        if (hfi_send_pkt(n)) return -5;
-
-        if (s.codec_hfi == HFI_CODEC_DECODE_AVC) {
-            uint32_t coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
-            n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-                s.session_id, HFI_PROP_CODED_FRAMES, HFI_HOST_FLAGS_NONE, HFI_PORT_RAW,
-                HFI_PAYLOAD_U32, &coded_frames, sizeof(coded_frames));
-            if (hfi_send_pkt(n)) return -5;
-        }
+        if (echo_psc_props_to_raw(s, w, h) != 0) return -5;
 
         n = nezha_hfi_build_subscribe_output_props(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
             s.session_id, s.codec_hfi);
@@ -442,21 +510,31 @@ static int configure_output_and_resume_psc(IrisSession &s)
     s.out_slot_count = want;
 
     uint32_t dpb_base = g_core.pool.output_iova;
-    for (uint32_t i = 0; i < dpb_count; ++i) {
-        (void)queue_dpb_slot(s, i, dpb_base + i * dpb_bytes, dpb_bytes);
+    if (!s.dpb_queued) {
+        for (uint32_t i = 0; i < dpb_count; ++i) {
+            (void)queue_dpb_slot(s, i, dpb_base + i * dpb_bytes, dpb_bytes);
+        }
+        s.dpb_queued = true;
     }
 
     uint32_t raw_base = dpb_base + dpb_total;
     for (uint32_t i = 0; i < s.out_slot_count; ++i) {
         s.out_iova[i] = raw_base + i * s.frame_bytes;
-        s.out_in_fw[i] = false;
-        (void)queue_output_slot(s, i);
+        if (!s.out_in_fw[i]) {
+            (void)queue_output_slot(s, i);
+        }
     }
 
+    uint32_t resume_reason = HFI_CMD_SETTINGS_CHANGE;
+    n = nezha_hfi_build_session_cmd(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+        s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+        HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
+    if (hfi_send_pkt(n)) return -5;
+
     s.psc_pending = false;
-    printf("NEZHA IRIS VPU4: session %u PSC %ux%u stride=%u/%u dpb=%ux%#x raw=%ux%#x pkt_seq=%u\n",
+    printf("NEZHA IRIS VPU4: session %u PSC %ux%u stride=%u/%u dpb=%ux%#x raw=%ux%#x echoed=%u pkt_seq=%u\n",
         s.handle, w, h, s.stride_y, s.scanlines_y, dpb_count, dpb_bytes,
-        s.out_slot_count, s.frame_bytes, g_core.hfi.packet_seq);
+        s.out_slot_count, s.frame_bytes, s.psc_prop_count, g_core.hfi.packet_seq);
     return 0;
 }
 
@@ -938,6 +1016,16 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
             }
             continue;
         }
+        if (s.opsc_pending) {
+            int orc = handle_opsc(s);
+            if (orc != 0) {
+                req->out_status = NEZHA_IRIS_STATUS_ERROR;
+                req->hfi_error = orc;
+                iris_lock_leave();
+                return orc;
+            }
+            continue;
+        }
         if (s.session_error) {
             req->out_status = NEZHA_IRIS_STATUS_ERROR;
             req->hfi_error = (int32_t)s.last_hfi_error;
@@ -995,6 +1083,20 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
         IOSleep(1);
     }
 
+    {
+        static uint32_t s_to_logs = 0u;
+        if (s_to_logs < 8u) {
+            s_to_logs++;
+            uint32_t out_mask = 0u;
+            for (uint32_t i = 0; i < s.out_slot_count && i < 32u; ++i) {
+                if (s.out_in_fw[i]) out_mask |= (1u << i);
+            }
+            printf("NEZHA IRIS VPU4: s%u timeout in_busy=%u out_st=%u dpb=%u mask=%#x rdy=%u opsc=%u irq=%llu last=%#x/p%u/f%#x\n",
+                s.handle, (unsigned)s.input_busy, (unsigned)s.output_started, (unsigned)s.dpb_queued,
+                out_mask, s.ready_count, s.opsc_count, (unsigned long long)g_core.irq_count,
+                s.last_pkt_type, s.last_pkt_port, s.last_pkt_flags);
+        }
+    }
     req->out_status = s.input_busy ? NEZHA_IRIS_STATUS_ERROR : NEZHA_IRIS_STATUS_NEED_MORE_INPUT;
     req->hfi_error = s.input_busy ? -110 : 0;
     iris_lock_leave();
@@ -1022,8 +1124,8 @@ extern "C" int nezha_iris_core_session_flush(struct nezha_iris_session_ctl *req)
     }
     uint32_t resume_reason = HFI_CMD_DRAIN;
     n = nezha_hfi_build_session_cmd(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-        s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
-        HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
+        s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+        HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
     (void)hfi_send_pkt(n);
     s.ready_head = s.ready_tail = s.ready_count = 0u;
     s.input_busy = false;

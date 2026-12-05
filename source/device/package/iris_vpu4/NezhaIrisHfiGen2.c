@@ -483,6 +483,20 @@ int nezha_hfi_parse_response(const void *raw, uint32_t bytes, struct nezha_hfi_p
             ev->session_error_port = pkt->port;
         }
 
+        ev->last_pkt_type = pkt->type;
+        ev->last_pkt_port = pkt->port;
+        ev->last_pkt_flags = pkt->flags;
+        if ((pkt->type & 0x0f000000u) == 0x03000000u &&
+            (plen == 4u || plen == 8u) &&
+            ev->psc_prop_count < NEZHA_HFI_MAX_PSC_PROPS) {
+            struct nezha_hfi_psc_prop *pp = &ev->psc_props[ev->psc_prop_count++];
+            pp->type = pkt->type;
+            pp->payload_info = pkt->payload_info;
+            pp->plen = plen;
+            pp->data[0] = 0u;
+            pp->data[1] = 0u;
+            memcpy(pp->data, payload, plen);
+        }
         switch (pkt->type) {
         case HFI_CMD_INIT:
             ev->sys_init_done = true;
@@ -508,7 +522,11 @@ int nezha_hfi_parse_response(const void *raw, uint32_t bytes, struct nezha_hfi_p
             ev->session_drain_done = true;
             break;
         case HFI_CMD_SETTINGS_CHANGE:
-            ev->settings_change = true;
+            if (pkt->port == HFI_PORT_RAW) {
+                ev->opsc_settings_change = true;
+            } else {
+                ev->settings_change = true;
+            }
             break;
         case HFI_PROP_BITSTREAM_RESOLUTION:
             if (plen >= 4u) {
@@ -523,10 +541,11 @@ int nezha_hfi_parse_response(const void *raw, uint32_t bytes, struct nezha_hfi_p
                 uint32_t top_left, bot_right;
                 memcpy(&top_left, payload, 4u);
                 memcpy(&bot_right, payload + 4u, 4u);
+                ev->has_psc_crop = true;
                 ev->psc_crop_x = (top_left >> 16) & 0xffffu;
                 ev->psc_crop_y = top_left & 0xffffu;
-                ev->psc_crop_w = (bot_right >> 16) & 0xffffu;
-                ev->psc_crop_h = bot_right & 0xffffu;
+                ev->psc_crop_right = (bot_right >> 16) & 0xffffu;
+                ev->psc_crop_bottom = bot_right & 0xffffu;
             }
             break;
         case HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT:

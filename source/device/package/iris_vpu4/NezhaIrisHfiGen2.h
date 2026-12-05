@@ -215,6 +215,15 @@ struct nezha_hfi_iface {
     uint32_t  packet_seq;
 };
 
+#define NEZHA_HFI_MAX_PSC_PROPS 24u
+
+struct nezha_hfi_psc_prop {
+    uint32_t type;
+    uint32_t payload_info;
+    uint32_t plen;
+    uint32_t data[2];
+};
+
 /* Parsed response summary from one HFI message packet batch */
 struct nezha_hfi_parsed_events {
     uint32_t session_id;
@@ -234,19 +243,27 @@ struct nezha_hfi_parsed_events {
     uint32_t session_error_port;
 
     bool     settings_change;
+    bool     opsc_settings_change;
     uint32_t psc_width;
     uint32_t psc_height;
+    bool     has_psc_crop;
     uint32_t psc_crop_x;
     uint32_t psc_crop_y;
-    uint32_t psc_crop_w;
-    uint32_t psc_crop_h;
+    uint32_t psc_crop_right;
+    uint32_t psc_crop_bottom;
     uint32_t psc_min_out_count;
+    uint32_t psc_prop_count;
+    struct nezha_hfi_psc_prop psc_props[NEZHA_HFI_MAX_PSC_PROPS];
 
     bool     input_buf_done;
     struct nezha_hfi_buffer input_buf;
     bool     output_buf_done;
     struct nezha_hfi_buffer output_buf;
     bool     internal_buf_released;
+
+    uint32_t last_pkt_type;
+    uint32_t last_pkt_port;
+    uint32_t last_pkt_flags;
 };
 
 int nezha_hfi_iface_init(struct nezha_hfi_iface *iface, void *uc_va, uint32_t uc_iova, uint32_t uc_size);
