@@ -16,7 +16,7 @@
  * SHA256 src/freedreno/vulkan/tu_image.cc 5658518d19421926c4fab234d46a0145665db191ac3fff380b28c4b0985b6ff3
  * SHA256 src/util/format/u_format.h 531ae7074955f5b96de1cdeb53df8417bfd2b4dcdfc915b7d4a0c4555b53c67f
  * SHA256 src/util/format/u_format.yaml f0fef33544456468def10d5dffc72a61e8b0e7acc599b700fc65366e6f495a10
- * SHA256 caps/formats.tsv ed08d0b849e0ef92ef5cd391052a77cbb305ec0c7626c6268e68f5916b943abe
+ * SHA256 caps/formats.tsv 5b4e21e7f3656c36074a16f765ebfaafb09acc82f8554bb1864d176f6a9d34b8
  * SHA256 caps/features.tsv f02de037423f7df11b6394c3e673018ba88b5b09604cb62188a5d2c9e99aea8e
  * SHA256 caps/limits.tsv eaab852ef6bc28fcf532dbcaad554087ea27a483a1f565127e0b58949a02c130
  * SHA256 chip_facts_a840.h 9ff7ce67535046aa04819989bbed03ce2eeca6ba72d6ad2f660b5dd29c3bb7d0

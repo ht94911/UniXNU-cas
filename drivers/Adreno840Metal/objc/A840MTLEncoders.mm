@@ -517,9 +517,48 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         [cb recordFailure:A840_RT_UNSUPPORTED reason:@"buf2tex_arg"];
         return;
     }
+    const NSUInteger bw = dt->format_caps->block_width ? dt->format_caps->block_width : 1u;
+    const NSUInteger bh = dt->format_caps->block_height ? dt->format_caps->block_height : 1u;
     const NSUInteger bpp = dt->format_caps->block_bits / 8u;
     if (bpp == 0u) {
         [cb recordFailure:A840_RT_UNSUPPORTED reason:@"buf2tex_bpp"];
+        return;
+    }
+    const BOOL isCompressed = ((dt->format_caps->flags & A840_FORMAT_COMPRESSED) != 0u) || bw > 1u || bh > 1u;
+    if (isCompressed) {
+        const NSUInteger bx = destinationOrigin.x / bw;
+        const NSUInteger by = destinationOrigin.y / bh;
+        const NSUInteger blocksX = (sourceSize.width + bw - 1u) / bw;
+        const NSUInteger blocksY = (sourceSize.height + bh - 1u) / bh;
+        const NSUInteger rowBytes = blocksX * bpp;
+        const NSUInteger effSrcRow = sourceBytesPerRow ? sourceBytesPerRow : rowBytes;
+        if (effSrcRow < rowBytes || effSrcRow > UINT32_MAX || blocksX > UINT32_MAX || blocksY > UINT32_MAX) {
+            [cb recordFailure:A840_RT_RANGE_ERROR reason:@"buf2tex_comp_row"];
+            return;
+        }
+        const A840RtStatus cst = a840_rt_blit_copy_buffer_texture_raw(
+            _native, sb, (uint64_t)sourceOffset, (uint32_t)effSrcRow,
+            dt, (uint32_t)destinationLevel, (uint32_t)destinationSlice,
+            (uint32_t)bx, (uint32_t)by, (uint32_t)blocksX, (uint32_t)blocksY, true);
+        if (cst == A840_RT_OK) return;
+        /* Fallback for non-4B-aligned sourceOffset/rowBytes when CPU-visible. */
+        if (sb->cpu_ptr && dt->cpu_ptr) {
+            uint64_t subOff = 0u;
+            uint32_t subPitch = 0u, subW = 0u, subH = 0u;
+            if (a840_rt_texture_get_subresource_layout(dt, (uint32_t)destinationLevel, (uint32_t)destinationSlice,
+                                                       &subOff, &subPitch, &subW, &subH) == A840_RT_OK) {
+                const auto *srcPtr = static_cast<const uint8_t *>(sb->cpu_ptr) + sourceOffset;
+                auto *dstPtr = static_cast<uint8_t *>(dt->cpu_ptr) + (size_t)subOff +
+                               by * (size_t)subPitch + bx * bpp;
+                for (NSUInteger r = 0u; r < blocksY; ++r) {
+                    std::memcpy(dstPtr, srcPtr, rowBytes);
+                    srcPtr += effSrcRow;
+                    dstPtr += subPitch;
+                }
+                return;
+            }
+        }
+        [cb recordFailure:cst reason:@"buf2tex_comp_fail"];
         return;
     }
     const NSUInteger rowBytes = sourceSize.width * bpp;
@@ -639,9 +678,31 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [cb recordFailure:A840_RT_UNSUPPORTED reason:@"tex2buf_arg"];
         return;
     }
+    const NSUInteger bw = st->format_caps->block_width ? st->format_caps->block_width : 1u;
+    const NSUInteger bh = st->format_caps->block_height ? st->format_caps->block_height : 1u;
     const NSUInteger bpp = st->format_caps->block_bits / 8u;
     if (bpp == 0u) {
         [cb recordFailure:A840_RT_UNSUPPORTED reason:@"tex2buf_bpp"];
+        return;
+    }
+    const BOOL isCompressed = ((st->format_caps->flags & A840_FORMAT_COMPRESSED) != 0u) || bw > 1u || bh > 1u;
+    if (isCompressed) {
+        const NSUInteger bx = sourceOrigin.x / bw;
+        const NSUInteger by = sourceOrigin.y / bh;
+        const NSUInteger blocksX = (sourceSize.width + bw - 1u) / bw;
+        const NSUInteger blocksY = (sourceSize.height + bh - 1u) / bh;
+        const NSUInteger rowBytes = blocksX * bpp;
+        const NSUInteger effDstRow = destinationBytesPerRow ? destinationBytesPerRow : rowBytes;
+        if (effDstRow < rowBytes || effDstRow > UINT32_MAX || blocksX > UINT32_MAX || blocksY > UINT32_MAX) {
+            [cb recordFailure:A840_RT_RANGE_ERROR reason:@"tex2buf_comp_row"];
+            return;
+        }
+        const A840RtStatus cst = a840_rt_blit_copy_buffer_texture_raw(
+            _native, db, (uint64_t)destinationOffset, (uint32_t)effDstRow,
+            st, (uint32_t)sourceLevel, (uint32_t)sourceSlice,
+            (uint32_t)bx, (uint32_t)by, (uint32_t)blocksX, (uint32_t)blocksY, false);
+        if (cst == A840_RT_OK) return;
+        [cb recordFailure:cst reason:@"tex2buf_comp_fail"];
         return;
     }
     const NSUInteger rowBytes = sourceSize.width * bpp;

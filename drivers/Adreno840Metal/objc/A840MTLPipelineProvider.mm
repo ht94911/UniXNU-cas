@@ -751,13 +751,39 @@ static uint64_t a840GuardGpuVa(A840RtDevice *rt, const char *label, const char *
     return fallbackVa;
 }
 
+static void a840EncodeDummyTexDescriptor(A840RtDevice *rt, uint64_t zeroVa,
+                                         uint32_t outWords[A840_TEX_CONST_DWORDS])
+{
+    std::memset(outWords, 0, A840_TEX_CONST_DWORDS * sizeof(uint32_t));
+    if (!rt || zeroVa == 0u) return;
+    A840TexDescInput tin{};
+    tin.format_id = A840_FMT6_8_8_8_8_UNORM;
+    tin.swap = A840_WZYX;
+    tin.type = A840_TEX_2D;
+    tin.width = 1u;
+    tin.height = 1u;
+    tin.depth = 1u;
+    tin.mip_levels = 1u;
+    tin.samples = 1u;
+    tin.pitch = 64u;
+    tin.slice_stride = 4096u;
+    tin.gpu_va = zeroVa;
+    tin.tile_mode = A840_TILE_LINEAR;
+    tin.highest_bank_bit = rt->chip_facts.highest_bank_bit;
+    tin.swizzle[0] = A840_SWIZZLE_ZERO;
+    tin.swizzle[1] = A840_SWIZZLE_ZERO;
+    tin.swizzle[2] = A840_SWIZZLE_ZERO;
+    tin.swizzle[3] = A840_SWIZZLE_ONE;
+    (void)a840_encode_tex_const(&tin, outWords);
+}
+
 static bool a840GuardTexDescriptor(A840RtDevice *rt, const char *label, uint32_t slot,
                                    uint32_t words[A840_TEX_CONST_DWORDS])
 {
     if (!rt) return true;
     const uint64_t va = (static_cast<uint64_t>(words[1] & UINT32_C(0x1ffff)) << 32u) |
                         static_cast<uint64_t>(words[0] & ~UINT32_C(0x3f));
-    if (va == 0u || a840_rt_device_va_in_range(rt, va)) return true;
+    if (va != 0u && a840_rt_device_va_in_range(rt, va)) return true;
     const uint32_t n = gVaGuardLogs.fetch_add(1u, std::memory_order_relaxed);
     if (n < 32u) {
         char msg[128] = {};
@@ -766,7 +792,8 @@ static bool a840GuardTexDescriptor(A840RtDevice *rt, const char *label, uint32_t
                  static_cast<unsigned long long>(va));
         a840diag::reportText(msg);
     }
-    std::memset(words, 0, A840_TEX_CONST_DWORDS * sizeof(uint32_t));
+    const uint64_t zp = rt->zero_page_va;
+    a840EncodeDummyTexDescriptor(rt, zp, words);
     return false;
 }
 
@@ -3324,7 +3351,28 @@ static void a840ComputeCanonRpSeedKey(const void *vsBitHash, const char *vsName,
     outRes->descBo = bo;
     outRes->descOffset = boOff;
 
-    /* 3. Write 64B A8XX hardware descriptors into bindless sets and retain referenced textures. */
+    /* 3. Write 64B A8XX hardware descriptors into bindless sets and retain referenced textures.
+     * Wave 41: populate slot 0 (used whenever a texture slot is nil/unbound, e.g. WebGL) with a
+     * valid 1x1 linear descriptor backed by zero_page_va so A8XX TP never faults at FAR=0x0! */
+    {
+        const uint64_t slot0ZeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u)
+                                         ? plan->rtDevice->zero_page_va
+                                         : (plan->zeroPageBo ? plan->zeroPageBo->gpu_va : baseVa);
+        uint32_t dummyWords[A840_TEX_CONST_DWORDS];
+        a840EncodeDummyTexDescriptor(plan->rtDevice, slot0ZeroVa, dummyWords);
+        if (plan->sampledImageSet >= 0) {
+            const size_t setIdx = static_cast<size_t>(plan->sampledImageSet);
+            if (outRes->setActive[setIdx]) {
+                std::memcpy(baseCpu + outRes->setOffsets[setIdx], dummyWords, sizeof(dummyWords));
+            }
+        }
+        if (plan->storageImageSet >= 0) {
+            const size_t setIdx = static_cast<size_t>(plan->storageImageSet);
+            if (outRes->setActive[setIdx]) {
+                std::memcpy(baseCpu + outRes->setOffsets[setIdx], dummyWords, sizeof(dummyWords));
+            }
+        }
+    }
     for (uint32_t i = 0u; i < uniqueTexCount; ++i) {
         const size_t slotOff = static_cast<size_t>(i + 1u) * kIdentityBindlessSlotBytes;
         A840RtTexture *rtTex = uniqueTexNatives[i];
@@ -5089,33 +5137,51 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
         const A840BindingLocation *bl = findBindingLocation(&bp, loc.set, loc.binding);
         const uint32_t dtype = bl ? bl->descriptor_type : kDescTypeStorageBuffer;
 
+        const uint64_t legacyZeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u)
+                                          ? plan->rtDevice->zero_page_va
+                                          : (plan->zeroPageBo ? plan->zeroPageBo->gpu_va : baseVa);
         if (loc.kind == A840_METAL_SLOT_BUFFER) {
+            bool wroteBuf = false;
             id<MTLBuffer> buf = b.buffers[@(loc.metal_index)];
             if ([buf isKindOfClass:[A840MTLBuffer class]]) {
                 auto *nativeBuf = static_cast<A840MTLBuffer *>(buf).native;
                 const uint64_t off = b.bufferOffsets[@(loc.metal_index)].unsignedLongLongValue;
-                if (nativeBuf && off < nativeBuf->size_bytes) {
+                if (nativeBuf && nativeBuf->gpu_va != 0u && off < nativeBuf->size_bytes) {
                     const uint64_t va = nativeBuf->gpu_va + off;
                     const uint32_t rem = static_cast<uint32_t>(nativeBuf->size_bytes - off);
                     if (isUboType(dtype)) a840_fdl_encode_ubo_view_a8xx(va, rem, dstWords);
                     else a840_fdl_encode_buffer_view_a8xx(va, rem, 4u, dstWords);
+                    wroteBuf = true;
                 }
             } else {
                 NSString *tag = [NSString stringWithFormat:@"%u:%u", loc.stage, loc.metal_index];
                 NSNumber *vaNum = inlineVaMap[tag];
                 NSNumber *lenNum = inlineLenMap[tag];
-                if (vaNum && lenNum) {
+                if (vaNum && lenNum && vaNum.unsignedLongLongValue != 0u) {
                     if (isUboType(dtype))
                         a840_fdl_encode_ubo_view_a8xx(vaNum.unsignedLongLongValue, lenNum.unsignedIntValue, dstWords);
                     else
                         a840_fdl_encode_buffer_view_a8xx(vaNum.unsignedLongLongValue, lenNum.unsignedIntValue, 4u, dstWords);
+                    wroteBuf = true;
                 }
             }
+            if (!wroteBuf && legacyZeroVa != 0u) {
+                if (isUboType(dtype)) a840_fdl_encode_ubo_view_a8xx(legacyZeroVa, 64u, dstWords);
+                else a840_fdl_encode_buffer_view_a8xx(legacyZeroVa, 64u, 4u, dstWords);
+            }
         } else if (loc.kind == A840_METAL_SLOT_TEXTURE) {
+            bool wroteTex = false;
             id<MTLTexture> tex = b.textures[@(loc.metal_index)];
             if ([tex isKindOfClass:[A840MTLTexture class]]) {
                 auto *nativeTex = static_cast<A840MTLTexture *>(tex).native;
-                if (nativeTex) std::memcpy(dstWords, nativeTex->tex_const, sizeof(nativeTex->tex_const));
+                if (nativeTex) {
+                    std::memcpy(dstWords, nativeTex->tex_const, sizeof(nativeTex->tex_const));
+                    (void)a840GuardTexDescriptor(plan->rtDevice, plan->debugLabel.c_str(), loc.metal_index, dstWords);
+                    wroteTex = true;
+                }
+            }
+            if (!wroteTex) {
+                a840EncodeDummyTexDescriptor(plan->rtDevice, legacyZeroVa, dstWords);
             }
         } else if (loc.kind == A840_METAL_SLOT_SAMPLER) {
             id<MTLSamplerState> samp = b.samplers[@(loc.metal_index)];
@@ -5439,6 +5505,9 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                 if (idRes.setActive[s]) {
                     setBos[s] = idRes.descBo;
                     setOffsets[s] = idRes.setOffsets[s];
+                } else {
+                    setBos[s] = idRes.descBo;
+                    setOffsets[s] = 0u;
                 }
             }
             const auto st = a840_rt_compute_set_bindless(encoder, idRes.activeSetCount, setBos, setOffsets);
@@ -5580,6 +5649,8 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                 if (idRes.setActive[s]) {
                     setVas[s] = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "set_va", s,
                                                idRes.descBo->gpu_va + idRes.setOffsets[s], zeroVa);
+                } else {
+                    setVas[s] = zeroVa;
                 }
             }
             const auto est = a840_gfx_sds_emit_bindless(&sdsCs, idRes.activeSetCount, setVas);

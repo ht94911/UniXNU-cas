@@ -680,12 +680,12 @@
       "sha256": "119e4a8b3458a7e6438966e6756af8d9f6f171a949b25d6007307ea712e944b0"
     },
     "drivers/Adreno840Metal/core/a840_runtime_cmd.c": {
-      "bytes": 197537,
-      "sha256": "b15e5be98ae38ead5e332517c6a9c6ca27a633d7804409339821a94cfd5df77d"
+      "bytes": 202628,
+      "sha256": "d33a02193e63fb7f201f03b9b284f8cb7eef237feb3f60c4b628aa98f3a40354"
     },
     "drivers/Adreno840Metal/core/a840_runtime_cmd.h": {
-      "bytes": 19184,
-      "sha256": "60836b18de5d0b3af2686b37051292172858c360c77b2330af25bc57fc94c8b5"
+      "bytes": 20042,
+      "sha256": "00f6c76f0c472af5b41f9a44962a3f2a4f0e8e0f3369e568fdeaefbe9ae2c71f"
     },
     "drivers/Adreno840Metal/core/a840_runtime_device.c": {
       "bytes": 100267,
@@ -776,8 +776,8 @@
       "sha256": "54c7b5fae81d140e34a706303be59dbed70648de8ac544241368b5efe1346159"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.mm": {
-      "bytes": 157063,
-      "sha256": "01a3f064cfea8d2939270753e12d0355ab85a5b10f801063a56bbba0d0222882"
+      "bytes": 160708,
+      "sha256": "31cbea142c37bf6c8abfdf1a970ebcf0c5794f4c671ab148417c47d8cbcd1ab9"
     },
     "drivers/Adreno840Metal/objc/A840MTLHeapAndEvents.h": {
       "bytes": 2346,
@@ -800,8 +800,8 @@
       "sha256": "a4120443fcc3707eb23ee706604651307a91e4198b270ed3f6890a9d0bd5ea3e"
     },
     "drivers/Adreno840Metal/objc/A840MTLPipelineProvider.mm": {
-      "bytes": 278340,
-      "sha256": "a5eb71590e21185066d046da8225a1599257f0f09c8c2a8bdd3a200f50eef44b"
+      "bytes": 281651,
+      "sha256": "a2ac156b4006655564b522cc73efddf74e93517aebc6122fc4d8daa980c339c5"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.h": {
       "bytes": 8212,
@@ -912,8 +912,8 @@
       "sha256": "f02de037423f7df11b6394c3e673018ba88b5b09604cb62188a5d2c9e99aea8e"
     },
     "kits/Adreno840/caps/formats.tsv": {
-      "bytes": 42490,
-      "sha256": "ed08d0b849e0ef92ef5cd391052a77cbb305ec0c7626c6268e68f5916b943abe"
+      "bytes": 68619,
+      "sha256": "5b4e21e7f3656c36074a16f765ebfaafb09acc82f8554bb1864d176f6a9d34b8"
     },
     "kits/Adreno840/caps/limits.tsv": {
       "bytes": 5667,
@@ -928,20 +928,20 @@
       "sha256": "9ff7ce67535046aa04819989bbed03ce2eeca6ba72d6ad2f660b5dd29c3bb7d0"
     },
     "kits/Adreno840/gen/Adreno840Caps.h": {
-      "bytes": 74103,
-      "sha256": "853c33431cd3bfb7c9182424fa8c141798376ba9db52739e609c76d2096c4c7d"
+      "bytes": 108303,
+      "sha256": "27fbc0ea6a14aba446a856af29030d2c5eb8bc416bc378c0deae42b60ccf3a03"
     },
     "kits/Adreno840/gen/Adreno840Regs.h": {
       "bytes": 412165,
-      "sha256": "63ca4098f2c7995e926fb2e2179a1b91931a83ec839279e5194b8fac3956b261"
+      "sha256": "134169c8c55a79ecd215f90872fe61b688fb45c36d4954277d71b784d0ed8bc4"
     },
     "kits/Adreno840/test/driver_constants.tsv": {
       "bytes": 36,
       "sha256": "9c73acb6958143fc98eaf139d34a664a952ca2654fb6e5f57d2a2f582e424b30"
     },
     "kits/Adreno840/test/test_caps_and_regs.cpp": {
-      "bytes": 13833,
-      "sha256": "0ef274f4a7afb8ad0f3ebd21b4437dfa1c71f47aa4cc64d708bb6feaf632ebdd"
+      "bytes": 14865,
+      "sha256": "04c649c4d7173fbb28e8b8d1053d9d4ee6ab2378db489f51caf1f5365381b403"
     },
     "kits/Adreno840/test/test_chip_facts.cpp": {
       "bytes": 15185,
@@ -952,8 +952,8 @@
       "sha256": "f1c0fd16bed2bc6f7b56ec4813d2bc31bed50aa2ccfdb3f800cdcffcf153b73b"
     },
     "kits/Adreno840/tools/gen_caps_and_regs.py": {
-      "bytes": 46700,
-      "sha256": "c4d2c872dca2c521a3687ba48b1306d1003a1b044540f098cd5fd35da3bb620e"
+      "bytes": 47651,
+      "sha256": "377a12d8f498b7b8845ae5e655da1a42ac77ed69d84f9fc0b2d25cb399fc1603"
     },
     "kits/Adreno840Emit/a840_cs.c": {
       "bytes": 13956,

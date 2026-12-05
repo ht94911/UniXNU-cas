@@ -1408,6 +1408,108 @@ A840RtStatus a840_rt_blit_copy_buffer(A840RtBlitEncoder *enc,
     return A840_RT_OK;
 }
 
+A840RtStatus a840_rt_blit_copy_buffer_texture_raw(A840RtBlitEncoder *enc,
+                                                  A840RtBuffer *buffer,
+                                                  uint64_t buffer_offset,
+                                                  uint32_t buffer_row_bytes,
+                                                  A840RtTexture *texture,
+                                                  uint32_t tex_level,
+                                                  uint32_t tex_slice,
+                                                  uint32_t tex_bx,
+                                                  uint32_t tex_by,
+                                                  uint32_t blocks_x,
+                                                  uint32_t blocks_y,
+                                                  bool buffer_to_texture)
+{
+    A840RtCmdBuffer *cb;
+    A840RtStatus st;
+    A840BlitRouteQuery rq;
+    A840RouteDecision dec;
+    uint64_t sub_off = 0u;
+    uint32_t sub_pitch = 0u, sub_w = 0u, sub_h = 0u;
+    uint32_t block_bytes;
+    uint64_t row_bytes, buf_total, tex_start, tex_end;
+
+    st = check_blit_active(enc);
+    if (st != A840_RT_OK) return st;
+    cb = enc->cb;
+    if (!buffer || !texture || !texture->format_caps || blocks_x == 0u || blocks_y == 0u) {
+        return A840_RT_INVALID_ARG;
+    }
+    if (texture->tile_mode != A840_TILE_LINEAR) {
+        return A840_RT_UNSUPPORTED;
+    }
+    block_bytes = texture->format_caps->block_bits / 8u;
+    if (block_bytes == 0u) return A840_RT_UNSUPPORTED;
+
+    st = a840_rt_texture_get_subresource_layout(texture, tex_level, tex_slice,
+                                                &sub_off, &sub_pitch, &sub_w, &sub_h);
+    if (st != A840_RT_OK) return st;
+
+    row_bytes = (uint64_t)blocks_x * (uint64_t)block_bytes;
+    if (buffer_row_bytes == 0u) buffer_row_bytes = (uint32_t)row_bytes;
+    if ((uint64_t)buffer_row_bytes < row_bytes ||
+        (uint64_t)tex_bx * (uint64_t)block_bytes + row_bytes > (uint64_t)sub_pitch) {
+        return A840_RT_RANGE_ERROR;
+    }
+    buf_total = (uint64_t)(blocks_y - 1u) * (uint64_t)buffer_row_bytes + row_bytes;
+    st = check_buffer_range(cb->device, buffer, buffer_offset, buf_total);
+    if (st != A840_RT_OK) return st;
+
+    tex_start = sub_off + (uint64_t)tex_by * (uint64_t)sub_pitch + (uint64_t)tex_bx * (uint64_t)block_bytes;
+    tex_end = tex_start + (uint64_t)(blocks_y - 1u) * (uint64_t)sub_pitch + row_bytes;
+    if (tex_end > texture->alloc_bytes) return A840_RT_RANGE_ERROR;
+    if ((buffer_offset & 3u) != 0u || (buffer_row_bytes & 3u) != 0u ||
+        (row_bytes & 3u) != 0u || (tex_start & 3u) != 0u || (sub_pitch & 3u) != 0u) {
+        return A840_RT_ALIGNMENT;
+    }
+
+    memset(&rq, 0, sizeof(rq));
+    rq.is_buffer_copy = true;
+    dec = a840_router_eval_blit(&cb->device->router, &rq);
+    cb->last_route = dec;
+    if (dec.path != A840_ROUTE_PATH_RAW) return A840_RT_FALLBACK_REQUIRED;
+
+    st = pre_reserve_buffers(cb, 1u);
+    if (st != A840_RT_OK) return st;
+    st = pre_reserve_textures(cb, 1u);
+    if (st != A840_RT_OK) return st;
+
+    /* Fast path: tightly matching row pitch -> single GPU CP_MEMCPY for the entire mip level. */
+    if (buffer_row_bytes == sub_pitch && tex_bx == 0u && row_bytes == (uint64_t)sub_pitch &&
+        (uint64_t)blocks_y * (uint64_t)sub_pitch <= UINT32_MAX) {
+        const uint32_t total = blocks_y * sub_pitch;
+        A840EmitStatus est;
+        st = ensure_cb_headroom(cb, A840_EMIT_BUFFER_COPY_MAX_DWORDS, 2u);
+        if (st != A840_RT_OK) return st;
+        est = buffer_to_texture
+            ? a840_emit_buffer_copy(&cb->cs, buffer->bo_handle, buffer->gpu_va + buffer_offset,
+                                    texture->bo_handle, texture->gpu_va + tex_start, total)
+            : a840_emit_buffer_copy(&cb->cs, texture->bo_handle, texture->gpu_va + tex_start,
+                                    buffer->bo_handle, buffer->gpu_va + buffer_offset, total);
+        if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+    } else {
+        uint32_t r;
+        for (r = 0u; r < blocks_y; ++r) {
+            const uint64_t bva = buffer->gpu_va + buffer_offset + (uint64_t)r * (uint64_t)buffer_row_bytes;
+            const uint64_t tva = texture->gpu_va + tex_start + (uint64_t)r * (uint64_t)sub_pitch;
+            A840EmitStatus est;
+            st = ensure_cb_headroom(cb, A840_EMIT_BUFFER_COPY_MAX_DWORDS, 2u);
+            if (st != A840_RT_OK) return st;
+            est = buffer_to_texture
+                ? a840_emit_buffer_copy(&cb->cs, buffer->bo_handle, bva,
+                                        texture->bo_handle, tva, (uint32_t)row_bytes)
+                : a840_emit_buffer_copy(&cb->cs, texture->bo_handle, tva,
+                                        buffer->bo_handle, bva, (uint32_t)row_bytes);
+            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+        }
+    }
+    retain_buffer_reserved(cb, buffer);
+    retain_texture_reserved(cb, texture);
+    (void)a840_rt_blit_barrier(enc, A840_CACHE_UCHE_INV, true, true);
+    return A840_RT_OK;
+}
+
 A840RtStatus a840_rt_blit_clear_2d(A840RtBlitEncoder *enc,
                                    A840RtTexture *dst_texture,
                                    const A840Rect2D *rect,

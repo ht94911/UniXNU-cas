@@ -43,7 +43,7 @@ struct RequiredFormat {
     const char *name;
 };
 /* Independent public Metal IDs/names transcribed from the W01 task card. */
-const std::array<RequiredFormat, 65> required = {{
+const std::array<RequiredFormat, 107> required = {{
     {1, "A8Unorm"}, {10, "R8Unorm"}, {11, "R8Unorm_sRGB"}, {12, "R8Snorm"},
     {13, "R8Uint"}, {14, "R8Sint"}, {20, "R16Unorm"}, {22, "R16Snorm"},
     {23, "R16Uint"}, {24, "R16Sint"}, {25, "R16Float"},
@@ -59,8 +59,20 @@ const std::array<RequiredFormat, 65> required = {{
     {110, "RGBA16Unorm"}, {112, "RGBA16Snorm"}, {113, "RGBA16Uint"},
     {114, "RGBA16Sint"}, {115, "RGBA16Float"}, {123, "RGBA32Uint"},
     {124, "RGBA32Sint"}, {125, "RGBA32Float"},
-    {186, "ASTC_4x4_sRGB"}, {190, "ASTC_6x6_sRGB"}, {194, "ASTC_8x8_sRGB"},
-    {204, "ASTC_4x4_LDR"}, {208, "ASTC_6x6_LDR"}, {212, "ASTC_8x8_LDR"},
+    {130, "BC1_RGBA"}, {131, "BC1_RGBA_sRGB"}, {132, "BC2_RGBA"}, {133, "BC2_RGBA_sRGB"},
+    {134, "BC3_RGBA"}, {135, "BC3_RGBA_sRGB"}, {140, "BC4_RUnorm"}, {141, "BC4_RSnorm"},
+    {142, "BC5_RGUnorm"}, {143, "BC5_RGSnorm"},
+    {170, "EAC_R11Unorm"}, {172, "EAC_R11Snorm"}, {174, "EAC_RG11Unorm"}, {176, "EAC_RG11Snorm"},
+    {178, "EAC_RGBA8"}, {179, "EAC_RGBA8_sRGB"}, {180, "ETC2_RGB8"}, {181, "ETC2_RGB8_sRGB"},
+    {182, "ETC2_RGB8A1"}, {183, "ETC2_RGB8A1_sRGB"},
+    {186, "ASTC_4x4_sRGB"}, {187, "ASTC_5x4_sRGB"}, {188, "ASTC_5x5_sRGB"}, {189, "ASTC_6x5_sRGB"},
+    {190, "ASTC_6x6_sRGB"}, {192, "ASTC_8x5_sRGB"}, {193, "ASTC_8x6_sRGB"}, {194, "ASTC_8x8_sRGB"},
+    {195, "ASTC_10x5_sRGB"}, {196, "ASTC_10x6_sRGB"}, {197, "ASTC_10x8_sRGB"}, {198, "ASTC_10x10_sRGB"},
+    {199, "ASTC_12x10_sRGB"}, {200, "ASTC_12x12_sRGB"},
+    {204, "ASTC_4x4_LDR"}, {205, "ASTC_5x4_LDR"}, {206, "ASTC_5x5_LDR"}, {207, "ASTC_6x5_LDR"},
+    {208, "ASTC_6x6_LDR"}, {210, "ASTC_8x5_LDR"}, {211, "ASTC_8x6_LDR"}, {212, "ASTC_8x8_LDR"},
+    {213, "ASTC_10x5_LDR"}, {214, "ASTC_10x6_LDR"}, {215, "ASTC_10x8_LDR"}, {216, "ASTC_10x10_LDR"},
+    {217, "ASTC_12x10_LDR"}, {218, "ASTC_12x12_LDR"},
     {250, "Depth16Unorm"}, {252, "Depth32Float"}, {253, "Stencil8"},
     {260, "Depth32Float_Stencil8"}, {552, "BGRA10_XR"}, {553, "BGRA10_XR_sRGB"},
     {554, "BGR10_XR"}, {555, "BGR10_XR_sRGB"}
