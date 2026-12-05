@@ -337,8 +337,8 @@ uint32_t nezha_hfi_build_session_prop(struct nezha_hfi_iface *iface, void *buf, 
                                        payload_info, payload, payload_bytes);
 }
 
-uint32_t nezha_hfi_build_subscribe_psc(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
-                                       uint32_t session_id, uint32_t codec_hfi)
+uint32_t nezha_hfi_build_subscribe_psc_port(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
+                                            uint32_t session_id, uint32_t codec_hfi, uint32_t port)
 {
     /* Exact canoe_vdec_psc_* arrays extracted from SM8850 msm_video.ko */
     static const uint32_t psc_avc[] = {
@@ -389,12 +389,41 @@ uint32_t nezha_hfi_build_subscribe_psc(struct nezha_hfi_iface *iface, void *buf,
         }
         if (!hfi_append_packet(iface, buf, cap, HFI_CMD_SUBSCRIBE_MODE,
                                HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
-                               HFI_PAYLOAD_U32_ARRAY, HFI_PORT_BITSTREAM,
+                               HFI_PAYLOAD_U32_ARRAY, port,
                                payload, (count + 1u) * (uint32_t)sizeof(uint32_t))) {
             return 0u;
         }
         return ((struct nezha_hfi_header *)buf)->size;
     }
+}
+
+uint32_t nezha_hfi_build_subscribe_psc(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
+                                       uint32_t session_id, uint32_t codec_hfi)
+{
+    return nezha_hfi_build_subscribe_psc_port(iface, buf, cap, session_id, codec_hfi, HFI_PORT_BITSTREAM);
+}
+
+uint32_t nezha_hfi_build_subscribe_output_props(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
+                                                uint32_t session_id, uint32_t codec_hfi)
+{
+    uint32_t payload[4];
+    uint32_t count = 2u;
+    payload[0] = HFI_MODE_PROPERTY;
+    payload[1] = HFI_PROP_PICTURE_TYPE;
+    if (codec_hfi == HFI_CODEC_DECODE_AVC) {
+        payload[2] = HFI_PROP_CABAC_SESSION;
+        count = 3u;
+    }
+    if (!hfi_header_begin(iface, buf, cap, session_id)) {
+        return 0u;
+    }
+    if (!hfi_append_packet(iface, buf, cap, HFI_CMD_SUBSCRIBE_MODE,
+                           HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+                           HFI_PAYLOAD_U32_ARRAY, HFI_PORT_RAW,
+                           payload, count * (uint32_t)sizeof(uint32_t))) {
+        return 0u;
+    }
+    return ((struct nezha_hfi_header *)buf)->size;
 }
 
 uint32_t nezha_hfi_build_buffer_cmd(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
@@ -546,6 +575,26 @@ uint32_t nezha_iris_calc_nv12_size(uint32_t width, uint32_t height)
     uint32_t y_bytes = stride * scanlines;
     uint32_t uv_bytes = stride * align_up_u32(scanlines / 2u, 16u);
     return align_up_u32(y_bytes + uv_bytes, 4096u);
+}
+
+uint32_t nezha_iris_calc_nv12_ubwc_size(uint32_t width, uint32_t height)
+{
+    /* Exact Linux iris_vpu_buffer.c size_av1d_ibc_nv12_ubwc / NV12 UBWC 8-bit DPB formula. */
+    uint32_t w = width ? width : 1920u;
+    uint32_t h = height ? height : 1080u;
+    uint32_t y_w = align_up_u32(w, 128u);
+    uint32_t y_h = align_up_u32(h, 32u);
+    uint32_t uv_w = align_up_u32(w, 128u);
+    uint32_t uv_h = align_up_u32((h + 1u) >> 1, 32u);
+    uint32_t y_bytes = align_up_u32(y_w * y_h, 4096u);
+    uint32_t uv_bytes = align_up_u32(uv_w * uv_h, 4096u);
+    uint32_t ym_w = align_up_u32((w + 31u) / 32u, 64u);
+    uint32_t ym_h = align_up_u32((h + 7u) / 8u, 16u);
+    uint32_t y_meta = align_up_u32(ym_w * ym_h, 4096u);
+    uint32_t uvm_w = align_up_u32((((w + 1u) >> 1) + 15u) / 16u, 64u);
+    uint32_t uvm_h = align_up_u32((((h + 1u) >> 1) + 7u) / 8u, 16u);
+    uint32_t uv_meta = align_up_u32(uvm_w * uvm_h, 4096u);
+    return y_bytes + uv_bytes + y_meta + uv_meta;
 }
 
 uint32_t nezha_iris_calc_bin_size(uint32_t codec_hfi, uint32_t width, uint32_t height)

@@ -100,10 +100,13 @@ extern "C" {
 #define HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT 0x03000124u
 #define HFI_PROP_DEC_DEFAULT_HEADER      0x03000168u
 #define HFI_PROP_RAW_RESOLUTION          0x03000178u
+#define HFI_PROP_CABAC_SESSION           0x03000121u
+#define HFI_PROP_PICTURE_TYPE            0x03000162u
 #define HFI_PROP_OPB_ENABLE              0x03000184u
 #define HFI_PROP_COMV_BUFFER_COUNT       0x03000193u
 
 #define HFI_MODE_PORT_SETTINGS_CHANGE    0x00000001u
+#define HFI_MODE_PROPERTY                0x00000002u
 
 /* ---- HFI Gen2 codecs & color formats ---- */
 #define HFI_CODEC_DECODE_AVC             1u
@@ -267,6 +270,10 @@ uint32_t nezha_hfi_build_session_prop(struct nezha_hfi_iface *iface, void *buf, 
 
 uint32_t nezha_hfi_build_subscribe_psc(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
                                        uint32_t session_id, uint32_t codec_hfi);
+uint32_t nezha_hfi_build_subscribe_psc_port(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
+                                            uint32_t session_id, uint32_t codec_hfi, uint32_t port);
+uint32_t nezha_hfi_build_subscribe_output_props(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
+                                                uint32_t session_id, uint32_t codec_hfi);
 
 uint32_t nezha_hfi_build_buffer_cmd(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
                                     uint32_t session_id, uint32_t port,
@@ -279,6 +286,7 @@ int nezha_hfi_parse_response(const void *raw, uint32_t bytes, struct nezha_hfi_p
 uint32_t nezha_iris_calc_nv12_stride(uint32_t width);
 uint32_t nezha_iris_calc_nv12_scanlines(uint32_t height);
 uint32_t nezha_iris_calc_nv12_size(uint32_t width, uint32_t height);
+uint32_t nezha_iris_calc_nv12_ubwc_size(uint32_t width, uint32_t height);
 uint32_t nezha_iris_calc_bin_size(uint32_t codec_hfi, uint32_t width, uint32_t height);
 uint32_t nezha_iris_calc_line_size(uint32_t codec_hfi, uint32_t width, uint32_t height);
 uint32_t nezha_iris_calc_comv_size(uint32_t codec_hfi, uint32_t width, uint32_t height, uint32_t comv_count);
