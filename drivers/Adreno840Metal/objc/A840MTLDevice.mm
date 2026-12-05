@@ -1253,7 +1253,11 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     plan = [_pipelineProvider prepareCompute:function forDevice:self descriptor:&desc];
     A840MTLComputePipelineState *pipeline = [[A840MTLComputePipelineState alloc]
         initWithOwner:self function:function descriptor:&desc plan:plan];
-    if (pipeline.nativeDescriptor) return pipeline;
+    if (pipeline.nativeDescriptor) {
+        a840diag::noteWkCps(true, function.name.UTF8String);
+        return pipeline;
+    }
+    a840diag::noteWkCps(false, function.name.UTF8String);
     if (plan) {
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840PIPE cs-nodesc %.40s", function.name.UTF8String ?: "?");

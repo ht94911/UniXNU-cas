@@ -2198,9 +2198,7 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
                                       static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
                                       static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]),
                                       _drawCount, wkPipe);
-                if (wkSurf && _drawCount > 0u &&
-                    (a840diag::isWebGlShaderName(wkPipe) || _pendingPassDesc.has_msaa_resolve ||
-                     _pendingPassDesc.sample_count > 1u || wkDFmt != 0u)) {
+                if (wkSurf && _drawCount > 0u && _passWidth >= 256u && _passHeight >= 256u) {
                     [self.command recordWkGlSurface:wkSurf width:_passWidth height:_passHeight
                                                 fmt:wkFmt res:_pendingPassDesc.has_msaa_resolve ? YES : NO
                                                gmem:realGmem draws:_drawCount pipe:wkPipe];

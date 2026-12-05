@@ -410,7 +410,12 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         return nil;
     }
     a840diag::noteWkSrc(true);
-    if (sSrcOkCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+    if (a840diag::isWebKitGpuProcess()) {
+        NSArray<NSString *> *fns = [lib functionNames];
+        const char *fn0 = (fns.count > 0u) ? (fns[0].UTF8String ?: "?") : "-";
+        const char *fn1 = (fns.count > 1u) ? (fns[1].UTF8String ?: "-") : "-";
+        a840diag::noteWkSrcDetail(true, (size_t)metallib.length, (unsigned)fns.count, fn0, fn1);
+    } else if (sSrcOkCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
         NSArray<NSString *> *fns = [lib functionNames];
         const char *fn0 = (fns.count > 0u) ? (fns[0].UTF8String ?: "?") : "-";
         char msg[128] = {};
