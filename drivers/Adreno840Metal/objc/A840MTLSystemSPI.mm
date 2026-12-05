@@ -538,10 +538,14 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
         }
     } else if (canImportZeroCopy) {
         const uint64_t alignedAlloc = ((uint64_t)allocSize + pageBytes - 1u) & ~(uint64_t)(pageBytes - 1u);
-        /* For multi-plane surfaces (Camera/VideoToolbox NV12/P010), import RW first so ShaderRead
-         * and ShaderWrite views on the same IOSurface share one RW BO without RO/RW aliasClass
-         * conflict (0xe00002c2 / bo=9), while keeping single-plane coherent RO idle LRU intact. */
-        const BOOL gpuWritable = (texUsage == MTLTextureUsageUnknown) || explicitGpuWrite || (planeCount >= 2u);
+        /* For multi-plane surfaces (Camera/VideoToolbox NV12/P010) and non-compositor processes
+         * (e.g. com.apple.WebKit.GPU, which frequently binds the same single-plane IOSurface as
+         * both ShaderRead and RenderTarget concurrently), import RW first so views share one RW BO
+         * without RO/RW aliasClass conflict (0xe00002c2 / bo=9), while keeping backboardd's
+         * single-plane coherent RO idle LRU intact. */
+        const BOOL isCompositor = (self.processRole == A840_SYS_ROLE_RENDER_SERVER);
+        const BOOL gpuWritable = (texUsage == MTLTextureUsageUnknown) || explicitGpuWrite ||
+                                 (planeCount >= 2u) || !isCompositor;
         surfBoBox = [self acquireOrImportSurfaceBoForIOSurface:iosurface
                                                        basePtr:basePtr
                                                   alignedAlloc:alignedAlloc

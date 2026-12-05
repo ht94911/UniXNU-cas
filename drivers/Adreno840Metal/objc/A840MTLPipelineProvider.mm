@@ -1591,18 +1591,10 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
  *   2. Synthesize missing HASH (32-byte SHA-256 of the function's bitcode slice) for older SDK metallibs.
  *   3. Synthesize missing VERS (8-byte AIR/language version) for older Metal 1.x/2.0 metallibs.
  *   4. Adjust MTLB header file_size, section offsets, and extended-header HDYN/ILST offsets cleanly. */
-static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, std::string &diagOut)
+static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *file, size_t airLen, std::string &diagOut)
 {
-    if (!raw || rawLen < 88u) return nil;
-    size_t airOff = 0u, airLen = 0u;
-    if (!nmb_extract_air_slice(raw, rawLen, &airOff, &airLen)) {
-        airOff = 0u;
-        airLen = rawLen;
-    }
-    if (airLen < 88u || airOff > rawLen || airLen > rawLen - airOff) return nil;
-    const uint8_t *file = raw + airOff;
-    if (std::memcmp(file, "MTLB", 4u) != 0) return nil;
-
+    diagOut.clear();
+    if (!file || airLen < 88u || std::memcmp(file, "MTLB", 4u) != 0) return nil;
     uint16_t verMaj = 0u, verMin = 0u;
     std::memcpy(&verMaj, file + 6u, 2u);
     std::memcpy(&verMin, file + 8u, 2u);
@@ -1625,75 +1617,228 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, 
     const size_t entriesStart = static_cast<size_t>(fnOff) + 4u;
     const size_t entriesEnd = entriesStart + static_cast<size_t>(fnSize);
 
-    std::vector<uint8_t> newEntries;
-    newEntries.reserve(static_cast<size_t>(fnSize) + 256u);
-    uint32_t keptCount = 0u, droppedCount = 0u, addedHash = 0u, addedVers = 0u;
-    std::string firstMissTags;
+    struct EntryInfo {
+        size_t start = 0u;
+        size_t end = 0u;
+        size_t endtPos = 0u;
+        bool hasName = false;
+        bool hasType = false;
+        bool hasHash = false;
+        bool hasMdsz = false;
+        bool hasOfft = false;
+        bool hasVers = false;
+        bool mdszNarrow4 = false;
+        bool offtNarrow12 = false;
+        uint8_t origHash[32] = {};
+        uint64_t mdszVal = 0u;
+        uint64_t offtPub = 0u;
+        uint64_t offtPriv = 0u;
+        uint64_t offtBc = 0u;
+    };
+
+    std::vector<EntryInfo> entries;
+    entries.reserve(count);
+    std::vector<uint64_t> bcOffsets;
+    bcOffsets.reserve(count);
+    std::string firstEntryTags;
+
     size_t at = entriesStart;
     for (uint32_t i = 0u; i < count; ++i) {
         if (at + 4u > entriesEnd) return nil;
         uint32_t esz = 0u;
         std::memcpy(&esz, file + at, 4u);
         if (esz < 8u || at + esz > entriesEnd) return nil;
-        const size_t end = at + esz;
+        EntryInfo ei;
+        ei.start = at;
+        ei.end = at + esz;
+        ei.endtPos = ei.end;
 
-        bool hasName = false, hasType = false, hasHash = false, hasMdsz = false, hasOfft = false, hasVers = false;
-        uint64_t mdszVal = 0u, entryBcOff = 0u;
-        size_t endtPos = end;
-        std::string entryTagList;
+        std::string tagList;
         size_t t = at + 4u;
-        while (t + 4u <= end) {
+        while (t + 4u <= ei.end) {
             if (std::memcmp(file + t, "ENDT", 4u) == 0) {
-                endtPos = t;
+                ei.endtPos = t;
                 break;
             }
-            if (t + 6u > end) return nil;
+            if (t + 6u > ei.end) return nil;
             uint16_t tlen = 0u;
             std::memcpy(&tlen, file + t + 4u, 2u);
-            if (t + 6u + tlen > end) return nil;
+            if (t + 6u + tlen > ei.end) return nil;
             const uint8_t *v = file + t + 6u;
-            if (entryTagList.size() < 40u) {
-                if (!entryTagList.empty()) entryTagList.push_back(',');
-                entryTagList.append(reinterpret_cast<const char *>(file + t), 4u);
+            if (firstEntryTags.empty()) {
+                char tbuf[16] = {};
+                snprintf(tbuf, sizeof(tbuf), "%s%.4s:%u", tagList.empty() ? "" : ",",
+                         reinterpret_cast<const char *>(file + t), (unsigned)tlen);
+                tagList += tbuf;
             }
-            if (std::memcmp(file + t, "NAME", 4u) == 0) hasName = true;
-            else if (std::memcmp(file + t, "TYPE", 4u) == 0) hasType = true;
-            else if (std::memcmp(file + t, "HASH", 4u) == 0) hasHash = true;
-            else if (std::memcmp(file + t, "MDSZ", 4u) == 0 && tlen >= 8u) {
-                std::memcpy(&mdszVal, v, 8u);
-                hasMdsz = true;
-            } else if (std::memcmp(file + t, "OFFT", 4u) == 0 && tlen >= 24u) {
-                std::memcpy(&entryBcOff, v + 16u, 8u);
-                hasOfft = true;
-            } else if (std::memcmp(file + t, "VERS", 4u) == 0) hasVers = true;
+            if (std::memcmp(file + t, "NAME", 4u) == 0) {
+                ei.hasName = true;
+            } else if (std::memcmp(file + t, "TYPE", 4u) == 0) {
+                ei.hasType = true;
+            } else if (std::memcmp(file + t, "HASH", 4u) == 0 && tlen == 32u) {
+                ei.hasHash = true;
+                std::memcpy(ei.origHash, v, 32u);
+            } else if (std::memcmp(file + t, "MDSZ", 4u) == 0) {
+                if (tlen == 8u) {
+                    std::memcpy(&ei.mdszVal, v, 8u);
+                    ei.hasMdsz = true;
+                } else if (tlen == 4u) {
+                    uint32_t m32 = 0u;
+                    std::memcpy(&m32, v, 4u);
+                    ei.mdszVal = m32;
+                    ei.hasMdsz = true;
+                    ei.mdszNarrow4 = true;
+                }
+            } else if (std::memcmp(file + t, "OFFT", 4u) == 0) {
+                if (tlen >= 24u) {
+                    std::memcpy(&ei.offtPub,  v + 0u,  8u);
+                    std::memcpy(&ei.offtPriv, v + 8u,  8u);
+                    std::memcpy(&ei.offtBc,   v + 16u, 8u);
+                    ei.hasOfft = true;
+                } else if (tlen == 12u) {
+                    uint32_t o0 = 0u, o1 = 0u, o2 = 0u;
+                    std::memcpy(&o0, v + 0u, 4u);
+                    std::memcpy(&o1, v + 4u, 4u);
+                    std::memcpy(&o2, v + 8u, 4u);
+                    ei.offtPub = o0; ei.offtPriv = o1; ei.offtBc = o2;
+                    ei.hasOfft = true;
+                    ei.offtNarrow12 = true;
+                }
+            } else if (std::memcmp(file + t, "VERS", 4u) == 0 && tlen == 8u) {
+                ei.hasVers = true;
+            }
             t += 6u + tlen;
         }
-        if (!(hasName && hasType && hasHash && hasMdsz && hasOfft && hasVers) && firstMissTags.empty()) {
-            firstMissTags = entryTagList;
+        if (firstEntryTags.empty() && !tagList.empty()) {
+            firstEntryTags = tagList;
         }
-        /* Drop entries lacking NAME, TYPE, OFFT, or MDSZ (e.g. ALIS+SPCI specialized aliases). */
-        if (!hasName || !hasType || !hasOfft || !hasMdsz) {
+        if (ei.hasName && ei.hasType && ei.hasOfft && ei.offtBc <= bcSize) {
+            bcOffsets.push_back(ei.offtBc);
+        }
+        entries.push_back(ei);
+        at = ei.end;
+    }
+
+    std::sort(bcOffsets.begin(), bcOffsets.end());
+    bcOffsets.erase(std::unique(bcOffsets.begin(), bcOffsets.end()), bcOffsets.end());
+
+    /* Compute LLVM Bitcode Wrapper size at bcOff + relOff if 0x0B17C0DE header is present. */
+    auto probeWrapperSize = [&](uint64_t relOff, uint64_t maxSpan) -> uint64_t {
+        if (relOff > bcSize || bcSize - relOff < 20u) return 0u;
+        const uint8_t *bp = file + bcOff + relOff;
+        uint32_t magic = 0u, ver = 0u, boff = 0u, bsz = 0u;
+        std::memcpy(&magic, bp + 0u, 4u);
+        std::memcpy(&ver,   bp + 4u, 4u);
+        std::memcpy(&boff,  bp + 8u, 4u);
+        std::memcpy(&bsz,   bp + 12u, 4u);
+        if (magic == 0x0B17C0DEu && ver == 0u && boff >= 20u && bsz > 0u) {
+            const uint64_t tot = static_cast<uint64_t>(boff) + static_cast<uint64_t>(bsz);
+            if (tot <= maxSpan && tot <= bcSize - relOff) return tot;
+        }
+        return 0u;
+    };
+
+    std::vector<uint8_t> newEntries;
+    newEntries.reserve(static_cast<size_t>(fnSize) + static_cast<size_t>(count) * 48u + 256u);
+    uint32_t keptCount = 0u, droppedCount = 0u, addedMdsz = 0u, addedHash = 0u, addedVers = 0u;
+
+    for (const EntryInfo &ei : entries) {
+        /* Drop entries lacking NAME, TYPE, or OFFT (e.g. ALIS+SPCI specialized aliases). */
+        if (!ei.hasName || !ei.hasType || !ei.hasOfft || ei.offtBc > bcSize) {
             droppedCount++;
-            at = end;
             continue;
         }
-        std::vector<uint8_t> rebuilt;
-        rebuilt.insert(rebuilt.end(), file + at, file + endtPos);
-        if (!hasHash) {
-            uint8_t digest[32] = {};
-            if (entryBcOff <= bcSize && mdszVal <= bcSize - entryBcOff) {
-                CC_SHA256(file + bcOff + entryBcOff, static_cast<CC_LONG>(mdszVal), digest);
+        uint64_t mdszVal = ei.mdszVal;
+        if (!ei.hasMdsz || mdszVal == 0u || mdszVal > bcSize - ei.offtBc) {
+            auto ub = std::upper_bound(bcOffsets.begin(), bcOffsets.end(), ei.offtBc);
+            const uint64_t nextOff = (ub != bcOffsets.end()) ? *ub : bcSize;
+            const uint64_t spanSize = (nextOff > ei.offtBc) ? (nextOff - ei.offtBc) : (bcSize - ei.offtBc);
+            const uint64_t wrapSize = probeWrapperSize(ei.offtBc, spanSize);
+            mdszVal = 0u;
+            if (ei.hasHash) {
+                uint8_t d[32] = {};
+                if (wrapSize > 0u) {
+                    CC_SHA256(file + bcOff + ei.offtBc, static_cast<CC_LONG>(wrapSize), d);
+                    if (std::memcmp(d, ei.origHash, 32u) == 0) mdszVal = wrapSize;
+                }
+                if (mdszVal == 0u && spanSize > 0u) {
+                    CC_SHA256(file + bcOff + ei.offtBc, static_cast<CC_LONG>(spanSize), d);
+                    if (std::memcmp(d, ei.origHash, 32u) == 0) mdszVal = spanSize;
+                }
             }
+            if (mdszVal == 0u) {
+                mdszVal = (wrapSize > 0u) ? wrapSize : spanSize;
+            }
+            if (mdszVal == 0u || mdszVal > bcSize - ei.offtBc) {
+                droppedCount++;
+                continue;
+            }
+        }
+
+        /* Compute real SHA-256 of the bitcode slice so mtlb.rs HashMismatch cannot trigger
+         * on non-CoreImage libraries whose HASH excluded wrapper or was absent. */
+        uint8_t realDigest[32] = {};
+        CC_SHA256(file + bcOff + ei.offtBc, static_cast<CC_LONG>(mdszVal), realDigest);
+        const bool needPatchHash = (fileType != 1u) && ei.hasHash &&
+                                   (std::memcmp(realDigest, ei.origHash, 32u) != 0);
+
+        /* Rebuild entry tag-by-tag so narrow 4B MDSZ / 12B OFFT or mismatched HASH can be rewritten cleanly. */
+        std::vector<uint8_t> rebuilt;
+        rebuilt.reserve((ei.end - ei.start) + 64u);
+        const uint8_t zero4[4] = {0u, 0u, 0u, 0u};
+        rebuilt.insert(rebuilt.end(), zero4, zero4 + 4u);
+
+        size_t t = ei.start + 4u;
+        bool wroteMdsz = false, wroteHash = false, wroteVers = false;
+        while (t + 4u <= ei.endtPos) {
+            if (t + 6u > ei.endtPos) break;
+            uint16_t tlen = 0u;
+            std::memcpy(&tlen, file + t + 4u, 2u);
+            if (t + 6u + tlen > ei.endtPos) break;
+            if (std::memcmp(file + t, "MDSZ", 4u) == 0) {
+                const uint8_t hdr6[6] = {'M','D','S','Z', 8u, 0u};
+                const uint8_t *mp = reinterpret_cast<const uint8_t *>(&mdszVal);
+                rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
+                rebuilt.insert(rebuilt.end(), mp, mp + 8u);
+                wroteMdsz = true;
+                if (ei.mdszNarrow4) addedMdsz++;
+            } else if (std::memcmp(file + t, "OFFT", 4u) == 0 && ei.offtNarrow12) {
+                const uint8_t hdr6[6] = {'O','F','F','T', 24u, 0u};
+                uint64_t o3[3] = {ei.offtPub, ei.offtPriv, ei.offtBc};
+                const uint8_t *op = reinterpret_cast<const uint8_t *>(o3);
+                rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
+                rebuilt.insert(rebuilt.end(), op, op + 24u);
+            } else if (std::memcmp(file + t, "HASH", 4u) == 0 && tlen == 32u) {
+                const uint8_t hdr6[6] = {'H','A','S','H', 32u, 0u};
+                const uint8_t *hp = needPatchHash ? realDigest : (file + t + 6u);
+                rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
+                rebuilt.insert(rebuilt.end(), hp, hp + 32u);
+                wroteHash = true;
+                if (needPatchHash) addedHash++;
+            } else {
+                if (std::memcmp(file + t, "VERS", 4u) == 0 && tlen == 8u) wroteVers = true;
+                rebuilt.insert(rebuilt.end(), file + t, file + t + 6u + tlen);
+            }
+            t += 6u + tlen;
+        }
+        if (!wroteMdsz) {
+            const uint8_t hdr6[6] = {'M','D','S','Z', 8u, 0u};
+            const uint8_t *mp = reinterpret_cast<const uint8_t *>(&mdszVal);
+            rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
+            rebuilt.insert(rebuilt.end(), mp, mp + 8u);
+            addedMdsz++;
+        }
+        if (!wroteHash) {
             const uint8_t hdr6[6] = {'H','A','S','H', 32u, 0u};
             rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
-            rebuilt.insert(rebuilt.end(), digest, digest + 32u);
+            rebuilt.insert(rebuilt.end(), realDigest, realDigest + 32u);
             addedHash++;
         }
-        if (!hasVers) {
+        if (!wroteVers) {
             const uint8_t hdr6[6] = {'V','E','R','S', 8u, 0u};
-            uint16_t vers[4] = {2u, 0u, 2u, 0u};
-            rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
+            uint16_t vers[4] = {verMaj ? verMaj : 2u, verMin, verMaj ? verMaj : 2u, verMin};
             const uint8_t *vp = reinterpret_cast<const uint8_t *>(vers);
+            rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
             rebuilt.insert(rebuilt.end(), vp, vp + 8u);
             addedVers++;
         }
@@ -1703,54 +1848,46 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, 
         std::memcpy(rebuilt.data(), &newEsz, 4u);
         newEntries.insert(newEntries.end(), rebuilt.begin(), rebuilt.end());
         keptCount++;
-        at = end;
     }
 
-    char dbuf[96] = {};
-    snprintf(dbuf, sizeof(dbuf), "v%u.%u ft=%u c=%u k=%u d=%u +h=%u +v=%u [%s]",
-             verMaj, verMin, fileType, count, keptCount, droppedCount, addedHash, addedVers,
-             firstMissTags.c_str());
-    diagOut = dbuf;
+    char summary[192] = {};
+    snprintf(summary, sizeof(summary), "v%u.%u ft=%u c=%u k=%u d=%u +m=%u +h=%u +v=%u [%s]",
+             (unsigned)verMaj, (unsigned)verMin, (unsigned)fileType,
+             count, keptCount, droppedCount, addedMdsz, addedHash, addedVers,
+             firstEntryTags.c_str());
+    diagOut = summary;
 
-    if (keptCount == 0u || (droppedCount == 0u && addedHash == 0u && addedVers == 0u)) {
-        return nil;
-    }
+    if (keptCount == 0u) return nil;
+    if (droppedCount == 0u && addedMdsz == 0u && addedHash == 0u && addedVers == 0u) return nil;
 
     const int64_t delta = static_cast<int64_t>(newEntries.size()) - static_cast<int64_t>(fnSize);
-    const size_t tailOff = entriesEnd;
-
+    const size_t newFileSize = static_cast<size_t>(static_cast<int64_t>(fileSize) + delta);
     std::vector<uint8_t> out;
-    out.reserve(static_cast<size_t>(fileSize) + (delta > 0 ? static_cast<size_t>(delta) : 0u));
-    /* Header + anything before fnOff */
+    out.reserve(newFileSize);
     out.insert(out.end(), file, file + fnOff);
-    /* New function count + entries */
     const uint8_t *cp = reinterpret_cast<const uint8_t *>(&keptCount);
     out.insert(out.end(), cp, cp + 4u);
     out.insert(out.end(), newEntries.begin(), newEntries.end());
-    const size_t newTailOff = out.size();
-    /* Tail: extended header tags (immediately after fnList) + pub/priv/bitcode sections */
-    out.insert(out.end(), file + tailOff, file + fileSize);
+    out.insert(out.end(), file + entriesEnd, file + fileSize);
 
-    auto shiftIfAfter = [&](uint64_t orig) -> uint64_t {
-        if (orig >= static_cast<uint64_t>(tailOff)) {
-            return static_cast<uint64_t>(static_cast<int64_t>(orig) + delta);
-        }
-        return orig;
+    auto shiftIfAfter = [entriesEnd, delta](uint64_t off) -> uint64_t {
+        return (off >= entriesEnd) ? static_cast<uint64_t>(static_cast<int64_t>(off) + delta) : off;
     };
-    const uint64_t newFileSize = static_cast<uint64_t>(out.size());
-    const uint64_t newFnSize = static_cast<uint64_t>(newEntries.size());
-    const uint64_t newPubOff = shiftIfAfter(pubOff);
-    const uint64_t newPrivOff = shiftIfAfter(privOff);
-    const uint64_t newBcOff = shiftIfAfter(bcOff);
-    std::memcpy(out.data() + 16u, &newFileSize, 8u);
-    std::memcpy(out.data() + 32u, &newFnSize, 8u);
-    std::memcpy(out.data() + 40u, &newPubOff, 8u);
-    std::memcpy(out.data() + 56u, &newPrivOff, 8u);
-    std::memcpy(out.data() + 72u, &newBcOff, 8u);
+    const uint64_t newFileSize64 = static_cast<uint64_t>(out.size());
+    const uint64_t newFnSize64   = static_cast<uint64_t>(newEntries.size());
+    const uint64_t newPubOff     = shiftIfAfter(pubOff);
+    const uint64_t newPrivOff    = shiftIfAfter(privOff);
+    const uint64_t newBcOff      = shiftIfAfter(bcOff);
+    std::memcpy(out.data() + 16u, &newFileSize64, 8u);
+    std::memcpy(out.data() + 32u, &newFnSize64,   8u);
+    std::memcpy(out.data() + 40u, &newPubOff,     8u);
+    std::memcpy(out.data() + 56u, &newPrivOff,    8u);
+    std::memcpy(out.data() + 72u, &newBcOff,      8u);
 
-    /* Also shift extended header HDYN/ILST/HEND offset pairs immediately following function_list */
-    size_t et = newTailOff;
-    while (et + 4u <= out.size() && std::memcmp(out.data() + et, "ENDT", 4u) != 0) {
+    /* Shift any extended header section offsets (HDYN/ILST/HEND/LSOF) that follow the function list. */
+    size_t et = entriesStart + newEntries.size();
+    while (et + 4u <= out.size()) {
+        if (std::memcmp(out.data() + et, "ENDT", 4u) == 0) break;
         if (et + 6u > out.size()) break;
         uint16_t tlen = 0u;
         std::memcpy(&tlen, out.data() + et + 4u, 2u);
@@ -1807,7 +1944,10 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, 
         const char *origMsg = nmb_last_error();
         std::string origErr = (origMsg && origMsg[0]) ? origMsg : "parse";
         std::string sanDiag;
-        if (origErr.find("MissingTag") != std::string::npos) {
+        if (origErr.find("MissingTag") != std::string::npos ||
+            origErr.find("BadTag") != std::string::npos ||
+            origErr.find("TrailingBytes") != std::string::npos ||
+            origErr.find("HashMismatch") != std::string::npos) {
             NSData *sanitized = a840SanitizeMtlbForMissingTag(
                 static_cast<const uint8_t *>(_metallibData.bytes), _metallibData.length, sanDiag);
             if (sanitized && sanitized.length >= 88u) {
@@ -1817,7 +1957,7 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, 
                     _parsedLib = retry;
                     _metallibData = sanitized;
                     char fmsg[128] = {};
-                    snprintf(fmsg, sizeof(fmsg), "A840LIB fixed %.12s fns=%zu %.42s",
+                    snprintf(fmsg, sizeof(fmsg), "A840LIB fixed %.12s fns=%zu %.60s",
                              getprogname() ?: "?", nmb_library_function_count(_parsedLib), sanDiag.c_str());
                     a840diag::reportText(fmsg);
                 } else {
@@ -1830,10 +1970,15 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *raw, size_t rawLen, 
             static std::atomic<uint32_t> sLibFailCount{0u};
             if (sLibFailCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
                 char dmsg[128] = {};
-                snprintf(dmsg, sizeof(dmsg), "A840LIB fail %.12s len=%zu %.48s",
+                snprintf(dmsg, sizeof(dmsg), "A840LIB fail %.12s len=%zu %.64s",
                          getprogname() ?: "?", (size_t)_metallibData.length,
                          sanDiag.empty() ? origErr.c_str() : sanDiag.c_str());
                 a840diag::reportText(dmsg);
+                if (sanDiag.size() > 64u) {
+                    char tmsg[128] = {};
+                    snprintf(tmsg, sizeof(tmsg), "A840LIB more %.96s", sanDiag.c_str() + 64u);
+                    a840diag::reportText(tmsg);
+                }
             }
             if (error) {
                 NSString *desc = [NSString stringWithUTF8String:origErr.c_str()] ?: @"Failed to parse metallib";
