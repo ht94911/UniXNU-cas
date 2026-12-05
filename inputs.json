@@ -995,7 +995,7 @@
     "source/device/package/iris_vpu4/NezhaIrisVpu4Clock.h": "cebf22ab72b015076861e206f38c976fdb2f884875c82771c9b3f5f2c604d0a9",
     "source/device/package/iris_vpu4/NezhaIrisVpu4Device.c": "2049184fd0a39271e9b5f8c4db81977dcfc8afbeb5776bd31f5ecd1dab522513",
     "source/device/package/iris_vpu4/NezhaIrisVpu4Ioctl.h": "8095ddbf93a155acb97651dabea9372658f73e02f91df9a0a8be4e53f6d8bee1",
-    "source/device/package/iris_vpu4/NezhaIrisVpu4NativeCore.cpp": "2965f9a72e2197e1339e8d5f35f9b0bb3750909b75c8d6b4cbfe5aca90cbe961",
+    "source/device/package/iris_vpu4/NezhaIrisVpu4NativeCore.cpp": "998e21d3e6bbbffe9c76b1aa60e2676f7106f2364236ef261308535eff661d58",
     "source/device/package/iris_vpu4/NezhaIrisVpu4NativeCore.h": "60e213a908c06489f1ade8b1f565e1652887327a66b3d556b21b5634055d02b4",
     "source/device/package/iris_vpu4/NezhaIrisVpu4NativeSmmu.cpp": "a39464dc9f8113275ae9039717a1078aa838a3942e322619a323faad20b0507f",
     "source/device/package/iris_vpu4/NezhaIrisVpu4NativeSmmu.h": "1382265153c53878586f0ee60551bd742fefe36676f7d9eb6d0361374dc34919",
