@@ -15,6 +15,7 @@
 #include <string.h>
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern "C" int proc_selfpid(void);
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *),
     void *, uint32_t *, uint64_t *);
 extern "C" int nezha_iris_pas_load_auth(const uint8_t *elf, size_t elf_len,
@@ -41,6 +42,7 @@ struct QueuedOutputFrame {
 
 struct IrisSession {
     bool     active;
+    int      owner_pid;
     uint32_t handle;
     uint32_t session_id;
     uint32_t codec_abi;
@@ -84,6 +86,8 @@ struct IrisCore {
     uint32_t irq_readback;
     uint64_t irq_route;
     volatile uint64_t irq_count;
+    volatile uint32_t irq_stuck_streak;
+    volatile uint32_t irq_masked_st;
 
     uint32_t boot_stage;
     int32_t  boot_error;
@@ -130,10 +134,26 @@ static void iris_raise_interrupt(void)
 
 static void iris_clear_interrupt(void)
 {
-    uint32_t st = mmio_read32(const_cast<uint8_t *>(g_core.vpu_base), IRIS_WRAPPER_INTR_STATUS_REG);
-    if (st & (IRIS_INTR_A2H_BIT | IRIS_INTR_A2HWD_BIT | 0x40000000u)) {
-        mmio_write32(const_cast<uint8_t *>(g_core.vpu_base), IRIS_CPU_CS_A2HSOFTINTCLR_REG, 1u);
-        mmio_write32(const_cast<uint8_t *>(g_core.vpu_base), IRIS_WRAPPER_INTR_CLEAR_REG, st);
+    volatile uint8_t *base = g_core.vpu_base;
+    if (!base) return;
+    /* Match Xiaomi 17 Ultra msm_video.ko __clear_interrupt_iris4:
+     * read WRAPPER_INTR_STATUS (0x0B000C), unconditionally write 1 to CPU_CS_A2HSOFTINTCLR (0x0A001C). */
+    uint32_t st = mmio_read32(const_cast<uint8_t *>(base), IRIS_WRAPPER_INTR_STATUS_REG);
+    mmio_write32(const_cast<uint8_t *>(base), IRIS_CPU_CS_A2HSOFTINTCLR_REG, 1u);
+
+    /* Guard against level-triggered SPI 174 IRQ storms (e.g. Xtensa watchdog BIT(3) or stuck line):
+     * if watchdog fired or status stays asserted across consecutive IRQs, mask A2H+WD in WRAPPER_INTR_MASK. */
+    uint32_t st2 = mmio_read32(const_cast<uint8_t *>(base), IRIS_WRAPPER_INTR_STATUS_REG);
+    if ((st & IRIS_INTR_A2HWD_BIT) != 0u || (st2 & (IRIS_INTR_A2H_BIT | IRIS_INTR_A2HWD_BIT)) != 0u) {
+        uint32_t streak = __atomic_add_fetch(&g_core.irq_stuck_streak, 1u, __ATOMIC_RELAXED);
+        if ((st & IRIS_INTR_A2HWD_BIT) != 0u || streak >= 16u) {
+            uint32_t mask = mmio_read32(const_cast<uint8_t *>(base), IRIS_WRAPPER_INTR_MASK_REG);
+            mask |= (IRIS_INTR_A2H_BIT | IRIS_INTR_A2HWD_BIT);
+            mmio_write32(const_cast<uint8_t *>(base), IRIS_WRAPPER_INTR_MASK_REG, mask);
+            g_core.irq_masked_st = st ? st : st2;
+        }
+    } else {
+        g_core.irq_stuck_streak = 0u;
     }
 }
 
@@ -341,6 +361,8 @@ static int configure_output_and_resume_psc(IrisSession &s)
     if (hfi_send_pkt(n)) return -5;
 
     s.psc_pending = false;
+    printf("NEZHA IRIS VPU4: session %u PSC %ux%u stride=%u/%u slots=%u\n",
+        s.handle, w, h, s.stride_y, s.scanlines_y, s.out_slot_count);
     return 0;
 }
 
@@ -593,6 +615,7 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
     IrisSession &s = g_core.session;
     memset(&s, 0, sizeof(s));
     s.active = true;
+    s.owner_pid = proc_selfpid();
     s.handle = ++g_core.next_handle;
     if (s.handle == 0u) s.handle = ++g_core.next_handle;
     s.session_id = s.handle;
@@ -748,6 +771,11 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
                         return cp_rc;
                     }
                     g_core.frames_decoded++;
+                    if (g_core.frames_decoded == 1ULL || (g_core.frames_decoded % 120ULL) == 0ULL) {
+                        printf("NEZHA IRIS VPU4: decoded frame #%llu %ux%u irq=%llu\n",
+                            (unsigned long long)g_core.frames_decoded, s.crop_w ? s.crop_w : s.width,
+                            s.crop_h ? s.crop_h : s.height, (unsigned long long)g_core.irq_count);
+                    }
                     req->out_status = NEZHA_IRIS_STATUS_OK;
                     req->out_width = s.crop_w ? s.crop_w : s.width;
                     req->out_height = s.crop_h ? s.crop_h : s.height;
@@ -859,4 +887,18 @@ extern "C" void nezha_iris_core_close_all_for_owner(void)
 {
     struct nezha_iris_session_ctl ctl{};
     (void)nezha_iris_core_session_close(&ctl);
+}
+
+extern "C" void nezha_iris_core_on_proc_close(int pid)
+{
+    if (pid <= 0 || !g_core.ready) return;
+    iris_lock_enter();
+    bool match = g_core.session.active && g_core.session.owner_pid == pid;
+    uint32_t handle = g_core.session.handle;
+    iris_lock_leave();
+    if (match) {
+        struct nezha_iris_session_ctl ctl{};
+        ctl.handle = handle;
+        (void)nezha_iris_core_session_close(&ctl);
+    }
 }

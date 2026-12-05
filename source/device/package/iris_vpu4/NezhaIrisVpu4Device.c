@@ -28,7 +28,10 @@ static int iris_dev_open(dev_t dev, int flags, int devtype, struct proc *p)
 
 static int iris_dev_close(dev_t dev, int flags, int devtype, struct proc *p)
 {
-    (void)dev; (void)flags; (void)devtype; (void)p;
+    (void)dev; (void)flags; (void)devtype;
+    if (p) {
+        nezha_iris_core_on_proc_close(proc_pid(p));
+    }
     return 0;
 }
 
