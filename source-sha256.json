@@ -824,8 +824,8 @@
       "sha256": "54e31c29a9519ff21c21cb4ddc09d4906a628b1c69e51c1327da50ee832c1a8c"
     },
     "drivers/Adreno840Metal/objc/A840MTLSystemSPI.mm": {
-      "bytes": 44206,
-      "sha256": "f112559a284b9e5e5cc6c3560dacab2fef0b8b8ca609d2720e263102b9e60ca1"
+      "bytes": 44452,
+      "sha256": "df1c8b2d60a6f924bd53d907a4e4552be4026b5893eed40efd0eb0bb393d6c81"
     },
     "drivers/Adreno840Metal/test/a840_macos_metal_selftest.mm": {
       "bytes": 71789,
