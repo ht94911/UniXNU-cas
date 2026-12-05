@@ -102,12 +102,17 @@ IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status,uint32_t phase,uint64_t iov
         fault[0],(unsigned long long)far,fault[3],(unsigned long long)iova,(unsigned long long)bytes);
 #endif
     poisoned_=true;result_.operation=status;result_.complete=false;
-    for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
+    /* Per-process secondary VM fault (!fault_streams_) must NEVER quarantine
+     * shared kernel BOs (iova < 0x100000000), otherwise backboardd(66) gets
+     * poisoned 3ms later in publishMapped() and freezes the entire UI. */
+    for(size_t i=0;mappings_ && i<high_;++i)
+        if(mappings_[i].memory && (fault_streams_ || mappings_[i].iova>=UINT64_C(0x100000000)))
+            mappings_[i].memory->quarantine();
     for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
     if(fault_streams_) {
         ArmSmmu4KStreamResult routes;
         result_.quarantine=ArmSmmu4KFaultStreams(&io_,streams_,&routes);
-    } else if(faultRead==kIOReturnSuccess && (fault[0]&0x800001feu) && ctx_offset && io_.write32 && io_.barrier) {
+    } else if(faultRead==kIOReturnSuccess && (fault[0]&0xc00001feu) && ctx_offset && io_.write32 && io_.barrier) {
         /* Per-process VM fault on shared TTBR0-switched Bank 0: clear latched CB_FSR so
          * unrelated healthy processes (e.g. backboardd) do not inherit this client's fault. */
         (void)io_.write32(io_.cookie,(size_t)ctx_offset+0x58,fault[0]);
