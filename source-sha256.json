@@ -700,8 +700,8 @@
       "sha256": "e817c3f0e02798f915c27410259da64f75a1b4b57ff32be731abf28b9fbf3693"
     },
     "drivers/Adreno840Metal/core/a840_system_frontend_core.h": {
-      "bytes": 20684,
-      "sha256": "1003a62f5648d04894ca2f52634bd8ece0de43dbc307bde9470a89daf706f9e5"
+      "bytes": 20688,
+      "sha256": "13e731f6c501356777b106f995856d3f7e4f7a4432908045cd8eec09ed8648a3"
     },
     "drivers/Adreno840Metal/core/a840_ubwc_texture.c": {
       "bytes": 31507,
@@ -1269,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "47c0a9a149fd02a9d18486312d99436a97a09f0222734260ec64dbd547621fa6",
+  "manifest_sha256": "65f8e752f5a86ee3822e50104ea20215f84a2e4aa876d4687a300b46b8cae5fa",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8712435,
+  "total_bytes": 8712439,
   "zero_turnip_verified": true
 }
