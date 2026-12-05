@@ -768,8 +768,8 @@
       "sha256": "4dc2c63048e8f565d9b5f6242b27e487fc8628d8321e628676b9d317ce14a2b1"
     },
     "drivers/Adreno840Metal/objc/A840MTLDiagnostics.h": {
-      "bytes": 18867,
-      "sha256": "564d142cd3a23fec9e9b8883bdae20daec488ef36a34b89d59f790d848e822b7"
+      "bytes": 21474,
+      "sha256": "dd373160694b7ab44d6fcdaaa081b74a4453ccc9f5c193c4050bff32c5ac5f5d"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.h": {
       "bytes": 3266,

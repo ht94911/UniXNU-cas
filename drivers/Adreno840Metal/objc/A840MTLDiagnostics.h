@@ -115,6 +115,12 @@ struct WebKitFaultSnap {
     std::atomic<uint32_t> rpLogs{0u};
     std::atomic<uint32_t> fnFailLogs{0u};
     std::atomic<uint32_t> pxLogs{0u};
+    std::atomic<uint32_t> wkSrcLogs{0u};
+    std::atomic<uint32_t> csLogs{0u};
+    std::atomic<uint32_t> cpsLogs{0u};
+    std::atomic<uint64_t> lastPxNs{0u};
+    std::atomic<uint64_t> lastRpBigNs{0u};
+    std::atomic<uint64_t> lastCsNs{0u};
     std::atomic<uint64_t> lastStatNs{0u};
     std::atomic<uint32_t> lastStatCb{0u};
     char lastPipe[48] = {};
@@ -152,13 +158,38 @@ inline void noteWkDraw(bool indexed, uint32_t count, uint32_t idxType)
     else s.drawCount.fetch_add(1u, std::memory_order_relaxed);
 }
 
+inline uint64_t wkMonoNs()
+{
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 inline void noteWkCompute(uint32_t gx, uint32_t gy, uint32_t gz)
 {
     if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
     auto &s = wkSnap();
     s.opKind.store(3u, std::memory_order_relaxed);
     s.lastCount.store(gx * gy * gz, std::memory_order_relaxed);
-    s.compCount.fetch_add(1u, std::memory_order_relaxed);
+    const uint32_t n = s.compCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint32_t cur = s.csLogs.load(std::memory_order_relaxed);
+    if (cur < 24u) {
+        bool emit = (cur < 6u);
+        if (!emit) {
+            const uint64_t nowNs = wkMonoNs();
+            uint64_t prev = s.lastCsNs.load(std::memory_order_relaxed);
+            if (nowNs >= prev + UINT64_C(200000000) &&
+                s.lastCsNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+                emit = true;
+            }
+        }
+        if (emit && s.csLogs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg), "A840WK_CS #%u g=%ux%ux%u %.28s",
+                     n, gx, gy, gz, s.lastPipe[0] ? s.lastPipe : "?");
+            reportText(msg);
+        }
+    }
 }
 
 inline void noteWkBlit()
@@ -269,6 +300,29 @@ inline void noteWkSrc(bool ok)
     else s.srcFail.fetch_add(1u, std::memory_order_relaxed);
 }
 
+inline void noteWkSrcDetail(bool ok, size_t len, unsigned fnCount, const char *fn0, const char *fn1)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    if (!ok || s.wkSrcLogs.fetch_add(1u, std::memory_order_relaxed) < 48u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840WK_SRC %s len=%zu n=%u %.20s/%.20s",
+                 ok ? "ok" : "FAIL", len, fnCount, fn0 ? fn0 : "-", fn1 ? fn1 : "-");
+        reportText(msg);
+    }
+}
+
+inline void noteWkCps(bool ok, const char *fn)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    if (!ok || s.cpsLogs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840WK_CPS %s %.36s", ok ? "ok" : "FAIL", fn ? fn : "?");
+        reportText(msg);
+    }
+}
+
 inline void noteWkFnFail(const char *name, bool hasCv, const char *why)
 {
     if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
@@ -284,17 +338,13 @@ inline void noteWkFnFail(const char *name, bool hasCv, const char *why)
 
 inline bool isWebGlShaderName(const char *s)
 {
-    if (!s || !s[0]) return false;
+    if (!s || !s[0] || s[0] == '-' || s[0] == '?') return false;
     if (strncmp(s, "Vfx", 3) == 0 || strncmp(s, "std_vert", 8) == 0 ||
         strncmp(s, "fixed_vert", 10) == 0 || strncmp(s, "buffer_image_blit", 17) == 0 ||
         strncmp(s, "image_rect_blit", 15) == 0) {
         return false;
     }
-    return (strstr(s, "main0") != nullptr || strstr(s, "vsNop") != nullptr ||
-            strstr(s, "function0") != nullptr || strstr(s, "ANGLE") != nullptr ||
-            strstr(s, "clear") != nullptr || strstr(s, "Clear") != nullptr ||
-            strstr(s, "blit") != nullptr || strstr(s, "Blit") != nullptr ||
-            strstr(s, "copy") != nullptr || strstr(s, "Copy") != nullptr);
+    return true;
 }
 
 inline void noteWkRps(bool ok, const char *vs, const char *fs,
@@ -305,7 +355,7 @@ inline void noteWkRps(bool ok, const char *vs, const char *fs,
     if (ok) s.rpsOk.fetch_add(1u, std::memory_order_relaxed);
     else s.rpsFail.fetch_add(1u, std::memory_order_relaxed);
     const bool isGl = isWebGlShaderName(vs) || isWebGlShaderName(fs) || sc > 1u || df != 0u || cc > 1u;
-    if (!ok || (isGl && s.rpsLogs.fetch_add(1u, std::memory_order_relaxed) < 24u)) {
+    if (!ok || (isGl && s.rpsLogs.fetch_add(1u, std::memory_order_relaxed) < 48u)) {
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840WK_RPS %s %.18s/%.18s c=%u s=%u f=%u d=%u",
                  ok ? "ok" : "FAIL", vs ? vs : "?", fs ? fs : "-", cc, sc, c0f, df);
@@ -320,8 +370,19 @@ inline void noteWkRpEnd(uint32_t w, uint32_t h, uint32_t c0f, uint32_t sc, uint3
     if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
     auto &s = wkSnap();
     s.rpCount.fetch_add(1u, std::memory_order_relaxed);
+    const bool isBig = (w >= 256u && h >= 256u && isIos && draws > 0u);
     const bool isGl = isWebGlShaderName(pipeName) || sc > 1u || hasRes || df != 0u || (c0f != 80u && c0f != 0u);
-    if (isGl && s.rpLogs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+    if (!isGl && !isBig) return;
+    if (s.rpLogs.load(std::memory_order_relaxed) >= 32u) return;
+    if (!isGl || (w < 256u && h < 256u)) {
+        const uint64_t nowNs = wkMonoNs();
+        uint64_t prev = s.lastRpBigNs.load(std::memory_order_relaxed);
+        if (nowNs < prev + UINT64_C(500000000) ||
+            !s.lastRpBigNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+            return;
+        }
+    }
+    if (s.rpLogs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840WK_RP %ux%u f=%u s=%u t=%u d=%u r=%d io=%d gm=%d ls=%u/%u dr=%u %.12s",
                  w, h, c0f, sc, tile, df, hasRes ? 1 : 0, isIos ? 1 : 0, gmem ? 1 : 0,
@@ -334,8 +395,16 @@ inline void noteWkGlPixel(uint32_t w, uint32_t h, uint32_t f, bool hasRes, bool 
                           uint32_t dr, uint32_t p0, uint32_t p1, uint32_t p2, const char *pipe)
 {
     if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    if (w < 256u || h < 256u) return;
     auto &s = wkSnap();
-    if (s.pxLogs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+    if (s.pxLogs.load(std::memory_order_relaxed) >= 32u) return;
+    const uint64_t nowNs = wkMonoNs();
+    uint64_t prev = s.lastPxNs.load(std::memory_order_relaxed);
+    if (nowNs < prev + UINT64_C(500000000) ||
+        !s.lastPxNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+        return;
+    }
+    if (s.pxLogs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
         char msg[128] = {};
         snprintf(msg, sizeof(msg), "A840WK_PX %ux%u f=%u r=%d gm=%d dr=%u px=%08x/%08x/%08x %.10s",
                  w, h, f, hasRes ? 1 : 0, gmem ? 1 : 0, dr, p0, p1, p2, pipe ? pipe : "-");
