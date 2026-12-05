@@ -1784,7 +1784,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
             if (_wkGlSurface) {
                 IOSurfaceRef s = _wkGlSurface;
                 _wkGlSurface = nullptr;
-                if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr) == 0) {
                     const uint8_t *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(s));
                     const size_t bpr = IOSurfaceGetBytesPerRow(s);
                     const size_t allocSz = IOSurfaceGetAllocSize(s);
