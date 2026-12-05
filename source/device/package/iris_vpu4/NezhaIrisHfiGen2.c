@@ -372,24 +372,28 @@ uint32_t nezha_hfi_build_subscribe_psc(struct nezha_hfi_iface *iface, void *buf,
         count = (uint32_t)(sizeof(psc_av1) / sizeof(psc_av1[0]));
     }
 
-    if (!hfi_header_begin(iface, buf, cap, session_id)) {
-        return 0u;
-    }
-    if (!hfi_append_packet(iface, buf, cap, HFI_CMD_SUBSCRIBE_MODE,
-                           HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM,
-                           &mode, sizeof(mode))) {
-        return 0u;
-    }
+    /* Linux iris_hfi_gen2_command.c:940-950: HFI_CMD_SUBSCRIBE_MODE carries a single
+     * HFI_PAYLOAD_U32_ARRAY payload with payload[0]=mode and payload[1..N]=prop_ids. */
     {
+        uint32_t payload[24];
         uint32_t i;
-        for (i = 0; i < count; ++i) {
-            if (!hfi_append_packet(iface, buf, cap, props[i], HFI_HOST_FLAGS_NONE,
-                                   HFI_PAYLOAD_NONE, HFI_PORT_BITSTREAM, NULL, 0u)) {
-                return 0u;
-            }
+        if (count + 1u > (uint32_t)(sizeof(payload) / sizeof(payload[0]))) {
+            return 0u;
         }
+        payload[0] = mode;
+        for (i = 0; i < count; ++i) {
+            payload[i + 1u] = props[i];
+        }
+        if (!hfi_header_begin(iface, buf, cap, session_id)) {
+            return 0u;
+        }
+        if (!hfi_append_packet(iface, buf, cap, HFI_CMD_SUBSCRIBE_MODE,
+                               HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ARRAY, HFI_PORT_BITSTREAM,
+                               payload, (count + 1u) * (uint32_t)sizeof(uint32_t))) {
+            return 0u;
+        }
+        return ((struct nezha_hfi_header *)buf)->size;
     }
-    return ((struct nezha_hfi_header *)buf)->size;
 }
 
 uint32_t nezha_hfi_build_buffer_cmd(struct nezha_hfi_iface *iface, void *buf, uint32_t cap,
@@ -399,9 +403,15 @@ uint32_t nezha_hfi_build_buffer_cmd(struct nezha_hfi_iface *iface, void *buf, ui
     if (!hbuf) {
         return 0u;
     }
-    return nezha_hfi_build_session_cmd(iface, buf, cap, session_id, HFI_CMD_BUFFER,
-                                       HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
-                                       port, HFI_PAYLOAD_STRUCTURE, hbuf, (uint32_t)sizeof(*hbuf));
+    {
+        uint32_t flags = HFI_HOST_FLAGS_INTR_REQUIRED;
+        if (hbuf->flags & HFI_BUF_HOST_FLAG_RELEASE) {
+            flags |= HFI_HOST_FLAGS_RESPONSE_REQUIRED;
+        }
+        return nezha_hfi_build_session_cmd(iface, buf, cap, session_id, HFI_CMD_BUFFER,
+                                           flags, port, HFI_PAYLOAD_STRUCTURE,
+                                           hbuf, (uint32_t)sizeof(*hbuf));
+    }
 }
 
 int nezha_hfi_parse_response(const void *raw, uint32_t bytes, struct nezha_hfi_parsed_events *ev)
