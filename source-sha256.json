@@ -756,7 +756,7 @@
       "sha256": "b8e2e154c25252d1e2f36f6382ec5dec555d7bdf1c0df955596508bbbc172d82"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.mm": {
-      "bytes": 73617,
+      "bytes": 74252,
       "sha256": "883082288be156108020533eb4dbc0d9002dcd75cf893638750c52ead4476f12"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.h": {
@@ -768,7 +768,7 @@
       "sha256": "46cede06d756a5e174a4ad1652bfcaebdee3f1b0c288b38df77058d17187bc7a"
     },
     "drivers/Adreno840Metal/objc/A840MTLDiagnostics.h": {
-      "bytes": 9068,
+      "bytes": 12724,
       "sha256": "d487bc5fc811049e5a458e2a1cfc6b64c7bbd82bcf06a0e1dc273c44b51de4aa"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.h": {
@@ -776,7 +776,7 @@
       "sha256": "54c7b5fae81d140e34a706303be59dbed70648de8ac544241368b5efe1346159"
     },
     "drivers/Adreno840Metal/objc/A840MTLEncoders.mm": {
-      "bytes": 160708,
+      "bytes": 160906,
       "sha256": "026b787cbde3701fca3e6316dd7fb1447fa12c957fa58bcecdf2072c3927d23d"
     },
     "drivers/Adreno840Metal/objc/A840MTLHeapAndEvents.h": {
@@ -800,7 +800,7 @@
       "sha256": "a4120443fcc3707eb23ee706604651307a91e4198b270ed3f6890a9d0bd5ea3e"
     },
     "drivers/Adreno840Metal/objc/A840MTLPipelineProvider.mm": {
-      "bytes": 281651,
+      "bytes": 285320,
       "sha256": "9d37052ade65368e001651028e98f4db25b256275c384bda78230dfee7919db3"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.h": {
@@ -1269,7 +1269,7 @@
   ],
   "hardware_acceptance": false,
   "kind": "PHASE6_RELEASE_PUBLIC_STAGING",
-  "manifest_sha256": "e5e07a17070e37a6d26bbdaf073611d86fc89a27f3ccc08401711b2e8a06bc28",
+  "manifest_sha256": "47c0a9a149fd02a9d18486312d99436a97a09f0222734260ec64dbd547621fa6",
   "recipient_cert_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "required_targets": [
     "NativeMetalTranslate",
@@ -1280,6 +1280,6 @@
     "NezhaGpuTest"
   ],
   "schema_version": 1,
-  "total_bytes": 8578245,
+  "total_bytes": 8712435,
   "zero_turnip_verified": true
 }
