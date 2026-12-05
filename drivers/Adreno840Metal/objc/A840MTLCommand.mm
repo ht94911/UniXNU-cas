@@ -1754,6 +1754,7 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
                                     static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
             error = a840_metal_error(status, @"Raw command buffer wait failed");
         } else {
+            a840diag::noteWkCbDone(static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
             for (id<MTLDrawable> drawable in _drawables) {
                 [drawable present];
             }

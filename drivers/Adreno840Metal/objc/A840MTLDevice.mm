@@ -1363,19 +1363,24 @@ static inline dispatch_queue_t a840AsyncCompileQueueDev(void)
     plan = [_pipelineProvider prepareRender:configuration forDevice:self descriptor:&desc];
     A840MTLRenderPipelineState *pipeline = [[A840MTLRenderPipelineState alloc]
         initWithOwner:self configuration:configuration descriptor:&desc plan:plan];
+    const uint32_t wkC0Fmt = static_cast<uint32_t>(configuration.colorAttachments[0].pixelFormat);
+    const uint32_t wkDFmt = static_cast<uint32_t>(configuration.depthAttachmentPixelFormat);
+    const uint32_t wkSc = static_cast<uint32_t>(configuration.rasterSampleCount);
+    uint32_t wkCc = 0u;
+    for (NSUInteger ci = 0u; ci < 8u; ++ci) {
+        if (configuration.colorAttachments[ci].pixelFormat != MTLPixelFormatInvalid) wkCc++;
+    }
     if (pipeline.nativeDescriptor) {
-        static std::atomic<uint32_t> sWkRps{0u};
-        const char *pn = getprogname();
-        if (pn && strncmp(pn, "com.apple.WebKit", 16) == 0 &&
-            sWkRps.fetch_add(1u, std::memory_order_relaxed) < 4u) {
-            char msg[128] = {};
-            snprintf(msg, sizeof(msg), "A840WK rps ok %.24s/%.24s",
-                     configuration.vertexFunction.name.UTF8String ?: "?",
-                     configuration.fragmentFunction.name.UTF8String ?: "-");
-            a840diag::reportText(msg);
-        }
+        a840diag::noteWkRps(true,
+                            configuration.vertexFunction.name.UTF8String,
+                            configuration.fragmentFunction.name.UTF8String,
+                            wkCc, wkSc, wkC0Fmt, wkDFmt);
         return pipeline;
     }
+    a840diag::noteWkRps(false,
+                        configuration.vertexFunction.name.UTF8String,
+                        configuration.fragmentFunction.name.UTF8String,
+                        wkCc, wkSc, wkC0Fmt, wkDFmt);
     if (plan) {
         a840diag::reportText("A840PIPE rps-nodesc");
     }

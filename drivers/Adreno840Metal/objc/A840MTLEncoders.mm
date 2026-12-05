@@ -2176,6 +2176,22 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
                                         realGmem ? true : false,
                                         static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
                                         static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]));
+            if (__builtin_expect(a840diag::isWebKitGpuProcess(), 0)) {
+                const bool wkIos = (_colorTextureCount > 0u && _colorTextures[0] &&
+                                    [_colorTextures[0] respondsToSelector:@selector(iosurface)] &&
+                                    _colorTextures[0].iosurface != nullptr);
+                a840diag::noteWkRpEnd(_passWidth, _passHeight,
+                                      ct0Snap ? ct0Snap->mtl_pixel_format : 0u,
+                                      _pendingPassDesc.sample_count,
+                                      ct0Snap ? ct0Snap->tile_mode : 9u,
+                                      _pendingPassDesc.depth_target ? _pendingPassDesc.depth_target->mtl_pixel_format : 0u,
+                                      _pendingPassDesc.has_msaa_resolve,
+                                      wkIos,
+                                      realGmem ? true : false,
+                                      static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
+                                      static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]),
+                                      _drawCount);
+            }
             const A840RtStatus st = a840_rt_render_end_pass(_native);
             if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_end"];
         }

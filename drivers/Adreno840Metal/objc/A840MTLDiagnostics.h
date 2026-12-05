@@ -17,6 +17,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <time.h>
 #include <unordered_set>
 
 namespace a840diag {
@@ -103,6 +104,18 @@ struct WebKitFaultSnap {
     std::atomic<uint32_t> lastCount{0u};
     std::atomic<uint32_t> lastIdxType{0u};
     std::atomic<uint32_t> faultLogs{0u};
+    std::atomic<uint32_t> cbCount{0u};
+    std::atomic<uint32_t> rpCount{0u};
+    std::atomic<uint32_t> srcOk{0u};
+    std::atomic<uint32_t> srcFail{0u};
+    std::atomic<uint32_t> rpsOk{0u};
+    std::atomic<uint32_t> rpsFail{0u};
+    std::atomic<uint32_t> fnFail{0u};
+    std::atomic<uint32_t> rpsLogs{0u};
+    std::atomic<uint32_t> rpLogs{0u};
+    std::atomic<uint32_t> fnFailLogs{0u};
+    std::atomic<uint64_t> lastStatNs{0u};
+    std::atomic<uint32_t> lastStatCb{0u};
     char lastPipe[48] = {};
 };
 
@@ -245,6 +258,96 @@ inline void reportWkFault(const char *where, int status, uint32_t usedDw)
              rp.fmt.load(std::memory_order_relaxed),
              s.lastPipe[0] ? s.lastPipe : "?");
     reportText(msg);
+}
+
+inline void noteWkSrc(bool ok)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    if (ok) s.srcOk.fetch_add(1u, std::memory_order_relaxed);
+    else s.srcFail.fetch_add(1u, std::memory_order_relaxed);
+}
+
+inline void noteWkFnFail(const char *name, bool hasCv, const char *why)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    s.fnFail.fetch_add(1u, std::memory_order_relaxed);
+    if (s.fnFailLogs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840WK_FN fail %.28s cv=%d %.24s",
+                 name ? name : "?", hasCv ? 1 : 0, why ? why : "?");
+        reportText(msg);
+    }
+}
+
+inline void noteWkRps(bool ok, const char *vs, const char *fs,
+                      uint32_t cc, uint32_t sc, uint32_t c0f, uint32_t df)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    if (ok) s.rpsOk.fetch_add(1u, std::memory_order_relaxed);
+    else s.rpsFail.fetch_add(1u, std::memory_order_relaxed);
+    if (!ok || s.rpsLogs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840WK_RPS %s %.20s/%.20s c=%u s=%u f=%u d=%u",
+                 ok ? "ok" : "FAIL", vs ? vs : "?", fs ? fs : "-", cc, sc, c0f, df);
+        reportText(msg);
+    }
+}
+
+inline void noteWkRpEnd(uint32_t w, uint32_t h, uint32_t c0f, uint32_t sc, uint32_t tile,
+                        uint32_t df, bool hasRes, bool isIos, bool gmem,
+                        uint32_t loadA, uint32_t storeA, uint32_t draws)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    s.rpCount.fetch_add(1u, std::memory_order_relaxed);
+    if (s.rpLogs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+        char msg[128] = {};
+        snprintf(msg, sizeof(msg), "A840WK_RP %ux%u f=%u s=%u t=%u d=%u r=%d io=%d gm=%d ls=%u/%u dr=%u",
+                 w, h, c0f, sc, tile, df, hasRes ? 1 : 0, isIos ? 1 : 0, gmem ? 1 : 0,
+                 loadA, storeA, draws);
+        reportText(msg);
+    }
+}
+
+inline void noteWkCbDone(uint32_t usedDw)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    (void)usedDw;
+    auto &s = wkSnap();
+    const uint32_t cbs = s.cbCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t nowNs = static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) +
+                           static_cast<uint64_t>(ts.tv_nsec);
+    uint64_t prev = s.lastStatNs.load(std::memory_order_relaxed);
+    if (nowNs >= prev + UINT64_C(2000000000) &&
+        s.lastStatNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+        if (s.lastStatCb.exchange(cbs, std::memory_order_relaxed) != cbs) {
+            char msg[128] = {};
+            snprintf(msg, sizeof(msg),
+                     "A840WK_STAT cb=%u rp=%u dr=%u ix=%u cs=%u bl=%u src=%u/%u rps=%u/%u fnf=%u %.14s",
+                     cbs,
+                     s.rpCount.load(std::memory_order_relaxed),
+                     s.drawCount.load(std::memory_order_relaxed),
+                     s.idxCount.load(std::memory_order_relaxed),
+                     s.compCount.load(std::memory_order_relaxed),
+                     s.blitCount.load(std::memory_order_relaxed),
+                     s.srcOk.load(std::memory_order_relaxed),
+                     s.srcFail.load(std::memory_order_relaxed),
+                     s.rpsOk.load(std::memory_order_relaxed),
+                     s.rpsFail.load(std::memory_order_relaxed),
+                     s.fnFail.load(std::memory_order_relaxed),
+                     s.lastPipe[0] ? s.lastPipe : "-");
+            const unsigned port = gAccelPort.load(std::memory_order_acquire);
+            if (port) {
+                const unsigned row = gTextRow.fetch_add(1u, std::memory_order_relaxed) % 32u;
+                reportTableRow(port, row, msg);
+            }
+        }
+    }
 }
 
 inline void recordMissingSelector(const char *clsName, const char *selName)

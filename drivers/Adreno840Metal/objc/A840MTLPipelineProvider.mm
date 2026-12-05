@@ -1538,6 +1538,7 @@ static NSArray *a840ReflArguments(NSArray *bindings)
 {
     if (!(self = [super init])) return nil;
     if (constantValues && !a840ExtractConstantValues(constantValues, _constants, error)) {
+        a840diag::noteWkFnFail(sourceName.UTF8String, true, "const_extract");
         return nil;
     }
     _ownerLibrary = library;
@@ -2139,7 +2140,10 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *file, size_t airLen,
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name
 {
     NSNumber *kind = name ? _functions[name] : nil;
-    if (!kind) return nil;
+    if (!kind) {
+        a840diag::noteWkFnFail(name.UTF8String, false, "not_found");
+        return nil;
+    }
     return [[A840MTLFunction alloc] initWithLibrary:self name:name
                                        functionType:static_cast<MTLFunctionType>(kind.unsignedIntegerValue)];
 }
@@ -2150,6 +2154,7 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *file, size_t airLen,
 {
     NSNumber *kind = name ? _functions[name] : nil;
     if (!kind) {
+        a840diag::noteWkFnFail(name.UTF8String, constantValues != nil, "not_found_cv");
         if (error) {
             *error = [NSError errorWithDomain:MTLLibraryErrorDomain
                                          code:MTLLibraryErrorFunctionNotFound

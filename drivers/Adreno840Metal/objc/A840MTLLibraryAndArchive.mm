@@ -379,10 +379,12 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
 
     NSString *warnings = nil, *failure = nil;
     NSData *metallib = a840SystemCodeGenRequest(13u, req, &warnings, &failure);
-    static std::atomic<uint32_t> sSrcDiagCount{0u};
+    static std::atomic<uint32_t> sSrcOkCount{0u};
+    static std::atomic<uint32_t> sSrcFailCount{0u};
     const char *pn = getprogname() ?: "?";
     if (!metallib || metallib.length < 4u) {
-        if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+        a840diag::noteWkSrc(false);
+        if (sSrcFailCount.fetch_add(1u, std::memory_order_relaxed) < 24u) {
             char msg[128] = {};
             snprintf(msg, sizeof(msg), "A840SRC fail %.16s %.64s", pn, failure.UTF8String ?: "no-compiler");
             a840diag::reportText(msg);
@@ -397,7 +399,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     NSError *parseErr = nil;
     id<MTLLibrary> lib = [[A840MTLLibrary alloc] initWithDevice:device data:metallib error:&parseErr];
     if (!lib) {
-        if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
+        a840diag::noteWkSrc(false);
+        if (sSrcFailCount.fetch_add(1u, std::memory_order_relaxed) < 24u) {
             char msg[128] = {};
             snprintf(msg, sizeof(msg), "A840SRC parse-fail %.16s len=%zu %.48s",
                      pn, (size_t)metallib.length, parseErr.localizedDescription.UTF8String ?: "err");
@@ -406,7 +409,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         if (error) *error = parseErr;
         return nil;
     }
-    if (sSrcDiagCount.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+    a840diag::noteWkSrc(true);
+    if (sSrcOkCount.fetch_add(1u, std::memory_order_relaxed) < 12u) {
         NSArray<NSString *> *fns = [lib functionNames];
         const char *fn0 = (fns.count > 0u) ? (fns[0].UTF8String ?: "?") : "-";
         char msg[128] = {};
