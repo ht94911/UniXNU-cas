@@ -588,20 +588,27 @@ uint32_t nezha_iris_calc_line_size(uint32_t codec_hfi, uint32_t width, uint32_t 
 
 uint32_t nezha_iris_calc_comv_size(uint32_t codec_hfi, uint32_t width, uint32_t height, uint32_t comv_count)
 {
-    /* Exact Linux iris_vpu_buffer.c hfi_buffer_comv_h264d() formula (strictly >= HEVC/H264). */
-    uint32_t mb_w = (width ? width : 1920u) + 15u;
-    uint32_t mb_h = (height ? height : 1080u) + 15u;
-    uint32_t col_zero_w, col_mv_w, col_zero_sz, colloc_sz, total;
-    (void)codec_hfi;
-    mb_w /= 16u;
-    mb_h /= 16u;
+    /* Exact Linux iris_vpu_buffer.c hfi_buffer_comv_h264d() and hfi_buffer_comv_h265d().
+     * Note: HEVC uses << 8 (256 B/MB, ~2x H.264's << 7) and 32-pixel aligned dimensions! */
+    uint32_t w = width ? width : 1920u;
+    uint32_t h = height ? height : 1080u;
+    uint32_t align_px = (codec_hfi == HFI_CODEC_DECODE_HEVC) ? 32u : 16u;
+    uint32_t aw = align_up_u32(w, align_px);
+    uint32_t ah = align_up_u32(h, align_px);
+    uint32_t mb_w = (aw + 15u) >> 4;
+    uint32_t mb_h = (ah + 15u) >> 4;
+    uint32_t col_zero_w, col_mv_w, col_zero_sz, colloc_sz, total_h264, hevc_unit, total_h265, total;
     if (comv_count == 0u) comv_count = 4u;
     col_zero_w = align_up_u32(mb_w << 2, 16u);
     col_mv_w = align_up_u32(mb_w << 7, 16u);
     col_zero_sz = align_up_u32(align_up_u32(col_zero_w * ((mb_h + 1u) >> 1), 64u) << 1, 512u);
     colloc_sz = align_up_u32(align_up_u32(col_mv_w * ((mb_h + 1u) >> 1), 64u) << 1, 512u);
     colloc_sz += col_zero_sz + 128u;
-    total = colloc_sz * comv_count + 512u;
+    total_h264 = colloc_sz * comv_count + 512u;
+    hevc_unit = align_up_u32((mb_w * mb_h) << 8, 512u);
+    total_h265 = hevc_unit * comv_count + 512u;
+    total = (codec_hfi == HFI_CODEC_DECODE_HEVC) ? total_h265 :
+            ((total_h264 > total_h265) ? total_h264 : total_h265);
     if (total < 0x00100000u) {
         total = 0x00100000u;
     }

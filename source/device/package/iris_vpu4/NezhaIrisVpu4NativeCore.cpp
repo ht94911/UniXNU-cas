@@ -670,7 +670,7 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
         HFI_PAYLOAD_U32, &stage_val, sizeof(stage_val));
     (void)hfi_send_pkt(n);
 
-    uint32_t pipe_val = 2u;
+    uint32_t pipe_val = 4u;
     n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
         s.session_id, HFI_PROP_PIPE, HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
         HFI_PAYLOAD_U32, &pipe_val, sizeof(pipe_val));
@@ -682,16 +682,31 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
         HFI_PAYLOAD_U32, &def_hdr, sizeof(def_hdr));
     (void)hfi_send_pkt(n);
 
-    uint32_t res_packed = ((s.width & 0xffffu) << 16) | (s.height & 0xffffu);
+    uint32_t host_max_cnt = 64u;
     n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
-        s.session_id, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
-        HFI_PAYLOAD_32_PACKED, &res_packed, sizeof(res_packed));
+        s.session_id, HFI_PROP_BUFFER_HOST_MAX_COUNT, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
+        HFI_PAYLOAD_U32, &host_max_cnt, sizeof(host_max_cnt));
     (void)hfi_send_pkt(n);
 
-    uint32_t crop_offsets[2] = { 0u, 0u };
+    uint32_t codec_align = (s.codec_hfi == HFI_CODEC_DECODE_HEVC) ? 32u : 16u;
+    uint32_t aligned_w = (s.width + codec_align - 1u) & ~(codec_align - 1u);
+    uint32_t aligned_h = (s.height + codec_align - 1u) & ~(codec_align - 1u);
+    uint32_t res_packed = ((aligned_w & 0xffffu) << 16) | (aligned_h & 0xffffu);
+    n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+        s.session_id, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
+        HFI_PAYLOAD_U32, &res_packed, sizeof(res_packed));
+    (void)hfi_send_pkt(n);
+
+    uint32_t crop_offsets[2] = { 0u, (((aligned_w - s.width) & 0xffffu) << 16) | ((aligned_h - s.height) & 0xffffu) };
     n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
         s.session_id, HFI_PROP_CROP_OFFSETS, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
         HFI_PAYLOAD_64_PACKED, crop_offsets, sizeof(crop_offsets));
+    (void)hfi_send_pkt(n);
+
+    uint32_t bit_depth = 0x00080008u; /* BIT_DEPTH_8 */
+    n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+        s.session_id, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
+        HFI_PAYLOAD_U32, &bit_depth, sizeof(bit_depth));
     (void)hfi_send_pkt(n);
 
     uint32_t coded_frames = HFI_BITMASK_FRAME_MBS_ONLY_FLAG;
