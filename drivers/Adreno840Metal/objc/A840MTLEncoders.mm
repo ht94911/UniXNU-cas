@@ -1558,6 +1558,7 @@ static BOOL convertClear(id<MTLTexture> texture, MTLClearColor color,
     A840MTLDepthStencilState *_depthStencilState;
     A840MTLBindings *_vertexBindings, *_fragmentBindings;
     id<MTLTexture> _colorTextures[A840_MAX_COLOR_TARGETS];
+    id<MTLTexture> _colorResolve0;
     A840RtTexture *_colorTargetNatives[A840_MAX_COLOR_TARGETS];
     uint32_t _colorTextureCount;
     id<MTLTexture> _depthTextureObj;
@@ -1676,6 +1677,7 @@ static inline bool a840RectsOverlap(const A840Rect2D &a, const A840Rect2D &b)
         _colorTargetNatives[i] = descriptor.color_targets[i];
         if (!descriptor.color_targets[i]) { nativeAttachments = NO; naFlags |= 1u; badFmt = (uint32_t)texture.pixelFormat; badLvl = (uint32_t)attachment.level; badSlc = (uint32_t)attachment.slice; }
         if (attachment.resolveTexture) {
+            if (i == 0u) _colorResolve0 = attachment.resolveTexture;
             A840RtTexture *resBase = nativeTexture(attachment.resolveTexture, command.owner);
             descriptor.color_resolve_targets[i] = resolveResolveTarget(attachment, resBase);
             if (!descriptor.color_resolve_targets[i]) {
@@ -2177,20 +2179,32 @@ static bool a840FusionActionsCompatible(uint8_t prevStore, uint8_t nextLoad, uin
                                         static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
                                         static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]));
             if (__builtin_expect(a840diag::isWebKitGpuProcess(), 0)) {
-                const bool wkIos = (_colorTextureCount > 0u && _colorTextures[0] &&
-                                    [_colorTextures[0] respondsToSelector:@selector(iosurface)] &&
-                                    _colorTextures[0].iosurface != nullptr);
+                id<MTLTexture> outTex = (_pendingPassDesc.has_msaa_resolve && _colorResolve0)
+                    ? _colorResolve0
+                    : (_colorTextureCount > 0u ? _colorTextures[0] : nil);
+                IOSurfaceRef wkSurf = (outTex && [outTex respondsToSelector:@selector(iosurface)])
+                    ? outTex.iosurface : nullptr;
+                const char *wkPipe = a840diag::wkSnap().lastPipe;
+                const uint32_t wkFmt = ct0Snap ? ct0Snap->mtl_pixel_format : 0u;
+                const uint32_t wkDFmt = _pendingPassDesc.depth_target ? _pendingPassDesc.depth_target->mtl_pixel_format : 0u;
                 a840diag::noteWkRpEnd(_passWidth, _passHeight,
-                                      ct0Snap ? ct0Snap->mtl_pixel_format : 0u,
+                                      wkFmt,
                                       _pendingPassDesc.sample_count,
                                       ct0Snap ? ct0Snap->tile_mode : 9u,
-                                      _pendingPassDesc.depth_target ? _pendingPassDesc.depth_target->mtl_pixel_format : 0u,
+                                      wkDFmt,
                                       _pendingPassDesc.has_msaa_resolve,
-                                      wkIos,
+                                      wkSurf != nullptr,
                                       realGmem ? true : false,
                                       static_cast<uint32_t>(_pendingPassDesc.color_load_action[0]),
                                       static_cast<uint32_t>(_pendingPassDesc.color_store_action[0]),
-                                      _drawCount);
+                                      _drawCount, wkPipe);
+                if (wkSurf && _drawCount > 0u &&
+                    (a840diag::isWebGlShaderName(wkPipe) || _pendingPassDesc.has_msaa_resolve ||
+                     _pendingPassDesc.sample_count > 1u || wkDFmt != 0u)) {
+                    [self.command recordWkGlSurface:wkSurf width:_passWidth height:_passHeight
+                                                fmt:wkFmt res:_pendingPassDesc.has_msaa_resolve ? YES : NO
+                                               gmem:realGmem draws:_drawCount pipe:wkPipe];
+                }
             }
             const A840RtStatus st = a840_rt_render_end_pass(_native);
             if (st != A840_RT_OK) [self.command recordFailure:st reason:@"rp_end"];

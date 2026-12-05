@@ -40,6 +40,8 @@
 - (void)useHeap:(id<MTLHeap>)heap;
 - (void)recordFailure:(A840RtStatus)status;
 - (void)recordFailure:(A840RtStatus)status reason:(NSString *)reason;
+- (void)recordWkGlSurface:(IOSurfaceRef)surface width:(uint32_t)w height:(uint32_t)h fmt:(uint32_t)f
+                      res:(BOOL)hasRes gmem:(BOOL)gmem draws:(uint32_t)draws pipe:(const char *)pipe;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;

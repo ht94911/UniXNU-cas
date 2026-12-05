@@ -617,6 +617,10 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     /* wave29-camera (port of 23db491): tie IOSurface use-count to CB completion/dealloc
      * rather than cached textures so CoreVideo CVPixelBufferPool recycles safely. */
     std::vector<IOSurfaceRef> _usedIOSurfaces;
+    IOSurfaceRef _wkGlSurface;
+    uint32_t _wkGlW, _wkGlH, _wkGlFmt, _wkGlDraws;
+    BOOL _wkGlRes, _wkGlGmem;
+    char _wkGlPipe[24];
     A840Phase3Evidence _phase3Evidence;
     BOOL _hasPhase3Evidence;
     uint64_t _protectionOptions;
@@ -848,6 +852,24 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         [_heaps addObject:heap];
     }
     [_changed unlock];
+}
+
+- (void)recordWkGlSurface:(IOSurfaceRef)surface width:(uint32_t)w height:(uint32_t)h fmt:(uint32_t)f
+                      res:(BOOL)hasRes gmem:(BOOL)gmem draws:(uint32_t)draws pipe:(const char *)pipe
+{
+    if (!surface || _wkGlSurface) return;
+    if (a840diag::wkSnap().pxLogs.load(std::memory_order_relaxed) >= 16u) return;
+    CFRetain(surface);
+    _wkGlSurface = surface;
+    _wkGlW = w; _wkGlH = h; _wkGlFmt = f; _wkGlDraws = draws;
+    _wkGlRes = hasRes; _wkGlGmem = gmem;
+    if (pipe && pipe[0]) {
+        const size_t n = strnlen(pipe, sizeof(_wkGlPipe) - 1u);
+        std::memcpy(_wkGlPipe, pipe, n);
+        _wkGlPipe[n] = '\0';
+    } else {
+        _wkGlPipe[0] = '\0';
+    }
 }
 
 - (void)recordFailure:(A840RtStatus)status reason:(NSString *)reason
@@ -1585,6 +1607,10 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     std::vector<IOSurfaceRef> surfacesToRelease;
     [_changed lock];
     surfacesToRelease.swap(_usedIOSurfaces);
+    if (_wkGlSurface) {
+        CFRelease(_wkGlSurface);
+        _wkGlSurface = nullptr;
+    }
     [_changed unlock];
     for (IOSurfaceRef surf : surfacesToRelease) {
         IOSurfaceDecrementUseCount(surf);
@@ -1755,6 +1781,27 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
             error = a840_metal_error(status, @"Raw command buffer wait failed");
         } else {
             a840diag::noteWkCbDone(static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
+            if (_wkGlSurface) {
+                IOSurfaceRef s = _wkGlSurface;
+                _wkGlSurface = nullptr;
+                if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                    const uint8_t *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(s));
+                    const size_t bpr = IOSurfaceGetBytesPerRow(s);
+                    const size_t allocSz = IOSurfaceGetAllocSize(s);
+                    const size_t bpe = IOSurfaceGetBytesPerElement(s);
+                    if (base && bpe == 4u && _wkGlW > 0u && _wkGlH > 0u &&
+                        bpr >= (size_t)_wkGlW * 4u && allocSz >= bpr * (size_t)_wkGlH) {
+                        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+                        std::memcpy(&p0, base, 4u);
+                        std::memcpy(&p1, base + ((size_t)(_wkGlH / 4u) * bpr) + ((size_t)(_wkGlW / 4u) * 4u), 4u);
+                        std::memcpy(&p2, base + ((size_t)(_wkGlH / 2u) * bpr) + ((size_t)(_wkGlW / 2u) * 4u), 4u);
+                        a840diag::noteWkGlPixel(_wkGlW, _wkGlH, _wkGlFmt, _wkGlRes ? true : false,
+                                                _wkGlGmem ? true : false, _wkGlDraws, p0, p1, p2, _wkGlPipe);
+                    }
+                    (void)IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+                }
+                CFRelease(s);
+            }
             for (id<MTLDrawable> drawable in _drawables) {
                 [drawable present];
             }
