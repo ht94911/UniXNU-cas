@@ -388,7 +388,8 @@ uint32_t nezha_hfi_build_subscribe_psc(struct nezha_hfi_iface *iface, void *buf,
             return 0u;
         }
         if (!hfi_append_packet(iface, buf, cap, HFI_CMD_SUBSCRIBE_MODE,
-                               HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ARRAY, HFI_PORT_BITSTREAM,
+                               HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
+                               HFI_PAYLOAD_U32_ARRAY, HFI_PORT_BITSTREAM,
                                payload, (count + 1u) * (uint32_t)sizeof(uint32_t))) {
             return 0u;
         }
@@ -449,6 +450,8 @@ int nezha_hfi_parse_response(const void *raw, uint32_t bytes, struct nezha_hfi_p
         if (pkt->flags & HFI_FW_FLAGS_SESSION_ERROR) {
             ev->session_error = true;
             ev->session_error_type = pkt->type;
+            ev->session_error_id = pkt->packet_id;
+            ev->session_error_port = pkt->port;
         }
 
         switch (pkt->type) {
@@ -555,13 +558,15 @@ uint32_t nezha_iris_calc_bin_size(uint32_t codec_hfi, uint32_t width, uint32_t h
     if (yuv < min_yuv) {
         yuv = min_yuv;
     }
-    /* Upper bound across H.264 / HEVC / VP9 / AV1 (2 VPP pipes) */
-    sz = (codec_hfi == HFI_CODEC_DECODE_AV1) ? (yuv * 3u) : (yuv * 2u);
-    if (sz < 0x400000u) {
-        sz = 0x400000u;
+    /* Exact Linux iris_vpu_buffer.c size_h264d_hw_bin_buffer upper bound:
+     * HDR_RATIO (1) + RES_RATIO (3) = 4 * size_yuv (>= 5.40 MiB at 720p, >= 11.9 MiB at 1080p). */
+    (void)codec_hfi;
+    sz = yuv * 4u;
+    if (sz < 0x00600000u) {
+        sz = 0x00600000u;
     }
-    if (sz > 0x00800000u) {
-        sz = 0x00800000u;
+    if (sz > 0x00c00000u) {
+        sz = 0x00c00000u;
     }
     return align_up_u32(sz, 4096u);
 }
@@ -570,27 +575,35 @@ uint32_t nezha_iris_calc_line_size(uint32_t codec_hfi, uint32_t width, uint32_t 
 {
     uint32_t aw = align_up_u32(width ? width : 1920u, 128u);
     uint32_t ah = align_up_u32(height ? height : 1080u, 128u);
-    uint32_t sz = (aw + ah) * 512u;
+    uint32_t sz = (aw + ah) * 1024u;
     (void)codec_hfi;
-    if (sz < 0x200000u) {
-        sz = 0x200000u;
+    if (sz < 0x00400000u) {
+        sz = 0x00400000u;
     }
-    if (sz > 0x400000u) {
-        sz = 0x400000u;
+    if (sz > 0x00400000u) {
+        sz = 0x00400000u;
     }
     return align_up_u32(sz, 4096u);
 }
 
-uint32_t nezha_iris_calc_comv_size(uint32_t codec_hfi, uint32_t width, uint32_t height)
+uint32_t nezha_iris_calc_comv_size(uint32_t codec_hfi, uint32_t width, uint32_t height, uint32_t comv_count)
 {
-    uint32_t mbs = ((width + 15u) / 16u) * ((height + 15u) / 16u);
-    uint32_t sz = mbs * 192u;
+    /* Exact Linux iris_vpu_buffer.c hfi_buffer_comv_h264d() formula (strictly >= HEVC/H264). */
+    uint32_t mb_w = (width ? width : 1920u) + 15u;
+    uint32_t mb_h = (height ? height : 1080u) + 15u;
+    uint32_t col_zero_w, col_mv_w, col_zero_sz, colloc_sz, total;
     (void)codec_hfi;
-    if (sz < 0x100000u) {
-        sz = 0x100000u;
+    mb_w /= 16u;
+    mb_h /= 16u;
+    if (comv_count == 0u) comv_count = 4u;
+    col_zero_w = align_up_u32(mb_w << 2, 16u);
+    col_mv_w = align_up_u32(mb_w << 7, 16u);
+    col_zero_sz = align_up_u32(align_up_u32(col_zero_w * ((mb_h + 1u) >> 1), 64u) << 1, 512u);
+    colloc_sz = align_up_u32(align_up_u32(col_mv_w * ((mb_h + 1u) >> 1), 64u) << 1, 512u);
+    colloc_sz += col_zero_sz + 128u;
+    total = colloc_sz * comv_count + 512u;
+    if (total < 0x00100000u) {
+        total = 0x00100000u;
     }
-    if (sz > 0x200000u) {
-        sz = 0x200000u;
-    }
-    return align_up_u32(sz, 4096u);
+    return align_up_u32(total, 4096u);
 }

@@ -33,12 +33,12 @@ constexpr unsigned IrisBank = NezhaIrisVpuSmmuBank;
 constexpr unsigned IrisAsid = NezhaIrisVpuSmmuAsid;
 constexpr size_t   PageBytes = 4096;
 constexpr size_t   ChunkBytes = 2 * 1024 * 1024;  /* 2 MiB contiguous allocations */
-constexpr size_t   TablePages = 64;               /* 256 KiB page table pool (plenty for 55 MiB 4K leaves) */
+constexpr size_t   TablePages = 96;               /* 384 KiB page table pool (plenty for 71 MiB 4K leaves) */
 constexpr uint32_t FaultMask = 0xc00001feu;
 constexpr uint32_t FaultInterrupt = 1u << 6;
 
-/* Total chunks: UC=3M (1x3M), BITSTREAM=4M (2x2M), INTERNAL=16M (8x2M), OUTPUT=32M (16x2M) = 27 ranges */
-constexpr unsigned MaxRanges = 32;
+/* Total chunks: UC=3M (1x3M), BITSTREAM=4M (2x2M), INTERNAL=32M (16x2M), OUTPUT=32M (16x2M) = 35 ranges */
+constexpr unsigned MaxRanges = 48;
 
 struct DmaChunk {
     vm_offset_t va;

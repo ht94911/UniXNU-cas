@@ -58,6 +58,7 @@ extern "C" {
 #define HFI_PAYLOAD_U32_ENUM             0x00000009u
 #define HFI_PAYLOAD_32_PACKED            0x0000000au
 #define HFI_PAYLOAD_U32_ARRAY            0x0000000bu
+#define HFI_PAYLOAD_64_PACKED       0x0000000du
 
 /* ---- HFI Gen2 commands ---- */
 #define HFI_CMD_BEGIN                    0x01000000u
@@ -90,6 +91,9 @@ extern "C" {
 #define HFI_PROP_BITSTREAM_RESOLUTION    0x03000103u
 #define HFI_PROP_LINEAR_STRIDE_SCANLINE  0x03000104u
 #define HFI_PROP_CROP_OFFSETS            0x03000105u
+#define HFI_PROP_STAGE              0x0300010au
+#define HFI_PROP_PIPE               0x0300010bu
+#define HFI_BITMASK_FRAME_MBS_ONLY_FLAG 0x00000001u
 #define HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT 0x03000124u
 #define HFI_PROP_DEC_DEFAULT_HEADER      0x03000168u
 #define HFI_PROP_RAW_RESOLUTION          0x03000178u
@@ -220,6 +224,8 @@ struct nezha_hfi_parsed_events {
     bool     session_drain_done;
     bool     session_error;
     uint32_t session_error_type;
+    uint32_t session_error_id;
+    uint32_t session_error_port;
 
     bool     settings_change;
     uint32_t psc_width;
@@ -272,7 +278,7 @@ uint32_t nezha_iris_calc_nv12_scanlines(uint32_t height);
 uint32_t nezha_iris_calc_nv12_size(uint32_t width, uint32_t height);
 uint32_t nezha_iris_calc_bin_size(uint32_t codec_hfi, uint32_t width, uint32_t height);
 uint32_t nezha_iris_calc_line_size(uint32_t codec_hfi, uint32_t width, uint32_t height);
-uint32_t nezha_iris_calc_comv_size(uint32_t codec_hfi, uint32_t width, uint32_t height);
+uint32_t nezha_iris_calc_comv_size(uint32_t codec_hfi, uint32_t width, uint32_t height, uint32_t comv_count);
 
 #ifdef __cplusplus
 }

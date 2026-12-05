@@ -154,9 +154,9 @@
 #define NEZHA_IRIS_IOVA_UC_REGION   0x26000000ULL  /* 3 MiB: QTBL + 3 queues + 4K SFR */
 #define NEZHA_IRIS_IOVA_BITSTREAM   0x26400000ULL  /* 4 MiB: 2 x 2 MiB bitstream slots */
 #define NEZHA_IRIS_BITSTREAM_SIZE   0x00400000ULL
-#define NEZHA_IRIS_IOVA_INTERNAL    0x26800000ULL  /* 16 MiB: BIN/LINE/COMV/NON_COMV/PERSIST */
-#define NEZHA_IRIS_INTERNAL_SIZE    0x01000000ULL
-#define NEZHA_IRIS_IOVA_OUTPUT      0x28000000ULL  /* 32 MiB: NV12 DPB/output frame slots */
+#define NEZHA_IRIS_IOVA_INTERNAL    0x26800000ULL  /* 32 MiB: PERSIST/BIN/LINE/COMV/NON_COMV */
+#define NEZHA_IRIS_INTERNAL_SIZE    0x02000000ULL
+#define NEZHA_IRIS_IOVA_OUTPUT      0x29000000ULL  /* 32 MiB: NV12 DPB/output frame slots */
 #define NEZHA_IRIS_OUTPUT_SIZE      0x02000000ULL
 
 /* QTEE video CP boundaries (msm_vidc_mem_protect_video_regions_v2 + canoe_context_bank_table_v2) */
