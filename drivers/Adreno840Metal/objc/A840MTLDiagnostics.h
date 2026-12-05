@@ -158,6 +158,8 @@ inline void noteWkDraw(bool indexed, uint32_t count, uint32_t idxType)
     else s.drawCount.fetch_add(1u, std::memory_order_relaxed);
 }
 
+inline void reportText(const char *text);
+
 inline uint64_t wkMonoNs()
 {
     struct timespec ts{};
