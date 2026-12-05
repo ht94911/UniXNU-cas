@@ -1836,7 +1836,7 @@ static NSData *a840SanitizeMtlbForMissingTag(const uint8_t *file, size_t airLen,
         }
         if (!wroteVers) {
             const uint8_t hdr6[6] = {'V','E','R','S', 8u, 0u};
-            uint16_t vers[4] = {verMaj ? verMaj : 2u, verMin, verMaj ? verMaj : 2u, verMin};
+            const uint16_t maj = verMaj ? verMaj : static_cast<uint16_t>(2u); uint16_t vers[4] = {maj, verMin, maj, verMin};
             const uint8_t *vp = reinterpret_cast<const uint8_t *>(vers);
             rebuilt.insert(rebuilt.end(), hdr6, hdr6 + 6u);
             rebuilt.insert(rebuilt.end(), vp, vp + 8u);
