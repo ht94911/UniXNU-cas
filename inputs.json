@@ -1002,7 +1002,7 @@
     "source/device/package/input/NezhaLog.c": "d39af710f1c4083c3aa74ec7f3c6de5bc644fdf2cdc90ce79750096fc432186a",
     "source/device/package/ios27-root-owner-public.pem": "0afc03662d11ce57d705807de90f1c5491555280e56f300bb6e560af4513c1ad",
     "source/device/package/iris_vpu4/NezhaIrisHfiGen2.c": "1705a3374fae6d6a5d364887300ee9111846098c4005389df366e4ff40a54e51",
-    "source/device/package/iris_vpu4/NezhaIrisHfiGen2.h": "e896a2e975f7e1e9d4cdc6390dc8bb497c2bd1e0f112b8197df99cd21f0a32f2",
+    "source/device/package/iris_vpu4/NezhaIrisHfiGen2.h": "05f29f929fdfcb30b6018198313f29fe3b7ae31ebc5fe09e1a17beb59b062031",
     "source/device/package/iris_vpu4/NezhaIrisVpu4Clock.c": "39c5b485ef0b11c712928479154376aca3c13756146bf586d7075385a432781d",
     "source/device/package/iris_vpu4/NezhaIrisVpu4Clock.h": "cebf22ab72b015076861e206f38c976fdb2f884875c82771c9b3f5f2c604d0a9",
     "source/device/package/iris_vpu4/NezhaIrisVpu4Device.c": "2049184fd0a39271e9b5f8c4db81977dcfc8afbeb5776bd31f5ecd1dab522513",
