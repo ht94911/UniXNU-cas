@@ -1665,6 +1665,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     }
     if (sLock) (void)pthread_mutex_unlock(sLock);
     if (status != A840_RT_OK) {
+        a840diag::reportWkFault("sync", static_cast<int>(status),
+                                static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
         [self signalPendingEvents];
         [self releaseCommandSurfaces];
         [self publishCompletion:a840_metal_error(status, @"YCbCr compute submission failed")];
@@ -1748,6 +1750,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         [A840MTLTexture bumpYcbcrCommitEpoch];
         [self signalPendingEvents];
         if (status != A840_RT_OK) {
+            a840diag::reportWkFault("wait", static_cast<int>(status),
+                                    static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
             error = a840_metal_error(status, @"Raw command buffer wait failed");
         } else {
             for (id<MTLDrawable> drawable in _drawables) {
@@ -1826,6 +1830,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         }
         if (submitLock) (void)pthread_mutex_unlock(submitLock);
         if (status != A840_RT_OK) {
+            a840diag::reportWkFault("sub", static_cast<int>(status),
+                                    static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
             [self signalPendingEvents];
             [self releaseCommandSurfaces];
             [self publishCompletion:a840_metal_error(status, @"Raw command buffer submission failed")];
@@ -1877,6 +1883,8 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
     if (status == A840_RT_OK) status = a840_rt_cb_get_wait_info(_native, &waitInfo);
     if (sLock) (void)pthread_mutex_unlock(sLock);
     if (status != A840_RT_OK) {
+        a840diag::reportWkFault("sync", static_cast<int>(status),
+                                static_cast<uint32_t>(a840_rt_cb_used_dwords(_native)));
         [self signalPendingEvents];
         [self releaseCommandSurfaces];
         [self publishCompletion:a840_metal_error(status, @"Raw command buffer submission failed")];

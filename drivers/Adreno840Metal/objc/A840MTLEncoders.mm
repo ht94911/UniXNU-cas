@@ -1273,6 +1273,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const uint32_t gx = nonuniform ? (uint32_t)(((uint64_t)x + lx - 1u) / lx) : x;
         const uint32_t gy = nonuniform ? (uint32_t)(((uint64_t)y + ly - 1u) / ly) : y;
         const uint32_t gz = nonuniform ? (uint32_t)(((uint64_t)z + lz - 1u) / lz) : z;
+        a840diag::noteWkCompute(gx, gy, gz);
         const auto status = a840_rt_compute_dispatch_threadgroups(_native, gx, gy, gz);
         if (status != A840_RT_OK) {
             [cb recordFailure:status reason:@"cs_dispatch"];
@@ -3165,7 +3166,10 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
     draw.instance_count = (uint32_t)instances;
     draw.first_vertex = (uint32_t)start;
     draw.first_instance = (uint32_t)base;
-    if (count && instances) [self emitDraw:draw];
+    if (count && instances) {
+        a840diag::noteWkDraw(false, draw.count, 0u);
+        [self emitDraw:draw];
+    }
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count
                     indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer
@@ -3208,6 +3212,7 @@ static uint8_t a840MapStoreAction(MTLStoreAction action)
     draw.index_capacity = (uint32_t)((indexBuffer.length - offset) / (NSUInteger)encodedType);
     draw.index_buffer = buffer;
     draw.index_offset = offset;
+    a840diag::noteWkDraw(true, draw.count, static_cast<uint32_t>(draw.index_type));
     [self emitDraw:draw];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer

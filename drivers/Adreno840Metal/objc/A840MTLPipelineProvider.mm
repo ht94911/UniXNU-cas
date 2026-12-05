@@ -774,7 +774,54 @@ static void a840EncodeDummyTexDescriptor(A840RtDevice *rt, uint64_t zeroVa,
     tin.swizzle[1] = A840_SWIZZLE_ZERO;
     tin.swizzle[2] = A840_SWIZZLE_ZERO;
     tin.swizzle[3] = A840_SWIZZLE_ONE;
-    (void)a840_encode_tex_const(&tin, outWords);
+    const A840EmitStatus est = a840_encode_tex_const(&tin, outWords);
+    if (est != A840_EMIT_OK) {
+        outWords[0] = static_cast<uint32_t>(zeroVa);
+        outWords[1] = static_cast<uint32_t>(zeroVa >> 32u) |
+                      (A840_TEX_2D << A840_TEX_1_TYPE_SHIFT) | (1u << A840_TEX_1_DEPTH_SHIFT);
+        outWords[2] = 1u | (1u << A840_TEX_2_HEIGHT_SHIFT);
+        outWords[3] = A840_FMT6_8_8_8_8_UNORM | (A840_WZYX << A840_TEX_3_SWAP_SHIFT);
+        static std::atomic<uint32_t> sDummyFail{0u};
+        if (sDummyFail.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+            char msg[96] = {};
+            snprintf(msg, sizeof(msg), "A840VAGUARD dummy_enc fail st=%d va=%llx",
+                     static_cast<int>(est), static_cast<unsigned long long>(zeroVa));
+            a840diag::reportText(msg);
+        }
+    }
+}
+
+/* Wave 42: persistent 4 KiB guard descriptor table (64 valid 64B dummy descriptors backed by
+ * zero_page_va) so inactive SP_GFX/CS_BINDLESS_BASE[0..4] slots NEVER hold 0x0 AND never point
+ * to an all-zero page whose fetched descriptor would have tex_va=0x0 -> FAR=0! */
+static A840RtBuffer *a840GetDummyDescTableBo(A840RtDevice *rt)
+{
+    if (!rt) return nullptr;
+    static std::mutex sLock;
+    static std::unordered_map<uint64_t, A840RtBuffer *> sByDev;
+    std::lock_guard<std::mutex> hold(sLock);
+    auto it = sByDev.find(rt->device_id);
+    if (it != sByDev.end() && it->second && it->second->gpu_va != 0u) {
+        return it->second;
+    }
+    A840RtBufferDesc desc{};
+    desc.size_bytes = 4096u;
+    desc.alignment = 4096u;
+    desc.usage_flags = A840_BUF_USAGE_READ | A840_BUF_USAGE_CPU_VISIBLE;
+    A840RtBuffer *bo = nullptr;
+    if (a840_rt_buffer_create(rt, &desc, &bo) != A840_RT_OK || !bo || !bo->cpu_ptr || bo->gpu_va == 0u) {
+        if (bo) a840_rt_buffer_release(bo);
+        return nullptr;
+    }
+    const uint64_t zp = rt->zero_page_va != 0u ? rt->zero_page_va : bo->gpu_va;
+    uint32_t dummyWords[A840_TEX_CONST_DWORDS];
+    a840EncodeDummyTexDescriptor(rt, zp, dummyWords);
+    auto *dst = static_cast<uint8_t *>(bo->cpu_ptr);
+    for (size_t off = 0u; off + 64u <= 4096u; off += 64u) {
+        std::memcpy(dst + off, dummyWords, sizeof(dummyWords));
+    }
+    sByDev[rt->device_id] = bo;
+    return bo;
 }
 
 static bool a840GuardTexDescriptor(A840RtDevice *rt, const char *label, uint32_t slot,
@@ -5498,20 +5545,27 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                                           outRes:&idRes]) {
             return A840_RT_OOM;
         }
-        if (idRes.activeSetCount > 0u) {
+        {
+            A840RtBuffer *dummyBo = a840GetDummyDescTableBo(plan->rtDevice);
+            A840RtBuffer *fallbackBo = dummyBo ? dummyBo : idRes.descBo;
             A840RtBuffer *setBos[ADRENO_COMPILE_MAX_BIND_SETS] = {};
             uint64_t setOffsets[ADRENO_COMPILE_MAX_BIND_SETS] = {};
-            for (uint32_t s = 0u; s < idRes.activeSetCount; ++s) {
-                if (idRes.setActive[s]) {
+            uint32_t sMask = 0u;
+            for (uint32_t s = 0u; s < ADRENO_COMPILE_MAX_BIND_SETS; ++s) {
+                if (s < idRes.activeSetCount && idRes.setActive[s]) {
                     setBos[s] = idRes.descBo;
                     setOffsets[s] = idRes.setOffsets[s];
+                    sMask |= (1u << s);
                 } else {
-                    setBos[s] = idRes.descBo;
+                    setBos[s] = fallbackBo;
                     setOffsets[s] = 0u;
                 }
             }
-            const auto st = a840_rt_compute_set_bindless(encoder, idRes.activeSetCount, setBos, setOffsets);
-            if (st != A840_RT_OK) return st;
+            a840diag::noteWkBind(plan->debugLabel.c_str(), true, true, sMask, 0u);
+            if (fallbackBo) {
+                const auto st = a840_rt_compute_set_bindless(encoder, ADRENO_COMPILE_MAX_BIND_SETS, setBos, setOffsets);
+                if (st != A840_RT_OK) return st;
+            }
         }
         const A840CompiledStage &stage = plan->stages[0];
         const A840Ir3StageIoInfo &io = plan->ioInfo[0];
@@ -5546,18 +5600,23 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     if (!descBo) return A840_RT_OOM;
 
     const A840BindingPlan &bp = plan->bindingPlan;
+    A840RtBuffer *dummyBo = a840GetDummyDescTableBo(plan->rtDevice);
     A840RtBuffer *setBos[ADRENO_COMPILE_MAX_BIND_SETS] = {};
     uint64_t setOffsets[ADRENO_COMPILE_MAX_BIND_SETS] = {};
-    uint32_t activeSets = 0u;
+    uint32_t sMask = 0u;
     for (uint32_t s = 0u; s < ADRENO_COMPILE_MAX_BIND_SETS; ++s) {
         if (bp.sets[s].table_bytes > 0u) {
             setBos[s] = descBo;
             setOffsets[s] = descOff + bp.sets[s].base_offset_bytes;
-            activeSets = s + 1u;
+            sMask |= (1u << s);
+        } else {
+            setBos[s] = dummyBo ? dummyBo : descBo;
+            setOffsets[s] = dummyBo ? 0u : descOff;
         }
     }
-    if (activeSets > 0u) {
-        const auto st = a840_rt_compute_set_bindless(encoder, activeSets, setBos, setOffsets);
+    a840diag::noteWkBind(plan->debugLabel.c_str(), true, false, sMask, 0u);
+    {
+        const auto st = a840_rt_compute_set_bindless(encoder, ADRENO_COMPILE_MAX_BIND_SETS, setBos, setOffsets);
         if (st != A840_RT_OK) return st;
     }
 
@@ -5642,23 +5701,31 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
                                       nonuniform:NO outRes:&idRes]) {
             return A840_RT_OOM;
         }
-        if (idRes.activeSetCount > 0u) {
+        {
+            A840RtBuffer *dummyBo = a840GetDummyDescTableBo(plan->rtDevice);
+            if (dummyBo) (void)a840_rt_render_retain_buffer(encoder, dummyBo);
+            const uint64_t dummyVa = dummyBo ? dummyBo->gpu_va
+                                             : (idRes.descBo ? idRes.descBo->gpu_va : 0u);
             uint64_t setVas[ADRENO_COMPILE_MAX_BIND_SETS] = {};
-            const uint64_t zeroVa = (plan->rtDevice && plan->rtDevice->zero_page_va != 0u) ? plan->rtDevice->zero_page_va : 0u;
-            for (uint32_t s = 0u; s < idRes.activeSetCount; ++s) {
-                if (idRes.setActive[s]) {
+            uint32_t sMask = 0u;
+            for (uint32_t s = 0u; s < ADRENO_COMPILE_MAX_BIND_SETS; ++s) {
+                if (s < idRes.activeSetCount && idRes.setActive[s]) {
                     setVas[s] = a840GuardGpuVa(plan->rtDevice, plan->debugLabel.c_str(), "set_va", s,
-                                               idRes.descBo->gpu_va + idRes.setOffsets[s], zeroVa);
+                                               idRes.descBo->gpu_va + idRes.setOffsets[s], dummyVa);
+                    sMask |= (1u << s);
                 } else {
-                    setVas[s] = zeroVa;
+                    setVas[s] = dummyVa;
                 }
             }
-            const auto est = a840_gfx_sds_emit_bindless(&sdsCs, idRes.activeSetCount, setVas);
-            if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
-            /* sys029 (Mesa a6xx.xml:4954): A8XX moved gfx bindless invalidation to 0xab08. */
-            const uint32_t blInv = 0xffu;
-            const auto invSt = a840_cs_emit_pkt4(&sdsCs, A840_REG_SP_GFX_BINDLESS_INVALIDATE, &blInv, 1u);
-            if (invSt != A840_EMIT_OK) return a840_rt_status_from_emit(invSt);
+            a840diag::noteWkBind(plan->debugLabel.c_str(), false, true, sMask, plan->vfdInputCount);
+            if (dummyVa != 0u || sMask != 0u) {
+                const auto est = a840_gfx_sds_emit_bindless(&sdsCs, ADRENO_COMPILE_MAX_BIND_SETS, setVas);
+                if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
+                /* sys029 (Mesa a6xx.xml:4954): A8XX moved gfx bindless invalidation to 0xab08. */
+                const uint32_t blInv = 0xffu;
+                const auto invSt = a840_cs_emit_pkt4(&sdsCs, A840_REG_SP_GFX_BINDLESS_INVALIDATE, &blInv, 1u);
+                if (invSt != A840_EMIT_OK) return a840_rt_status_from_emit(invSt);
+            }
         }
         if (plan->vfdInputCount > 0u) {
             const auto vfdSt = [self emitVfdForPlan:plan encoder:encoder vertexBindings:vertex
@@ -5798,16 +5865,22 @@ static uint32_t a840AlignConstlenForPush(uint32_t rawConstlenVec4,
     if (!descBo) return A840_RT_OOM;
 
     const A840BindingPlan &bp = plan->bindingPlan;
+    A840RtBuffer *dummyBo = a840GetDummyDescTableBo(plan->rtDevice);
+    if (dummyBo) (void)a840_rt_render_retain_buffer(encoder, dummyBo);
+    const uint64_t dummyVa = dummyBo ? dummyBo->gpu_va : (descBo->gpu_va + descOff);
     uint64_t setVas[ADRENO_COMPILE_MAX_BIND_SETS] = {};
-    uint32_t activeSets = 0u;
+    uint32_t sMask = 0u;
     for (uint32_t s = 0u; s < ADRENO_COMPILE_MAX_BIND_SETS; ++s) {
         if (bp.sets[s].table_bytes > 0u) {
             setVas[s] = descBo->gpu_va + descOff + bp.sets[s].base_offset_bytes;
-            activeSets = s + 1u;
+            sMask |= (1u << s);
+        } else {
+            setVas[s] = dummyVa;
         }
     }
-    if (activeSets > 0u) {
-        const auto est = a840_gfx_sds_emit_bindless(&sdsCs, activeSets, setVas);
+    a840diag::noteWkBind(plan->debugLabel.c_str(), false, false, sMask, plan->vfdInputCount);
+    {
+        const auto est = a840_gfx_sds_emit_bindless(&sdsCs, ADRENO_COMPILE_MAX_BIND_SETS, setVas);
         if (est != A840_EMIT_OK) return a840_rt_status_from_emit(est);
         const uint32_t blInv = 0xffu;
         const auto invSt = a840_cs_emit_pkt4(&sdsCs, A840_REG_SP_GFX_BINDLESS_INVALIDATE, &blInv, 1u);

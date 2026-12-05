@@ -80,6 +80,81 @@ inline bool isIconServicesProcess()
     return sIsIco;
 }
 
+inline bool isWebKitGpuProcess()
+{
+    static bool sIsWk = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *pn = getprogname();
+        sIsWk = (pn && strstr(pn, "WebKit.GPU") != nullptr);
+    });
+    return sIsWk;
+}
+
+struct WebKitFaultSnap {
+    std::atomic<uint32_t> opKind{0u};   /* 1=draw, 2=idxDraw, 3=compute, 4=blit */
+    std::atomic<uint32_t> isId{0u};
+    std::atomic<uint32_t> setsMask{0u};
+    std::atomic<uint32_t> vfdCount{0u};
+    std::atomic<uint32_t> drawCount{0u};
+    std::atomic<uint32_t> idxCount{0u};
+    std::atomic<uint32_t> compCount{0u};
+    std::atomic<uint32_t> blitCount{0u};
+    std::atomic<uint32_t> lastCount{0u};
+    std::atomic<uint32_t> lastIdxType{0u};
+    std::atomic<uint32_t> faultLogs{0u};
+    char lastPipe[48] = {};
+};
+
+inline WebKitFaultSnap &wkSnap()
+{
+    static WebKitFaultSnap s;
+    return s;
+}
+
+inline void noteWkBind(const char *label, bool isCompute, bool isId, uint32_t setsMask, uint32_t vfdCount)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    s.isId.store(isId ? 1u : 0u, std::memory_order_relaxed);
+    s.setsMask.store(setsMask, std::memory_order_relaxed);
+    s.vfdCount.store(vfdCount, std::memory_order_relaxed);
+    if (isCompute) s.opKind.store(3u, std::memory_order_relaxed);
+    if (label && label[0]) {
+        const size_t n = strnlen(label, sizeof(s.lastPipe) - 1u);
+        memcpy(s.lastPipe, label, n);
+        s.lastPipe[n] = '\0';
+    }
+}
+
+inline void noteWkDraw(bool indexed, uint32_t count, uint32_t idxType)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    s.opKind.store(indexed ? 2u : 1u, std::memory_order_relaxed);
+    s.lastCount.store(count, std::memory_order_relaxed);
+    s.lastIdxType.store(idxType, std::memory_order_relaxed);
+    if (indexed) s.idxCount.fetch_add(1u, std::memory_order_relaxed);
+    else s.drawCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+inline void noteWkCompute(uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    s.opKind.store(3u, std::memory_order_relaxed);
+    s.lastCount.store(gx * gy * gz, std::memory_order_relaxed);
+    s.compCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+inline void noteWkBlit()
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    s.opKind.store(4u, std::memory_order_relaxed);
+    s.blitCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
 struct LastRenderPassSnap {
     std::atomic<uint32_t> seq{0u};
     std::atomic<uint32_t> width{0u};
@@ -145,6 +220,31 @@ inline void reportText(const char *text)
     }
     const unsigned row = gTextRow.fetch_add(1u, std::memory_order_relaxed) % 32u;
     reportTableRow(port, row, text);
+}
+
+inline void reportWkFault(const char *where, int status, uint32_t usedDw)
+{
+    if (__builtin_expect(!isWebKitGpuProcess(), 1)) return;
+    auto &s = wkSnap();
+    const uint32_t n = s.faultLogs.fetch_add(1u, std::memory_order_relaxed);
+    if (n >= 8u) return;
+    const auto &rp = lastRenderPass();
+    char msg[128] = {};
+    snprintf(msg, sizeof(msg),
+             "A840WK_FAULT %s st=%d dw=%u op=%u id=%u sm=%x vf=%u d=%u/%u c=%u rt=%ux%u:%u %.22s",
+             where ? where : "?", status, usedDw,
+             s.opKind.load(std::memory_order_relaxed),
+             s.isId.load(std::memory_order_relaxed),
+             s.setsMask.load(std::memory_order_relaxed),
+             s.vfdCount.load(std::memory_order_relaxed),
+             s.drawCount.load(std::memory_order_relaxed),
+             s.idxCount.load(std::memory_order_relaxed),
+             s.compCount.load(std::memory_order_relaxed),
+             rp.width.load(std::memory_order_relaxed),
+             rp.height.load(std::memory_order_relaxed),
+             rp.fmt.load(std::memory_order_relaxed),
+             s.lastPipe[0] ? s.lastPipe : "?");
+    reportText(msg);
 }
 
 inline void recordMissingSelector(const char *clsName, const char *selName)
