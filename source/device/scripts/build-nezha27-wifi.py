@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 import tarfile
 import tomllib
 import urllib.request
@@ -100,7 +101,7 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
 
     lin_dst = mod / 'deps/linux'
     shutil.copytree(lin_src, lin_dst, ignore=shutil.ignore_patterns('.git', '.checked-out'))
-    subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
+    subprocess.run(['patch', '-t', '-N', '-F', '0', '-p1', '-i',
                     str(ath_kit / 'upstream-peach-linux-7.0.14.patch')], cwd=lin_dst, check=True)
 
     shutil.copytree(fb_src, mod / 'deps/freebsd', ignore=shutil.ignore_patterns('.git', '.checked-out'))
@@ -110,7 +111,7 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
 
     (mod / 'out').mkdir(exist_ok=True)
     (mod / 'tools/fetch-sources.py').write_text('import sys\nprint("offline verified ok")\n')
-    subprocess.run(['bash', str(mod / 'tools/prepare.sh')], check=True)
+    subprocess.run(['bash', str(mod / 'tools/prepare.sh')], env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'), check=True)
 
     # Apply Elden/Jerry Peach HW2.0 runtime fixes
     sys.path.insert(0, str(ath_kit))
@@ -370,7 +371,7 @@ def build_ath12k_objects(mod: Path, out: Path, llvm: Path) -> list:
         '_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',
         '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get',
         '_nw_wifi_set_platform', '_nw_wifi_platform_shutdown',
-        '_nw_wifi_awdl_probe_set', '_nw_wifi_awdl_set_ops', '_nw_wifi_awdl_tx_data',
+        '_nw_wifi_awdl_probe_set', '_nw_wifi_awdl_set_ops', '_nw_wifi_awdl_tx_data', '_nw_wifi_awdl_tx_eth', '_nw_wifi_awdl_service_req', '_nw_wifi_awdl_get_channel',
         '_nw_wifi_awdl_add_service', '_nw_wifi_awdl_remove_service',
         '_nw_wifi_awdl_set_election', '_nw_wifi_awdl_set_sync_params',
         '_nw_wifi_awdl_get_peers', '_nw_wifi_awdl_get_stats', '_nw_wifi_awdl_get_chanseq',

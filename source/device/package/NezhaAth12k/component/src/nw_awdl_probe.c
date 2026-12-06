@@ -1647,3 +1647,11 @@ void nw_awdl_probe_step(struct ieee80211_hw *hw)
 }
 
 #endif /* !NW_AWDL_HOST_TEST */
+
+void nw_wifi_awdl_get_channel(uint32_t *ch, uint32_t *flags)
+{
+	if (ch)
+		*ch = NW_AWDL_CH_2G_6;
+	if (flags)
+		*flags = NW_AWDL_FLAGS_2G;
+}

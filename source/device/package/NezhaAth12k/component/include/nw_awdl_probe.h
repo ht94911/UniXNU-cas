@@ -28,6 +28,13 @@ extern uint8_t nw_awdl_probe_busy;
 #define NW_AWDL_CMD_SCREEN_ON  0x101
 #define NW_AWDL_CMD_PM_SUSPEND 0x102
 #define NW_AWDL_CMD_PM_RESUME  0x103
+#define NW_AWDL_CMD_DEMAND_PULSE 0x104
+#define NW_AWDL_CMD_OPER_ON      0x105
+#define NW_AWDL_CMD_OPER_OFF     0x106
+#define NW_AWDL_CMD_ALWAYS_ON    0x107
+#define NW_AWDL_CH_2G_6          6u
+#define NW_AWDL_FLAGS_2G         0x18u
+void nw_wifi_awdl_get_channel(uint32_t *ch, uint32_t *flags);
 void nw_wifi_awdl_probe_set(int enabled);
 void nw_wifi_awdl_set_ops(const struct nw_awdl_ops *ops);
 int nw_wifi_awdl_tx_eth(const uint8_t *eth, uint32_t eth_len);

@@ -20,7 +20,7 @@ for name, targets in patches:
         if destination.is_symlink():
             destination.unlink()
             destination.write_bytes(inputs[target])
-    subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", str(patch)], cwd=tree, check=True)
+    subprocess.run(["patch", "-t", "-N", "-F", "0", "-p1", "-i", str(patch)], cwd=tree, check=True)
     for target in targets:
         original = root / "deps/linux/drivers/net/wireless/ath/ath12k" / target
         records.append({"patch": name, "target": target,

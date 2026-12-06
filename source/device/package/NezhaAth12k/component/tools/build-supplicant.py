@@ -23,7 +23,7 @@ if prev_config_sha != config_sha:
     shutil.rmtree(output, ignore_errors=True)
 output.mkdir(exist_ok=True)
 (output / "report.json").unlink(missing_ok=True)
-compiler = shutil.which("clang")
+compiler = subprocess.check_output(["xcrun", "-f", "clang"], text=True).strip() if args.target in ("ios", "macos") else shutil.which("clang")
 if not compiler: raise SystemExit("clang is required")
 flags = ["-O2", "-g", "-Wall", "-MMD", "-Werror=implicit-function-declaration",
          "-I" + str(root / "include"), "-I" + str(root / "userspace"),

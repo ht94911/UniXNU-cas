@@ -84,9 +84,9 @@ extern "C" void nd6_cache_lladdr(ifnet_t ifp, struct in6_addr *from, char *lladd
 extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" int boot_kthread_report(const char *name, char *out, unsigned size);   // BootUiTraceProbe.c
 extern "C" unsigned boot_cpu_kick(char *out, unsigned size);                      // BootUiTraceProbe.c
-extern "C" volatile uint32_t pagani_screen_state __attribute__((weak_import));
-extern "C" uint32_t adreno830_screen_off(void) __attribute__((weak_import));
-extern "C" void elden_pm_extend_dark_wake(uint32_t ms) __attribute__((weak_import));
+extern "C" __attribute__((weak)) volatile uint32_t pagani_screen_state = 0;
+extern "C" __attribute__((weak, noinline)) uint32_t adreno830_screen_off(void) { return 0; }
+extern "C" __attribute__((weak, noinline)) void elden_pm_extend_dark_wake(uint32_t) {}
 extern "C" __attribute__((weak, noinline)) void elden_bind_ncc0(unsigned) {}
 
 namespace {

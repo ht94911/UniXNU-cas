@@ -17,7 +17,7 @@ for target, source in inputs.items():
     destination.write_bytes(contents)
     records.append({"source": source, "target": target, "input_sha256": hashlib.sha256(contents).hexdigest()})
 patch = root / "tools/patches/linux-completion-workqueues.patch"
-subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1", "-i", str(patch)], cwd=out, check=True)
+subprocess.run(["patch", "-t", "-N", "-F", "0", "-p1", "-i", str(patch)], cwd=out, check=True)
 for record in records: record["output_sha256"] = hashlib.sha256((out / record["target"]).read_bytes()).hexdigest()
 destination = root / "out/mhi-src/init.c"
 destination.unlink(missing_ok=True); destination.symlink_to(out / "mhi-init.c")
