@@ -1,7 +1,7 @@
-name: nezha Unified Main001 (All Subsystems) native
+name: nezha Unified Main030 (PureNativeMetalV2 KMD+IrisVPU4) native
 on:
   push:
-    branches: [codex/ios27-main-unified001-20261203]
+    branches: [codex/ios27-main-unified030-20261206]
   workflow_dispatch:
 permissions:
   contents: read

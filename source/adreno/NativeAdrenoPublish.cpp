@@ -25,6 +25,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoPerf.h"
 #include "NativeAdrenoSubmitDiagnostic.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoPool.h"
