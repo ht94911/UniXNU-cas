@@ -66,7 +66,6 @@ static bool isRenderServer(const char *name,size_t size) {return !strncmp(name,k
 extern "C" volatile uint32_t native_adreno_table_switches[8];
 extern "C" volatile uint32_t native_adreno_map_fail[7][2];
 extern "C" volatile uint64_t native_adreno_import_diag[10];
-extern "C" bool native_gpu_trace_enabled();
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
 extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
 
