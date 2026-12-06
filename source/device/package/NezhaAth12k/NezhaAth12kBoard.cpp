@@ -33,6 +33,8 @@ extern "C" {
 
 #include "adreno/ArmSmmu4KStreams.h"
 #include "NezhaWifiPlatform.h"
+#include "NezhaWifiRegistry.h"
+#include "qcom/PeachApple80211.h"
 #include "../NezhaJointResources.h"
 #include <Sm8850ResourcesNative.h>
 #include "../bluetooth27/NezhaWcnPower.h"
@@ -1331,6 +1333,14 @@ static void wifi_thread(void *, wait_result_t)
 
 /* ---------------- Board hooks exported to Ath12kWifi & WifiNet.cpp ---------------- */
 
+extern "C" void peach_wlan_registry_state(NezhaWifiRegistryState *s)
+{
+    if (s) memset(s, 0, sizeof(*s));
+}
+extern "C" void peach_apple80211_observation(PeachAppleObservation *o)
+{
+    if (o) memset(o, 0, sizeof(*o));
+}
 extern "C" int elden_wifi_runtime_bind(void *) { return 0; }
 extern "C" int elden_wifi_runtime_unbind(void *) { return 0; }
 

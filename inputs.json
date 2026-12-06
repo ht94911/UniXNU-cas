@@ -238,7 +238,7 @@
     "source/device/package/NezhaAth12k/DmaArena.h": "c6736a8a33f015c4948b96e3d1073aec57134faa0de5d77c10ed39e1d73dbc4a",
     "source/device/package/NezhaAth12k/InitTracePatch.py": "f84399c26ce0402c4140b97f0d1b58b33f033ca9a82d4a1ec362a76949927925",
     "source/device/package/NezhaAth12k/MhiReadPatch.py": "cbede5a62c13c545fd301327d3933e5e0b3555c1d05272af73d44bcc1b685604",
-    "source/device/package/NezhaAth12k/NezhaAth12kBoard.cpp": "ec0e4a08131dee7f7b574f77a7ba087386485cb11cd52f0e22e6e8878929baa2",
+    "source/device/package/NezhaAth12k/NezhaAth12kBoard.cpp": "ad4c11880b06b903c2cdaeadee859bae8a18ea77c41b5eba2701ff49cf3e7f7e",
     "source/device/package/NezhaAth12k/PciLifecyclePatch.py": "2f2b1146f0f3c0ffdc1a207747306c4083c306da4f53f23cc0ff18d4b6132423",
     "source/device/package/NezhaAth12k/PciMsi.inc": "fec963485dfe33109638cfb6fb88a02387876e383a48d75e610bba50ba889062",
     "source/device/package/NezhaAth12k/PciMsiPatch.py": "3feaec4cdf9d51dc43461960c16051939bf037bd45682ee33af1e3d61e5a9c57",
