@@ -77,6 +77,7 @@ static PeachHtt wifi_htt;
 static PeachWmi wifi_wmi;
 static PeachSrng wifi_srng[PeachSrngKinds];
 static PeachHttRing wifi_rxmac[2];
+static PeachSrng wifi_rxexc_pdev2;
 static unsigned wifi_rxmac_count;
 static PeachRx wifi_rx;
 static PeachTx wifi_tx;
@@ -963,7 +964,11 @@ static int wifi_setup_rxmac(void)
     enum { entries = 4096, bytes = entries * 8 + 128 };
     /* Peach v2 single_pdev_only targets have 2 MAC buffer rings (pdev 1=2.4G,
      * pdev 2=5G/6G) when DBS PHYs are advertised in SERVICE_READY_EXT. */
-    wifi_rxmac_count = 1; /* keep pdev 1 RXMAC/config_rx while testing DBS HW_MODE + SoC chainmasks */
+    int htt_pdev2 = 0;
+    (void)PE_parse_boot_argn("nezha_wifi_htt_pdev2", &htt_pdev2, sizeof(htt_pdev2));
+    wifi_rxmac_count = (htt_pdev2 == 1 && (wifi_wmi.valid_pdevs & (1u << 2))) ? 2 : 1;
+    if (wifi_rxmac_count >= 2)
+        printf("NEZHA WIFI: nezha_wifi_htt_pdev2=1 enabling pdev 2 RXMAC+RXDMA_DST\n");
     PeachMhiDma memory;
     WIFI_TRY(wifi_allocate_dma(NULL, bytes * wifi_rxmac_count, &memory));
     memset(memory.bytes, 0, bytes * wifi_rxmac_count);
@@ -994,6 +999,12 @@ static int wifi_setup_srng(void)
     if (!err) err = wifi_setup_rxmac();
     if (!err) err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxException], &wifi_htt,
         wifi_wmi.radio.pdev, 7, PeachHttHwToSw);
+    if (!err && wifi_rxmac_count >= 2) {
+        PeachMhiDma emem;
+        err = wifi_allocate_dma(NULL, peach_srng_bytes(PeachSrngRxException, 128), &emem);
+        if (!err) err = peach_srng_prepare(&wifi_rxexc_pdev2, PeachSrngRxException, 128, emem, &wifi_srng_ops);
+        if (!err) err = peach_srng_start_lmac(&wifi_rxexc_pdev2, &wifi_htt, 2, 7, PeachHttHwToSw);
+    }
     if (err) {
         printf("NEZHA WIFI: HTT SRING_SETUP failed %d, pdev %u ring %u status %#x message %#x\n",
             err, wifi_htt.setup_pdev, wifi_htt.setup_id, wifi_htt.setup_status, wifi_htt.last_message);
@@ -1634,7 +1645,7 @@ static int wifi_restart_mission(PeachMhiDma calibration)
     memset(&wifi_ce, 0, sizeof(wifi_ce)); memset(&wifi_htc, 0, sizeof(wifi_htc));
     memset(&wifi_htt, 0, sizeof(wifi_htt)); memset(&wifi_wmi, 0, sizeof(wifi_wmi));
     memset(wifi_srng, 0, sizeof(wifi_srng));
-    memset(wifi_rxmac, 0, sizeof(wifi_rxmac)); wifi_rxmac_count = 0;
+    memset(wifi_rxmac, 0, sizeof(wifi_rxmac)); memset(&wifi_rxexc_pdev2, 0, sizeof(wifi_rxexc_pdev2)); wifi_rxmac_count = 0;
     memset(&wifi_rx, 0, sizeof(wifi_rx)); memset(&wifi_tx, 0, sizeof(wifi_tx));
     memset(&wifi_station, 0, sizeof(wifi_station));
     return wifi_mission_start(calibration);

@@ -681,8 +681,8 @@ static size_t build_init(PeachWmi *w)
     R(14, 2); R(15, 1); R(16, 1); /* Ethernet decap, one scan, beacon miss */
     R(29, 256); R(30, w->max_fragments > 10 ? 10 : w->max_fragments);
     R(44, 1u << 30 | 1u << 10); /* IPA disabled; native 20-bit TX MSDU IDs */
-    R(54, 1); R(63, 1); R(69, 1u << 4); R(81, 1);
-    R(82, w->dbs_hw_mode_valid ? 2u : 1u); /* pdev IDs, REG_CC_EXT, dual-PHY radio budget */
+    R(54, 1); R(63, 1); R(81, 1);
+    R(82, w->dbs_hw_mode_valid ? 2u : 1u); /* pdev IDs, dual-PHY radio budget (keep 0x3a001 reg) */
     /* Native EAPOL uses TCL TX_NOTIFY=3. Its firmware path must first be
      * enabled by NOTIFY_FRAME_CONFIG_ENABLE (flags2 bit14), as in the
      * captured native INIT (0x013040e0) and wmi_copy_resource_config.
