@@ -93,3 +93,80 @@ int nezha_wifi_firmware_pread(const char *name, uint64_t offset, void *out, size
     }
     return ENOENT;
 }
+
+static uint8_t *tmel_bytes;
+static size_t tmel_length;
+static const uint8_t tmel_expected_sha256[32] = {
+    0xd1, 0x30, 0x68, 0xf9, 0x80, 0x72, 0xe7, 0xdb,
+    0xce, 0xe9, 0x92, 0x5c, 0x67, 0xbf, 0x82, 0xb8,
+    0xc6, 0x64, 0x67, 0x58, 0x04, 0x1a, 0x61, 0xeb,
+    0x66, 0x7c, 0x47, 0xc5, 0x00, 0x80, 0x0f, 0xf1,
+};
+
+static int load_tmel(void)
+{
+    if (tmel_bytes && tmel_length) return 0;
+    char path[160];
+    if (snprintf(path, sizeof(path), "%s/tmel_peach_20.elf", NEZHA_WIFI_FIRMWARE_ROOT) >= (int)sizeof(path))
+        return EINVAL;
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t file = NULLVP;
+    int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &file, ctx);
+    if (error) return error;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    error = vnode_getattr(file, &va, ctx);
+    uint8_t *buffer = NULL;
+    size_t length = 0;
+    if (!error && (!VATTR_IS_SUPPORTED(&va, va_data_size) || vnode_vtype(file) != VREG ||
+        !va.va_data_size || va.va_data_size > 2u * 1024 * 1024)) error = EINVAL;
+    if (!error) {
+        length = (size_t)va.va_data_size;
+        buffer = kalloc_data(length, Z_WAITOK);
+        if (!buffer) error = ENOMEM;
+    }
+    if (!error) {
+        int residual = (int)length;
+        error = vn_rdwr(UIO_READ, file, (caddr_t)buffer, (int)length, 0, UIO_SYSSPACE,
+            IO_NOAUTH, vfs_context_ucred(ctx), &residual, vfs_context_proc(ctx));
+        if (!error && residual) error = EIO;
+    }
+    int close_error = vnode_close(file, FREAD, ctx);
+    if (!error) error = close_error;
+    if (!error) {
+        uint8_t digest[32];
+        ccdigest(ccsha256_di(), length, buffer, digest);
+        if (memcmp(digest, tmel_expected_sha256, sizeof(digest))) error = EAUTH;
+    }
+    if (error) {
+        if (buffer) kfree_data(buffer, length);
+        return error;
+    }
+    tmel_bytes = buffer;
+    tmel_length = length;
+    return 0;
+}
+
+int nezha_wifi_firmware_view(const char *name, const uint8_t **data, size_t *size)
+{
+    if (!name || !data || !size) return EINVAL;
+    *data = NULL;
+    *size = 0;
+    if (!strcmp(name, "tmel_peach_20.elf") || !strcmp(name, "tmel.bin")) {
+        int err = load_tmel();
+        if (err) return err;
+        *data = tmel_bytes;
+        *size = tmel_length;
+        return 0;
+    }
+    for (unsigned i = 0; i < NEZHA_WIFI_FIRMWARE_FILES; i++) {
+        if (!strcmp(name, firmware[i].name)) {
+            if (!firmware[i].bytes) return ENXIO;
+            *data = firmware[i].bytes;
+            *size = firmware[i].length;
+            return 0;
+        }
+    }
+    return ENOENT;
+}

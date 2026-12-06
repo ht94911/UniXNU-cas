@@ -16,6 +16,7 @@ int nezha_wifi_make_uncached(uintptr_t, size_t);
 void nezha_wifi_clean_tables(uint64_t, size_t);
 int nezha_wifi_firmware_prepare(void);
 int nezha_wifi_firmware_pread(const char *, uint64_t, void *, size_t, uint64_t *);
+int nezha_wifi_firmware_view(const char *, const uint8_t **, size_t *);
 void nezha_wifi_domain_lock(void);
 void nezha_wifi_domain_unlock(void);
 int nezha_wifi_platform_ready(void);

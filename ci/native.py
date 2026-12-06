@@ -340,6 +340,7 @@ def collect(framework, work, sealed):
             if path.is_file() and path.suffix in ('.json','.asm','.o','.c','.h'):
                 add(path, 'archives/boot-progress/' + path.name)
         add(tree / 'build/qcom-usb-debug/build-report.json', 'archives/qcom-usb-debug/build-report.json')
+        add(tree / 'build/nezha27-wifi/unixnu-wpa_supplicant', 'archives/nezha27-wifi/unixnu-wpa_supplicant')
         for path in sorted((tree / 'build/nezha27-audio/NezhaAudio27.driver').rglob('*')):
             if path.is_file():
                 add(path, 'archives/nezha27-audio/NezhaAudio27.driver/' + str(path.relative_to(tree / 'build/nezha27-audio/NezhaAudio27.driver')))
