@@ -64,6 +64,9 @@ static constexpr char kRenderServer[]="backboardd";
 #endif
 static bool isRenderServer(const char *name,size_t size) {return !strncmp(name,kRenderServer,size);}
 extern "C" volatile uint32_t native_adreno_table_switches[8];
+extern "C" volatile uint32_t native_adreno_map_fail[7][2];
+extern "C" volatile uint64_t native_adreno_import_diag[10];
+extern "C" bool native_gpu_trace_enabled();
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
 extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
 
@@ -759,7 +762,13 @@ bool AGXDeviceUserClient::mount(bool kernel)
     NativeAdrenoVm *vm=kernel?g.vm:space?space->vm():nullptr;
     if(!opened && !vm)opened=kIOReturnNotReady;
     if(!opened)opened=core->open(NativeAdrenoAbiVersion,vm,g.submit,g.ring,g.input_bits,g.output_bits);
-    if(opened!=kIOReturnSuccess) {native_adreno_mount_fail[0]=space?2:1;native_adreno_mount_fail[1]=uint32_t(opened);native_adreno_mount_fail[2]=0;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;}
+    if(opened!=kIOReturnSuccess) {
+        native_adreno_mount_fail[0]=space?2:1;native_adreno_mount_fail[1]=uint32_t(opened);
+        native_adreno_mount_fail[2]=0;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;
+        static volatile uint32_t sMountFailLog=0;
+        if(__atomic_fetch_add(&sMountFailLog,1u,__ATOMIC_RELAXED)<16u)
+            IOLog("NEZHA GPU MOUNTFAIL: pid=%d name=%s stage=%u status=%#x\n",pid_,name_,space?2u:1u,unsigned(opened));
+    }
     if(opened==kIOReturnSuccess) {
         if(g.timer)core->attachTimer(g.timer);
         if(g.info)core->attachDeviceInfo(g.info);
@@ -1422,6 +1431,13 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
             arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
         native_adreno_metal_diag.ext_status=uint32_t(tunneled);
+        if(tunneled && header[1]!=NativeAdrenoMethodWaitFence) {
+            static volatile uint32_t sRpcErrLog=0;
+            if(__atomic_fetch_add(&sRpcErrLog,1u,__ATOMIC_RELAXED)<32u)
+                IOLog("NEZHA GPU RPCERR: pid=%d method=%u status=%#x in=%u out=%u\n",
+                    proc_selfpid(),header[1],unsigned(tunneled),
+                    unsigned(arguments->structureInputSize-8),unsigned(arguments->structureOutputSize));
+        }
         return tunneled;
     }
     native_adreno_metal_diag.ext_selector=selector;
@@ -1729,8 +1745,34 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
             else if(value<0x7100 && length<sizeof(native_adreno_metal_diag.report2)-1) {line[length++]=char(value&0xff);line[length]=0;}
             return kIOReturnUnsupported;
         }
+        static uint32_t sNmErrTag=0;
+        static int sNmErrPid=0;
+        static uint32_t sNmErrPos=12u;
+        static char sNmErrBuf[16]={};
+        if((value&0xf000u)==0x5000u) {
+            sNmErrTag=value; sNmErrPid=proc_selfpid(); sNmErrPos=0u;
+            memset(sNmErrBuf,0,sizeof(sNmErrBuf));
+            return kIOReturnUnsupported;
+        }
+        if(sNmErrPos<12u && value<0x4000u && proc_selfpid()==sNmErrPid) {
+            const char c0=char((value>>7)&0x7fu), c1=char(value&0x7fu);
+            sNmErrBuf[sNmErrPos++]=(c0>=32 && c0<127)?c0:' ';
+            if(sNmErrPos<12u) sNmErrBuf[sNmErrPos++]=(c1>=32 && c1<127)?c1:' ';
+            if(sNmErrPos>=12u) {
+                sNmErrBuf[12]=0;
+                static volatile uint32_t sNmErrLines=0;
+                if(__atomic_fetch_add(&sNmErrLines,1u,__ATOMIC_RELAXED)<160u)
+                    IOLog("NEZHA GPU NMERR: pid=%d tag=%#x %s\n",sNmErrPid,sNmErrTag,sNmErrBuf);
+            }
+            return kIOReturnUnsupported;
+        }
         native_adreno_metal_diag.marks[slot]=value;
         native_adreno_metal_diag.marks_total=native_adreno_metal_diag.marks_total+1;
+        {
+            static volatile uint32_t sMarkLog=0;
+            if(__atomic_fetch_add(&sMarkLog,1u,__ATOMIC_RELAXED)<64u)
+                IOLog("NEZHA GPU MARK: pid=%d phase=%#x\n",proc_selfpid(),value);
+        }
         if(value==1) {
             memcpy(native_adreno_metal_diag.starter[2],native_adreno_metal_diag.starter[1],17);
             memcpy(native_adreno_metal_diag.starter[1],native_adreno_metal_diag.starter[0],17);
@@ -2096,6 +2138,30 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     {
         thread_t thread=nullptr;
         if(kernel_thread_start(nativeAdrenoHangcheck,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+    }
+    if(native_gpu_trace_enabled()) {
+        thread_t diagThread=nullptr;
+        auto observer=[](void *,wait_result_t) {
+            uint32_t lastCalls=~0u, lastOpens=~0u;
+            uint64_t lastJobs=~0ull;
+            for(unsigned tick=0;;++tick) {
+                IOSleep(2000);
+                auto &d=native_adreno_metal_diag;
+                const uint64_t jsub=__atomic_load_n(&native_adreno_perf_jobs[0],__ATOMIC_RELAXED);
+                const uint64_t jret=__atomic_load_n(&native_adreno_perf_jobs[1],__ATOMIC_RELAXED);
+                if(tick<15u || d.calls!=lastCalls || d.opens!=lastOpens || jsub!=lastJobs || (tick%5u)==0u) {
+                    lastCalls=d.calls; lastOpens=d.opens; lastJobs=jsub;
+                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu\n",
+                        d.opens,d.closes,d.busy,d.bad,d.name_reads,d.calls,d.last_selector,d.last_status,
+                        d.inflight,d.marks_total,(unsigned long long)jsub,(unsigned long long)jret,
+                        native_adreno_mount_fail[0],native_adreno_mount_fail[1],native_adreno_mount_fail[3],
+                        native_adreno_map_fail[0][0],native_adreno_map_fail[0][1],
+                        (unsigned long long)native_adreno_import_diag[0],(unsigned long long)native_adreno_import_diag[1],
+                        (unsigned long long)native_adreno_import_diag[2],(unsigned long long)native_adreno_import_diag[3]);
+                }
+            }
+        };
+        if(kernel_thread_start(+observer,nullptr,&diagThread)==KERN_SUCCESS)thread_deallocate(diagThread);
     }
     /* Honest PCI-style vendor/device IDs (4-byte LE OSData) so Dawn/WebGPU and IORegistry
      * callers identify Qualcomm Adreno 740 via AGXAccelerator's IOService parent without spoofing. */
