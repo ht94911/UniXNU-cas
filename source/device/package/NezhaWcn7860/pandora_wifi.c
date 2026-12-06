@@ -1301,6 +1301,12 @@ static int wifi_mission_start(PeachMhiDma calibration)
         peach_htc_init(&wifi_htc, &wifi_ce, &wifi_htc_ops) ||
         peach_htt_init(&wifi_htt, &wifi_htc) ||
         peach_wmi_init(&wifi_wmi, &wifi_htc, &wifi_wmi_ops)) return EIO;
+    int scan_active = 0;
+    (void)PE_parse_boot_argn("nezha_wifi_scan_active", &scan_active, sizeof(scan_active));
+    if (scan_active == 1) {
+        wifi_wmi.scan_active_probe = 1;
+        printf("NEZHA WIFI: nezha_wifi_scan_active=1 active probe scan enabled\n");
+    }
     wifi_step = "WLFW WLAN_CFG/MISSION";
     DTEntry chosen;
     const void *mac = NULL;
@@ -1401,6 +1407,12 @@ static int wifi_start(void)
     WIFI_TRY(wifi_pcie_resources());
     WIFI_TRY(wifi_pcie_link());
     WIFI_TRY(wifi_dma());
+    int nocbc = 0;
+    (void)PE_parse_boot_argn("nezha_wifi_nocbc", &nocbc, sizeof(nocbc));
+    if (nocbc == 1) {
+        printf("NEZHA WIFI: nezha_wifi_nocbc=1 skipping cold boot calibration (050 path)\n");
+        return wifi_mission_start((PeachMhiDma){0});
+    }
     WIFI_TRY(wifi_boot_firmware((PeachMhiDma){0}));
     wifi_step = "cold boot calibration";
     int err = peach_wlfw_calibrate(&wifi_wlfw);

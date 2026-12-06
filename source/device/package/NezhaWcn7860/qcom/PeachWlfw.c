@@ -445,7 +445,7 @@ int peach_wlfw_bootstrap(PeachWlfw *w)
     n = scalar(w, n, 0x1a, w->calibration_done, 1);
     n = scalar(w, n, 0x21, 0, 1); n = scalar(w, n, 0x33, 0, 1); /* no MLO/dynamic reallocation */
     /* CNSS and ath12k announce AUX_UC_SUPPORT before loading AUX microcode. */
-    n = scalar(w, n, 0x27, 1u << 6, 8);
+    n = scalar(w, n, 0x27, 0x46u, 8); /* bits 1,2,6 matching stock Android/050 */
     unsigned char *p = w->packet + 39 + n;
     p[0] = 0x1f; p16(p + 1, 48); memset(p + 3, 0, 48);
     p64(p + 3, w->ops.iova_base); p64(p + 11, w->ops.iova_bytes); n += 51;
@@ -494,6 +494,12 @@ int peach_wlfw_calibrate(PeachWlfw *w)
     if (!w || w->phase != 6 || !w->firmware_ready || w->calibration_done ||
         !w->calibration.bytes || w->calibration_active) return PeachMhiInvalid;
     uint64_t start = now(w);
+    /* Match stock cnss2: send QMI_WLFW_CAL_REPORT_REQ (0x26) with empty
+     * meta_data (TLV 0x01) + cal_file_download_size (TLV 0x12, u64) before MODE=7. */
+    size_t rn = scalar(w, 0, 1, 0, 1);
+    rn = scalar(w, rn, 0x12, (uint64_t)w->calibration.capacity, 8);
+    WTRY(request(w, 0x26, rn));
+    report(w, "WLFW CAL_REPORT acknowledged", (uint32_t)w->calibration.capacity, 0);
     w->calibration_active = 1;
     size_t n = scalar(w, 0, 1, 7, 4); /* CALIBRATION */
     n = scalar(w, n, 0x10, 0, 1);

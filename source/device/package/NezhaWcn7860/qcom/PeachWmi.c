@@ -573,6 +573,9 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         break;
     case 0x4011:
         report(w, "WMI HW_MODE_TRANSITION bytes/tag", (uint32_t)n, tag);
+        if (len >= 12)
+            report(w, "WMI HW_MODE_TRANSITION old_new/vdevs",
+                (u32(p + 4) << 16) | (u32(p + 8) & 0xffffu), u32(p + 12));
         break;
     case 0x4009:
         if (tag != TAG_EXT || w->ext_ready) { bad(w); return; }
@@ -678,7 +681,8 @@ static size_t build_init(PeachWmi *w)
     R(14, 2); R(15, 1); R(16, 1); /* Ethernet decap, one scan, beacon miss */
     R(29, 256); R(30, w->max_fragments > 10 ? 10 : w->max_fragments);
     R(44, 1u << 30 | 1u << 10); /* IPA disabled; native 20-bit TX MSDU IDs */
-    R(54, 1); R(63, 1); R(81, 1); /* pdev IDs, single STA/active vdev */
+    R(54, 1); R(63, 1); R(69, 1u << 4); R(81, 1);
+    R(82, w->dbs_hw_mode_valid ? 2u : 1u); /* pdev IDs, REG_CC_EXT, dual-PHY radio budget */
     /* Native EAPOL uses TCL TX_NOTIFY=3. Its firmware path must first be
      * enabled by NOTIFY_FRAME_CONFIG_ENABLE (flags2 bit14), as in the
      * captured native INIT (0x013040e0) and wmi_copy_resource_config.
@@ -745,17 +749,36 @@ int peach_wmi_bootstrap(PeachWmi *w)
         report(w, "WMI PDEV_SET_HW_MODE status/index", w->hw_mode_status, w->hw_mode_configured);
         if (w->hw_mode_status) return bad(w);
     }
-    /* Match ath12k_mac_start / stock Peach v2 (run 047): apply TX/RX chainmasks
-     * (1 & 2) using WMI_PDEV_ID_SOC (0) so both 2.4 GHz and 5 GHz PHYs enable. */
-    for (unsigned i = 0; i < 2; i++) {
+    /* Match ath12k_mac_start / stock Peach v2 (run 050) after DBS HW_MODE:
+     * enable DYNAMIC_BW (10), set SoC TX/RX + 2G/5G band chainmasks (1,2,0x48..0x4b),
+     * and explicitly program pdev 2 (5 GHz PHY) TX/RX chainmasks. */
+    const uint32_t soc_params[][2] = {
+        {10, 1}, /* WMI_PDEV_PARAM_DYNAMIC_BW */
+        {1, w->radio.tx_chains}, {2, w->radio.rx_chains},
+        {0x48, w->radio.tx_chains}, {0x49, w->radio.rx_chains},
+        {0x4a, w->radio.tx_chains}, {0x4b, w->radio.rx_chains},
+    };
+    for (unsigned i = 0; i < sizeof(soc_params) / sizeof(soc_params[0]); i++) {
         memset(w->command, 0, 20);
-        tlv(w->command + 4, 82, 12); /* wmi_pdev_set_param_cmd_fixed_param */
+        tlv(w->command + 4, 82, 12);
         p32(w->command + 8, 0); /* WMI_PDEV_ID_SOC */
-        p32(w->command + 12, i + 1);
-        p32(w->command + 16, i ? w->radio.rx_chains : w->radio.tx_chains);
+        p32(w->command + 12, soc_params[i][0]);
+        p32(w->command + 16, soc_params[i][1]);
         WTRY(w, send_command(w, 0x4003, 20));
     }
-    report(w, "WMI TX/RX antenna masks submitted (SoC DBS)", w->radio.tx_chains, w->radio.rx_chains);
+    if (w->dbs_hw_mode_valid && pdev_valid(w, 2)) {
+        uint32_t tx5 = w->pdev_tx_chains[2] ? w->pdev_tx_chains[2] : w->radio.tx_chains;
+        uint32_t rx5 = w->pdev_rx_chains[2] ? w->pdev_rx_chains[2] : w->radio.rx_chains;
+        for (unsigned i = 0; i < 2; i++) {
+            memset(w->command, 0, 20);
+            tlv(w->command + 4, 82, 12);
+            p32(w->command + 8, 2); /* 5 GHz PHY pdev */
+            p32(w->command + 12, i + 1);
+            p32(w->command + 16, i ? rx5 : tx5);
+            WTRY(w, send_command(w, 0x4003, 20));
+        }
+    }
+    report(w, "WMI TX/RX antenna masks submitted (SoC+5G DBS)", w->radio.tx_chains, w->radio.rx_chains);
     w->phase = 2;
     return 0;
 }
@@ -883,13 +906,27 @@ static int configure_scan_channels(PeachWmi *w)
     tlv(p, TAG_CHANNELS, 12); p32(p + 4, w->channel_count);
     /* pdev_id=0 is required by this command for non-DBDC (single mode). */
     p += 16; tlv(p, TAG_ARRAY, w->channel_count * 28); p += 4;
+    unsigned logged_2g = 0, logged_5g = 0;
     for (unsigned i = 0; i < w->channel_count; i++, p += 28) {
         const PeachWmiScanChannel *c = &w->channels[i];
         tlv(p, TAG_CHANNEL, 24); p32(p + 4, c->frequency); p32(p + 8, c->frequency);
-        unsigned mode = c->frequency < 2500 ? ((c->flags & 4) ? 2 : 1) : 0;
-        p32(p + 16, mode | 1u << 7 | ((c->flags & 2) ? 1u << 10 : 0));
+        unsigned is_5g = c->frequency >= 5000;
+        unsigned mode = is_5g ? 0u : ((c->flags & 4) ? 2u : 1u);
+        unsigned passive = (!w->scan_active_probe || (c->flags & 2)) ? (1u << 7) : 0u;
+        unsigned allow = is_5g ? (1u << 11 | 1u << 12 | 1u << 17) : (1u << 11);
+        uint32_t info = mode | passive | ((c->flags & 2) ? 1u << 10 : 0u) | allow;
+        p32(p + 16, info);
         p32(p + 20, c->power << 8 | c->power << 16);
         p32(p + 24, c->antenna | c->power << 8); /* 20MHz width enum=0 */
+        if (!is_5g && !logged_2g) {
+            logged_2g = 1;
+            report(w, "WMI scan chan 2G freq_pwr_ant/info",
+                (c->frequency << 16) | ((c->power & 0xffu) << 8) | (c->antenna & 0xffu), info);
+        } else if (is_5g && !logged_5g) {
+            logged_5g = 1;
+            report(w, "WMI scan chan 5G freq_pwr_ant/info",
+                (c->frequency << 16) | ((c->power & 0xffu) << 8) | (c->antenna & 0xffu), info);
+        }
     }
     return send_command(w, 0x3003, (size_t)(p - w->command));
 }
@@ -954,8 +991,9 @@ int peach_wmi_passive_scan(PeachWmi *w)
     p32(p + 16, 1); p32(p + 20, 0x7b); /* low priority, channel/start/completion/failures */
     p32(p + 24, 120); p32(p + 28, 120); /* passive dwell in ms */
     p32(p + 48, 25); p32(p + 52, 15000);
-    p32(p + 60, 0x21 | (w->scan_id == 0xa001 ? 0x10 : 0));
-    /* PASSIVE + FILTER_PROBE_REQ; request channel counters on the first scan. */
+    uint32_t scan_flags = w->scan_active_probe ? (0x04u | 0x08u | 0x20u | 0x40u) : 0x21u;
+    p32(p + 60, scan_flags | (w->scan_id == 0xa001 ? 0x10u : 0u));
+    /* PASSIVE (or active CCK+OFDM+BCAST probe when enabled) + channel counters on first scan. */
     p32(p + 68, w->channel_count);
     p32(p + 72, 1); /* broadcast BSSID, as in ath12k_wmi_start_scan_init */
     p += 172; tlv(p, TAG_U32, w->channel_count * 4); p += 4;
