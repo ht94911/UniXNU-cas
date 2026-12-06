@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -106,18 +107,21 @@ def read_tool(cmd: list[str]) -> str:
 
 
 def run(cmd: list[str | Path], *, cwd: Path | None = None,
-        env: dict[str, str] | None = None, log: Path | None = None) -> None:
+        env: dict[str, str] | None = None, log: Path | None = None, timeout: int = 600) -> None:
     str_cmd = [str(c) for c in cmd]
+    t0 = time.monotonic()
     print(f"+ {' '.join(shlex.quote(c) for c in str_cmd)}", flush=True)
     if log is not None:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("w", encoding="utf-8") as fh:
-            proc = subprocess.run(str_cmd, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT)
+            proc = subprocess.run(str_cmd, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout)
+        print(f"  done in {time.monotonic() - t0:.1f}s (rc={proc.returncode})", flush=True)
         if proc.returncode != 0:
             tail = log.read_text(encoding="utf-8", errors="replace")[-12000:]
             raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(str_cmd)}\n--- LOG TAIL ---\n{tail}")
     else:
-        subprocess.run(str_cmd, cwd=cwd, env=env, check=True)
+        subprocess.run(str_cmd, cwd=cwd, env=env, check=True, timeout=timeout)
+        print(f"  done in {time.monotonic() - t0:.1f}s", flush=True)
 
 
 def find_llvm_tool(tool_name: str) -> str:
@@ -325,14 +329,18 @@ def build_rust_arm64e_pac_object(
     print((work / "logs/xigua-rust-arm64e-pass.log").read_text(encoding="utf-8").strip(), flush=True)
 
     rust_obj = work / "native_metal_v2_ffi.pac.o"
-    llvm_clang = find_llvm_tool("clang")
+    llvm_llc = find_llvm_tool("llc")
     run(
         [
-            llvm_clang,
-            "-target", "arm64e-apple-ios27.0", "-isysroot", ios_sdk,
-            "-O2", "-Wno-override-module", "-c", pac_bc, "-o", rust_obj,
+            llvm_llc,
+            "-filetype=obj", "-O2",
+            "-mtriple=arm64e-apple-ios27.0",
+            "-relocation-model=pic",
+            "-o", rust_obj,
+            pac_bc,
         ],
-        log=work / "logs/clang-rust-pac-bc.log",
+        log=work / "logs/llc-rust-pac-bc.log",
+        timeout=300,
     )
     verify_pac_hygiene(rust_obj, "native_metal_v2_ffi.pac.o")
     return rust_obj
@@ -340,7 +348,7 @@ def build_rust_arm64e_pac_object(
 
 def verify_pac_hygiene(binary: Path, label: str) -> dict[str, int]:
     objdump = find_llvm_tool("llvm-objdump")
-    disasm = subprocess.check_output([objdump, "-d", str(binary)], text=True, errors="replace")
+    disasm = subprocess.check_output([objdump, "-d", "--no-show-raw-insn", str(binary)], text=True, errors="replace", timeout=180)
     unsigned_blr = re.findall(r"\tblr\tx\d+", disasm)
     xpaci_hits = re.findall(r"\bxpaci\b", disasm)
     blraa_hits = re.findall(r"\bblraa[z]?\b", disasm)
