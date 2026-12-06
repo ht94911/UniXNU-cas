@@ -79,6 +79,7 @@ bool pre_vsc_fb_guard_disabled() {
 bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                                const NmA740GmemTilePlan *gmem_plan,
                                uint32_t fb_fetch_mask,
+                               bool is_a8xx,
                                std::vector<uint32_t> &out_words,
                                uint32_t &out_num_tex) {
     out_words.clear();
@@ -125,7 +126,11 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 g_pm4_last_tag = "fb_gmem_pitch";
                 return false;
             }
-            tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
+            // On A8XX (Gen8), TILE6_2 GMEM texture reads use raw gmem_offset (BASE_HI=0), which may be 0.
+            // Pass a non-zero aligned placeholder to nm_a740_pack_texture_descriptor() and patch A8XX words below.
+            tp.gpu_va = is_a8xx
+                ? 0x40ULL
+                : (NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]));
             tp.width = rp.render_width;
             tp.height = rp.render_height;
             tp.depth_or_layers = 1u;
@@ -156,18 +161,36 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             return false;
         }
         if (gmem_plan) {
-            // Patch word 0 for GMEM (TILE6_2 + WZYX; UBWC already 0 via NM_LAYOUT_LINEAR) and
-            // clear DW3 array_pitch for 1-layer GMEM (matching Mesa tu_cmd_buffer.cc:2953).
-            dst[0] = (dst[0] & ~(A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK)) |
-                     A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2) |
-                     A6XX_TEX_MEMOBJ_0_SWAP(WZYX);
-            // The descriptor was packed as LINEAR, which gives A1BGR5 the linear-only sampling
-            // format FMT6_1_5_5_5_UNORM. The tile holds what the RB wrote (FMT6_5_5_5_1_UNORM,
-            // also Mesa's descriptor format for a tiled A1B5G5R5 view), so sample that.
-            if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
-                dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
+            if (is_a8xx) {
+                // Gen8 (Adreno 830/840) GMEM FB-fetch descriptor (Mesa 85fda3b36405 tu_cmd_buffer.cc:2905-2950
+                // & silicon-verified Adreno840 T6b_GMEM_FETCH_192): raw gmem_offset in BASE_LO with BASE_HI=0,
+                // WZYX swap in DW3, TILE6_2 (preserving SRGB) in DW4, gmem_pitch*8 in DW6, 0 in DW5/7/8.
+                const uint32_t gmem_pitch = gmem_plan->bin_w * gmem_plan->color_cpp[i];
+                dst[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(gmem_plan->color_gmem_offset[i]);
+                dst[1] = (dst[1] & ~A8XX_TEX_MEMOBJ_1_BASE_HI__MASK);
+                dst[3] = (dst[3] & ~A8XX_TEX_MEMOBJ_3_SWAP__MASK) | A8XX_TEX_MEMOBJ_3_SWAP(WZYX);
+                if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
+                    dst[3] = (dst[3] & ~A8XX_TEX_MEMOBJ_3_FMT__MASK) | A8XX_TEX_MEMOBJ_3_FMT(FMT6_5_5_5_1_UNORM);
+                }
+                dst[4] = (dst[4] & A8XX_TEX_MEMOBJ_4_SRGB) | A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2);
+                dst[5] = 0u;
+                dst[6] = A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(gmem_pitch * 8u);
+                dst[7] = 0u;
+                dst[8] = 0u;
+            } else {
+                // Patch word 0 for GMEM (TILE6_2 + WZYX; UBWC already 0 via NM_LAYOUT_LINEAR) and
+                // clear DW3 array_pitch for 1-layer GMEM (matching Mesa tu_cmd_buffer.cc:2953).
+                dst[0] = (dst[0] & ~(A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK)) |
+                         A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2) |
+                         A6XX_TEX_MEMOBJ_0_SWAP(WZYX);
+                // The descriptor was packed as LINEAR, which gives A1BGR5 the linear-only sampling
+                // format FMT6_1_5_5_5_UNORM. The tile holds what the RB wrote (FMT6_5_5_5_1_UNORM,
+                // also Mesa's descriptor format for a tiled A1B5G5R5 view), so sample that.
+                if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
+                    dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
+                }
+                dst[3] = 0u;
             }
-            dst[3] = 0u;
         }
     }
     out_num_tex = num_tex;
@@ -3246,7 +3269,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         bool fb_fetch_gmem_unsupported = false;
                         if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
                             const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
-                            if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
+                            if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask, writer.is_a8xx(),
                                                            gmem_fb_desc_words, gmem_fb_tex_count)) {
                                 fb_fetch_gmem_unsupported = true;
                             } else {
@@ -3422,7 +3445,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // pack GMEM FB-fetch descriptors now so GMEM executes cleanly.
                             if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
-                                if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
+                                if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask, writer.is_a8xx(),
                                                                gmem_fb_desc_words, gmem_fb_tex_count)) {
                                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                                 }
@@ -3670,7 +3693,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                             if (sys_fb_mask != 0u) {
-                                if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
+                                if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask, writer.is_a8xx(),
                                                                sys_fb_desc_words, sys_fb_tex_count)) {
                                     g_pm4_last_tag = "sys_fb_pack";
                                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);

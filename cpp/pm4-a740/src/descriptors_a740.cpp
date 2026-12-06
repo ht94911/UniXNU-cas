@@ -690,6 +690,7 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
             A8XX_TEX_MEMOBJ_3_SWIZ_Y(A8XX_SWIZ_Y) |
             A8XX_TEX_MEMOBJ_3_SWIZ_Z(A8XX_SWIZ_Z) |
             A8XX_TEX_MEMOBJ_3_SWIZ_W(A8XX_SWIZ_W);
+        out_dwords[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR);
         // Keep SSBO resinfo / 64-bit pointer emulation metadata words 7/8/11/12 identical.
         const uint64_t encoded_size = size_bytes << 6u;
         out_dwords[7] = static_cast<uint32_t>(encoded_size & 0x07FFFFFFULL);
@@ -810,6 +811,26 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         const uint32_t elements = params->width;
         if (elements == 0u || elements > (1u << 27u)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        if (desc_is_a8xx()) {
+            std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+            out_dwords[0] = A8XX_TEX_MEMOBJ_0_INSTANCE_DESC_BASE_LO(static_cast<uint32_t>(params->gpu_va & 0xFFFFFFFFULL));
+            out_dwords[1] =
+                A8XX_TEX_MEMOBJ_1_INSTANCE_DESC_BASE_HI(static_cast<uint32_t>((params->gpu_va >> 32u) & 0x1FFFFULL)) |
+                A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER) |
+                A8XX_TEX_MEMOBJ_1_STRUCTSIZETEXELS(1);
+            out_dwords[2] = A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS(elements);
+            out_dwords[3] =
+                A8XX_TEX_MEMOBJ_3_FMT(hw_fmt) |
+                A8XX_TEX_MEMOBJ_3_SWAP(swap) |
+                A8XX_TEX_MEMOBJ_3_SWIZ_X(map_a6_to_a8_swiz(swiz_x)) |
+                A8XX_TEX_MEMOBJ_3_SWIZ_Y(map_a6_to_a8_swiz(swiz_y)) |
+                A8XX_TEX_MEMOBJ_3_SWIZ_Z(map_a6_to_a8_swiz(swiz_z)) |
+                A8XX_TEX_MEMOBJ_3_SWIZ_W(map_a6_to_a8_swiz(swiz_w));
+            out_dwords[4] =
+                A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR) |
+                (srgb ? A8XX_TEX_MEMOBJ_4_SRGB : 0u);
+            return NM_EMIT_OK;
         }
         const uint64_t base_iova = params->gpu_va & ~0x3FULL;
         const uint32_t texel_offset = static_cast<uint32_t>((params->gpu_va & 0x3FULL) / elem_size);

@@ -1392,7 +1392,7 @@ static void nm_v2_ios27_stream_err_if_enabled(const char *msg) {
         msg = colon + 2;
     }
     if (strstr(msg, "MTLBinaryArchive is unsupported") ||
-        strncmp(msg, "render encoder err=", 19) == 0 ||
+        strstr(msg, "precompiled Apple pipeline library unsupported") ||
         strstr(msg, "cubic filtering approximated")) {
         return;
     }
@@ -30529,9 +30529,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
+    // Adreno 8XX (SM8850 A840) uses UBWC 5.0 (different 2bpp block dims & macrotile config);
+    // keep UBWC 4.0 gated off on A8XX until full UBWC 5.0 layout/flag math is wired (depth uses TILED_6_3).
+    const BOOL isA8xx = (st->_devInfo.chip_id == NM_ADRENO840_CHIP_ID ||
+                         ((st->_devInfo.chip_id >> 24) & 0xFFu) == 0x44u);
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         !sDisableUbwc &&
+        !isA8xx &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&

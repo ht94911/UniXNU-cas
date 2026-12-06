@@ -14158,9 +14158,159 @@ int main(int argc, char **argv) {
             assert(find_reg_any(sds_vec, REG_A8XX_RB_PS_CNTL, &v));
         }
 
+        // 4. A840 typed texture buffer (NM_A740_TEX_BUFFER) Gen8 descriptor layout
+        {
+            NmA740TextureDescParams tbp{};
+            tbp.gpu_va = 0x1A2B3C4D0ULL;
+            tbp.width = 4096u;
+            tbp.height = 1u;
+            tbp.depth_or_layers = 1u;
+            tbp.stride_bytes = 0u;
+            tbp.mip_levels = 1u;
+            tbp.sample_count = 1u;
+            tbp.pixel_format = NM_FMT_RGBA8_UNORM;
+            tbp.layout = NM_LAYOUT_LINEAR;
+            tbp.tex_type = NM_A740_TEX_BUFFER;
+            uint32_t tbdw[16]{};
+            assert(nm_a740_pack_texture_descriptor(&tbp, tbdw) == NM_EMIT_OK);
+            assert(tbdw[0] == 0xA2B3C4D0u);
+            assert((tbdw[1] & A8XX_TEX_MEMOBJ_1_INSTANCE_DESC_BASE_HI__MASK) == 0x1u);
+            assert((tbdw[1] & A8XX_TEX_MEMOBJ_1_TYPE__MASK) == A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER));
+            assert(tbdw[2] == A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS(4096u));
+            assert((tbdw[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) == A8XX_TEX_MEMOBJ_3_FMT(FMT6_8_8_8_8_UNORM));
+            assert((tbdw[4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK) == A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR));
+        }
+
+        // 5. A840 GMEM Framebuffer-Fetch ([[color(0)]]) descriptor integrity (must NOT zero A8XX DW3!)
+        {
+            const uint64_t as_gen = 84002ULL;
+            const uint32_t W = 512u, H = 512u, stride = 2048u;
+            const uint64_t rt_sz = static_cast<uint64_t>(stride) * H;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(400u, NM_RES_SHADER_BINARY, 0x160000000ULL, 4096ULL, as_gen),
+                make_res(401u, NM_RES_SHADER_BINARY, 0x160010000ULL, 4096ULL, as_gen),
+                make_res(402u, NM_RES_TEXTURE_2D, 0x240000000ULL, rt_sz, as_gen, NM_FMT_BGRA8_UNORM, W, H, stride, NM_LAYOUT_LINEAR),
+            };
+
+            std::vector<NmRelocEntry> rels;
+            std::vector<NmCommandRecord> cmds;
+            std::vector<uint8_t> pl;
+            auto append_val = [](std::vector<uint8_t> &dst, const auto &v) {
+                const auto *b = reinterpret_cast<const uint8_t *>(&v);
+                dst.insert(dst.end(), b, b + sizeof(v));
+            };
+
+            NmRenderPassBeginPayload rp{};
+            rp.color_count = 1u;
+            rp.render_width = W;
+            rp.render_height = H;
+            rp.sample_count = 1u;
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.colors[0].va = ress[2].gpu_addr.va;
+            rp.colors[0].size_bytes = rt_sz;
+            rp.colors[0].width = W;
+            rp.colors[0].height = H;
+            rp.colors[0].stride_bytes = stride;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 2u;
+            bp.resource_count = 1u;
+            bp.payload_offset = static_cast<uint32_t>(pl.size());
+            bp.payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            append_val(pl, rp);
+            cmds.push_back(bp);
+
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[0].gpu_addr.va;
+            pso.vs_instrlen = 1u;
+            pso.vs_constlen_vec4s = 4u;
+            pso.vs_full_regs = 4u;
+            pso.fs_va = ress[1].gpu_addr.va;
+            pso.fs_instrlen = 1u;
+            pso.fs_constlen_vec4s = 4u;
+            pso.fs_full_regs = 4u;
+            pso.fs_flags = (1u << 8u); // [[color(0)]] framebuffer fetch!
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.vs_out_count = 1u;
+            pso.pos_loc = 0u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = 1u;
+            bind.resource_start = 0u;
+            bind.resource_count = 2u;
+            bind.payload_offset = static_cast<uint32_t>(pl.size());
+            bind.payload_bytes = static_cast<uint32_t>(sizeof(pso));
+            append_val(pl, pso);
+            cmds.push_back(bind);
+
+            NmCommandRecord draw{};
+            draw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            draw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            draw.pass_id = 1u;
+            draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            draw.inline_args[1] = 0ULL | (3ULL << 32);
+            draw.inline_args[2] = 1ULL | (0ULL << 32);
+            cmds.push_back(draw);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            cmds.push_back(ep);
+
+            auto bytes = build_batch(as_gen, cmds, ress, rels, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.max_dwords_per_ib = 65536;
+            lim.chip_id = NM_ADRENO840_CHIP_ID;
+            lim.enable_gmem_ib2 = true;
+            nm::pm4::SegmentedBatch batch{};
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
+            assert(batch.ib2_words.size() >= 16u);
+            bool found_fb_desc = false;
+            for (const auto &patch : batch.ib2_patches) {
+                if (patch.ib2_word_count == 16u && patch.ib2_word_offset + 16u <= batch.ib2_words.size()) {
+                    const uint32_t *dw = &batch.ib2_words[patch.ib2_word_offset];
+                    if ((dw[4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK) == A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2)) {
+                        assert(dw[0] == 0u);
+                        assert((dw[1] & A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) == 0u);
+                        assert((dw[1] & A8XX_TEX_MEMOBJ_1_TYPE__MASK) == A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_2D));
+                        assert((dw[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) == A8XX_TEX_MEMOBJ_3_FMT(FMT6_8_8_8_8_UNORM));
+                        assert((dw[3] & A8XX_TEX_MEMOBJ_3_SWAP__MASK) == A8XX_TEX_MEMOBJ_3_SWAP(WZYX));
+                        assert(dw[5] == 0u);
+                        NmA740GmemTilePlan exp_plan{};
+                        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp, nullptr, 0u, &exp_plan) == NM_EMIT_OK);
+                        assert(dw[6] == A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(exp_plan.bin_w * 4u * 8u));
+                        assert(dw[7] == 0u);
+                        assert(dw[8] == 0u);
+                        found_fb_desc = true;
+                        break;
+                    }
+                }
+            }
+            assert(found_fb_desc);
+        }
+
         // Restore default descriptor chip_id
         nm_a740_set_descriptor_chip_id(NM_ADRENO740_CHIP_ID);
-        std::printf("PASS: Adreno 840 (0x44050a31 a8xx_gen2) Gen8 PM4, Descriptors, GMEM 16MiB, & SDS\n");
+        std::printf("PASS: Adreno 840 (0x44050a31 a8xx_gen2) Gen8 PM4, Descriptors, GMEM 16MiB, FB-Fetch, & SDS\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

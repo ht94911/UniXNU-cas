@@ -16,6 +16,7 @@
 #include <mutex>
 #include <sys/mman.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #else
@@ -253,7 +254,10 @@ bool mkdir_p(const std::string &path) {
         if (slash > start) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur.append(path, start, slash - start);
-            if (::mkdir(cur.c_str(), 0755) == 0) {
+            struct stat exist_st{};
+            if (::stat(cur.c_str(), &exist_st) == 0 && S_ISDIR(exist_st.st_mode)) {
+                // Already exists; avoid redundant mkdir() on parent dirs like /var (sandbox deny noise).
+            } else if (::mkdir(cur.c_str(), 0755) == 0) {
                 struct stat dst{};
                 if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
                     (void)::chmod(cur.c_str(), 0755);
@@ -282,7 +286,7 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool fsync_fd(int fd) {
-#ifdef F_FULLFSYNC
+#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
     return ::fsync(fd) == 0;
