@@ -50,6 +50,7 @@ def main():
         "-framework", "CoreFoundation",
         "-framework", "CoreMedia",
         "-framework", "CoreVideo",
+        "-framework", "IOSurface",
         "-framework", "VideoToolbox",
         "-o", str(avd_out),
     ])

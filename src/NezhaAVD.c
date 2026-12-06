@@ -6,6 +6,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -118,6 +121,20 @@ typedef struct {
 } NezhaDecoder;
 
 #define NEZHA_IRIS_OUT_FLAG_MORE_READY 0x80000000u
+
+static void avdKernelDiag(const NezhaDecoder *d, uint32_t code, const char *fmt, ...)
+{
+    if (!d || d->fd < 0) return;
+    struct nezha_iris_diag_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.handle = d->iris_handle;
+    msg.code = code;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg.text, sizeof(msg.text), fmt, ap);
+    va_end(ap);
+    (void)ioctl(d->fd, NEZHA_IRIS_IOCTL_LOG_DIAG, &msg);
+}
 
 static NezhaDecoder *storage(CMBaseObjectRef obj)
 {
@@ -298,50 +315,105 @@ static void applyColorAttachments(const NezhaDecoder *d, CVPixelBufferRef pixbuf
         CVBufferSetAttachment(pixbuf, kCVImageBufferChromaLocationBottomFieldKey, d->chroma_bottom, kCVAttachmentMode_ShouldPropagate);
 }
 
-static bool setPixelBufferAttrs(NezhaDecoder *d, uint32_t w, uint32_t h)
+static CFDictionaryRef createNv12AttrsDict(const NezhaDecoder *d, uint32_t w, uint32_t h, bool asArray)
 {
-    int32_t fmt = d->full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    int32_t fmtPrimary = d->full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                       : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    int32_t fmtAlt = d->full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                                   : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     int32_t wi = (int32_t)w, hi = (int32_t)h, align = 256, planeAlign = 4096;
-    CFNumberRef nFmt = CFNumberCreate(NULL, kCFNumberSInt32Type, &fmt);
+    int32_t extBottom = (int32_t)(((h + 31u) & ~31u) - h);
+    CFNumberRef nFmt0 = CFNumberCreate(NULL, kCFNumberSInt32Type, &fmtPrimary);
+    CFNumberRef nFmt1 = CFNumberCreate(NULL, kCFNumberSInt32Type, &fmtAlt);
+    const void *fmts[2] = { nFmt0, nFmt1 };
+    CFArrayRef fmtArr = asArray ? CFArrayCreate(NULL, fmts, 2, &kCFTypeArrayCallBacks) : NULL;
     CFNumberRef nW = CFNumberCreate(NULL, kCFNumberSInt32Type, &wi);
     CFNumberRef nH = CFNumberCreate(NULL, kCFNumberSInt32Type, &hi);
     CFNumberRef nAlign = CFNumberCreate(NULL, kCFNumberSInt32Type, &align);
     CFNumberRef nPlaneAlign = CFNumberCreate(NULL, kCFNumberSInt32Type, &planeAlign);
+    CFNumberRef nExtB = CFNumberCreate(NULL, kCFNumberSInt32Type, &extBottom);
     CFDictionaryRef iosurf = CFDictionaryCreate(NULL, NULL, NULL, 0,
                                                 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    const void *keys[] = {
-        kCVPixelBufferPixelFormatTypeKey,
-        kCVPixelBufferWidthKey,
-        kCVPixelBufferHeightKey,
-        kCVPixelBufferBytesPerRowAlignmentKey,
-        kCVPixelBufferPlaneAlignmentKey,
-        kCVPixelBufferMetalCompatibilityKey,
-        kCVPixelBufferIOSurfacePropertiesKey,
-    };
-    const void *vals[] = { nFmt, nW, nH, nAlign, nPlaneAlign, kCFBooleanTrue, iosurf };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 7,
+    const void *keys[8];
+    const void *vals[8];
+    CFIndex n = 0;
+    keys[n] = kCVPixelBufferPixelFormatTypeKey;      vals[n++] = asArray ? (const void *)fmtArr : (const void *)nFmt0;
+    keys[n] = kCVPixelBufferWidthKey;                vals[n++] = nW;
+    keys[n] = kCVPixelBufferHeightKey;               vals[n++] = nH;
+    keys[n] = kCVPixelBufferBytesPerRowAlignmentKey; vals[n++] = nAlign;
+    keys[n] = kCVPixelBufferPlaneAlignmentKey;       vals[n++] = nPlaneAlign;
+    if (extBottom > 0) {
+        keys[n] = kCVPixelBufferExtendedPixelsBottomKey; vals[n++] = nExtB;
+    }
+    keys[n] = kCVPixelBufferIOSurfacePropertiesKey;  vals[n++] = iosurf;
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, n,
                                                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    OSStatus st = gSpi.VTDecoderSessionSetPixelBufferAttributes(d->session, attrs);
-    CFRelease(attrs); CFRelease(iosurf); CFRelease(nPlaneAlign); CFRelease(nAlign); CFRelease(nH); CFRelease(nW); CFRelease(nFmt);
-    return st == noErr;
+    CFRelease(iosurf); CFRelease(nExtB); CFRelease(nPlaneAlign); CFRelease(nAlign);
+    CFRelease(nH); CFRelease(nW);
+    if (fmtArr) CFRelease(fmtArr);
+    CFRelease(nFmt1); CFRelease(nFmt0);
+    return attrs;
 }
 
-static OSStatus allocOutputPixelBuffer(NezhaDecoder *d, VTVideoDecoderFrame fallbackFrame, CVPixelBufferRef *outPixbuf)
+static bool setPixelBufferAttrs(NezhaDecoder *d, uint32_t w, uint32_t h)
+{
+    CFDictionaryRef attrs = createNv12AttrsDict(d, w, h, true);
+    OSStatus st = gSpi.VTDecoderSessionSetPixelBufferAttributes(d->session, attrs);
+    CFRelease(attrs);
+    if (st != noErr) {
+        CFDictionaryRef attrs2 = createNv12AttrsDict(d, w, h, false);
+        OSStatus st2 = gSpi.VTDecoderSessionSetPixelBufferAttributes(d->session, attrs2);
+        CFRelease(attrs2);
+        avdKernelDiag(d, 1u, "setPBA arr_st=%d num_st=%d %ux%u fr=%d", (int)st, (int)st2, w, h, d->full_range ? 1 : 0);
+        return st2 == noErr;
+    }
+    CVPixelBufferPoolRef pool = gSpi.VTDecoderSessionGetPixelBufferPool ? gSpi.VTDecoderSessionGetPixelBufferPool(d->session) : NULL;
+    avdKernelDiag(d, 1u, "setPBA ok %ux%u fr=%d pool=%d", w, h, d->full_range ? 1 : 0, pool ? 1 : 0);
+    return true;
+}
+
+static OSStatus allocOutputPixelBuffer(NezhaDecoder *d, VTVideoDecoderFrame fallbackFrame, CVPixelBufferRef *outPixbuf, uint32_t *outSrc)
 {
     *outPixbuf = NULL;
+    if (outSrc) *outSrc = 0u;
     CVPixelBufferPoolRef pool = gSpi.VTDecoderSessionGetPixelBufferPool
                                     ? gSpi.VTDecoderSessionGetPixelBufferPool(d->session)
                                     : NULL;
     if (pool) {
         CVReturn cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, outPixbuf);
         if (cvr == kCVReturnSuccess && *outPixbuf) {
-            return noErr;
+            IOSurfaceRef surf = CVPixelBufferGetIOSurface(*outPixbuf);
+            if (surf && IOSurfaceGetID(surf) != 0u) {
+                if (outSrc) *outSrc = 1u;
+                return noErr;
+            }
+            CFRelease(*outPixbuf);
+            *outPixbuf = NULL;
         }
     }
     if (fallbackFrame && gSpi.VTDecoderSessionCreatePixelBuffer) {
-        return gSpi.VTDecoderSessionCreatePixelBuffer(d->session, fallbackFrame, outPixbuf);
+        OSStatus st = gSpi.VTDecoderSessionCreatePixelBuffer(d->session, fallbackFrame, outPixbuf);
+        if (st == noErr && *outPixbuf) {
+            IOSurfaceRef surf = CVPixelBufferGetIOSurface(*outPixbuf);
+            if (surf && IOSurfaceGetID(surf) != 0u) {
+                if (outSrc) *outSrc = 2u;
+                return noErr;
+            }
+            CFRelease(*outPixbuf);
+            *outPixbuf = NULL;
+        }
     }
+    /* Guaranteed IOSurface-backed NV12 fallback so cross-process videocodecd -> WebKit.GPU/backboardd never gets SID=0 */
+    OSType fmt = d->full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CFDictionaryRef attrs = createNv12AttrsDict(d, d->width, d->height, false);
+    CVReturn cvr = CVPixelBufferCreate(kCFAllocatorDefault, d->width, d->height, fmt, attrs, outPixbuf);
+    CFRelease(attrs);
+    if (cvr == kCVReturnSuccess && *outPixbuf) {
+        if (outSrc) *outSrc = 3u;
+        return noErr;
+    }
+    avdKernelDiag(d, 2u, "allocPB FAIL pool=%d cvr=%d %ux%u", pool ? 1 : 0, (int)cvr, d->width, d->height);
     return kVTAllocationFailedErr;
 }
 
@@ -444,6 +516,7 @@ static OSStatus decodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,
         size_t ps_len = ps ? d->param_len : 0u;
         if (!nezha_sample_to_annexb(src_bytes, total_len, d->length_size ? d->length_size : 4u,
                                     ps, ps_len, d->annexb_buf, ANNEXB_BUF_BYTES, &submit_len)) {
+            avdKernelDiag(d, 6u, "annexb FAIL in=%llu len=%zu ls=%u", (unsigned long long)d->frames_in, total_len, d->length_size);
             free(heap_copy);
             pthread_mutex_unlock(&d->lock);
             gSpi.VTDecoderSessionEmitDecodedFrame(d->session, frame, kVTVideoDecoderBadDataErr, 0, NULL);
@@ -458,16 +531,18 @@ static OSStatus decodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,
 
     /* Allocate from VideoToolbox's pixel buffer pool (not bound to incoming frame, safe across B-frame reorder). */
     CVPixelBufferRef pixbuf = NULL;
-    OSStatus pb_st = allocOutputPixelBuffer(d, frame, &pixbuf);
+    uint32_t pb_src = 0u;
+    OSStatus pb_st = allocOutputPixelBuffer(d, frame, &pixbuf, &pb_src);
     if (pb_st != noErr || !pixbuf) {
         free(heap_copy);
         VTVideoDecoderFrame dropped = pendingTake(d, pts_id);
         pthread_mutex_unlock(&d->lock);
         if (dropped) gSpi.VTDecoderSessionEmitDecodedFrame(d->session, dropped, kVTAllocationFailedErr, 0, NULL);
-        if ((flags & kVTDecodeFrame_EnableAsynchronousDecompression) && info) *info |= kVTDecodeInfo_Asynchronous;
         return noErr;
     }
 
+    IOSurfaceRef surf0 = CVPixelBufferGetIOSurface(pixbuf);
+    uint32_t sid0 = surf0 ? IOSurfaceGetID(surf0) : 0u;
     CVPixelBufferLockBaseAddress(pixbuf, 0);
     void *dst_y = CVPixelBufferGetBaseAddressOfPlane(pixbuf, 0);
     size_t stride_y = CVPixelBufferGetBytesPerRowOfPlane(pixbuf, 0);
@@ -496,12 +571,20 @@ static OSStatus decodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,
 
     if (io_rc == 0 && req.out_status == NEZHA_IRIS_STATUS_OK) {
         VTVideoDecoderFrame out_frame = pendingTake(d, req.out_pts);
+        bool emitted_self = (out_frame == frame);
         bool more_ready = (req.out_flags & NEZHA_IRIS_OUT_FLAG_MORE_READY) != 0u;
         d->frames_out++;
+        uint64_t f_in = d->frames_in, f_out = d->frames_out;
         applyColorAttachments(d, pixbuf);
         pthread_mutex_unlock(&d->lock);
+        OSStatus emit_st = noErr;
         if (out_frame) {
-            gSpi.VTDecoderSessionEmitDecodedFrame(d->session, out_frame, noErr, 0, pixbuf);
+            emit_st = gSpi.VTDecoderSessionEmitDecodedFrame(d->session, out_frame, noErr, 0, pixbuf);
+        }
+        if (f_out <= 8u || emit_st != noErr || sid0 == 0u) {
+            avdKernelDiag(d, 3u, "emit #%llu/%llu src=%u sid=%#x fl=%#x self=%d st=%d str=%zu/%zu",
+                          (unsigned long long)f_in, (unsigned long long)f_out,
+                          pb_src, sid0, (unsigned)flags, emitted_self ? 1 : 0, (int)emit_st, stride_y, stride_uv);
         }
         CFRelease(pixbuf);
 
@@ -511,7 +594,7 @@ static OSStatus decodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,
             burst++;
             pthread_mutex_lock(&d->lock);
             CVPixelBufferRef extra_pb = NULL;
-            if (allocOutputPixelBuffer(d, NULL, &extra_pb) != noErr || !extra_pb) {
+            if (allocOutputPixelBuffer(d, NULL, &extra_pb, NULL) != noErr || !extra_pb) {
                 pthread_mutex_unlock(&d->lock);
                 break;
             }
@@ -531,6 +614,7 @@ static OSStatus decodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,
             CVPixelBufferUnlockBaseAddress(extra_pb, 0);
             if (drc == 0 && dreq.out_status == NEZHA_IRIS_STATUS_OK) {
                 VTVideoDecoderFrame extra_frame = pendingTake(d, dreq.out_pts);
+                if (extra_frame == frame) emitted_self = true;
                 more_ready = (dreq.out_flags & NEZHA_IRIS_OUT_FLAG_MORE_READY) != 0u;
                 d->frames_out++;
                 applyColorAttachments(d, extra_pb);
@@ -545,24 +629,33 @@ static OSStatus decodeFrame(VTVideoDecoderRef ref, VTVideoDecoderFrame frame,
                 break;
             }
         }
-        if ((flags & kVTDecodeFrame_EnableAsynchronousDecompression) && info) *info |= kVTDecodeInfo_Asynchronous;
+        /* CRITICAL: Only report kVTDecodeInfo_Asynchronous if THIS incoming frame was NOT emitted synchronously! */
+        if (!emitted_self && (flags & kVTDecodeFrame_EnableAsynchronousDecompression) && info) {
+            *info |= kVTDecodeInfo_Asynchronous;
+        }
         return noErr;
     }
 
     CFRelease(pixbuf);
     if (io_rc == 0 && req.out_status == NEZHA_IRIS_STATUS_NEED_MORE_INPUT) {
+        uint64_t f_in = d->frames_in, f_out = d->frames_out;
         pthread_mutex_unlock(&d->lock);
+        if (f_in <= 8u) {
+            avdKernelDiag(d, 4u, "need_more #%llu/%llu fl=%#x", (unsigned long long)f_in, (unsigned long long)f_out, (unsigned)flags);
+        }
         if ((flags & kVTDecodeFrame_EnableAsynchronousDecompression) && info) *info |= kVTDecodeInfo_Asynchronous;
         return noErr;
     }
 
     d->errors++;
+    uint64_t f_in = d->frames_in, f_err = d->errors;
     VTVideoDecoderFrame err_frame = pendingTake(d, pts_id);
     pthread_mutex_unlock(&d->lock);
+    avdKernelDiag(d, 5u, "decERR #%llu io=%d st=%u hfi=%d errs=%llu",
+                  (unsigned long long)f_in, io_rc, req.out_status, req.hfi_error, (unsigned long long)f_err);
     if (err_frame) {
         gSpi.VTDecoderSessionEmitDecodedFrame(d->session, err_frame, kVTVideoDecoderMalfunctionErr, 0, NULL);
     }
-    if ((flags & kVTDecodeFrame_EnableAsynchronousDecompression) && info) *info |= kVTDecodeInfo_Asynchronous;
     return noErr;
 }
 
@@ -581,7 +674,7 @@ static OSStatus finishDelayedFrames(VTVideoDecoderRef ref)
         /* Drain any frames flushed by HFI_CMD_DRAIN before dropping remaining entries. */
         for (unsigned i = 0; i < MAX_PENDING_FRAMES; ++i) {
             CVPixelBufferRef pb = NULL;
-            if (allocOutputPixelBuffer(d, NULL, &pb) != noErr || !pb) break;
+            if (allocOutputPixelBuffer(d, NULL, &pb, NULL) != noErr || !pb) break;
             CVPixelBufferLockBaseAddress(pb, 0);
             struct nezha_iris_decode_req dreq;
             memset(&dreq, 0, sizeof(dreq));
