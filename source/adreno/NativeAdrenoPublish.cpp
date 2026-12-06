@@ -1760,7 +1760,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
             if(sNmErrPos>=12u) {
                 sNmErrBuf[12]=0;
                 static volatile uint32_t sNmErrLines=0;
-                if(__atomic_fetch_add(&sNmErrLines,1u,__ATOMIC_RELAXED)<160u)
+                if(__atomic_fetch_add(&sNmErrLines,1u,__ATOMIC_RELAXED)<640u)
                     IOLog("NEZHA GPU NMERR: pid=%d tag=%#x %s\n",sNmErrPid,sNmErrTag,sNmErrBuf);
             }
             return kIOReturnUnsupported;
