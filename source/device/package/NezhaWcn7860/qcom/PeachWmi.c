@@ -433,7 +433,7 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
     switch (id) {
     case 0x4002: /* WMI_CHAN_INFO_EVENTID: initial scan RF evidence */
         if (tag != 38 || len < 56) { bad(w); return; }
-        if (w->scan_id == 0xa001) {
+        if (w->scan_id <= 0xa002) {
             report(w, "WMI channel MHz/error", u32(p + 8), u32(p + 4));
             report(w, "WMI channel RX frames/clear", u32(p + 36), u32(p + 20));
             report(w, "WMI channel cycles/noise", u32(p + 24), u32(p + 16));
@@ -475,7 +475,7 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         }
         if (tag != TAG_STARTED || len < 36 || !w->vdev_start_sent || w->vdev_started ||
             u32(p + 4) || u32(p + 8) != w->vdev_request || u32(p + 12) || u32(p + 16) ||
-            !pdev_valid(w, u32(p + 28)) || u32(p + 32) != 1 || u32(p + 36) != 1) {
+            !pdev_valid(w, u32(p + 28)) || u32(p + 32) < 1 || u32(p + 32) > 2 || u32(p + 36) < 1 || u32(p + 36) > 2) {
             bad(w); return;
         }
         w->vdev_pdev = u32(p + 28);
@@ -753,7 +753,7 @@ int peach_wmi_bootstrap(PeachWmi *w)
      * enable DYNAMIC_BW (10), set SoC TX/RX + 2G/5G band chainmasks (1,2,0x48..0x4b),
      * and explicitly program pdev 2 (5 GHz PHY) TX/RX chainmasks. */
     const uint32_t soc_params[][2] = {
-        {10, 1}, /* WMI_PDEV_PARAM_DYNAMIC_BW */
+        {34, 1}, {10, 1}, {35, 0}, {143, 1}, {44, 1}, /* Run 050 PDEV init params + DYNAMIC_BW */
         {1, w->radio.tx_chains}, {2, w->radio.rx_chains},
         {0x48, w->radio.tx_chains}, {0x49, w->radio.rx_chains},
         {0x4a, w->radio.tx_chains}, {0x4b, w->radio.rx_chains},
@@ -944,7 +944,7 @@ static int create_scan_vdev(PeachWmi *w)
     p32(p + 16, lo); p32(p + 20, hi); p32(p + 24, 2);
     p += 52; tlv(p, TAG_ARRAY, 32); p += 4;
     for (unsigned band = 1; band <= 2; band++, p += 16) {
-        unsigned streams = !!(w->radio.bands & band);
+        unsigned streams = (w->radio.bands & band) ? 2u : 0u; /* match Run 050 VDEV47 2x2 */
         /* Actual vendor builder uses TPC band IDs 0/1 for this field. */
         tlv(p, TAG_STREAMS, 12); p32(p + 4, band - 1); p32(p + 8, streams); p32(p + 12, streams);
     }
@@ -992,7 +992,7 @@ int peach_wmi_passive_scan(PeachWmi *w)
     p32(p + 24, 120); p32(p + 28, 120); /* passive dwell in ms */
     p32(p + 48, 25); p32(p + 52, 15000);
     uint32_t scan_flags = w->scan_active_probe ? (0x04u | 0x08u | 0x20u | 0x40u) : 0x21u;
-    p32(p + 60, scan_flags | (w->scan_id == 0xa001 ? 0x10u : 0u));
+    p32(p + 60, scan_flags | (w->scan_id <= 0xa002 ? 0x10u : 0u));
     /* PASSIVE (or active CCK+OFDM+BCAST probe when enabled) + channel counters on first scan. */
     p32(p + 68, w->channel_count);
     p32(p + 72, 1); /* broadcast BSSID, as in ath12k_wmi_start_scan_init */

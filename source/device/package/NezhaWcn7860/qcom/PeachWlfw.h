@@ -33,7 +33,7 @@ typedef struct {
     unsigned hello, hello_sent, server, flow_pending, response_ready, response_bytes;
     unsigned control_rp, control_wp, control_count;
     unsigned memory_requested, memory_responded, memory_count, memory_ready, firmware_ready;
-    unsigned phase, calibration_active, calibration_seen, calibration_done;
+    unsigned phase, calibration_active, calibration_seen, calibration_done, mlo_host_cap;
     PeachMhiDma calibration; /* Retained CAL region across the one firmware restart. */
     uint32_t chip_id, board_id, soc_id;
     int error;

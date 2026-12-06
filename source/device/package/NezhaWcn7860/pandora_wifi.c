@@ -1191,6 +1191,12 @@ wifi_boot_firmware(PeachMhiDma calibration)
     WIFI_TRY(wifi_poll(W_BAR, wifi_firmware.bhi + 0x28, 0xffffffffu, 2, 10000));
     wifi_step = "MHI IPCR channels";
     if (peach_wlfw_init(&wifi_wlfw, &wifi_host, &wifi_wlfw_ops)) return EIO;
+    int mlo_cap = 0;
+    (void)PE_parse_boot_argn("nezha_wifi_mlo_cap", &mlo_cap, sizeof(mlo_cap));
+    if (mlo_cap == 1) {
+        wifi_wlfw.mlo_host_cap = 1;
+        printf("NEZHA WIFI: nezha_wifi_mlo_cap=1 (Run 050 send-044 HOST_CAP)\n");
+    }
     wifi_wlfw.calibration = calibration;
     wifi_wlfw.calibration_done = calibration.bytes != NULL;
     err = peach_mhi_host_open_ipcr(&wifi_host);
@@ -1381,6 +1387,22 @@ static int wifi_mission_start(PeachMhiDma calibration)
         printf("NEZHA WIFI: passive scan failed %d, event %#x reason %u started %u\n",
             err, wifi_wmi.scan_event, wifi_wmi.scan_reason, wifi_wmi.scan_started);
         return EIO;
+    }
+    {
+        unsigned c2g = 0, c5g = 0;
+        for (unsigned bi = 0; bi < wifi_wmi.bss_count; bi++) {
+            if (wifi_wmi.bss[bi].frequency >= 5000) c5g++; else c2g++;
+        }
+        printf("NEZHA WIFI: Scan #1 summary 2G=%u 5G=%u active=%u\n",
+            c2g, c5g, wifi_wmi.scan_active_probe);
+        if (!c5g && !wifi_wmi.scan_active_probe) {
+            printf("NEZHA WIFI: 0 5GHz BSS on passive Scan #1 -> running in-boot active probe Scan #2\n");
+            (void)peach_wmi_request_radio_stats(&wifi_wmi);
+            wifi_wmi.scan_active_probe = 1;
+            int err2 = peach_wmi_passive_scan(&wifi_wmi);
+            if (err2 && err2 != PeachWmiScanFailed)
+                printf("NEZHA WIFI: Scan #2 active probe failed %d\n", err2);
+        }
     }
     wifi_phase = 16;
     int capture = 0;

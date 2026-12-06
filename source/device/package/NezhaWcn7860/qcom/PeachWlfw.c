@@ -438,17 +438,40 @@ int peach_wlfw_bootstrap(PeachWlfw *w)
     n = scalar(w, n, 0x1b, 1, 1); /* CAL_DONE */
     WTRY(request(w, 0x20, n));
     w->phase = 2;
-    n = scalar(w, 0, 0x10, 1, 4);
-    n = scalar(w, n, 0x14, 1, 1); /* BDF */
-    n = scalar(w, n, 0x16, 1, 1); /* actual PHY microcode via M3_INFO */
-    n = scalar(w, n, 0x17, 0, 1); /* no cached M3 */
-    n = scalar(w, n, 0x1a, w->calibration_done, 1);
-    n = scalar(w, n, 0x21, 0, 1); n = scalar(w, n, 0x33, 0, 1); /* no MLO/dynamic reallocation */
-    /* CNSS and ath12k announce AUX_UC_SUPPORT before loading AUX microcode. */
-    n = scalar(w, n, 0x27, 0x46u, 8); /* bits 1,2,6 matching stock Android/050 */
-    unsigned char *p = w->packet + 39 + n;
-    p[0] = 0x1f; p16(p + 1, 48); memset(p + 3, 0, 48);
-    p64(p + 3, w->ops.iova_base); p64(p + 11, w->ops.iova_bytes); n += 51;
+    unsigned char *p;
+    if (w->mlo_host_cap) {
+        /* Bit-exact match to Run 050 send-044 (89 B payload) that received 5 GHz beacons. */
+        n = scalar(w, 0, 0x10, 1, 4);
+        n = scalar(w, n, 0x13, 0x0e, 1); /* nm_modem */
+        n = scalar(w, n, 0x14, 1, 1);    /* BDF */
+        n = scalar(w, n, 0x16, 1, 1);    /* M3_INFO */
+        n = scalar(w, n, 0x17, 1, 1);    /* m3_cache_support */
+        n = scalar(w, n, 0x1a, w->calibration_done, 1);
+        n = scalar(w, n, 0x1c, 0, 1);    /* ddr_range_valid=0 */
+        n = scalar(w, n, 0x21, 1, 1);    /* mlo_capable=1 */
+        n = scalar(w, n, 0x22, 0, 2);    /* mlo_chip_id=0 */
+        n = scalar(w, n, 0x23, 0xff, 1); /* mlo_group_id=0xff */
+        n = scalar(w, n, 0x24, 32, 2);   /* max_mlo_peer=32 */
+        n = scalar(w, n, 0x25, 1, 1);    /* mlo_num_chips=1 */
+        p = w->packet + 39 + n;
+        p[0] = 0x26; p16(p + 1, 18); memset(p + 3, 0, 18);
+        p[3] = 0; p[4] = 2; p[5] = 0; p[6] = 1; p[7] = 1; p[8] = 1; /* num_local_links=2, hw_link 0,1 */
+        n += 21;
+        n = scalar(w, n, 0x27, 0x46u, 8); /* feature_list=0x46 */
+        n = scalar(w, n, 0x33, 1, 1);     /* dynamic_mem_reallocation=1 */
+    } else {
+        n = scalar(w, 0, 0x10, 1, 4);
+        n = scalar(w, n, 0x14, 1, 1); /* BDF */
+        n = scalar(w, n, 0x16, 1, 1); /* actual PHY microcode via M3_INFO */
+        n = scalar(w, n, 0x17, 0, 1); /* no cached M3 */
+        n = scalar(w, n, 0x1a, w->calibration_done, 1);
+        n = scalar(w, n, 0x21, 0, 1); n = scalar(w, n, 0x33, 0, 1); /* no MLO/dynamic reallocation */
+        /* CNSS and ath12k announce AUX_UC_SUPPORT before loading AUX microcode. */
+        n = scalar(w, n, 0x27, 0x46u, 8); /* bits 1,2,6 matching stock Android/050 */
+        p = w->packet + 39 + n;
+        p[0] = 0x1f; p16(p + 1, 48); memset(p + 3, 0, 48);
+        p64(p + 3, w->ops.iova_base); p64(p + 11, w->ops.iova_bytes); n += 51;
+    }
     WTRY(request(w, 0x34, n));
     WTRY(wait_flag(w, &w->memory_requested));
     w->phase = 3;
