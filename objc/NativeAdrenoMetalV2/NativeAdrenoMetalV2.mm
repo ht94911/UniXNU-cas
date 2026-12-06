@@ -22321,8 +22321,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     enc->_viewportTransformEnabled = YES;
     {
         SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if (descriptor && [descriptor respondsToSelector:glModeSel]) {
-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+        if (desc && [desc respondsToSelector:glModeSel]) {
+            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
         } else {
             enc->_passOpenGLModeEnabled = NO;
         }
