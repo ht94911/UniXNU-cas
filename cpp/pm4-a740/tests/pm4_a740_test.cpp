@@ -14068,10 +14068,51 @@ int main(int argc, char **argv) {
             assert(find_reg_any(out.words, REG_A6XX_RB_DEPTH_CNTL, &v));
             assert((v & A6XX_RB_DEPTH_CNTL_O_DEPTH_01_CLAMP_EN) != 0u);
             assert(find_reg_any(out.words, REG_A6XX_SP_GFX_BINDLESS_INVALIDATE, &v));
-            // Verify A7XX-only RB_RENDER_CNTL and CP_PROTECT-blocked regs are NOT emitted on A840
+            // Verify A7XX-only RB_RENDER_CNTL / RB_CCU_CNTL (0x8e07, PROT_NA!) and CP_PROTECT-blocked regs are NOT emitted on A840
             assert(!find_reg_any(out.words, REG_A7XX_RB_RENDER_CNTL, &v));
+            assert(!find_reg_any(out.words, REG_A7XX_RB_CCU_CNTL, &v));
             assert(!find_reg_any(out.words, REG_A6XX_RB_DBG_ECO_CNTL, &v));
             assert(!find_reg_any(out.words, REG_A6XX_RB_RBP_CNTL, &v));
+            // Verify exact silicon-verified A840 RB_CCU_CACHE_CNTL & 6-bit SP_UPDATE_CNTL
+            assert(find_reg_any(out.words, REG_A8XX_RB_CCU_CACHE_CNTL, &v));
+            assert(v == 0xced00ff0u);
+            assert(find_reg_any(out.words, REG_A8XX_SP_UPDATE_CNTL, &v));
+            assert((v & ~0x3Fu) == 0u);
+            // Enforce ZERO writes into SM8850 Kaanapali CP_PROTECT PROT_NA/PROT_RO ranges!
+            auto check_a840_cp_protect = [](const std::vector<uint32_t> &words) {
+                static const uint32_t kBlocked[][2] = {
+                    {0x00000u, 0x008e6u}, {0x008e7u, 0x009b0u}, {0x00e03u, 0x02e02u},
+                    {0x08600u, 0x087ffu}, {0x08e00u, 0x08effu}, {0x09600u, 0x097ffu},
+                    {0x0981au, 0x09affu}, {0x09e00u, 0x09fffu}, {0x0a600u, 0x0a7ffu},
+                    {0x0ae00u, 0x0ae00u}, {0x0ae02u, 0x0ae06u}, {0x0ae08u, 0x0ae0eu},
+                    {0x0ae10u, 0x0aecfu}, {0x0b600u, 0x0d5ffu},
+                };
+                auto check_reg = [](uint32_t r) {
+                    for (const auto &rng : kBlocked) {
+                        assert(!(r >= rng[0] && r <= rng[1]));
+                    }
+                };
+                for (size_t i = 0; i < words.size(); ) {
+                    const uint32_t hdr = words[i];
+                    const uint32_t type = hdr >> 28u;
+                    if (type == 4u) {
+                        const uint32_t cnt = hdr & 0x7Fu;
+                        const uint32_t base = (hdr >> 8u) & 0x7FFFFu;
+                        for (uint32_t k = 0; k < cnt; ++k) check_reg(base + k);
+                        i += 1u + cnt;
+                    } else if (type == 7u) {
+                        const uint32_t cnt = hdr & 0x7FFFu;
+                        const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                        if (op == CP_CONTEXT_REG_BUNCH) {
+                            for (uint32_t k = 0; k + 1u < cnt; k += 2u) check_reg(words[i + 1u + k]);
+                        }
+                        i += 1u + cnt;
+                    } else {
+                        break;
+                    }
+                }
+            };
+            check_a840_cp_protect(out.words);
         }
 
         // 3. A840 GMEM tile plan (16 MiB usable) + A8XX tile bin/dim regs + PSO SDS for chip

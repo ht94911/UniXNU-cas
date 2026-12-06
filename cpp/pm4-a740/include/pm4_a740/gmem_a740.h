@@ -38,8 +38,8 @@ extern "C" {
  * Exact silicon-verified constants from kits/Adreno840/a840_context_init.c & Mesa 85fda3b36405. */
 #define NM_A840_GMEM_TOTAL_BYTES        UINT32_C(0x01200000)
 #define NM_A840_GMEM_USABLE_BYTES       UINT32_C(0x01000000)
-#define NM_A840_CCU_SYSMEM_CNTL         UINT32_C(0xcecfcff0)
-#define NM_A840_CCU_GMEM_CNTL           UINT32_C(0x0fccd54c)
+#define NM_A840_CCU_SYSMEM_CNTL         UINT32_C(0xced00ff0)
+#define NM_A840_CCU_GMEM_CNTL           UINT32_C(0x0fccd14c)
 #define NM_A840_SYSMEM_VPC_ATTR_SIZE    UINT32_C(131072)
 #define NM_A840_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(17891328)
 #define NM_A840_GMEM_VPC_ATTR_SIZE      UINT32_C(49152)

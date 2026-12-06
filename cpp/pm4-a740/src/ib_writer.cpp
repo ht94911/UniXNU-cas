@@ -830,21 +830,31 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
-    st = emit_reg32(SP_UPDATE_CNTL(
-        A7XX,
-        .vs_state = true,
-        .hs_state = true,
-        .ds_state = true,
-        .gs_state = true,
-        .fs_state = true,
-        .cs_state = true,
-        .cs_uav = true,
-        .gfx_uav = true,
-        .cs_shared_const = true,
-        .gfx_shared_const = true,
-        .cs_bindless = 0xFFu,
-        .gfx_bindless = 0xFFu,
-    ));
+    st = is_a8xx()
+        ? emit_reg32(SP_UPDATE_CNTL(
+              A8XX,
+              .vs_state = true,
+              .hs_state = true,
+              .ds_state = true,
+              .gs_state = true,
+              .fs_state = true,
+              .cs_state = true,
+          ))
+        : emit_reg32(SP_UPDATE_CNTL(
+              A7XX,
+              .vs_state = true,
+              .hs_state = true,
+              .ds_state = true,
+              .gs_state = true,
+              .fs_state = true,
+              .cs_state = true,
+              .cs_uav = true,
+              .gfx_uav = true,
+              .cs_shared_const = true,
+              .gfx_shared_const = true,
+              .cs_bindless = 0xFFu,
+              .gfx_bindless = 0xFFu,
+          ));
     if (st != NM_EMIT_OK) return st;
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
@@ -1203,43 +1213,38 @@ NmEmitStatus IbWriter::emit_a840_ccu_and_vpc(bool gmem, bool already_both_thread
     const uint32_t bv_sz = NM_A840_VPC_BV_POS_SIZE;
     const uint32_t bv_base = NM_A840_VPC_BV_POS_OFFSET;
 
-    NmEmitStatus st = NM_EMIT_OK;
-    if (!already_both_threads) {
-        const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
-        st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
-        if (st != NM_EMIT_OK) return st;
-    }
-    const auto r_ccu = RB_CCU_CACHE_CNTL(A8XX, .dword = ccu_val);
-    const auto r_va_sz = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = attr_sz);
-    const auto r_va_b  = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = attr_base);
-    const auto r_pa_sz = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = attr_sz);
-    const auto r_vp_sz = VPC_POS_BUF_GMEM_SIZE(A8XX, .dword = pos_sz);
-    const auto r_vp_b  = VPC_POS_BUF_GMEM_BASE(A8XX, .dword = pos_base);
-    const auto r_pp_sz = PC_POS_BUF_GMEM_SIZE(A8XX, .dword = pos_sz);
-    const auto r_vb_b  = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .dword = bv_base);
-    const auto r_vb_sz = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .dword = bv_sz);
-    const auto r_pb_sz = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .dword = bv_sz);
-    const std::pair<uint32_t, uint32_t> bunch[10] = {
-        {r_ccu.reg, static_cast<uint32_t>(r_ccu.value)},
-        {r_va_sz.reg, static_cast<uint32_t>(r_va_sz.value)},
-        {r_va_b.reg, static_cast<uint32_t>(r_va_b.value)},
-        {r_pa_sz.reg, static_cast<uint32_t>(r_pa_sz.value)},
-        {r_vp_sz.reg, static_cast<uint32_t>(r_vp_sz.value)},
-        {r_vp_b.reg, static_cast<uint32_t>(r_vp_b.value)},
-        {r_pp_sz.reg, static_cast<uint32_t>(r_pp_sz.value)},
-        {r_vb_b.reg, static_cast<uint32_t>(r_vb_b.value)},
-        {r_vb_sz.reg, static_cast<uint32_t>(r_vb_sz.value)},
-        {r_pb_sz.reg, static_cast<uint32_t>(r_pb_sz.value)},
-    };
-    st = emit_context_reg_bunch(bunch, 10);
+    // Match silicon-verified kits/Adreno840Emit/a840_emit_gmem.c:90-120 & a840_context_init.c:62-71:
+    // RB_CCU_CACHE_CNTL belongs strictly to BR (PKT4), while VPC/PC GMEM buffer regs belong to BOTH (PKT4).
+    (void)already_both_threads;
+    const uint32_t br_only =
+        CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+        CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+    const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+
+    NmEmitStatus st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
     if (st != NM_EMIT_OK) return st;
-    if (!already_both_threads) {
-        const uint32_t br_only =
-            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
-            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
-        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+    st = emit_reg32(RB_CCU_CACHE_CNTL(A8XX, .dword = ccu_val));
+    if (st != NM_EMIT_OK) return st;
+
+    st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+    if (st != NM_EMIT_OK) return st;
+    const struct fd_reg_pair vpc_regs[9] = {
+        VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = attr_sz),
+        VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = attr_base),
+        PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = attr_sz),
+        VPC_POS_BUF_GMEM_SIZE(A8XX, .dword = pos_sz),
+        VPC_POS_BUF_GMEM_BASE(A8XX, .dword = pos_base),
+        PC_POS_BUF_GMEM_SIZE(A8XX, .dword = pos_sz),
+        VPC_BV_POS_BUF_GMEM_BASE(A8XX, .dword = bv_base),
+        VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .dword = bv_sz),
+        PC_BV_POS_BUF_GMEM_SIZE(A8XX, .dword = bv_sz),
+    };
+    for (const auto &r : vpc_regs) {
+        st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }
+    st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+    if (st != NM_EMIT_OK) return st;
     return NM_EMIT_OK;
 }
 
@@ -1276,7 +1281,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
-    const enum a6xx_threadsize ts = (state.thread128 && !is_a8xx()) ? THREAD128 : THREAD64;
+    const enum a6xx_threadsize ts = is_a8xx() ? THREAD128 : (state.thread128 ? THREAD128 : THREAD64);
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {
         ram_mode = CONSTLEN_512;
@@ -1290,11 +1295,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .constant_demotion_enable = true,
         .isammode = ISAMMODE_GL,
     );
-    const auto sp_update = SP_UPDATE_CNTL(
-        A7XX,
-        .cs_state = true,
-        .cs_uav = true,
-    );
+    const auto sp_update = is_a8xx()
+        ? SP_UPDATE_CNTL(A8XX, .cs_state = true)
+        : SP_UPDATE_CNTL(A7XX, .cs_state = true, .cs_uav = true);
     const auto cs_const_cfg = SP_CS_CONST_CONFIG(
         A7XX,
         .constlen = state.constlen_vec4s,

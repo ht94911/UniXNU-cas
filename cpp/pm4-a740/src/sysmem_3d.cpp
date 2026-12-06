@@ -1118,16 +1118,21 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     // 2. Align Sysmem 3D pass begin 1:1 with Mesa Turnip tu6_sysmem_render_begin (tu_cmd_buffer.cc:3295-3326):
     //    Emit WFI + RB_CCU_CNTL, window/A2D scissor (PKT4), 5 window offsets (CRB), bin size &
     //    SYSMEM buffer/clear/CCU regs (PKT4) BEFORE CP_SET_MARKER(RM6_DIRECT_RENDER).
-    const auto ccu_cntl = NM_REG(writer, RB_CCU_CNTL, 
-        .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-        .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
-    );
-    // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
-    // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(ccu_cntl);
-    if (st != NM_EMIT_OK) return st;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!writer.is_a8xx()) {
+        // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+        // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+        // On Adreno 840 (Gen8), 0x8e07 is inside CP_PROTECT PROT_NA(0x8e00..0x8eff) and MUST NOT be written!
+        const auto ccu_cntl = RB_CCU_CNTL(
+            A7XX,
+            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+        );
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(ccu_cntl);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
     // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).

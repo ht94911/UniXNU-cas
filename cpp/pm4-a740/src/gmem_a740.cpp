@@ -1630,16 +1630,20 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     const auto hw_samples = map_gmem_samples(rp.sample_count ? rp.sample_count : 1u, msaa_disable);
 
     if (!skip_ccu_setup) {
-        const auto ccu_cntl = NM_REG(writer, RB_CCU_CNTL, 
-            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
-            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
-        );
-        // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
-        // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = writer.emit_reg32(ccu_cntl);
-        if (st != NM_EMIT_OK) return st;
+        if (!writer.is_a8xx()) {
+            // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+            // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+            // On Adreno 840 (Gen8), 0x8e07 is inside CP_PROTECT PROT_NA(0x8e00..0x8eff) and MUST NOT be written!
+            const auto ccu_cntl = RB_CCU_CNTL(
+                A7XX,
+                .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+                .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+            );
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_reg32(ccu_cntl);
+            if (st != NM_EMIT_OK) return st;
+        }
 
         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.

@@ -4475,7 +4475,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                            });
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_reg32(NM_REG(writer, SP_UPDATE_CNTL,  .cs_bindless = 0xFFu));
+                    st = writer.is_a8xx()
+                        ? writer.emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u))
+                        : writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
                     if (st != NM_EMIT_OK) return st;
                     writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
                 }
