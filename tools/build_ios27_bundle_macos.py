@@ -325,9 +325,10 @@ def build_rust_arm64e_pac_object(
     print((work / "logs/xigua-rust-arm64e-pass.log").read_text(encoding="utf-8").strip(), flush=True)
 
     rust_obj = work / "native_metal_v2_ffi.pac.o"
+    llvm_clang = find_llvm_tool("clang")
     run(
         [
-            "xcrun", "--sdk", "iphoneos", "clang",
+            llvm_clang,
             "-target", "arm64e-apple-ios27.0", "-isysroot", ios_sdk,
             "-O2", "-Wno-override-module", "-c", pac_bc, "-o", rust_obj,
         ],
