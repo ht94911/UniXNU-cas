@@ -124,18 +124,18 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
 
 @implementation A840MTLDevice (A840MTLSystemSPI)
 
-- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
+static BOOL a840SupportsFamilyForCaller(NSInteger fam, void *callerAddr)
 {
-    const NSInteger fam = (NSInteger)gpuFamily;
-    if (fam >= 1003 && fam < 2000) {
-        Dl_info caller{};
-        if (dladdr(__builtin_return_address(0), &caller) &&
-            caller.dli_fname && strstr(caller.dli_fname, "/RenderBox.framework/")) {
-            return NO;
-        }
+    Dl_info caller{};
+    const char *callerPath = (callerAddr && dladdr(callerAddr, &caller) && caller.dli_fname)
+                                 ? caller.dli_fname : nullptr;
+    if (fam >= 1003 && fam < 2000 && callerPath && strstr(callerPath, "/RenderBox.framework/")) {
+        return NO;
     }
-    /* Unlock GLES 3.0 / WebGL 2.0 (Apple4 + Common3 + Mac1/2) for WebKit/Safari ANGLE processes
-     * without affecting QuartzCore/RenderBox/SpringBoard scanout paths. */
+    /* Unlock GLES 3.0 / WebGL 2.0 (Apple4 + Common3 + Mac1/2) for WebKit/Safari ANGLE processes,
+     * while keeping WebGPU.framework on Apple1..3 so navigator.gpu.requestAdapter() cleanly returns null
+     * and Three.js WebGPURenderer automatically falls back to proven ANGLE WebGL 2.0 (Adreno840Metal
+     * only implements MTLArgumentBuffersTier1, not WebGPU bind-group argument encoders). */
     static bool sIsWebKit = false;
     static dispatch_once_t sWkOnce;
     dispatch_once(&sWkOnce, ^{
@@ -145,20 +145,41 @@ static A840YcbcrFormat detectIOSurfaceYcbcr(IOSurfaceRef surface, MTLPixelFormat
                            strcmp(pn, "SafariViewService") == 0);
     });
     if (sIsWebKit) {
-        return (fam == 1001 || fam == 1002 || fam == 1003 || fam == 1004 ||
+        const bool isWebGPU = (callerPath != nullptr) && (strstr(callerPath, "/WebGPU.framework/") != nullptr);
+        const BOOL ok = isWebGPU
+            ? ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 3001 || fam == 3002) ? YES : NO)
+            : ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 1004 ||
                 fam == 2001 || fam == 2002 ||
-                fam == 3001 || fam == 3002 || fam == 3003) ? YES : NO;
+                fam == 3001 || fam == 3002 || fam == 3003) ? YES : NO);
+        if (fam == 1004 || fam == 2002 || fam == 3003) {
+            static std::atomic<uint32_t> sWkFamLog{0u};
+            const uint32_t n = sWkFamLog.fetch_add(1u, std::memory_order_relaxed);
+            if (n < 12u) {
+                const char *base = callerPath ? strrchr(callerPath, '/') : nullptr;
+                char fmsg[128] = {};
+                snprintf(fmsg, sizeof(fmsg), "A840WK_FAM#%u fam=%ld caller=%.36s -> %d",
+                         n, (long)fam, base ? (base + 1) : (callerPath ? callerPath : "unknown"), ok ? 1 : 0);
+                a840diag::reportText(fmsg);
+            }
+        }
+        return ok;
     }
     /* Match proven iOS 27 QuartzCore/SpringBoard compatibility set (Apple1..3, Common1..2).
      * Advertising Apple4+ causes QuartzCore to select XR10/YCbCr12/tile paths unsupported on 8-bit GOP scanout. */
     return (fam == 1001 || fam == 1002 || fam == 1003 || fam == 3001 || fam == 3002) ? YES : NO;
 }
 
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
+{
+    return a840SupportsFamilyForCaller((NSInteger)gpuFamily, __builtin_return_address(0));
+}
+
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
 {
     static const uint8_t kFamilies[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
     if ((NSUInteger)featureSet >= sizeof(kFamilies)) return NO;
-    return [self supportsFamily:(MTLGPUFamily)(1000u + kFamilies[(NSUInteger)featureSet])];
+    return a840SupportsFamilyForCaller((NSInteger)(1000u + kFamilies[(NSUInteger)featureSet]),
+                                       __builtin_return_address(0));
 }
 - (BOOL)supportsPrimitiveType:(NSUInteger)type
 {
