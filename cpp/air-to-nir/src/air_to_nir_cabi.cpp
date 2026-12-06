@@ -227,7 +227,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_840) {
         // Kaanapali SM8850 silicon programs HBB=16 (Mesa 85fda3b36405 catalog constructor defaults to 15).
-        ctx->dev_info.props.highest_bank_bit = 16;
+        ctx->dev_info.highest_bank_bit = 16;
     }
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
