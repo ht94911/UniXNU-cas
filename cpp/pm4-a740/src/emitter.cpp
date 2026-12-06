@@ -2316,6 +2316,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     rp.depth_stencil.load_action != NM_LOAD_ACTION_LOAD &&
                                     rp.depth_stencil.store_action == NM_STORE_ACTION_DONT_CARE;
                                 const bool keep_a750_vsc_transient =
+                                    !writer.is_a8xx() &&
                                     !hw_vsc_disabled() &&
                                     vsc_gmem_tiled_1x_enabled() &&
                                     limits.vsc_bo_va != 0ULL &&
@@ -3469,6 +3470,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // when scissor_clip.active is true (full-screen or sub-rect draw scissors).
                         NmA740VscPlan vsc_plan{};
                         const bool vsc_bo_ready =
+                            !writer.is_a8xx() &&
                             !hw_vsc_disabled() &&
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
@@ -5176,7 +5178,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }();
                 static std::atomic<uint64_t> g_cb_a2d_n{0}, g_cb_a2d_b{0}, g_cb_cp_n{0}, g_cb_cp_b{0}, g_cb_unaligned_b{0};
                 auto is_a2d_copy_buf_cmd = [&](const NmCommandRecord &c) -> bool {
-                    if (disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
+                    if (writer.is_a8xx() || disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
                     const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
                     if (s == 0 || d == 0 || sz < a2d_copy_min_bytes || ((s | d | sz) & 3u) != 0u) return false;
                     if (((s & 63u) != (d & 63u))) return false;
