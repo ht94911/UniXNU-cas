@@ -36840,7 +36840,13 @@ static Class nm_v2_metal_device_class(void) {
 #endif
         return nil;
     }
-    id deviceObj = nm_v2_make_metal_device(state);
+    Class cls = nm_v2_metal_device_class();
+    id deviceObj = cls ? [[cls alloc] init] : nil;
+    if (deviceObj) {
+        objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        nm_v2_fill_base_limits(deviceObj);
+    }
     if (!deviceObj) {
 #if !TARGET_OS_OSX
         if (isBackboard) nm_v2_ios27_mark(port, 0x68f2u);
