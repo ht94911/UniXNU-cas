@@ -287,6 +287,7 @@ int peach_station_associate(PeachStation *s, unsigned bss_index, unsigned securi
         STEP_TRY(s, PeachStationStepQueue, peach_wmi_peer_queue(s->wmi, s->htt, s->bssid, tid, peach_rx_queue(s->rx, tid)));
     STEP_TRY(s, PeachStationStepPeerAssoc, peach_wmi_peer_assoc(s->wmi, s->htt, &s->association));
     STEP_TRY(s, PeachStationStepVdevUp, peach_wmi_vdev_up(s->wmi));
+    STEP_TRY(s, PeachStationStepTxBind, peach_tx_set_radio(s->tx, s->wmi->vdev_lmac, s->wmi->vdev_pdev));
     STEP_TRY(s, PeachStationStepTxBind, peach_tx_bind(s->tx, 0, s->bssid));
     s->tx->qos = s->association.qos;
     s->phase = security ? PeachStationAwaitKeys : PeachStationOpenAssociated;

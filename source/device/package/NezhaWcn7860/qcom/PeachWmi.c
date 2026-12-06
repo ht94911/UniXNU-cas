@@ -35,6 +35,8 @@ static uint16_t u16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static void p32(void *p, uint32_t v) { memcpy(p, &v, 4); }
 static void tlv(unsigned char *p, unsigned tag, unsigned bytes) { p32(p, tag << 16 | bytes); }
 static int bad(PeachWmi *w) { return w->error = PeachCeProtocol; }
+static int pdev_valid(const PeachWmi *w, unsigned pdev)
+{ return pdev >= 1 && pdev <= 3 && ((w->valid_pdevs & (1u << pdev)) != 0); }
 static PeachWmiPeer *peer_find(PeachWmi *w, const unsigned char mac[6])
 {
     for (unsigned i = 0; i < PEACH_WMI_PEERS; i++)
@@ -155,8 +157,25 @@ static int radio_capabilities(PeachWmi *w, const unsigned char *p, size_t n)
                 if (i == used || phy >= 32 || !(modes[i].phys & (1u << phy)) ||
                     (modes[i].seen & (1u << phy))) return bad(w);
                 modes[i].seen |= 1u << phy;
-                /* Explicit single-PHY mode, advertised by this firmware.
-                 * Ignore multi-radio/MLO modes rather than guessing mapping. */
+                unsigned entry_pdev = u32(v + 8) & 0xffff;
+                unsigned entry_lmac = u32(v + 200);
+                unsigned entry_bands = u32(v + 20);
+                uint32_t entry_tx = ((entry_bands & 1) ? u32(v + 52) : 0) |
+                                    ((entry_bands & 2) ? u32(v + 84) : 0);
+                uint32_t entry_rx = ((entry_bands & 1) ? u32(v + 56) : 0) |
+                                    ((entry_bands & 2) ? u32(v + 88) : 0);
+                if (entry_pdev >= 1 && entry_pdev <= 3 && entry_lmac <= 2) {
+                    w->valid_pdevs |= 1u << entry_pdev;
+                    w->pdev_lmac[entry_pdev] = entry_lmac;
+                    w->pdev_tx_chains[entry_pdev] |= entry_tx;
+                    w->pdev_rx_chains[entry_pdev] |= entry_rx;
+                }
+                if (entry_pdev <= 3 && phy < 8) {
+                    report(w, "WMI MAC_PHY mode/pdev_phy", (id << 16) | (modes[i].type & 0xffff),
+                           (entry_pdev << 16) | (phy << 8) | (entry_lmac & 0xff));
+                    report(w, "WMI MAC_PHY bands/chains", entry_bands, (entry_tx << 8) | (entry_rx & 0xff));
+                }
+                /* Explicit single-PHY mode, advertised by this firmware. */
                 if ((modes[i].type & 0x7ffffffu) == 0 &&
                     !(modes[i].phys & (modes[i].phys - 1))) {
                     PeachWmiRadio c = {0};
@@ -209,6 +228,11 @@ static int radio_capabilities(PeachWmi *w, const unsigned char *p, size_t n)
         ((selected.bands & 2) && (!selected.low_5g || selected.low_5g > selected.high_5g)))
         return bad(w);
     w->radio = selected;
+    w->valid_pdevs |= 1u << selected.pdev;
+    w->pdev_lmac[selected.pdev] = selected.lmac;
+    w->vdev_pdev = selected.pdev;
+    w->vdev_lmac = selected.lmac;
+    report(w, "WMI valid pdevs mask/selected", w->valid_pdevs, selected.pdev);
     report(w, "WMI single radio mode/pdev", selected.mode, selected.pdev);
     report(w, "WMI single radio phy/lmac", selected.phy, selected.lmac);
     report(w, "WMI PHY 2GHz low/high MHz", selected.low_2g, selected.high_2g);
@@ -298,11 +322,13 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
     unsigned bytes = u32(p + 20), frequency = u32(p + 68);
     if (n - off < 4 || u32(p + off) >> 16 != 17 ||
         bytes > (u32(p + off) & 0xffff)) { bad(w); return; }
-    static unsigned reported;
-    if (reported < 3) {
-        reported++;
-        report(w, "WMI RX mgmt status/pdev", u32(p + 24), u32(p + 64));
-        report(w, "WMI RX mgmt frequency/bytes", frequency, bytes);
+    unsigned band_idx = frequency >= 5000 ? 1u : 0u;
+    if (w->mgmt_reported[band_idx] < 3) {
+        w->mgmt_reported[band_idx]++;
+        report(w, band_idx ? "WMI RX mgmt 5G status/pdev" : "WMI RX mgmt status/pdev",
+               u32(p + 24), u32(p + 64));
+        report(w, band_idx ? "WMI RX mgmt 5G frequency/bytes" : "WMI RX mgmt frequency/bytes",
+               frequency, bytes);
     }
     if (bytes < 24) return;
     const unsigned char *frame = p + off + 4;
@@ -315,7 +341,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
         unsigned response = subtype == 0xb0 || subtype == 0x10 || subtype == 0x30;
         unsigned rejected = 0;
         if (u32(p + 24)) rejected |= PeachWmiMgmtBadStatus;
-        if (u32(p + 64) != w->radio.pdev) rejected |= PeachWmiMgmtBadPdev;
+        if (u32(p + 64) != w->vdev_pdev) rejected |= PeachWmiMgmtBadPdev;
         if (fc & 0x030f) rejected |= PeachWmiMgmtBadHeader;
         if (frequency != w->vdev_frequency) rejected |= PeachWmiMgmtWrongChannel;
         if (memcmp(frame + 16, w->vdev_bssid, 6) || memcmp(frame + 10, w->vdev_bssid, 6))
@@ -339,7 +365,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
             memcpy(m->frame, frame, bytes); w->mgmt_count++;
         }
     }
-    if (u32(p + 24) || u32(p + 64) != w->radio.pdev || (fc & 0x030f)) return;
+    if (u32(p + 24) || !pdev_valid(w, u32(p + 64)) || (fc & 0x030f)) return;
     if (!w->scan_active || !w->scan_sent || w->scan_finished || bytes < 36) return;
     unsigned i;
     for (i = 0; i < w->channel_count && w->channels[i].frequency != frequency; i++) {}
@@ -445,9 +471,12 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         }
         if (tag != TAG_STARTED || len < 36 || !w->vdev_start_sent || w->vdev_started ||
             u32(p + 4) || u32(p + 8) != w->vdev_request || u32(p + 12) || u32(p + 16) ||
-            u32(p + 28) != w->radio.pdev || u32(p + 32) != 1 || u32(p + 36) != 1) {
+            !pdev_valid(w, u32(p + 28)) || u32(p + 32) != 1 || u32(p + 36) != 1) {
             bad(w); return;
         }
+        w->vdev_pdev = u32(p + 28);
+        w->vdev_lmac = w->pdev_lmac[w->vdev_pdev];
+        report(w, "WMI vdev start accepted pdev/lmac", w->vdev_pdev, w->vdev_lmac);
         w->vdev_started = 1;
         break;
     case 0x5002: /* WMI_VDEV_STOPPED_EVENTID */
@@ -458,7 +487,7 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         break;
     case 0x7006: /* WMI_MGMT_TX_COMPLETION_EVENTID */
         if (tag != TAG_MGMT_DONE || len < 12 || !w->mgmt_in_flight || w->mgmt_done ||
-            u32(p + 4) != w->mgmt_id || u32(p + 12) != w->radio.pdev || u32(p + 8) > 3) {
+            u32(p + 4) != w->mgmt_id || u32(p + 12) != w->vdev_pdev || u32(p + 8) > 3) {
             bad(w); return;
         }
         w->mgmt_status = u32(p + 8); w->mgmt_done = 1; w->mgmt_in_flight = 0;
@@ -683,18 +712,25 @@ int peach_wmi_bootstrap(PeachWmi *w)
     w->phase = 1;
     WTRY(w, send_command(w, 1, build_init(w)));
     WTRY(w, wait_flag(w, &w->ready));
-    /* ath12k_mac_start applies the advertised antenna masks after READY.
-     * INIT's resource limits alone are not the runtime PDEV configuration.
-     * This command has no ACK; only subsequent received frames prove RX. */
-    for (unsigned parameter = 1; parameter <= 2; parameter++) {
+    /* ath12k_mac_start applies the advertised antenna masks after READY using
+     * WMI_PDEV_ID_SOC (0) on single_pdev_only targets (WCN7850/WCN7860) so both
+     * 2.4 GHz (pdev 1) and 5 GHz (pdev 2) PHYs enable TX/RX chains, plus explicit
+     * per-band 2G/5G chainmask parameters (0x48..0x4b) on SoC scope. */
+    const unsigned chain_params[] = {1, 2, 0x48, 0x49, 0x4a, 0x4b};
+    for (unsigned i = 0; i < sizeof(chain_params) / sizeof(chain_params[0]); i++) {
+        uint32_t mask = (i & 1) ? w->radio.rx_chains : w->radio.tx_chains;
+        if (i >= 4 && (w->valid_pdevs & (1u << 2))) {
+            uint32_t m5 = (i & 1) ? w->pdev_rx_chains[2] : w->pdev_tx_chains[2];
+            if (m5) mask = m5;
+        }
         memset(w->command, 0, 20);
         tlv(w->command + 4, 82, 12); /* wmi_pdev_set_param_cmd_fixed_param */
-        p32(w->command + 8, w->radio.pdev);
-        p32(w->command + 12, parameter); /* TX_CHAIN_MASK / RX_CHAIN_MASK */
-        p32(w->command + 16, parameter == 1 ? w->radio.tx_chains : w->radio.rx_chains);
+        p32(w->command + 8, 0); /* WMI_PDEV_ID_SOC: all active PDEVs */
+        p32(w->command + 12, chain_params[i]);
+        p32(w->command + 16, mask);
         WTRY(w, send_command(w, 0x4003, 20));
     }
-    report(w, "WMI TX/RX antenna masks submitted", w->radio.tx_chains, w->radio.rx_chains);
+    report(w, "WMI TX/RX antenna masks submitted (SoC+2G+5G)", w->radio.tx_chains, w->radio.rx_chains);
     w->phase = 2;
     return 0;
 }
@@ -922,7 +958,13 @@ int peach_wmi_passive_scan(PeachWmi *w)
         w->scan_done = 0; w->bss_count = 0;
         return err ? err : PeachWmiScanFailed;
     }
+    unsigned bss_2g = 0, bss_5g = 0;
+    for (unsigned i = 0; i < w->bss_count; i++) {
+        if (w->bss[i].frequency >= 5000) bss_5g++;
+        else bss_2g++;
+    }
     report(w, "WMI passive scan actual BSS/dropped", w->bss_count, w->bss_dropped);
+    report(w, "WMI passive scan BSS 2G/5G", bss_2g, bss_5g);
     return 0;
 }
 int peach_wmi_passive_scan_target(PeachWmi *w, const unsigned char *ssid, unsigned bytes,
@@ -1290,6 +1332,7 @@ int peach_wmi_retire_unkeyed(PeachWmi *w, PeachHtt *h, uint32_t generation)
     memset(s, 0, sizeof(*s));
     w->vdev_start_sent = w->vdev_started = w->vdev_stop_sent = w->vdev_stopped = w->vdev_up_sent = 0;
     w->vdev_frequency = w->vdev_reg_generation = 0;
+    w->vdev_pdev = w->radio.pdev; w->vdev_lmac = w->radio.lmac;
     w->mgmt_head = w->mgmt_count = w->mgmt_done = 0;
     memset(w->vdev_bssid, 0, sizeof(w->vdev_bssid));
     return 0;

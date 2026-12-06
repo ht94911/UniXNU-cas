@@ -31,6 +31,7 @@ int peach_tx_start(PeachTx *);
 /* Binding must use a real HTT peer map after successful association. The
  * caller may authorize only after the required security/key setup succeeds.
  * Unbind needs all outstanding completions; no timeout-based DMA freeing. */
+int peach_tx_set_radio(PeachTx *, unsigned lmac, unsigned pdev);
 int peach_tx_bind(PeachTx *, unsigned vdev, const unsigned char mac[6]);
 int peach_tx_unbind(PeachTx *);
 int peach_tx_authorize(PeachTx *, unsigned enabled);

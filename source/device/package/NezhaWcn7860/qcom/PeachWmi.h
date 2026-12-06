@@ -84,6 +84,8 @@ typedef struct {
     uint32_t last_event, last_tag;
     unsigned char mac[6];
     PeachWmiRadio radio;
+    uint32_t valid_pdevs, pdev_lmac[4], pdev_tx_chains[4], pdev_rx_chains[4];
+    unsigned vdev_pdev, vdev_lmac, mgmt_reported[2];
     PeachWmiRegDomain regulatory[3];
     unsigned vdev_sent, scan_active, scan_sent, scan_started, scan_done, scan_finished;
     unsigned scan_id, scan_requestor, scan_reason, scan_event, channel_count, bss_count;

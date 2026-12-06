@@ -961,9 +961,9 @@ static int wifi_prepare_srng(void)
 static int wifi_setup_rxmac(void)
 {
     enum { entries = 4096, bytes = entries * 8 + 128 };
-    /* Regulatory capabilities also describe inactive PHYs. The selected
-     * SINGLE mode has exactly one PHY; do not configure the DBS sibling. */
-    wifi_rxmac_count = 1;
+    /* Peach v2 single_pdev_only targets have 2 MAC buffer rings (pdev 1=2.4G,
+     * pdev 2=5G/6G) when DBS PHYs are advertised in SERVICE_READY_EXT. */
+    wifi_rxmac_count = (wifi_wmi.valid_pdevs & (1u << 2)) ? 2 : 1;
     PeachMhiDma memory;
     WIFI_TRY(wifi_allocate_dma(NULL, bytes * wifi_rxmac_count, &memory));
     memset(memory.bytes, 0, bytes * wifi_rxmac_count);
@@ -1003,6 +1003,14 @@ static int wifi_setup_srng(void)
     if (err) {
         printf("NEZHA WIFI: RX start failed %d, retained in-flight %u\n", err, wifi_rx.in_flight);
         return EIO;
+    }
+    if (wifi_rxmac_count >= 2) {
+        err = peach_htt_config_rx(&wifi_htt, 2, PEACH_RX_BUFFER_BYTES);
+        if (err) {
+            printf("NEZHA WIFI: HTT RX config pdev 2 failed %d\n", err);
+            return EIO;
+        }
+        printf("NEZHA WIFI: HTT RX config submitted for pdev 2 (5GHz MAC)\n");
     }
     return 0;
 }
@@ -1421,7 +1429,10 @@ static unsigned wifi_select_bss(const PeachControlJoinData *j)
                 rejected, b->frequency, b->capability, b->dtim_period, b->ie_bytes, b->ies_truncated);
             continue;
         }
-        if (selected == PEACH_WMI_BSS_ENTRIES || b->rssi > wifi_wmi.bss[selected].rssi) selected = i;
+        int b_score = b->rssi + (b->frequency >= 5000 && b->rssi >= -75 ? 5 : 0);
+        int s_score = selected == PEACH_WMI_BSS_ENTRIES ? -1000 :
+            wifi_wmi.bss[selected].rssi + (wifi_wmi.bss[selected].frequency >= 5000 && wifi_wmi.bss[selected].rssi >= -75 ? 5 : 0);
+        if (selected == PEACH_WMI_BSS_ENTRIES || b_score > s_score) selected = i;
     }
     return selected;
 }

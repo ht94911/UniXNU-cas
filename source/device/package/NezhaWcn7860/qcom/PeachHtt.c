@@ -275,9 +275,10 @@ int peach_htt_setup_ring(PeachHtt *h, const PeachHttRing *r)
 }
 int peach_htt_config_rx(PeachHtt *h, unsigned pdev, unsigned buffer_bytes)
 {
-    if (!h || !h->confirmed || h->setup_pending || h->rx_config_sent || pdev >= 4 ||
+    if (!h || !h->confirmed || h->setup_pending || pdev >= 4 ||
+        (h->rx_config_mask & (1u << pdev)) ||
         !(h->configured[0] & (1u << 5)) ||
-        !(h->configured[pdev] & (1u << 7)) ||
+        (pdev == 1 ? !(h->configured[pdev] & (1u << 7)) : !(h->configured[pdev] & (1u << 0))) ||
         buffer_bytes < PEACH_HTT_RX_PACKET_OFFSET + 14 || buffer_bytes > 65535)
         return PeachMhiInvalid;
     /* htt_rx_ring_selection_cfg_t: all 33 words, including newer optional
@@ -296,6 +297,6 @@ int peach_htt_config_rx(PeachHtt *h, unsigned pdev, unsigned buffer_bytes)
     /* word11 bit23 is deliberately zero: full, not compacted, TLVs. */
     int err = send_message(h, command, sizeof(command));
     if (err) return err;
-    h->rx_config_sent = 1; h->rx_pdev = pdev;
+    h->rx_config_sent = 1; h->rx_config_mask |= 1u << pdev; h->rx_pdev = pdev;
     return 0;
 }

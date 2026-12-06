@@ -63,6 +63,22 @@ static int mapping_live(PeachTx *t)
         p->peer == t->peer && p->ast_valid && p->hash_valid &&
         p->ast == t->ast && p->hash == t->hash;
 }
+int peach_tx_set_radio(PeachTx *t, unsigned lmac, unsigned pdev)
+{
+    if (!t || !t->started || t->authorized || t->in_flight || lmac > 3 || pdev > 3)
+        return PeachMhiInvalid;
+    if (t->error) return t->error;
+    if (t->lmac != lmac) {
+        PeachSrngOps *ops = &t->ring->ops;
+        TTRY(t, ops->health(ops->context));
+        uint32_t config = 2u << 1 | 1u << 9 | lmac << 15, check;
+        TTRY(t, ops->write32(ops->context, 0x00a4408c, config));
+        TTRY(t, ops->read32(ops->context, 0x00a4408c, &check));
+        if (check != config) return invalid(t);
+    }
+    t->lmac = lmac; t->pdev = pdev;
+    return 0;
+}
 int peach_tx_bind(PeachTx *t, unsigned vdev, const unsigned char mac[6])
 {
     if (!t || !t->started || t->authorized || t->in_flight || vdev || !mac)
