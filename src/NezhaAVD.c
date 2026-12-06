@@ -6,7 +6,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
-#include <IOSurface/IOSurface.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <VideoToolbox/VideoToolbox.h>
