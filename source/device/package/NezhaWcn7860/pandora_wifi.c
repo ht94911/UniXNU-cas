@@ -963,7 +963,7 @@ static int wifi_setup_rxmac(void)
     enum { entries = 4096, bytes = entries * 8 + 128 };
     /* Peach v2 single_pdev_only targets have 2 MAC buffer rings (pdev 1=2.4G,
      * pdev 2=5G/6G) when DBS PHYs are advertised in SERVICE_READY_EXT. */
-    wifi_rxmac_count = ((wifi_wmi.valid_pdevs & (1u << 2)) && wifi_wmi.hw_mode_done && !wifi_wmi.hw_mode_status) ? 2 : 1;
+    wifi_rxmac_count = 1; /* keep pdev 1 RXMAC/config_rx while testing DBS HW_MODE + SoC chainmasks */
     PeachMhiDma memory;
     WIFI_TRY(wifi_allocate_dma(NULL, bytes * wifi_rxmac_count, &memory));
     memset(memory.bytes, 0, bytes * wifi_rxmac_count);

@@ -605,7 +605,10 @@ static int send_command(PeachWmi *w, unsigned id, size_t n)
     int err;
     while ((err = peach_htc_send(w->htc, 0x100, w->command, n)) == PeachCeFull) {
         WTRY(w, progress(w));
-        if (w->htc->ops.now_us(w->htc->ops.context) >= end) return w->error = PeachMhiTimeout;
+        if (w->htc->ops.now_us(w->htc->ops.context) >= end) {
+            report(w, "WMI send_command timeout id/credits", id, w->htc->endpoint[w->htc->wmi_endpoint].credits);
+            return w->error = PeachMhiTimeout;
+        }
         w->htc->ops.sleep_us(w->htc->ops.context, 1000);
     }
     return err;
