@@ -302,11 +302,12 @@ static bool setPixelBufferAttrs(NezhaDecoder *d, uint32_t w, uint32_t h)
 {
     int32_t fmt = d->full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    int32_t wi = (int32_t)w, hi = (int32_t)h, align = 64;
+    int32_t wi = (int32_t)w, hi = (int32_t)h, align = 256, planeAlign = 4096;
     CFNumberRef nFmt = CFNumberCreate(NULL, kCFNumberSInt32Type, &fmt);
     CFNumberRef nW = CFNumberCreate(NULL, kCFNumberSInt32Type, &wi);
     CFNumberRef nH = CFNumberCreate(NULL, kCFNumberSInt32Type, &hi);
     CFNumberRef nAlign = CFNumberCreate(NULL, kCFNumberSInt32Type, &align);
+    CFNumberRef nPlaneAlign = CFNumberCreate(NULL, kCFNumberSInt32Type, &planeAlign);
     CFDictionaryRef iosurf = CFDictionaryCreate(NULL, NULL, NULL, 0,
                                                 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     const void *keys[] = {
@@ -314,13 +315,15 @@ static bool setPixelBufferAttrs(NezhaDecoder *d, uint32_t w, uint32_t h)
         kCVPixelBufferWidthKey,
         kCVPixelBufferHeightKey,
         kCVPixelBufferBytesPerRowAlignmentKey,
+        kCVPixelBufferPlaneAlignmentKey,
+        kCVPixelBufferMetalCompatibilityKey,
         kCVPixelBufferIOSurfacePropertiesKey,
     };
-    const void *vals[] = { nFmt, nW, nH, nAlign, iosurf };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 5,
+    const void *vals[] = { nFmt, nW, nH, nAlign, nPlaneAlign, kCFBooleanTrue, iosurf };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 7,
                                                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     OSStatus st = gSpi.VTDecoderSessionSetPixelBufferAttributes(d->session, attrs);
-    CFRelease(attrs); CFRelease(iosurf); CFRelease(nAlign); CFRelease(nH); CFRelease(nW); CFRelease(nFmt);
+    CFRelease(attrs); CFRelease(iosurf); CFRelease(nPlaneAlign); CFRelease(nAlign); CFRelease(nH); CFRelease(nW); CFRelease(nFmt);
     return st == noErr;
 }
 
