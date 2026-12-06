@@ -292,6 +292,10 @@ static int regulatory_event(PeachWmi *w, const unsigned char *p, size_t n, unsig
     next.count_2g = n2; next.count_5g = n5; next.valid = 1;
     next.generation = r->generation + 1; *r = next;
     report(w, "WMI real regulatory PHY/country", phy, r->alpha2 & 0xffff);
+    report(w, "WMI regulatory rules 2G/5G", n2, n5);
+    for (unsigned ri = n2; ri < n2 + n5 && ri < n2 + 4; ri++) {
+        report(w, "WMI reg 5G freq_range/flags", r->rules[ri].frequencies, r->rules[ri].flags);
+    }
     return 0;
 }
 static int scan_event(PeachWmi *w, const unsigned char *p)
@@ -651,7 +655,7 @@ static int allocate_memory(PeachWmi *w)
             bytes > w->ops.iova_bytes - (m->dma.iova - w->ops.iova_base)) return bad(w);
         report(w, "WMI host memory id/bytes", m->id, (uint32_t)bytes);
     }
-    if (service(w, 420)) {
+    if (service(w, 420) && !w->disable_mgmt_srng) {
         WTRY(w, w->ops.allocate(w->ops.context, MGMT_RX_STORAGE, &w->mgmt_rx_dma));
         PeachMhiDma d = w->mgmt_rx_dma;
         if (!d.bytes || d.capacity < MGMT_RX_STORAGE || (d.iova & 63) ||
@@ -681,8 +685,11 @@ static size_t build_init(PeachWmi *w)
     R(14, 2); R(15, 1); R(16, 1); /* Ethernet decap, one scan, beacon miss */
     R(29, 256); R(30, w->max_fragments > 10 ? 10 : w->max_fragments);
     R(44, 1u << 30 | 1u << 10); /* IPA disabled; native 20-bit TX MSDU IDs */
-    R(54, 1); R(63, 1); R(81, 1);
-    R(82, w->dbs_hw_mode_valid ? 2u : 1u); /* pdev IDs, dual-PHY radio budget (keep 0x3a001 reg) */
+    R(54, 1); R(63, 1);
+    if (!w->wmi050_compat) {
+        R(81, 1);
+        R(82, w->dbs_hw_mode_valid ? 2u : 1u);
+    }
     /* Native EAPOL uses TCL TX_NOTIFY=3. Its firmware path must first be
      * enabled by NOTIFY_FRAME_CONFIG_ENABLE (flags2 bit14), as in the
      * captured native INIT (0x013040e0) and wmi_copy_resource_config.
@@ -763,12 +770,21 @@ int peach_wmi_bootstrap(PeachWmi *w)
     memset(w->command, 0, 12); tlv(w->command + 4, 592, 4); p32(w->command + 8, 0);
     WTRY(w, send_command(w, 0xa005, 12)); /* WMI_PDEV_DFS_PHYERR_OFFLOAD_ENABLE (tag 592=0x250) */
     const uint32_t soc_post[][2] = {
-        {143, 1}, {1, w->radio.tx_chains}, {2, w->radio.rx_chains}, {44, 0},
+        {143, 1}, {1, w->radio.tx_chains}, {2, w->radio.rx_chains}, {44, w->idle_ps_enable ? 1u : 0u},
     };
     for (unsigned i = 0; i < sizeof(soc_post) / sizeof(soc_post[0]); i++) {
         memset(w->command, 0, 20); tlv(w->command + 4, 82, 12);
         p32(w->command + 8, 0); p32(w->command + 12, soc_post[i][0]); p32(w->command + 16, soc_post[i][1]);
         WTRY(w, send_command(w, 0x4003, 20));
+    }
+    if (w->wmi050_compat) {
+        /* Run 050 sample 10: WMI_LRO_CONFIG (0x1d010), tag 426 (0x1aa), body 76B, pdev_id=0 */
+        memset(w->command, 0, 84);
+        tlv(w->command + 4, 426, 76);
+        p32(w->command + 16, 0x12345678u); p32(w->command + 36, 0x87654321u);
+        p32(w->command + 80, 0); /* pdev_id = 0 */
+        WTRY(w, send_command(w, 0x1d010, 84));
+        report(w, "WMI LRO_CONFIG submitted pdev/bytes", 0, 80);
     }
     if (w->extra_5g_chainmask) {
         const uint32_t ext_cm[][2] = {
@@ -971,10 +987,25 @@ static int create_scan_vdev(PeachWmi *w)
         p32(w->command + 12, params[i]); p32(w->command + 16, 2);
         WTRY(w, send_command(w, 0x5008, 20));
     }
+    if (w->wmi050_compat) {
+        /* Run 050 samples 16..18: WMI_STA_POWERSAVE_PARAM (0x9002, tag 109=0x6d) */
+        const uint32_t ps_params[][2] = { {0, 0}, {1, 1}, {2, 0} };
+        for (unsigned i = 0; i < 3; i++) {
+            memset(w->command, 0, 20); tlv(w->command + 4, 109, 12);
+            p32(w->command + 8, 0); p32(w->command + 12, ps_params[i][0]); p32(w->command + 16, ps_params[i][1]);
+            WTRY(w, send_command(w, 0x9002, 20));
+        }
+    }
     /* Run 050 sample 19: WMI_STA_POWERSAVE_MODE (0x9001, tag 108=0x6c, vdev=0, psmode=0) */
     memset(w->command, 0, 16); tlv(w->command + 4, 108, 8);
     p32(w->command + 8, 0); p32(w->command + 12, 0);
     WTRY(w, send_command(w, 0x9001, 16));
+    if (w->wmi050_compat) {
+        /* Run 050 sample 20: WMI_VDEV_SET_PARAM (0x5008) vdev=0 param=1 value=0 */
+        memset(w->command, 0, 20); tlv(w->command + 4, 95, 12);
+        p32(w->command + 8, 0); p32(w->command + 12, 1); p32(w->command + 16, 0);
+        WTRY(w, send_command(w, 0x5008, 20));
+    }
     report(w, "WMI vdev TX/RX Ethernet encapsulation submitted", 2, 2);
     return 0;
 }

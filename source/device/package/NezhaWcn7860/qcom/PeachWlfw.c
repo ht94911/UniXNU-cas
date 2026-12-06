@@ -549,6 +549,11 @@ int peach_wlfw_wlan_enable(PeachWlfw *w, const unsigned char mac[6])
     p[0] = 0x10; p16(p + 1, 6); memcpy(p + 3, mac, 6);
     WTRY(request(w, 0x33, 9));
     report(w, "WLFW MAC provisioned", 0, 0);
+    if (w->qmi050_compat) {
+        size_t ini_n = scalar(w, 0, 0x10, 0, 1); /* enablefwlog=0 */
+        WTRY(request(w, 0x2f, ini_n));
+        report(w, "WLFW WLAN_INI acknowledged", 0x2f, 0);
+    }
     /* cnss2/qmi.c WLAN_CFG schema: variable arrays carry an 8-bit count,
      * all pipe fields are 32-bit. Use the vendor's Peach-selected table,
      * including its terminator. No shadow/MSI capabilities are asserted. */
@@ -573,6 +578,14 @@ int peach_wlfw_wlan_enable(PeachWlfw *w, const unsigned char mac[6])
         p32(v, s->service); p32(v + 4, s->direction); p32(v + 8, s->pipe);
     }
     n += 4 + 15 * 12;
+    if (w->qmi050_compat) {
+        static const char chip[] = "PEACH_V2";
+        p = w->packet + 39 + n;
+        p[0] = 0x19; p16(p + 1, sizeof(chip) - 1);
+        memcpy(p + 3, chip, sizeof(chip) - 1);
+        n += 3 + sizeof(chip) - 1;
+        report(w, "WLFW WLAN_CFG PEACH_V2 TLV 0x19 appended", (uint32_t)n, 0x19);
+    }
     w->phase = 7;
     WTRY(request(w, 0x23, n));
     n = scalar(w, 0, 1, 0, 4); /* MISSION */

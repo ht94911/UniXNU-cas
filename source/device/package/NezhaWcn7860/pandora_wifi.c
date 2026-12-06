@@ -77,7 +77,6 @@ static PeachHtt wifi_htt;
 static PeachWmi wifi_wmi;
 static PeachSrng wifi_srng[PeachSrngKinds];
 static PeachHttRing wifi_rxmac[2];
-static PeachSrng wifi_rxexc_pdev2;
 static unsigned wifi_rxmac_count;
 static PeachRx wifi_rx;
 static PeachTx wifi_tx;
@@ -977,7 +976,7 @@ static int wifi_setup_rxmac(void)
     (void)PE_parse_boot_argn("nezha_wifi_htt_pdev2", &htt_pdev2, sizeof(htt_pdev2));
     wifi_rxmac_count = (htt_pdev2 == 1 && (wifi_wmi.valid_pdevs & (1u << 2))) ? 2 : 1;
     if (wifi_rxmac_count >= 2)
-        printf("NEZHA WIFI: nezha_wifi_htt_pdev2=1 enabling pdev 2 RXMAC+RXDMA_DST\n");
+        printf("NEZHA WIFI: nezha_wifi_htt_pdev2=1 enabling pdev 2 RXMAC ring0 + config_rx (no ring7)\n");
     PeachMhiDma memory;
     WIFI_TRY(wifi_allocate_dma(NULL, bytes * wifi_rxmac_count, &memory));
     memset(memory.bytes, 0, bytes * wifi_rxmac_count);
@@ -1008,12 +1007,8 @@ static int wifi_setup_srng(void)
     if (!err) err = wifi_setup_rxmac();
     if (!err) err = peach_srng_start_lmac(&wifi_srng[PeachSrngRxException], &wifi_htt,
         wifi_wmi.radio.pdev, 7, PeachHttHwToSw);
-    if (!err && wifi_rxmac_count >= 2) {
-        PeachMhiDma emem;
-        err = wifi_allocate_dma(NULL, peach_srng_bytes(PeachSrngRxException, 128), &emem);
-        if (!err) err = peach_srng_prepare(&wifi_rxexc_pdev2, PeachSrngRxException, 128, emem, &wifi_srng_ops);
-        if (!err) err = peach_srng_start_lmac(&wifi_rxexc_pdev2, &wifi_htt, 2, 7, PeachHttHwToSw);
-    }
+    /* WCN7860 hw2.0 has num_rxdma_per_pdev=2 (ring 0 on pdev 1 & 2) but
+     * num_rxdma_dst_ring=1 (ring 7 on pdev 1 only); never submit pdev 2 ring 7. */
     if (err) {
         printf("NEZHA WIFI: HTT SRING_SETUP failed %d, pdev %u ring %u status %#x message %#x\n",
             err, wifi_htt.setup_pdev, wifi_htt.setup_id, wifi_htt.setup_status, wifi_htt.last_message);
@@ -1206,6 +1201,12 @@ wifi_boot_firmware(PeachMhiDma calibration)
         wifi_wlfw.mlo_host_cap = 1;
         printf("NEZHA WIFI: nezha_wifi_mlo_cap=1 (Run 050 send-044 HOST_CAP)\n");
     }
+    int qmi050 = 0;
+    (void)PE_parse_boot_argn("nezha_wifi_qmi050", &qmi050, sizeof(qmi050));
+    if (qmi050 == 1) {
+        wifi_wlfw.qmi050_compat = 1;
+        printf("NEZHA WIFI: nezha_wifi_qmi050=1 (WLAN_INI 0x2f + WLAN_CFG PEACH_V2 TLV 0x19)\n");
+    }
     wifi_wlfw.calibration = calibration;
     wifi_wlfw.calibration_done = calibration.bytes != NULL;
     err = peach_mhi_host_open_ipcr(&wifi_host);
@@ -1337,6 +1338,22 @@ static int wifi_mission_start(PeachMhiDma calibration)
     if (ext_cm == 1) {
         wifi_wmi.extra_5g_chainmask = 1;
         printf("NEZHA WIFI: nezha_wifi_ext_cm=1 extra 0x48..0x4b + pdev2 chainmasks enabled\n");
+    }
+    int nomgmtsrng = 0, wmi050 = 0, idle_ps = 0;
+    (void)PE_parse_boot_argn("nezha_wifi_nomgmtsrng", &nomgmtsrng, sizeof(nomgmtsrng));
+    (void)PE_parse_boot_argn("nezha_wifi_wmi050", &wmi050, sizeof(wmi050));
+    (void)PE_parse_boot_argn("nezha_wifi_idle_ps", &idle_ps, sizeof(idle_ps));
+    if (nomgmtsrng == 1) {
+        wifi_wmi.disable_mgmt_srng = 1;
+        printf("NEZHA WIFI: nezha_wifi_nomgmtsrng=1 (WMI 0x7001 mgmt RX path)\n");
+    }
+    if (wmi050 == 1) {
+        wifi_wmi.wmi050_compat = 1;
+        printf("NEZHA WIFI: nezha_wifi_wmi050=1 (Run050 INIT + LRO + STA_PS_PARAM)\n");
+    }
+    if (idle_ps == 1) {
+        wifi_wmi.idle_ps_enable = 1;
+        printf("NEZHA WIFI: nezha_wifi_idle_ps=1 (IDLE_PS_CONFIG=1)\n");
     }
     wifi_step = "WLFW WLAN_CFG/MISSION";
     DTEntry chosen;
@@ -1681,7 +1698,7 @@ static int wifi_restart_mission(PeachMhiDma calibration)
     memset(&wifi_ce, 0, sizeof(wifi_ce)); memset(&wifi_htc, 0, sizeof(wifi_htc));
     memset(&wifi_htt, 0, sizeof(wifi_htt)); memset(&wifi_wmi, 0, sizeof(wifi_wmi));
     memset(wifi_srng, 0, sizeof(wifi_srng));
-    memset(wifi_rxmac, 0, sizeof(wifi_rxmac)); memset(&wifi_rxexc_pdev2, 0, sizeof(wifi_rxexc_pdev2)); wifi_rxmac_count = 0;
+    memset(wifi_rxmac, 0, sizeof(wifi_rxmac)); wifi_rxmac_count = 0;
     memset(&wifi_rx, 0, sizeof(wifi_rx)); memset(&wifi_tx, 0, sizeof(wifi_tx));
     memset(&wifi_station, 0, sizeof(wifi_station));
     return wifi_mission_start(calibration);

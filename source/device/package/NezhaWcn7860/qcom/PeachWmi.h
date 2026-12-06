@@ -88,6 +88,7 @@ typedef struct {
     unsigned vdev_pdev, vdev_lmac, mgmt_reported[2];
     unsigned dbs_hw_mode_valid, dbs_hw_mode_index;
     unsigned hw_mode_done, hw_mode_status, hw_mode_configured, scan_active_probe, extra_5g_chainmask;
+    unsigned disable_mgmt_srng, wmi050_compat, idle_ps_enable;
     PeachWmiRegDomain regulatory[3];
     unsigned vdev_sent, scan_active, scan_sent, scan_started, scan_done, scan_finished;
     unsigned scan_id, scan_requestor, scan_reason, scan_event, channel_count, bss_count;
