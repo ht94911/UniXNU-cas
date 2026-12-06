@@ -141,6 +141,10 @@ static int radio_capabilities(PeachWmi *w, const unsigned char *p, size_t n)
                 m->id = u32(v + 4); m->phys = u32(v + 8); m->type = u32(v + 12); m->seen = 0;
                 if (!m->phys) return bad(w);
                 for (unsigned j = 0; j < used; j++) if (modes[j].id == m->id) return bad(w);
+                if ((m->phys & (m->phys - 1)) && !w->dbs_hw_mode_valid) {
+                    w->dbs_hw_mode_valid = 1;
+                    w->dbs_hw_mode_index = used;
+                }
                 used++; off += 4 + bytes;
             }
             if (used != count) return bad(w);
@@ -561,6 +565,15 @@ void peach_wmi_receive(PeachWmi *w, const void *packet, size_t n)
         if (tag != TAG_MODE_RESPONSE || len < 4 || !w->mode_sent || u32(p + 4)) { bad(w); return; }
         w->mode_accepted = 1;
         break;
+    case 0x4010:
+        if (tag != 0x206 || len < 16) { bad(w); return; }
+        w->hw_mode_status = u32(p + 8);
+        w->hw_mode_configured = u32(p + 12);
+        w->hw_mode_done = 1;
+        break;
+    case 0x4011:
+        report(w, "WMI HW_MODE_TRANSITION bytes/tag", (uint32_t)n, tag);
+        break;
     case 0x4009:
         if (tag != TAG_EXT || w->ext_ready) { bad(w); return; }
         if (radio_capabilities(w, p, n)) return;
@@ -712,25 +725,34 @@ int peach_wmi_bootstrap(PeachWmi *w)
     w->phase = 1;
     WTRY(w, send_command(w, 1, build_init(w)));
     WTRY(w, wait_flag(w, &w->ready));
-    /* ath12k_mac_start applies the advertised antenna masks after READY using
-     * WMI_PDEV_ID_SOC (0) on single_pdev_only targets (WCN7850/WCN7860) so both
-     * 2.4 GHz (pdev 1) and 5 GHz (pdev 2) PHYs enable TX/RX chains, plus explicit
-     * per-band 2G/5G chainmask parameters (0x48..0x4b) on SoC scope. */
-    const unsigned chain_params[] = {1, 2, 0x48, 0x49, 0x4a, 0x4b};
-    for (unsigned i = 0; i < sizeof(chain_params) / sizeof(chain_params[0]); i++) {
-        uint32_t mask = (i & 1) ? w->radio.rx_chains : w->radio.tx_chains;
-        if (i >= 4 && (w->valid_pdevs & (1u << 2))) {
-            uint32_t m5 = (i & 1) ? w->pdev_rx_chains[2] : w->pdev_tx_chains[2];
-            if (m5) mask = m5;
-        }
+    if (w->dbs_hw_mode_valid) {
+        /* Switch WCN7860 into advertised DBS/SBS dual-PHY mode (index 1 on Peach v2)
+         * before configuring chainmasks or pdev 2 HTT RXMAC rings; without this,
+         * WAL context[1] stays NULL in SINGLE mode and pdev 2 HTT setup stalls. */
+        w->hw_mode_done = 0;
+        w->hw_mode_status = 0xffffffffu;
+        w->hw_mode_configured = 0;
+        memset(w->command, 0, 20);
+        tlv(w->command + 4, 0x203, 12); /* wmi_pdev_set_hw_mode_cmd_fixed_param */
+        p32(w->command + 8, 0); /* WMI_PDEV_ID_SOC */
+        p32(w->command + 12, w->dbs_hw_mode_index);
+        p32(w->command + 16, 0); /* num_band_to_mac = 0 */
+        WTRY(w, send_command(w, 0x401e, 20));
+        WTRY(w, wait_flag(w, &w->hw_mode_done));
+        report(w, "WMI PDEV_SET_HW_MODE status/index", w->hw_mode_status, w->hw_mode_configured);
+        if (w->hw_mode_status) return bad(w);
+    }
+    /* Match ath12k_mac_start / stock Peach v2 (run 047): apply TX/RX chainmasks
+     * (1 & 2) using WMI_PDEV_ID_SOC (0) so both 2.4 GHz and 5 GHz PHYs enable. */
+    for (unsigned i = 0; i < 2; i++) {
         memset(w->command, 0, 20);
         tlv(w->command + 4, 82, 12); /* wmi_pdev_set_param_cmd_fixed_param */
-        p32(w->command + 8, 0); /* WMI_PDEV_ID_SOC: all active PDEVs */
-        p32(w->command + 12, chain_params[i]);
-        p32(w->command + 16, mask);
+        p32(w->command + 8, 0); /* WMI_PDEV_ID_SOC */
+        p32(w->command + 12, i + 1);
+        p32(w->command + 16, i ? w->radio.rx_chains : w->radio.tx_chains);
         WTRY(w, send_command(w, 0x4003, 20));
     }
-    report(w, "WMI TX/RX antenna masks submitted (SoC+2G+5G)", w->radio.tx_chains, w->radio.rx_chains);
+    report(w, "WMI TX/RX antenna masks submitted (SoC DBS)", w->radio.tx_chains, w->radio.rx_chains);
     w->phase = 2;
     return 0;
 }
@@ -987,7 +1009,7 @@ int peach_wmi_request_radio_stats(PeachWmi *w)
     memset(w->command, 0, 40);
     tlv(w->command + 4, 143, 20); /* wmi_request_stats_cmd_fixed_param */
     p32(w->command + 8, 4); /* WMI_REQUEST_PDEV_STAT */
-    p32(w->command + 24, w->radio.pdev);
+    p32(w->command + 24, w->vdev_pdev ? w->vdev_pdev : w->radio.pdev);
     tlv(w->command + 28, TAG_ARRAY, 0);
     tlv(w->command + 32, TAG_U32, 0);
     tlv(w->command + 36, 19, 0);
