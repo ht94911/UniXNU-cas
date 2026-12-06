@@ -951,13 +951,14 @@ private:
         if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
             return nir_bcsel(&b_, p.sel_cond, eval_ptr_null_flag_rec(*p.sel_true), eval_ptr_null_flag_rec(*p.sel_false));
         }
-        return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
+        return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff);
     }
 
     bool resolve_ptr_base_id_rec(const PointerRef &p,
                                  const std::vector<PointerRef> &bases,
                                  nir_def *&out_id) {
-        if (p.kind == PtrKind::Invalid || (p.kind == PtrKind::Texture && p.is_null_tex)) {
+        if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff ||
+            (p.kind == PtrKind::Texture && p.is_null_tex)) {
             out_id = nir_imm_int(&b_, 0);
             return true;
         }
@@ -976,7 +977,9 @@ private:
                 return true;
             }
         }
-        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
+        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                    "multi-base pointer PHI/spill received untracked storage base (rec kind=" +
+                        std::to_string(static_cast<int>(p.kind)) + " nb=" + std::to_string(bases.size()) + ")");
     }
 
     PointerRef build_selected_ptr_tree_rec(const std::vector<PointerRef> &bases,
@@ -9125,12 +9128,16 @@ private:
         }
 
         // Multi-block CFG:
-        // Step 1: Hoist all static Allocas in BB0 so they dominate all blocks.
+        // Step 1: Hoist all static Allocas across all blocks so they dominate all uses and
+        // receive real `local_var != nullptr` before `run_ptr_prepass` (prevents synthetic vs
+        // real LocalAlloca mismatch in multi-base PHI/spill tracking for non-BB0 allocas!).
         std::unordered_set<uint32_t> hoisted_allocas;
-        for (const auto &inst : fn.blocks[0].insts) {
-            if (inst.kind == InstKind::Alloca) {
-                if (!lower_non_term_inst(fn, inst, vals)) return false;
-                hoisted_allocas.insert(inst.value_id);
+        for (uint32_t bi = 0; bi < fn.blocks.size(); ++bi) {
+            for (const auto &inst : fn.blocks[bi].insts) {
+                if (inst.kind == InstKind::Alloca) {
+                    if (!lower_non_term_inst(fn, inst, vals)) return false;
+                    hoisted_allocas.insert(inst.value_id);
+                }
             }
         }
 
@@ -9495,12 +9502,13 @@ private:
             if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
                 return nir_bcsel(&b_, p.sel_cond, self(self, *p.sel_true), self(self, *p.sel_false));
             }
-            return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
+            return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff);
         };
         auto resolve_ptr_base_id = [&](auto &self, const PointerRef &p,
                                        const std::vector<PointerRef> &bases,
                                        nir_def *&out_id) -> bool {
-            if (p.kind == PtrKind::Invalid || (p.kind == PtrKind::Texture && p.is_null_tex)) {
+            if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff ||
+                (p.kind == PtrKind::Texture && p.is_null_tex)) {
                 out_id = nir_imm_int(&b_, 0);
                 return true;
             }
@@ -9516,7 +9524,9 @@ private:
                     return true;
                 }
             }
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        "multi-base pointer PHI/spill received untracked storage base (kind=" +
+                            std::to_string(static_cast<int>(p.kind)) + " nb=" + std::to_string(bases.size()) + ")");
         };
         auto build_selected_ptr_tree = [&](auto &self,
                                            const std::vector<PointerRef> &bases,

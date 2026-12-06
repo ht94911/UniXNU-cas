@@ -2560,7 +2560,7 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
-    if (writer.is_a750()) {
+    if (writer.is_a750() || writer.is_a8xx()) {
         st = emit_event_write7(writer, CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }

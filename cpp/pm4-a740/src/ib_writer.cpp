@@ -797,6 +797,8 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const uint32_t cw0 = static_cast<uint32_t>(ccu0.value);
         st = emit_pkt7(CP_EVENT_WRITE7, &cw0, 1);
         if (st != NM_EMIT_OK) return st;
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
     }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
