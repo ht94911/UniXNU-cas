@@ -7761,6 +7761,7 @@ private:
         bool is_agg = false;
         bool has_ptr_tmpl = false;
         bool has_null_state = false;
+        mutable bool loaded_already = false;
         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
         nir_variable *global_va_var = nullptr;  // optional u64 GPU VA for PtrKind::GlobalAddr
         nir_variable *null_tex_var = nullptr;   // optional i1 for Pointer/Texture null state or Selected cond
@@ -8495,7 +8496,10 @@ private:
                                     if (dp.kind != PtrKind::LocalAlloca) continue;
                                     const uint64_t dkey = pre_alloca_key(dp);
                                     for (const auto &sp : src_bases) {
-                                        if (sp.kind == PtrKind::Texture || sp.kind == PtrKind::Sampler || sp.is_resource_array_ptr) {
+                                        if (sp.kind == PtrKind::Texture || sp.kind == PtrKind::Sampler ||
+                                            sp.kind == PtrKind::DeviceBuffer || sp.kind == PtrKind::ConstantBuffer ||
+                                            sp.kind == PtrKind::ThreadgroupBuffer || sp.kind == PtrKind::GlobalAddr ||
+                                            sp.kind == PtrKind::BufferArray || sp.is_resource_array_ptr) {
                                             const uint32_t cnt = std::min<uint32_t>(std::max(1u, sp.array_length), 64u);
                                             for (uint64_t off = 0; off + 8u <= nbytes; off += 8u) {
                                                 PrePtrSummary esum;
@@ -8693,6 +8697,25 @@ private:
                                 trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                                 const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                                 for (const auto &base_p : src_bases) {
+                                    if (!opts_.tier2_argbuf && base_p.kind == PtrKind::ArgumentBuffer && base_p.argbuf_fields) {
+                                        for (const auto &[path, fbo] : ptr_paths) {
+                                            uint64_t off = is_const_off ? (load_bo + fbo) : fbo;
+                                            PointerRef resolved;
+                                            if (resolve_argbuf_ptr_field(base_p, static_cast<uint32_t>(off), 0u, resolved, false)) {
+                                                PrePtrSummary rsum;
+                                                rsum.tmpl = resolved;
+                                                rsum.has_tmpl = true;
+                                                collect_ptr_active_bases(resolved, rsum.bases);
+                                                bool m = false;
+                                                if (!merge_pre_summary(dst_map[path], rsum, m)) {
+                                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                                "ArgumentBuffer aggregate pointer load exceeds 32 distinct storage bases");
+                                                }
+                                                if (m) changed = true;
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     if (base_p.kind != PtrKind::LocalAlloca) continue;
                                     const uint64_t akey = pre_alloca_key(base_p);
                                     const bool use_slot = exact_off && !alloca_state.has_dyn_store.count(akey);
@@ -8929,6 +8952,7 @@ private:
                                     if (resolve_argbuf_ptr_field(base_p, static_cast<uint32_t>(ab_bo),
                                                                  inst.type_id, resolved, false)) {
                                         if (!accept_ab_resolved(resolved)) return false;
+                                        continue;
                                     }
                                 } else if (base_p.argbuf_fields) {
                                     // Non-constant or Phi/Select ArgumentBuffer address: scan compatible resource fields
@@ -9524,9 +9548,16 @@ private:
                     return true;
                 }
             }
+            std::string b0 = bases.empty()
+                                 ? "none"
+                                 : (std::to_string(static_cast<int>(bases[0].kind)) + ":" +
+                                    std::to_string(bases[0].metal_index) + "/" +
+                                    std::to_string(bases[0].desc_slot));
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
-                        "multi-base pointer PHI/spill received untracked storage base (kind=" +
-                            std::to_string(static_cast<int>(p.kind)) + " nb=" + std::to_string(bases.size()) + ")");
+                        "untracked base k=" + std::to_string(static_cast<int>(p.kind)) +
+                            " mi=" + std::to_string(p.metal_index) +
+                            " ds=" + std::to_string(p.desc_slot) +
+                            " nb=" + std::to_string(bases.size()) + " b0=" + b0);
         };
         auto build_selected_ptr_tree = [&](auto &self,
                                            const std::vector<PointerRef> &bases,
@@ -9585,6 +9616,9 @@ private:
                     }
                 }
                 if (ss.base_id_var && !ss.multi_bases.empty()) {
+                    if (!ss.loaded_already) {
+                        (void)collect_ptr_active_bases(dv.ptr, ss.multi_bases);
+                    }
                     nir_def *bid = nullptr;
                     if (!resolve_ptr_base_id(resolve_ptr_base_id, dv.ptr, ss.multi_bases, bid)) return false;
                     nir_store_var(&b_, ss.base_id_var, bid, 1);
@@ -9615,6 +9649,7 @@ private:
             out_av = AirVal{};
             out_av.type_id = ss.type_id;
             if (ss.is_ptr_offset) {
+                ss.loaded_already = true;
                 if (ss.base_id_var && ss.multi_bases.size() >= 2u) {
                     nir_def *bid = nir_load_var(&b_, ss.base_id_var);
                     nir_def *bo = nir_load_var(&b_, ss.var);

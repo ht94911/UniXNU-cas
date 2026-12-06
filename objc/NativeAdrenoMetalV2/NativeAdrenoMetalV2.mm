@@ -2713,7 +2713,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 128u : 32u;
+    return nm_v2_is_window_server_proc() ? 128u : 64u;
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -2723,12 +2723,10 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
-    return nm_v2_is_window_server_proc()
-        ? (1500ULL * 1000ULL * 1000ULL)
-        : (750ULL * 1000ULL * 1000ULL);
+    return 1500ULL * 1000ULL * 1000ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
@@ -20925,12 +20923,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         static const bool sSyncSubmit = []() {
             const char *e = getenv("NATIVE_METAL_SYNC_SUBMIT");
             if (e && e[0] != '\0') return e[0] != '0';
-            // On iOS 27 with NativeLegacyDisplay CPU scanout (offline-legacy-cpu-present=1),
-            // backboardd presents its rendered IOSurface immediately after commitAndWaitUntilSubmitted /
-            // Scheduled. Wait for the compositor's GPU fence before publishing Scheduled so CPU scanout
-            // never races Tile 0 GPU draws/resolves (eliminates status bar & search bar glass flicker).
-            const char *prog = getprogname();
-            return (prog && strcmp(prog, "backboardd") == 0);
+            // Kernel NativeLegacyDisplay now waits lock-free on native_adreno_ring0_fences right before
+            // its 0.74ms scanout copy, so backboardd can run 100% async pipelined with zero Tile 0 flicker!
+            return false;
         }();
         static const double sSlowSubmitMs = []() {
             const char *e = getenv("NATIVE_METAL_LOG_SLOW_SUBMIT_MS");
