@@ -71,15 +71,10 @@ class NativeAdrenoUserClient final {
      * takes: the foreground value while the process renders visible UI and the background one otherwise (the process's GPU role). */
     int32_t priority_foreground_=-1,priority_background_=-1;
     uint32_t priority_told_=0;
-    NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBatchBuffers]{};   /* never on the kernel stack */
+    NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
-    NativeAdrenoAbiSubmitBatch batch_request_{};
-    NativeAdrenoAbiSubmitBuffer batch_buffers_[NativeAdrenoAbiMaxBatchBuffers]{};
-    uint64_t batch_id_=0,batch_next_=1,batch_queue_=0;
-    uint32_t batch_total_=0,batch_received_=0;
-    void clearBatch() {batch_id_=batch_queue_=0;batch_total_=batch_received_=0;}
-    IOReturn submitList(const NativeAdrenoAbiSubmitBuffer *,size_t,uint64_t,
-        NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+    NativeAdrenoAbiSubmitManifest submit_manifest_request_{}; /* Method 19 wire record, off kernel stack */
+    NativeAdrenoSubmitManifest submit_manifest_snapshot_{};   /* Method 19 resolved snapshot, off kernel stack */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t next_handle_=1;
     bool open_=false;
@@ -129,8 +124,13 @@ public:
      * and free once the lock is let go (null: freed under it). */
     void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
     /* What prepareSystem needs before the lock: whether this client's BOs are write-combined, and its largest BO. */
+    static bool ownedCoherent();
     static bool systemWriteCombined();
+    static bool statusPageEnabled();
+    static void setStatusPageEnabled(bool enabled);
     uint64_t boLimit() const {return maxBoBytes();}
+    /* The physical address width the client's GPU tables take: pool pages prepared before the lock lie below it. */
+    uint32_t outputBits() const {return output_bits_;}
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
@@ -141,8 +141,15 @@ public:
     IOReturn freeBo(const NativeAdrenoAbiBoFree *);
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
-    IOReturn submitBatch(const NativeAdrenoAbiSubmitBatch *,NativeAdrenoAbiSubmitBatchReply *,
+    IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
+    IOReturn submitManifestFlex(const void *input,size_t input_size,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
+private:
+    IOReturn submitInner(const NativeAdrenoAbiSubmit *,const NativeAdrenoSubmitManifest *,
+        NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
+public:
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
     IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
     IOReturn createQueue(NativeAdrenoAbiQueueReply *);

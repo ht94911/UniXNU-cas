@@ -1130,7 +1130,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
     uint32_t in_mask = 0u, out_mask = 0u;
     for (uint32_t i = 0; i < MaxInputSlots; ++i) if (s.in_in_fw[i]) in_mask |= (1u << i);
     for (uint32_t i = 0; i < s.out_slot_count && i < 32u; ++i) if (s.out_in_fw[i]) out_mask |= (1u << i);
-    {
+    if (!flush_out_only) {
         static uint32_t s_to_logs = 0u;
         if (s_to_logs < 8u) {
             s_to_logs++;
@@ -1171,7 +1171,7 @@ extern "C" int nezha_iris_core_session_flush(struct nezha_iris_session_ctl *req)
         s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
         HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
     (void)hfi_send_pkt(n);
-    s.ready_head = s.ready_tail = s.ready_count = 0u;
+    /* Preserve drained frames in s.ready_queue so finishDelayedFrames() FLUSH_OUT can emit them! */
     for (uint32_t i = 0; i < MaxInputSlots; ++i) s.in_in_fw[i] = false;
     req->status = 0;
     iris_lock_leave();

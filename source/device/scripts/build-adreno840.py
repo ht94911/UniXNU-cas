@@ -25,7 +25,7 @@ METAL = ROOT / 'refer/AdrenoMetal'
 OBJ = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 CORE = ['Memory', 'Cpu', 'SmmuMemory', 'SmmuContext', 'Vm', 'GpuContext',
         'Ring', 'Preempt', 'Submit', 'UserClient', 'Timer', 'Publish',
-        'Client', 'CpInit', 'Irq', 'Sha256']
+        'Client', 'CpInit', 'Irq', 'Sha256', 'Pool']
 TRACE_ID = None
 
 
@@ -179,6 +179,12 @@ def main():
         '_native_gpu_dcvs': ('NativeAdrenoSubmit.cpp',
             r'extern "C" volatile uint32_t native_gpu_dcvs\[15\] __attribute__\(\(weak_import\)\);',
             r'static volatile uint32_t *const native_gpu_dcvs=nullptr;'),
+        '_iokit_physical_descriptor_close_notify': ('NativeAdrenoPublish.cpp',
+            r'extern "C" kern_return_t iokit_physical_descriptor_close_notify\((.*?)\) __attribute__\(\(weak_import\)\);',
+            r'static kern_return_t (*const iokit_physical_descriptor_close_notify)(\1)=nullptr;'),
+        '_pmap_batch_set_cache_attributes': ('NativeAdrenoCpu.cpp',
+            r'extern "C" void pmap_batch_set_cache_attributes\((.*?)\) __attribute__\(\(weak\)\);',
+            r'static void (*const pmap_batch_set_cache_attributes)(\1)=nullptr;'),
     }
     require(not missing - optional.keys(), 'unreviewed optional imports: ' + str(sorted(missing - optional.keys())))
     report['absent_optional_observers'] = sorted(missing)
