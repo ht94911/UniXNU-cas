@@ -30154,22 +30154,29 @@ static inline Class nm_v2_device_superclass(void) {
         Dl_info caller{};
         const char *callerPath = (callerAddr && dladdr(callerAddr, &caller) && caller.dli_fname)
                                      ? caller.dli_fname : nullptr;
+        // Only unlock Apple4 + Mac1/2 + Common3 for libANGLE-shared.dylib (WebGL 2.0).
+        // QuartzCore inside WebKit.GPU MUST NOT see Apple4 (1004) or it selects its Apple-only
+        // imageblock compute shader `blur_copy_compute` (arg 0 block) and crashes WebKit.GPU!
+        // WebGPU.framework also stays below Apple4/Common3 so Three.js cleanly uses WebGL 2.0.
+        const bool isAngle = (callerPath != nullptr) && (strstr(callerPath, "ANGLE") != nullptr);
         const bool isWebGPU = (callerPath != nullptr) && (strstr(callerPath, "/WebGPU.framework/") != nullptr);
-        const BOOL ok = isWebGPU
-            ? ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 3001 || fam == 3002) ? YES : NO)
-            : ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 1004 ||
-                fam == 2001 || fam == 2002 ||
-                fam == 3001 || fam == 3002 || fam == 3003) ? YES : NO);
-        if (fam == 1004 || fam == 2002 || fam == 3003) {
-            static std::atomic<uint32_t> sWkLog{0u};
-            const uint32_t n = sWkLog.fetch_add(1u, std::memory_order_relaxed);
-            if (n < 8u) {
-                const char *base = callerPath ? strrchr(callerPath, '/') : nullptr;
-                nm_v2_oslog_err("WK_FAM#%u fam=%ld caller=%.28s -> %d",
-                                n, (long)fam, base ? (base + 1) : "unk", ok ? 1 : 0);
+        if (isAngle || isWebGPU) {
+            const BOOL ok = isAngle
+                ? ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 1004 ||
+                    fam == 2001 || fam == 2002 ||
+                    fam == 3001 || fam == 3002 || fam == 3003) ? YES : NO)
+                : ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 3001 || fam == 3002) ? YES : NO);
+            if (fam == 1004 || fam == 2002 || fam == 3003) {
+                static std::atomic<uint32_t> sWkLog{0u};
+                const uint32_t n = sWkLog.fetch_add(1u, std::memory_order_relaxed);
+                if (n < 8u) {
+                    const char *base = callerPath ? strrchr(callerPath, '/') : nullptr;
+                    nm_v2_oslog_err("WK_FAM#%u fam=%ld caller=%.28s -> %d",
+                                    n, (long)fam, base ? (base + 1) : "unk", ok ? 1 : 0);
+                }
             }
+            return ok;
         }
-        return ok;
     }
 #endif
     switch (gpuFamily) {
