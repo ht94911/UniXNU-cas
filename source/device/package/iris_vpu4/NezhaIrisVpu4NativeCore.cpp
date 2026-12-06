@@ -1019,8 +1019,12 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
         }
     }
 
+    bool flush_out_only = (req->src_len == 0u) && ((req->flags & NEZHA_IRIS_DECODE_FLAG_FLUSH_OUT) != 0u);
+    if (flush_out_only && req->timeout_ms > 0u && req->timeout_ms < timeout_ms) {
+        deadline = now_ms() + req->timeout_ms;
+    }
     bool input_done_at_once = (submitted_slot >= MaxInputSlots);
-    uint64_t input_done_grace = 0ULL;
+    uint64_t input_done_grace = flush_out_only ? deadline : 0ULL;
 
     while (now_ms() < deadline) {
         hfi_drain_messages(nullptr, nullptr, nullptr, nullptr);
@@ -1075,17 +1079,19 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
                         return cp_rc;
                     }
                     g_core.frames_decoded++;
-                    if (g_core.frames_decoded <= 5ULL || g_core.frames_decoded == 10ULL ||
+                    if (g_core.frames_decoded <= 8ULL || g_core.frames_decoded == 15ULL ||
                         g_core.frames_decoded == 30ULL || (g_core.frames_decoded % 120ULL) == 0ULL) {
-                        printf("NEZHA IRIS VPU4: decoded frame #%llu %ux%u rdy=%u slot=%u\n",
+                        printf("NEZHA IRIS VPU4: decoded frame #%llu %ux%u in_pts=%llu out_pts=%llu rdy=%u slot=%u\n",
                             (unsigned long long)g_core.frames_decoded, s.crop_w ? s.crop_w : s.width,
-                            s.crop_h ? s.crop_h : s.height, s.ready_count, qf.index);
+                            s.crop_h ? s.crop_h : s.height, (unsigned long long)req->pts,
+                            (unsigned long long)qf.timestamp, s.ready_count, qf.index);
                     }
                     req->out_status = NEZHA_IRIS_STATUS_OK;
                     req->out_width = s.crop_w ? s.crop_w : s.width;
                     req->out_height = s.crop_h ? s.crop_h : s.height;
                     req->out_crop_x = s.crop_x; req->out_crop_y = s.crop_y;
-                    req->out_flags = qf.flags; req->out_pts = qf.timestamp;
+                    req->out_flags = qf.flags | (s.ready_count > 0u ? 0x80000000u : 0u);
+                    req->out_pts = qf.timestamp;
                     req->hfi_error = 0;
                     iris_lock_leave();
                     return 0;
@@ -1105,6 +1111,12 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
             input_done_grace = now_ms() + (s.output_started ? 8ULL : 40ULL);
         }
         if (input_done_at_once && input_done_grace && now_ms() >= input_done_grace) {
+            static uint32_t s_nmi_logs = 0u;
+            if (!flush_out_only && s_nmi_logs < 6u) {
+                s_nmi_logs++;
+                printf("NEZHA IRIS VPU4: need_more_input #%u pts=%llu decoded=%llu\n",
+                    s_nmi_logs, (unsigned long long)req->pts, (unsigned long long)g_core.frames_decoded);
+            }
             req->out_status = NEZHA_IRIS_STATUS_NEED_MORE_INPUT;
             req->out_width = s.crop_w ? s.crop_w : s.width;
             req->out_height = s.crop_h ? s.crop_h : s.height;
