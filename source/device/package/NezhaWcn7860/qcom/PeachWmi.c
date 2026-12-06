@@ -752,33 +752,45 @@ int peach_wmi_bootstrap(PeachWmi *w)
     /* Match ath12k_mac_start / stock Peach v2 (run 050) after DBS HW_MODE:
      * enable DYNAMIC_BW (10), set SoC TX/RX + 2G/5G band chainmasks (1,2,0x48..0x4b),
      * and explicitly program pdev 2 (5 GHz PHY) TX/RX chainmasks. */
-    const uint32_t soc_params[][2] = {
-        {34, 1}, {10, 1}, {35, 0}, {143, 1}, {44, 1}, /* Run 050 PDEV init params + DYNAMIC_BW */
-        {1, w->radio.tx_chains}, {2, w->radio.rx_chains},
-        {0x48, w->radio.tx_chains}, {0x49, w->radio.rx_chains},
-        {0x4a, w->radio.tx_chains}, {0x4b, w->radio.rx_chains},
-    };
-    for (unsigned i = 0; i < sizeof(soc_params) / sizeof(soc_params[0]); i++) {
-        memset(w->command, 0, 20);
-        tlv(w->command + 4, 82, 12);
-        p32(w->command + 8, 0); /* WMI_PDEV_ID_SOC */
-        p32(w->command + 12, soc_params[i][0]);
-        p32(w->command + 16, soc_params[i][1]);
+    /* Exact Run 050 PDEV init order: 34=1, 10=1, 35=0, DFS_PHYERR_OFFLOAD(0xa005),
+     * 143=1, TX/RX_CHAIN_MASK(1,2)=3, IDLE_PS_CONFIG(44)=0 (disabled per pdev53). */
+    const uint32_t soc_pre[][2] = { {34, 1}, {10, 1}, {35, 0} };
+    for (unsigned i = 0; i < sizeof(soc_pre) / sizeof(soc_pre[0]); i++) {
+        memset(w->command, 0, 20); tlv(w->command + 4, 82, 12);
+        p32(w->command + 8, 0); p32(w->command + 12, soc_pre[i][0]); p32(w->command + 16, soc_pre[i][1]);
         WTRY(w, send_command(w, 0x4003, 20));
     }
-    if (w->dbs_hw_mode_valid && pdev_valid(w, 2)) {
-        uint32_t tx5 = w->pdev_tx_chains[2] ? w->pdev_tx_chains[2] : w->radio.tx_chains;
-        uint32_t rx5 = w->pdev_rx_chains[2] ? w->pdev_rx_chains[2] : w->radio.rx_chains;
-        for (unsigned i = 0; i < 2; i++) {
-            memset(w->command, 0, 20);
-            tlv(w->command + 4, 82, 12);
-            p32(w->command + 8, 2); /* 5 GHz PHY pdev */
-            p32(w->command + 12, i + 1);
-            p32(w->command + 16, i ? rx5 : tx5);
+    memset(w->command, 0, 12); tlv(w->command + 4, 594, 4); p32(w->command + 8, 0);
+    WTRY(w, send_command(w, 0xa005, 12)); /* WMI_PDEV_DFS_PHYERR_OFFLOAD_ENABLE */
+    const uint32_t soc_post[][2] = {
+        {143, 1}, {1, w->radio.tx_chains}, {2, w->radio.rx_chains}, {44, 0},
+    };
+    for (unsigned i = 0; i < sizeof(soc_post) / sizeof(soc_post[0]); i++) {
+        memset(w->command, 0, 20); tlv(w->command + 4, 82, 12);
+        p32(w->command + 8, 0); p32(w->command + 12, soc_post[i][0]); p32(w->command + 16, soc_post[i][1]);
+        WTRY(w, send_command(w, 0x4003, 20));
+    }
+    if (w->extra_5g_chainmask) {
+        const uint32_t ext_cm[][2] = {
+            {0x48, w->radio.tx_chains}, {0x49, w->radio.rx_chains},
+            {0x4a, w->radio.tx_chains}, {0x4b, w->radio.rx_chains},
+        };
+        for (unsigned i = 0; i < 4; i++) {
+            memset(w->command, 0, 20); tlv(w->command + 4, 82, 12);
+            p32(w->command + 8, 0); p32(w->command + 12, ext_cm[i][0]); p32(w->command + 16, ext_cm[i][1]);
             WTRY(w, send_command(w, 0x4003, 20));
         }
+        if (w->dbs_hw_mode_valid && pdev_valid(w, 2)) {
+            uint32_t tx5 = w->pdev_tx_chains[2] ? w->pdev_tx_chains[2] : w->radio.tx_chains;
+            uint32_t rx5 = w->pdev_rx_chains[2] ? w->pdev_rx_chains[2] : w->radio.rx_chains;
+            for (unsigned i = 0; i < 2; i++) {
+                memset(w->command, 0, 20); tlv(w->command + 4, 82, 12);
+                p32(w->command + 8, 2); p32(w->command + 12, i + 1); p32(w->command + 16, i ? rx5 : tx5);
+                WTRY(w, send_command(w, 0x4003, 20));
+            }
+        }
     }
-    report(w, "WMI TX/RX antenna masks submitted (SoC+5G DBS)", w->radio.tx_chains, w->radio.rx_chains);
+    report(w, "WMI TX/RX antenna masks submitted (Run050 DBS)", w->radio.tx_chains, w->radio.rx_chains);
     w->phase = 2;
     return 0;
 }
@@ -913,7 +925,7 @@ static int configure_scan_channels(PeachWmi *w)
         unsigned is_5g = c->frequency >= 5000;
         unsigned mode = is_5g ? 0u : ((c->flags & 4) ? 2u : 1u);
         unsigned passive = (!w->scan_active_probe || (c->flags & 2)) ? (1u << 7) : 0u;
-        unsigned allow = is_5g ? (1u << 11 | 1u << 12 | 1u << 17) : (1u << 11);
+        unsigned allow = is_5g ? (1u << 17) : (1u << 11); /* ath12k else-if: ALLOW_HE on 5G, ALLOW_HT on 2G */
         uint32_t info = mode | passive | ((c->flags & 2) ? 1u << 10 : 0u) | allow;
         p32(p + 16, info);
         p32(p + 20, c->power << 8 | c->power << 16);
@@ -953,12 +965,16 @@ static int create_scan_vdev(PeachWmi *w)
     w->vdev_sent = 1; /* submission only: this ABI has no VDEV_CREATE ACK */
     /* Keep the firmware's exception path consistent with the Ethernet-II
      * TCL bank and RX resource configuration, including pre-key EAPOL. */
-    const unsigned params[] = {0x30, 0x5b}; /* TX_ENCAP_TYPE / RX_DECAP_TYPE */
+    const unsigned params[] = {0x30, 0x5b, 0x22}; /* TX_ENCAP_TYPE / RX_DECAP_TYPE / param 34=2 (Run 050) */
     for (unsigned i = 0; i < sizeof(params) / sizeof(params[0]); i++) {
         memset(w->command, 0, 20); tlv(w->command + 4, 95, 12);
         p32(w->command + 12, params[i]); p32(w->command + 16, 2);
         WTRY(w, send_command(w, 0x5008, 20));
     }
+    /* Run 050 sample 19: WMI_STA_POWERSAVE_MODE (0x9001, tag 110, vdev=0, psmode=0) */
+    memset(w->command, 0, 16); tlv(w->command + 4, 110, 8);
+    p32(w->command + 8, 0); p32(w->command + 12, 0);
+    WTRY(w, send_command(w, 0x9001, 16));
     report(w, "WMI vdev TX/RX Ethernet encapsulation submitted", 2, 2);
     return 0;
 }
@@ -1047,14 +1063,19 @@ int peach_wmi_passive_scan_target(PeachWmi *w, const unsigned char *ssid, unsign
 int peach_wmi_request_radio_stats(PeachWmi *w)
 {
     if (!w || !w->ready || w->scan_active) return PeachMhiInvalid;
-    memset(w->command, 0, 40);
-    tlv(w->command + 4, 143, 20); /* wmi_request_stats_cmd_fixed_param */
-    p32(w->command + 8, 4); /* WMI_REQUEST_PDEV_STAT */
-    p32(w->command + 24, w->vdev_pdev ? w->vdev_pdev : w->radio.pdev);
-    tlv(w->command + 28, TAG_ARRAY, 0);
-    tlv(w->command + 32, TAG_U32, 0);
-    tlv(w->command + 36, 19, 0);
-    return send_command(w, 0x16001, 40);
+    unsigned pdevs[2] = { w->vdev_pdev ? w->vdev_pdev : w->radio.pdev, 2 };
+    unsigned n = (pdev_valid(w, 2) && pdevs[0] != 2) ? 2 : 1;
+    for (unsigned i = 0; i < n; i++) {
+        memset(w->command, 0, 40);
+        tlv(w->command + 4, 143, 20); /* wmi_request_stats_cmd_fixed_param */
+        p32(w->command + 8, 4); /* WMI_REQUEST_PDEV_STAT */
+        p32(w->command + 24, pdevs[i]);
+        tlv(w->command + 28, TAG_ARRAY, 0);
+        tlv(w->command + 32, TAG_U32, 0);
+        tlv(w->command + 36, 19, 0);
+        WTRY(w, send_command(w, 0x16001, 40));
+    }
+    return 0;
 }
 int peach_wmi_peer_create(PeachWmi *w, const unsigned char mac[6], unsigned type)
 {

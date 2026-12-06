@@ -228,8 +228,17 @@ wifi_power(void)
     wifi_sleep(NULL, 5000);
     int power=nezha_wcn_power_get(NEZHA_WCN_WLAN,&wifi_wcn_lease);
     if(power)return power<0?-power:power;
-    WIFI_TRY(wifi_modify(W_SW, 0, 0x3c, 1u << 2));
-    WIFI_TRY(wifi_modify(W_SW, 0x1000, 0x3c, 1u << 2));
+    {
+        uint32_t sw18 = 0, sw19 = 0;
+        (void)wifi_rd(W_SW, 0, &sw18); (void)wifi_rd(W_SW, 0x1000, &sw19);
+        int nosw = 0;
+        (void)PE_parse_boot_argn("nezha_wifi_nosw", &nosw, sizeof(nosw));
+        printf("NEZHA WIFI: GPIO18/19 pre=%#x/%#x nosw=%d\n", sw18, sw19, nosw);
+        if (nosw != 1) {
+            WIFI_TRY(wifi_modify(W_SW, 0, 0x3c, 1u << 2));
+            WIFI_TRY(wifi_modify(W_SW, 0x1000, 0x3c, 1u << 2));
+        }
+    }
     WIFI_TRY(wifi_pin(W_SOL, 0, 0, 1, 1, 0));
     WIFI_TRY(wifi_pin(W_SOL, 0x1000, 0, 0, 0, -1));
     WIFI_TRY(wifi_pin(W_PERST, 0x1000, 1, 3, 0, -1));
@@ -1318,11 +1327,16 @@ static int wifi_mission_start(PeachMhiDma calibration)
         peach_htc_init(&wifi_htc, &wifi_ce, &wifi_htc_ops) ||
         peach_htt_init(&wifi_htt, &wifi_htc) ||
         peach_wmi_init(&wifi_wmi, &wifi_htc, &wifi_wmi_ops)) return EIO;
-    int scan_active = 0;
+    int scan_active = 0, ext_cm = 0;
     (void)PE_parse_boot_argn("nezha_wifi_scan_active", &scan_active, sizeof(scan_active));
+    (void)PE_parse_boot_argn("nezha_wifi_ext_cm", &ext_cm, sizeof(ext_cm));
     if (scan_active == 1) {
         wifi_wmi.scan_active_probe = 1;
         printf("NEZHA WIFI: nezha_wifi_scan_active=1 active probe scan enabled\n");
+    }
+    if (ext_cm == 1) {
+        wifi_wmi.extra_5g_chainmask = 1;
+        printf("NEZHA WIFI: nezha_wifi_ext_cm=1 extra 0x48..0x4b + pdev2 chainmasks enabled\n");
     }
     wifi_step = "WLFW WLAN_CFG/MISSION";
     DTEntry chosen;
