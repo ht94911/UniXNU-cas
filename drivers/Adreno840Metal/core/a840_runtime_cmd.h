@@ -216,6 +216,7 @@ void a840_rt_cb_release(A840RtCmdBuffer *cb);
 
 A840CmdBufferState a840_rt_cb_state(const A840RtCmdBuffer *cb);
 size_t a840_rt_cb_used_dwords(const A840RtCmdBuffer *cb);
+const uint32_t *a840_rt_cb_words(const A840RtCmdBuffer *cb);
 size_t a840_rt_cb_reloc_count(const A840RtCmdBuffer *cb);
 uint64_t a840_rt_cb_submit_fence(const A840RtCmdBuffer *cb);
 uint64_t a840_rt_cb_completion_marker(const A840RtCmdBuffer *cb);

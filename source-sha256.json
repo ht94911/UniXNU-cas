@@ -64,8 +64,8 @@
       "sha256": "625e213fc7ae17c9adac968cb14f1b2d8b34ad6d015be4193ac2157b09fad751"
     },
     "adreno_compile/ir3/adreno_compile_ir3.c": {
-      "bytes": 26654,
-      "sha256": "1c6ab689f4092dee57ea0874bf676da0eb3364f5209eb9f84a45cf1955bee1cb"
+      "bytes": 26775,
+      "sha256": "89f9ca2a864c55eb4ef726a4f9347536164bcc567bb435f9ebdfafbfad4d54d1"
     },
     "adreno_compile/ir3/test_ir3_e2e.c": {
       "bytes": 21687,
@@ -680,12 +680,12 @@
       "sha256": "119e4a8b3458a7e6438966e6756af8d9f6f171a949b25d6007307ea712e944b0"
     },
     "drivers/Adreno840Metal/core/a840_runtime_cmd.c": {
-      "bytes": 202628,
-      "sha256": "d33a02193e63fb7f201f03b9b284f8cb7eef237feb3f60c4b628aa98f3a40354"
+      "bytes": 202730,
+      "sha256": "ddea248b7030113330e51779b49875c4072956042abe5a8a8b87854f4534e895"
     },
     "drivers/Adreno840Metal/core/a840_runtime_cmd.h": {
-      "bytes": 20042,
-      "sha256": "00f6c76f0c472af5b41f9a44962a3f2a4f0e8e0f3369e568fdeaefbe9ae2c71f"
+      "bytes": 20103,
+      "sha256": "c905c4722de233615b3321b6091dd508624ac8218224ac9f8537181c25162146"
     },
     "drivers/Adreno840Metal/core/a840_runtime_device.c": {
       "bytes": 100267,
@@ -756,8 +756,8 @@
       "sha256": "be4482b623a4e4fd3eb49ecb7aa124e913decf7e14966f98edabc09d3c7334fd"
     },
     "drivers/Adreno840Metal/objc/A840MTLCommand.mm": {
-      "bytes": 76651,
-      "sha256": "dc5a5d1624071d9ef37dcc78473511652fe602d5c09ab58c4a8d9b1c2c30533e"
+      "bytes": 81993,
+      "sha256": "1afce7987acf0ff07243b24fe982fef4ea69556ccd82c84797807775bbd3fd8c"
     },
     "drivers/Adreno840Metal/objc/A840MTLDevice.h": {
       "bytes": 9792,
@@ -800,8 +800,8 @@
       "sha256": "a4120443fcc3707eb23ee706604651307a91e4198b270ed3f6890a9d0bd5ea3e"
     },
     "drivers/Adreno840Metal/objc/A840MTLPipelineProvider.mm": {
-      "bytes": 285571,
-      "sha256": "10e418f20b645c69f2cf07a8ba4727edaff7c1c06aeef941ede7f817db603494"
+      "bytes": 292024,
+      "sha256": "c285a2f559cfb74469c00e960d548f075c534f646332cba77e91d40b423f877a"
     },
     "drivers/Adreno840Metal/objc/A840MTLResource.h": {
       "bytes": 8212,

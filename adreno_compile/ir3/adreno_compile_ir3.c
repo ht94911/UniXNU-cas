@@ -31,7 +31,8 @@ enum {
    A840_OUT_FLAG_WRITES_DEPTH   = 1u << 1,
    A840_OUT_FLAG_USES_FBFETCH   = 1u << 2,
    A840_OUT_FLAG_MERGED_REGS    = 1u << 3,
-   A840_OUT_FLAG_EARLY_PREAMBLE = 1u << 4
+   A840_OUT_FLAG_EARLY_PREAMBLE = 1u << 4,
+   A840_OUT_FLAG_PVTMEM_PER_WAVE = 1u << 5
 };
 
 __attribute__((visibility("hidden")))
@@ -475,6 +476,8 @@ a840_compile_stage(const A840CompileTarget *target,
       flags_out |= A840_OUT_FLAG_MERGED_REGS;
    if (v->early_preamble || v->info.early_preamble)
       flags_out |= A840_OUT_FLAG_EARLY_PREAMBLE;
+   if (v->pvtmem_per_wave)
+      flags_out |= A840_OUT_FLAG_PVTMEM_PER_WAVE;
    result.flags_out = flags_out;
 
    const struct ir3_const_state *cs = ir3_const_state(v);

@@ -875,6 +875,11 @@ size_t a840_rt_cb_used_dwords(const A840RtCmdBuffer *cb)
     return cb ? cb->cs.used_dwords : 0u;
 }
 
+const uint32_t *a840_rt_cb_words(const A840RtCmdBuffer *cb)
+{
+    return cb ? cb->cs.words : NULL;
+}
+
 size_t a840_rt_cb_reloc_count(const A840RtCmdBuffer *cb)
 {
     return cb ? cb->cs.reloc_count : 0u;

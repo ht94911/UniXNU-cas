@@ -14,6 +14,7 @@
 #import "A840MTLHeapAndEvents.h"
 #import "A840MTLScanoutBridge.h"
 #include "../core/a840_production_router.h"
+#include "Adreno840Regs.h"
 #include "../transport/a840_hwtest_hook.h"
 
 #import <IOSurface/IOSurfaceRef.h>
@@ -23,6 +24,7 @@
 #include <os/lock.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1838,6 +1840,85 @@ A840_SAFE_UNRECOGNIZED_FALLBACK
         if (submitLock) (void)pthread_mutex_lock(submitLock);
         status = a840_rt_cb_used_dwords(_native) ? A840_RT_OK :
             a840_rt_cb_encode_barrier(_native, 0, false, true);
+        if (status == A840_RT_OK && __builtin_expect(a840diag::isWebKitGpuProcess(), 0)) {
+            const uint32_t *ib = a840_rt_cb_words(_native);
+            const size_t nDw = a840_rt_cb_used_dwords(_native);
+            if (ib && nDw > 0u) {
+                static std::atomic<uint32_t> sWkIb0Logs{0u};
+                auto reportBadVa = [&](uint32_t kind, uint32_t regOrOp, uint64_t va, size_t pos) {
+                    if (va >= UINT64_C(0x100000000)) return;
+                    if (sWkIb0Logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                        char msg[128] = {};
+                        std::snprintf(msg, sizeof(msg), "A840WK_IB0 k=%u r=%x va=%llx dw=%zu/%zu",
+                                      kind, regOrOp, (unsigned long long)va, pos, nDw);
+                        a840diag::reportText(msg);
+                    }
+                };
+                uint32_t vsPvtP = 0u, psPvtP = 0u, csPvtP = 0u, depthInfo = 0u, mrt0Info = 0u;
+                size_t p = 0u;
+                while (p < nDw) {
+                    const uint32_t hdr = ib[p];
+                    const uint32_t ptype = hdr >> 28u;
+                    if (ptype == 4u) {
+                        const uint32_t cnt = hdr & 0x7fu;
+                        const uint32_t reg = (hdr >> 8u) & 0x3ffffu;
+                        if (p + 1u + cnt > nDw) break;
+                        const uint32_t *w = ib + p + 1u;
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            const uint32_t r = reg + k;
+                            if (r == A840_REG_SP_VS_PVT_MEM_PARAM) vsPvtP = w[k];
+                            else if (r == A840_REG_SP_PS_PVT_MEM_PARAM) psPvtP = w[k];
+                            else if (r == A840_REG_SP_CS_PVT_MEM_PARAM) csPvtP = w[k];
+                            else if (r == A840_REG_RB_DEPTH_BUFFER_INFO) depthInfo = w[k];
+                            else if (r == A840_REG_RB_MRT_0_BUF_INFO) mrt0Info = w[k];
+                            if (k + 1u < cnt) {
+                                const uint64_t va = (static_cast<uint64_t>(w[k + 1u] & 0x1ffffu) << 32u) | w[k];
+                                if (r == A840_REG_SP_VS_BASE || r == A840_REG_SP_PS_BASE || r == A840_REG_SP_CS_BASE ||
+                                    r == A840_REG_RB_A2D_DEST_BUFFER_BASE || r == A840_REG_TPL1_A2D_SRC_TEXTURE_BASE ||
+                                    r == A840_REG_TPL1_GFX_BORDER_COLOR_BASE || r == A840_REG_RB_RESOLVE_SYSTEM_BUFFER_BASE) {
+                                    reportBadVa(4u, r, va, p + 1u + k);
+                                } else if (r >= A840_REG_SP_GFX_BINDLESS_BASE_0_DESCRIPTOR &&
+                                           r < A840_REG_SP_GFX_BINDLESS_BASE_0_DESCRIPTOR + 16u &&
+                                           ((r - A840_REG_SP_GFX_BINDLESS_BASE_0_DESCRIPTOR) & 1u) == 0u) {
+                                    reportBadVa(4u, r, va & ~UINT64_C(3), p + 1u + k);
+                                } else if (r >= A840_REG_VFD_VERTEX_BUFFER_0_BASE &&
+                                           r < A840_REG_VFD_VERTEX_BUFFER_0_BASE + 128u &&
+                                           ((r - A840_REG_VFD_VERTEX_BUFFER_0_BASE) & 3u) == 0u) {
+                                    reportBadVa(4u, r, va, p + 1u + k);
+                                } else if ((r == A840_REG_SP_VS_PVT_MEM_BASE && vsPvtP != 0u) ||
+                                           (r == A840_REG_SP_PS_PVT_MEM_BASE && psPvtP != 0u) ||
+                                           (r == A840_REG_SP_CS_PVT_MEM_BASE && csPvtP != 0u)) {
+                                    reportBadVa(4u, r, va, p + 1u + k);
+                                } else if (r == A840_REG_RB_DEPTH_BUFFER_BASE && (depthInfo & 0x7u) != 0u) {
+                                    reportBadVa(4u, r, va, p + 1u + k);
+                                } else if (r == A840_REG_RB_MRT_0_BASE && (mrt0Info & 0xffu) != 0u) {
+                                    reportBadVa(4u, r, va, p + 1u + k);
+                                }
+                            }
+                        }
+                        p += 1u + cnt;
+                    } else if (ptype == 7u) {
+                        const uint32_t cnt = hdr & 0x7fffu;
+                        const uint32_t op = (hdr >> 16u) & 0x7fu;
+                        if (p + 1u + cnt > nDw) break;
+                        const uint32_t *w = ib + p + 1u;
+                        if ((op == A840_CP_LOAD_STATE6_GEOM || op == A840_CP_LOAD_STATE6_FRAG) && cnt == 5u) {
+                            const uint32_t stType = (w[0] >> 16u) & 3u;
+                            if (stType == 2u) {
+                                const uint64_t va = (static_cast<uint64_t>(w[4] & 0x1ffffu) << 32u) | w[3];
+                                reportBadVa(7u, op, va, p);
+                            }
+                        } else if (op == A840_CP_DRAW_INDX_OFFSET && cnt == 7u) {
+                            const uint64_t va = (static_cast<uint64_t>(w[5] & 0x1ffffu) << 32u) | w[4];
+                            reportBadVa(7u, op, va, p);
+                        }
+                        p += 1u + cnt;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         if (status == A840_RT_OK) status = a840_rt_cb_commit(_native);
         if (status == A840_RT_OK) {
             fence = a840_rt_cb_submit_fence(_native);
