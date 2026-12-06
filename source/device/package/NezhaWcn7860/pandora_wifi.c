@@ -970,7 +970,7 @@ static int wifi_prepare_srng(void)
  * the host neither seeds them nor consumes their entries. */
 static int wifi_setup_rxmac(void)
 {
-    enum { entries = 4096, bytes = entries * 8 + 128 };
+    enum { entries = 4096, bytes = entries * 8 + 4096 }; /* 4 KiB aligned per RXMAC ring (htt56-map) */
     /* Peach v2 single_pdev_only targets have 2 MAC buffer rings (pdev 1=2.4G,
      * pdev 2=5G/6G) when DBS PHYs are advertised in SERVICE_READY_EXT. */
     int htt_pdev2 = 0;

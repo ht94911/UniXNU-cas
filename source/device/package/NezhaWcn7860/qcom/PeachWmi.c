@@ -760,8 +760,8 @@ int peach_wmi_bootstrap(PeachWmi *w)
         p32(w->command + 8, 0); p32(w->command + 12, soc_pre[i][0]); p32(w->command + 16, soc_pre[i][1]);
         WTRY(w, send_command(w, 0x4003, 20));
     }
-    memset(w->command, 0, 12); tlv(w->command + 4, 594, 4); p32(w->command + 8, 0);
-    WTRY(w, send_command(w, 0xa005, 12)); /* WMI_PDEV_DFS_PHYERR_OFFLOAD_ENABLE */
+    memset(w->command, 0, 12); tlv(w->command + 4, 592, 4); p32(w->command + 8, 0);
+    WTRY(w, send_command(w, 0xa005, 12)); /* WMI_PDEV_DFS_PHYERR_OFFLOAD_ENABLE (tag 592=0x250) */
     const uint32_t soc_post[][2] = {
         {143, 1}, {1, w->radio.tx_chains}, {2, w->radio.rx_chains}, {44, 0},
     };
@@ -971,8 +971,8 @@ static int create_scan_vdev(PeachWmi *w)
         p32(w->command + 12, params[i]); p32(w->command + 16, 2);
         WTRY(w, send_command(w, 0x5008, 20));
     }
-    /* Run 050 sample 19: WMI_STA_POWERSAVE_MODE (0x9001, tag 110, vdev=0, psmode=0) */
-    memset(w->command, 0, 16); tlv(w->command + 4, 110, 8);
+    /* Run 050 sample 19: WMI_STA_POWERSAVE_MODE (0x9001, tag 108=0x6c, vdev=0, psmode=0) */
+    memset(w->command, 0, 16); tlv(w->command + 4, 108, 8);
     p32(w->command + 8, 0); p32(w->command + 12, 0);
     WTRY(w, send_command(w, 0x9001, 16));
     report(w, "WMI vdev TX/RX Ethernet encapsulation submitted", 2, 2);
