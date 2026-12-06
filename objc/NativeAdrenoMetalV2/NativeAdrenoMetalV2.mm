@@ -29978,7 +29978,8 @@ static inline Class nm_v2_device_superclass(void) {
     });
     if (sIsWebKit) {
         const NSInteger fam = (NSInteger)gpuFamily;
-        void *callerAddr = __builtin_return_address(0);
+        void *bt[2] = {nullptr, nullptr};
+        void *callerAddr = (backtrace(bt, 2) >= 2) ? bt[1] : nullptr;
         Dl_info caller{};
         const char *callerPath = (callerAddr && dladdr(callerAddr, &caller) && caller.dli_fname)
                                      ? caller.dli_fname : nullptr;
