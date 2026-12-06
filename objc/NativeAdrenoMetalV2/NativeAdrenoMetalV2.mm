@@ -1393,6 +1393,10 @@ static void nm_v2_ios27_stream_err_if_enabled(const char *msg) {
     }
     if (strstr(msg, "MTLBinaryArchive is unsupported") ||
         strstr(msg, "precompiled Apple pipeline library unsupported") ||
+        strstr(msg, "mtlFmt=540") || strstr(msg, "mtlFmt=543") ||
+        strstr(msg, "pixelFormat 540") || strstr(msg, "pixelFormat 543") ||
+        strstr(msg, "(imgBlk)") || strstr(msg, "(imageBlock)") ||
+        strstr(msg, "TARR_") ||
         strstr(msg, "cubic filtering approximated")) {
         return;
     }
@@ -29959,6 +29963,43 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+#if !TARGET_OS_OSX
+    // iOS 27 WebKit/Safari ANGLE WebGL 2.0 vs WebGPU.framework separation (proven on u028):
+    // Unlock Apple4 + Mac1/2 + Common3 for libANGLE-shared.dylib in WebKit/Safari processes so
+    // Three.js WebGL 2.0 runs cleanly, while keeping WebGPU.framework on Apple1..3 + Common1..2
+    // so navigator.gpu.requestAdapter() cleanly returns null instead of hijacking WebGL 2.0.
+    static bool sIsWebKit = false;
+    static dispatch_once_t sWkFamOnce;
+    dispatch_once(&sWkFamOnce, ^{
+        const char *pn = getprogname();
+        sIsWebKit = pn && (strncmp(pn, "com.apple.WebKit", 16) == 0 ||
+                           strcmp(pn, "MobileSafari") == 0 ||
+                           strcmp(pn, "SafariViewService") == 0);
+    });
+    if (sIsWebKit) {
+        const NSInteger fam = (NSInteger)gpuFamily;
+        void *callerAddr = __builtin_return_address(0);
+        Dl_info caller{};
+        const char *callerPath = (callerAddr && dladdr(callerAddr, &caller) && caller.dli_fname)
+                                     ? caller.dli_fname : nullptr;
+        const bool isWebGPU = (callerPath != nullptr) && (strstr(callerPath, "/WebGPU.framework/") != nullptr);
+        const BOOL ok = isWebGPU
+            ? ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 3001 || fam == 3002) ? YES : NO)
+            : ((fam == 1001 || fam == 1002 || fam == 1003 || fam == 1004 ||
+                fam == 2001 || fam == 2002 ||
+                fam == 3001 || fam == 3002 || fam == 3003) ? YES : NO);
+        if (fam == 1004 || fam == 2002 || fam == 3003) {
+            static std::atomic<uint32_t> sWkLog{0u};
+            const uint32_t n = sWkLog.fetch_add(1u, std::memory_order_relaxed);
+            if (n < 8u) {
+                const char *base = callerPath ? strrchr(callerPath, '/') : nullptr;
+                nm_v2_oslog_err("WK_FAM#%u fam=%ld caller=%.28s -> %d",
+                                n, (long)fam, base ? (base + 1) : "unk", ok ? 1 : 0);
+            }
+        }
+        return ok;
+    }
+#endif
     switch (gpuFamily) {
 #if !TARGET_OS_OSX
         // iOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster

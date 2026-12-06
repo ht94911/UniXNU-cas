@@ -784,9 +784,21 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
 
 NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
     // OPT-NM1: On-chip GMEM RB -> TPL1/UCHE framebuffer-fetch coherency barrier
-    // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): RB writes GMEM directly through CCU in GMEM
-    // mode, so TPL1 reading TILE6_2 @ GMEM_BASE needs only WFI + UCHE invalidate + WFI (zero DDR flush!).
-    NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): on Gen8 (Adreno 840), RB color writes
+    // live in the CCU color cache until CCU_CLEAN_COLOR flushes them into on-chip GMEM (zero
+    // DDR traffic in GMEM mode), preventing stale TILE6_2 FB-fetch reads (status bar & glass flicker).
+    NmEmitStatus st = NM_EMIT_OK;
+    if (is_a8xx()) {
+        const auto ccu0 = CP_EVENT_WRITE7_0(
+            .event = CCU_CLEAN_COLOR,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t cw0 = static_cast<uint32_t>(ccu0.value);
+        st = emit_pkt7(CP_EVENT_WRITE7, &cw0, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     const auto ev0 = CP_EVENT_WRITE7_0(
         .event = CACHE_INVALIDATE7,
