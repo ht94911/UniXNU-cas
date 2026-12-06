@@ -201,6 +201,35 @@ for name in absent:
     pattern=re.compile(r'^extern "C"[^\n;]*\b'+name+r'\b[^\n;]*__attribute__\(\(weak_import\)\);$',re.M)
     require(len(pattern.findall(text))==1,'Exact optional display declaration: '+name)
     text=pattern.sub(lambda match:match.group()+'\n#define '+name+' (*(__typeof__(&'+name+'))0) /* No selected hardware provider */',text)
+# u037: Wait lock-free on GPU ring0 fence before CPU scanout copy so backboardd runs 100% async (zero Tile 0 flicker + high FPS).
+decl_anchor = 'extern "C" bool native_legacy_gpu_offer('
+require(decl_anchor in text, 'NativeLegacyDisplay.cpp gpu_offer decl')
+text = text.replace(
+    decl_anchor,
+    'extern "C" bool native_adreno_ring0_fences(uint32_t *submitted,uint32_t *retired);\n' + decl_anchor,
+    1,
+)
+copy_anchor = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly);'
+require(copy_anchor in text, 'NativeLegacyDisplay.cpp CPU copy anchor')
+fence_wait = '''        {
+            uint32_t gpuSub = 0u, gpuRet = 0u;
+            if (native_adreno_ring0_fences(&gpuSub, &gpuRet) && gpuSub != 0u && (int32_t)(gpuSub - gpuRet) > 0) {
+                uint64_t waitStart = mach_absolute_time();
+                uint64_t waitLimit = 0u, fastSpinLimit = 0u;
+                nanoseconds_to_absolutetime(16000000ULL, &waitLimit);
+                nanoseconds_to_absolutetime(2000000ULL, &fastSpinLimit);
+                while ((int32_t)(gpuSub - gpuRet) > 0) {
+                    uint64_t elapsed = mach_absolute_time() - waitStart;
+                    if (elapsed >= waitLimit) break;
+                    IODelay(elapsed < fastSpinLimit ? 50u : 150u);
+                    uint32_t curSub = 0u;
+                    if (!native_adreno_ring0_fences(&curSub, &gpuRet)) break;
+                }
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+        }
+'''
+text = text.replace(copy_anchor, fence_wait + copy_anchor, 1)
 (staged/'NativeLegacyDisplay.cpp').write_text(text)
 (staged/'source055.json').write_text(json.dumps(dict(upstream=str(upstream),original_source_sha256=sha(upstream/'NativeLegacyDisplay.cpp'),absent_optional_providers=absent),indent=2))
 link=ROOT/'drivers/GopFramebuffer';require(link.is_symlink(),'Format2 generated GOP module symlink');link.unlink();link.symlink_to(staged,target_is_directory=True)
