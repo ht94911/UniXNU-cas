@@ -2123,9 +2123,49 @@ extern "C" IOService *native_adreno_published_service()
     return g.service;
 }
 
+static volatile uint64_t gpuExternalUnlockedCalls[3];
 extern "C" void native_adreno_external_unlocked_counts(uint64_t out[3])
 {
-    if(out)for(unsigned i=0;i<3;++i)out[i]=0;
+    if(!out)return;
+    for(unsigned i=0;i<3;++i)out[i]=__atomic_load_n(&gpuExternalUnlockedCalls[i],__ATOMIC_RELAXED);
+}
+extern "C" uint32_t native_adreno_external_unlocked_method(void *object,
+    uint32_t selector,void *rawArguments)
+{
+    if(!OSDynamicCast(AGXDeviceUserClient,static_cast<OSObject *>(object)))return 0;
+    const auto *args=static_cast<const IOExternalMethodArguments *>(rawArguments);
+    if(!args || args->selector!=selector || !args->structureInput ||
+       args->structureInputDescriptor || args->structureOutputDescriptor ||
+       args->structureVariableOutputData || args->scalarInputCount || args->scalarOutputCount)return 0;
+    uint32_t method=selector;
+    size_t bytes=args->structureInputSize;
+    if(bytes>=8) {
+        uint32_t header[2];memcpy(header,args->structureInput,sizeof(header));
+        if(header[0]==NativeAdrenoTunnelMagic){method=header[1];bytes-=8;}
+    }
+    size_t input=0,output=0;unsigned counter=0;
+    switch(method) {
+    case NativeAdrenoMethodBoAlloc:
+        input=sizeof(NativeAdrenoAbiBoAlloc);output=sizeof(NativeAdrenoAbiBoAllocReply);counter=0;break;
+    case NativeAdrenoMethodBoFree:
+        input=sizeof(NativeAdrenoAbiBoFree);counter=1;break;
+    case NativeAdrenoMethodWaitFence:
+        input=sizeof(NativeAdrenoAbiWaitFence);counter=2;break;
+    default:return 0;
+    }
+    if(bytes!=input || args->structureOutputSize!=output || (output && !args->structureOutput))return 0;
+    __atomic_fetch_add(&gpuExternalUnlockedCalls[counter],UINT64_C(1),__ATOMIC_RELAXED);
+    return 1;
+}
+extern "C" uint64_t native_adreno_cpu_map_clock(void *object,uint32_t type)
+{
+    (void)object;(void)type;
+    return 0;
+}
+extern "C" void native_adreno_cpu_map_done(void *object,uint32_t type,uint32_t flags,
+                                         uint64_t began,uint64_t ipcLocked,uint32_t mapped)
+{
+    (void)object;(void)type;(void)flags;(void)began;(void)ipcLocked;(void)mapped;
 }
 extern "C" bool native_adreno_perf_sample(NativeAdrenoPerfSample *out)
 {
