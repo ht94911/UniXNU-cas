@@ -1258,7 +1258,9 @@ static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
     _hasFaultedDirectRanges.store(false, std::memory_order_relaxed);
-    if (nm_v2_device_create((uint32_t)port, &_dev) != NM_V2_OK || !_dev) {
+    const int32_t devRc = nm_v2_device_create((uint32_t)port, &_dev);
+    if (devRc != NM_V2_OK || !_dev) {
+        nm_v2_oslog_err("nm_v2_device_create failed rc=%d port=0x%x", devRc, (unsigned)port);
         if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
         return nil;
@@ -1382,7 +1384,7 @@ static bool nm_v2_ios27_bootarg_set(const char *key) {
 }
 
 static void nm_v2_ios27_stream_err_if_enabled(const char *msg) {
-    static const bool sEnabled = nm_v2_ios27_bootarg_set("log-gpu=1");
+    static const bool sEnabled = nm_v2_ios27_bootarg_set("log-gpu=1") || nm_v2_ios27_bootarg_set("sheng-gpu-trace=1");
     if (!sEnabled || !msg || !msg[0]) return;
     const io_service_t port = gNMV2IosDiagPort.load(std::memory_order_relaxed);
     if (!port) return;
@@ -1396,7 +1398,7 @@ static void nm_v2_ios27_stream_err_if_enabled(const char *msg) {
     }
     static std::atomic<uint32_t> sStreamed{0};
     const uint32_t seq = sStreamed.fetch_add(1u, std::memory_order_relaxed);
-    if (seq >= 16u) return;
+    if (seq >= 32u) return;
     const char *prog = getprogname();
     uint32_t ptag = 0xFu;
     if (prog) {
@@ -1426,16 +1428,12 @@ static void nm_v2_ios27_stream_err_if_enabled(const char *msg) {
         }
         os_unfair_lock_unlock(&sStreamLock);
     };
-    std::string full(msg, std::min<size_t>(strlen(msg), 60u));
+    std::string full(msg, std::min<size_t>(strlen(msg), 72u));
     emit12(seq, full.c_str());
-    for (uint32_t part = 1u; part < 4u && part * 12u < full.size(); ++part) {
+    for (uint32_t part = 1u; part < 6u && part * 12u < full.size(); ++part) {
         std::string chunk = full.substr(part * 12u, 12u);
-        const uint32_t tag = (part << 6) | seq;
-        const int64_t delayMs = (int64_t)(1200 + (seq * 4 + part) * 1300);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
-                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            emit12(tag, chunk.c_str());
-        });
+        const uint32_t tag = ((part & 3u) << 6) | (seq & 0x3Fu);
+        emit12(tag, chunk.c_str());
     }
 }
 
@@ -6934,6 +6932,11 @@ nmv2_ios_root_unlocked:
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+        if (crc != NM_V2_OK) {
+            char errBuf[256] = {};
+            (void)nm_v2_device_copy_last_error(_dev, errBuf, sizeof(errBuf));
+            nm_v2_oslog_err("batch_commit rc=%d %s", crc, errBuf[0] ? errBuf : "no-detail");
+        }
         if (crc == NM_V2_OK) {
             logPassEmitPeriodic();
             const uint64_t nowNs = nm_v2_uptime_ns();
@@ -6998,6 +7001,11 @@ nmv2_ios_root_unlocked:
     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+    if (crc != NM_V2_OK) {
+        char errBuf[256] = {};
+        (void)nm_v2_device_copy_last_error(_dev, errBuf, sizeof(errBuf));
+        nm_v2_oslog_err("batch_commit_seeds rc=%d %s", crc, errBuf[0] ? errBuf : "no-detail");
+    }
     if (crc == NM_V2_OK) {
         logPassEmitPeriodic();
         const uint64_t nowNs = nm_v2_uptime_ns();
@@ -15509,7 +15517,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 NMV2_AIR_COMPILER_LOCK(st) {
                     if (!st->_airCompiler) {
                         const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-                        (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+                        const NmAirStatus cst = nm_air_compiler_create(airChipId, &st->_airCompiler);
+                        if (cst != NM_AIR_OK || !st->_airCompiler) {
+                            nm_v2_oslog_err("nm_air_compiler_create(0x%x) failed st=%d", airChipId, (int)cst);
+                        }
                     }
                     if (st->_airCompiler) {
                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
