@@ -472,6 +472,7 @@ def main():
         soc / 'Sm8850Rpmh.c',
     ]
     board_raw = []
+    board_failed = []
     for source in board_sources:
         record = records['platform' if source.name == 'NezhaWifiMemory.c' else source.suffix]
         obj = OUT / (source.stem + '.raw.o')
@@ -485,9 +486,12 @@ def main():
         (OUT / (source.stem + '.log')).write_text(result.stdout + result.stderr)
         if result.returncode:
             print(f'[wifi7] COMPILE FAILED: {source.name}\n{result.stderr}', flush=True)
-            raise SystemExit(f'Board Wi-Fi compile failed: {source.name}')
+            board_failed.append(source.name)
+            continue
         check_object(obj.read_bytes(), source.name)
         board_raw.append(obj)
+    if board_failed:
+        raise SystemExit(f'Board Wi-Fi compile failed ({len(board_failed)}): {board_failed}')
 
     # Namespace private ArmSmmu4K symbols + make WifiNet.cpp metaclass init late
     smmu_names = set()

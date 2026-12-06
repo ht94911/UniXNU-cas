@@ -7,6 +7,7 @@
  */
 #if defined(__arm64__) || defined(__aarch64__)
 
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSData.h>
@@ -101,7 +102,7 @@ static ArmSmmu4KResult wifi_table_result = {};
 static ArmSmmu4KContextConfig wifi_context = {};
 static ArmSmmu4KStreamState wifi_stream = {};
 static ArmSmmu4KStreamResult wifi_stream_result = {};
-static NezhaWcnLease wifi_wcn_lease = {};
+static uint64_t wifi_wcn_lease = 0;
 
 static EldenWifiDmaArena gDmaArena = {};
 static EldenWifiDmaBlock gDmaBlocks[WIFI_ARENA_CAPACITY] = {};
@@ -199,12 +200,14 @@ static int wifi_poll(unsigned w, size_t off, uint32_t mask, uint32_t want, unsig
 
 static int wifi_rpmh_arc(const char *name, uint32_t level)
 {
-    if (!wifi_windows[W_RSC].va || !wifi_windows[W_DB].va) return ENODEV;
-    uint32_t address = 0;
-    int err = sm8850_cmd_db_address((const void *)wifi_windows[W_DB].va, wifi_windows[W_DB].bytes, name, &address);
-    if (err) return err;
-    uint32_t cmd_addr = address, cmd_data = level;
-    return sm8850_rpmh_send_active_tcs(wifi_windows[W_RSC].va, 2, &cmd_addr, &cmd_data, 1);
+    uint64_t deadline = nowUs() + 1000000ull;
+    int e = 0;
+    do {
+        e = nezha_wcn_rpmh_arc(name, level);
+        if (e != -EBUSY) break;
+        sleepUs(1000);
+    } while (nowUs() < deadline);
+    return e < 0 ? -e : e;
 }
 
 static int wifi_pin(unsigned w, size_t off, unsigned mux, unsigned pull, unsigned drive, int out)
@@ -549,7 +552,7 @@ static int wifi_dma_locked(void)
     unsigned page = (id1 & (1u << 31)) ? 0x10000u : 0x1000u;
     unsigned cbbase = (1u << (((id1 >> 28) & 7u) + 1u)) * page;
     if (!slots || slots > 128u || !banks || banks > 128u) return ENOTSUP;
-    wifi_smmu_io = {nullptr, wifi_smmu_read32, wifi_smmu_write32, wifi_smmu_read64, wifi_smmu_write64, wifi_smmu_barrier};
+    wifi_smmu_io = ArmSmmu4KIo{nullptr, wifi_windows[W_SMMU].bytes, wifi_smmu_read32, wifi_smmu_read64, wifi_smmu_write32, wifi_smmu_write64, wifi_smmu_barrier};
 
     wifi_slot = slots;
     for (unsigned i = 0; i < slots; i++) {
@@ -920,11 +923,15 @@ static errno_t controlError(int status)
 {
     switch (status) {
     case NW_CONTROL_OK: return 0;
-    case NW_CONTROL_BUSY: return EBUSY;
-    case NW_CONTROL_NO_SESSION: return ENOTCONN;
-    case NW_CONTROL_BAD_MESSAGE: return EINVAL;
-    case NW_CONTROL_OVERFLOW: return EMSGSIZE;
-    case NW_CONTROL_NO_MEMORY: return ENOMEM;
+    case NW_CONTROL_INVALID: return EINVAL;
+    case NW_CONTROL_BUSY: return EWOULDBLOCK;
+    case NW_CONTROL_NOT_READY: return ENXIO;
+    case NW_CONTROL_AUTH_FAILED: return EACCES;
+    case NW_CONTROL_TIMED_OUT: return ETIMEDOUT;
+    case NW_CONTROL_UNSUPPORTED: return EOPNOTSUPP;
+    case NW_CONTROL_NO_MEMORY: return ENOBUFS;
+    case NW_CONTROL_NOT_FOUND: return ENOENT;
+    case NW_CONTROL_STALE: return ESTALE;
     default: return EIO;
     }
 }
@@ -967,9 +974,9 @@ static errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo)
     return 0;
 }
 
-static int controlReadMbuf(void *source, size_t offset, void *destination, size_t length)
+static int controlReadMbuf(void *source, void *destination, size_t length)
 {
-    return mbuf_copydata(static_cast<mbuf_t>(source), offset, length, destination);
+    return mbuf_copydata(static_cast<mbuf_t>(source), 0, length, destination);
 }
 
 static errno_t controlReceive(kern_ctl_ref, uint32_t, void *unitinfo, mbuf_t packet, int)
