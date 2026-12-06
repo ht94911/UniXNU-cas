@@ -209,7 +209,7 @@ text = text.replace(
     'extern "C" bool native_adreno_ring0_fences(uint32_t *submitted,uint32_t *retired);\n' + decl_anchor,
     1,
 )
-copy_anchor = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly);'
+copy_anchor = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
 require(copy_anchor in text, 'NativeLegacyDisplay.cpp CPU copy anchor')
 fence_wait = '''        {
             uint32_t gpuSub = 0u, gpuRet = 0u;
