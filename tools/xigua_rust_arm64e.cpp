@@ -121,13 +121,7 @@ int main(int argc, char **argv) {
       error.print(argv[0], errs());
       return 1;
    }
-   auto tripleToString = [](const auto &t) -> std::string {
-      if constexpr (requires { t.str(); })
-         return t.str();
-      else
-         return std::string(t);
-   };
-   const std::string tripleStr = tripleToString(module->getTargetTriple());
+   const std::string tripleStr = module->getTargetTriple().str();
    if (!StringRef(tripleStr).starts_with("arm64e-apple-macos") &&
        !StringRef(tripleStr).starts_with("arm64e-apple-ios")) {
       errs() << "Unexpected Rust target " << tripleStr << "\n";

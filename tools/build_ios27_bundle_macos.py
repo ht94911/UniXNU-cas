@@ -275,8 +275,8 @@ def build_rust_arm64e_pac_object(
     ld_flags = shlex.split(read_tool([llvm_config, "--ldflags", "--libs", "core", "bitwriter", "irreader", "support", "--system-libs"]))
     pac_tool = work / "xigua_rust_arm64e"
     run(
-        ["xcrun", "clang++", "-std=c++20", "-O2", *cxx_flags,
-         repo / "tools/xigua_rust_arm64e.cpp", *ld_flags, "-o", pac_tool],
+        ["xcrun", "clang++", "-std=c++17", "-O2", *cxx_flags,
+         repo / "tools/xigua_rust_arm64e.cpp", *ld_flags, f"-Wl,-rpath,{read_tool([llvm_config, '--libdir'])}", "-o", pac_tool],
         log=work / "logs/build-xigua-rust-arm64e.log",
     )
 
