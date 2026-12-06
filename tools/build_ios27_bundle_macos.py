@@ -228,30 +228,54 @@ def prepare_ios_shims(ios_sdk: str, work: Path) -> tuple[list[str], list[str]]:
     ios_root = Path(ios_sdk)
     shim_inc = work / "ios-shims/include"
     shim_fw = work / "ios-shims/Frameworks"
+    if (work / "ios-shims").exists():
+        shutil.rmtree(work / "ios-shims")
     shim_inc.mkdir(parents=True, exist_ok=True)
     shim_fw.mkdir(parents=True, exist_ok=True)
 
     extra_inc: list[str] = []
-    # Copy IOKit headers and mach/mach_vm.h from MacOSX.sdk only if absent in iPhoneOS.sdk
-    if not (ios_root / "System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h").is_file() and \
-       not (ios_root / "usr/include/IOKit/IOKitLib.h").is_file():
+    # Check whether iPhoneOS SDK IOKitLib.h exists AND declares IOConnectCallScalarMethod
+    ios_iokit_hdr = next(
+        (p for p in (
+            ios_root / "System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h",
+            ios_root / "usr/include/IOKit/IOKitLib.h",
+        ) if p.is_file()),
+        None,
+    )
+    need_iokit_hdr = True
+    if ios_iokit_hdr is not None:
+        txt = ios_iokit_hdr.read_text(encoding="utf-8", errors="ignore")
+        if "IOConnectCallScalarMethod" in txt and "IOServiceOpen" in txt:
+            need_iokit_hdr = False
+    if need_iokit_hdr:
         src_iokit_hdrs = macos_sdk / "System/Library/Frameworks/IOKit.framework/Headers"
-        dst_iokit_hdrs = shim_inc / "IOKit"
-        if dst_iokit_hdrs.exists():
-            shutil.rmtree(dst_iokit_hdrs)
-        shutil.copytree(src_iokit_hdrs, dst_iokit_hdrs)
-        extra_inc = ["-idirafter", str(shim_inc)]
+        shutil.copytree(src_iokit_hdrs, shim_inc / "IOKit")
+        extra_inc = [f"-I{shim_inc}"]
+        print(f"SHIM: staged IOKit headers from MacOSX.sdk (ios_iokit_hdr={ios_iokit_hdr})", flush=True)
 
-    if not (ios_root / "usr/include/mach/mach_vm.h").is_file():
-        src_mach_vm = macos_sdk / "usr/include/mach/mach_vm.h"
+    # Check whether iPhoneOS SDK mach/mach_vm.h exists AND declares mach_vm_region_recurse
+    ios_mach_vm = ios_root / "usr/include/mach/mach_vm.h"
+    need_mach_vm = True
+    if ios_mach_vm.is_file():
+        if "mach_vm_region_recurse" in ios_mach_vm.read_text(encoding="utf-8", errors="ignore"):
+            need_mach_vm = False
+    if need_mach_vm:
         dst_mach = shim_inc / "mach"
         dst_mach.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src_mach_vm, dst_mach / "mach_vm.h")
+        shutil.copyfile(macos_sdk / "usr/include/mach/mach_vm.h", dst_mach / "mach_vm.h")
         if not extra_inc:
-            extra_inc = ["-idirafter", str(shim_inc)]
+            extra_inc = [f"-I{shim_inc}"]
+        print(f"SHIM: staged mach/mach_vm.h from MacOSX.sdk (ios_mach_vm={ios_mach_vm.is_file()})", flush=True)
 
+    # Check whether iPhoneOS SDK IOKit.tbd exists AND exports _IOConnectCallScalarMethod
+    ios_iokit_tbd = ios_root / "System/Library/Frameworks/IOKit.framework/IOKit.tbd"
+    need_iokit_tbd = True
+    if ios_iokit_tbd.is_file():
+        tbd_txt = ios_iokit_tbd.read_text(encoding="utf-8", errors="ignore")
+        if "_IOConnectCallScalarMethod" in tbd_txt and "_IOConnectMapMemory64" in tbd_txt:
+            need_iokit_tbd = False
     extra_link: list[str] = []
-    if not (ios_root / "System/Library/Frameworks/IOKit.framework/IOKit.tbd").is_file():
+    if need_iokit_tbd:
         iokit_fw = shim_fw / "IOKit.framework"
         iokit_fw.mkdir(parents=True, exist_ok=True)
         sym_list = ", ".join(IOKIT_TBD_SYMBOLS)
@@ -267,6 +291,7 @@ def prepare_ios_shims(ios_sdk: str, work: Path) -> tuple[list[str], list[str]]:
         )
         (iokit_fw / "IOKit.tbd").write_text(tbd, encoding="utf-8")
         extra_link = [f"-F{shim_fw}"]
+        print(f"SHIM: synthesized IOKit.framework/IOKit.tbd (ios_iokit_tbd={ios_iokit_tbd.is_file()})", flush=True)
 
     return extra_inc, extra_link
 

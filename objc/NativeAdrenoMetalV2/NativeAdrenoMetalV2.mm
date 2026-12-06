@@ -5,7 +5,14 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#if __has_include(<IOSurface/IOSurface.h>)
 #import <IOSurface/IOSurface.h>
+#else
+#import <IOSurface/IOSurfaceRef.h>
+#if __has_include(<IOSurface/IOSurfaceObjC.h>)
+#import <IOSurface/IOSurfaceObjC.h>
+#endif
+#endif
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
