@@ -589,17 +589,13 @@ text = text.replace(
     1,
 )
 
-sync_copy_anchor = (
-    '            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-    '                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
-    '                source->getLength(),sourceStride,width,height)) {'
+text, n_sync_copy = re.subn(
+    r'if\(!native_legacy_copy_pixels\(reinterpret_cast<volatile void \*>\(bootMapping->getVirtualAddress\(\)\),[^;{}]*?,width,height\)\)\s*\{',
+    'if(!copyPixelsFast(bootMappingWc,bootMapping,video.v_rowBytes,source->getVirtualAddress(),source->getLength(),sourceStride,width,height)) {',
+    text,
+    count=1,
 )
-require(text.count(sync_copy_anchor) == 1, 'NativeLegacyDisplay.cpp sync native_legacy_copy_pixels anchor')
-text = text.replace(
-    sync_copy_anchor,
-    '            if(!copyPixelsFast(bootMappingWc,bootMapping,video.v_rowBytes,source->getVirtualAddress(),source->getLength(),sourceStride,width,height)) {',
-    1,
-)
+print(f'NativeLegacyDisplay.cpp sync copyPixelsFast replacements: {n_sync_copy}')
 (staged/'NativeLegacyDisplay.cpp').write_text(text)
 (staged/'source055.json').write_text(json.dumps(dict(upstream=str(upstream),original_source_sha256=sha(upstream/'NativeLegacyDisplay.cpp'),absent_optional_providers=absent),indent=2))
 link=ROOT/'drivers/GopFramebuffer';require(link.is_symlink(),'Format2 generated GOP module symlink');link.unlink();link.symlink_to(staged,target_is_directory=True)

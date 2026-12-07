@@ -1424,7 +1424,7 @@
     "source/device/scripts/backlight-iphone-24A446.json": "446eb5fe6440335bfe9fca75b32f7d815ddcafbb8a3c2d7f697c1e5c3f40f6cb",
     "source/device/scripts/build-adreno840.py": "f901ecfc0b0e25ac86d21ef03e575c5891dbafece0dc7b21494959b5d11db749",
     "source/device/scripts/build-boot-progress.py": "a210eb1f0443574eb1506932aa9e8181d5c73aecf99397d8cc731568bd3210ba",
-    "source/device/scripts/build-gop-legacy-display-27.py": "a3ab5d0e6321a5a8e6f38be3f06ebfac83d7ef1fdd8a67387bb6ce92c2bdc18c",
+    "source/device/scripts/build-gop-legacy-display-27.py": "9aabfa99e268d59331ab934e5f3bc7d48cc04dbe9e3fc1f09df45f4014356d9d",
     "source/device/scripts/build-gop-legacy-display.py": "2285041f7330e3da32c0cf80dda11bfbdf461c0aa42fba7de5f89a418fc43160",
     "source/device/scripts/build-ios27-pmgr.py": "f88a0596937cbf0504922751a3194e3a33bba609f683a415262887d2b64241e4",
     "source/device/scripts/build-nezha27-als-owner.py": "fc9b83797765f8d4ed94284e7c1a1deda53059784c8c7ca9d21a52c979b61cb2",
