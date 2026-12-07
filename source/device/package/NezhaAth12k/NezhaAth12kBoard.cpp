@@ -49,6 +49,8 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern kern_return_t thread_terminate(thread_t);
 extern int net_init_add(void (*func)(void));
+extern void _disable_preemption(void);
+extern void _enable_preemption(void);
 
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 void sheng_wifi_net_start(const uint8_t mac[6]);
@@ -325,31 +327,31 @@ static int wifi_atu(unsigned region, uint32_t type, uint64_t base, uint64_t end,
 
 static unsigned wifi_sid_hash(unsigned bdf)
 {
-    unsigned h = 0;
-    for (unsigned i = 0; i < 8u; i++) {
-        h |= ((bdf >> i) ^ (bdf >> (i + 8u))) & (1u << i);
+    unsigned crc = 0;
+    for (int shift = 8; shift >= 0; shift -= 8) {
+        crc ^= (bdf >> shift) & 255u;
+        for (unsigned i = 0; i < 8u; i++) crc = (crc << 1) ^ ((crc & 128u) ? 7u : 0u);
+        crc &= 255u;
     }
-    return h & 255u;
+    return crc;
 }
 
-static int wifi_core_preset(uint32_t cap)
+static int wifi_core_preset(uint32_t capability)
 {
-    uint32_t lanes = (cap >> 4) & 63u;
-    if (!lanes || lanes > 2u) return ENOTSUP;
+    unsigned offset = 0x100u, gen = capability & 15u, lanes = (capability >> 4) & 63u;
     WIFI_TRY(wifi_modify(W_DBI, 0x8bc, 0, 1));
-    uint32_t offset = 0x100u;
-    for (unsigned step = 0; step < 64u && offset >= 0x100u && offset <= 0xff0u; step++) {
-        uint32_t hdr = 0;
-        WIFI_TRY(wifi_rd(W_DBI, offset, &hdr));
-        if (!hdr || hdr == 0xffffffffu) break;
-        uint32_t id = hdr & 0xffffu, next = (hdr >> 20) & 0xffcu;
-        if (id == 0x19u) {
-            for (unsigned lane = 0; lane < lanes; lane++) {
-                uint32_t v = 0;
-                WIFI_TRY(wifi_rd(W_DBI, offset + 0x0cu + lane * 2u, &v));
-                WIFI_TRY(wifi_wr(W_DBI, offset + 0x0cu + lane * 2u, (v & 0xfffffff0u) | 4u));
-            }
+    for (unsigned visited = 0; offset && visited < 64u; visited++) {
+        uint32_t header = 0;
+        if ((offset & 3u) || offset < 0x100u || offset > 0xfc0u) return EINVAL;
+        WIFI_TRY(wifi_rd(W_DBI, offset, &header));
+        if (!header || header == 0xffffffffu) break;
+        unsigned id = header & 65535u;
+        if ((id == 0x19u && gen >= 3u) || (id == 0x26u && gen >= 4u)) {
+            unsigned first = (id == 0x19u) ? 12u : 32u, step = (id == 0x19u) ? 2u : 4u;
+            for (unsigned i = 0; i < lanes; i += step)
+                WIFI_TRY(wifi_wr(W_DBI, offset + first + (i / step) * 4u, 0x55555555u));
         }
+        unsigned next = header >> 20;
         if (next && next <= offset) return EINVAL;
         offset = next;
     }
@@ -655,9 +657,11 @@ static int wifi_dma(void)
     }
     nezha_wifi_domain_unlock();
     if (!err) {
+        /* First 4 KiB page at WIFI_IOVA is reserved as the dedicated MSI write sink. */
+        memset(reinterpret_cast<void *>(wifi_arena), 0, 4096u);
         int rc = elden_wifi_dma_arena_init(&gDmaArena, &gArenaOwnerToken, gArenaEpoch,
-                                           reinterpret_cast<void *>(wifi_arena), WIFI_IOVA,
-                                           wifi_arena_bytes, gDmaBlocks, WIFI_ARENA_CAPACITY);
+                                           reinterpret_cast<void *>(wifi_arena + 4096u), WIFI_IOVA + 4096ull,
+                                           wifi_arena_bytes - 4096u, gDmaBlocks, WIFI_ARENA_CAPACITY);
         if (rc) {
             printf("NEZHA-WIFI7: DmaArena init failed rc=%d\n", rc);
             err = EIO;
@@ -1218,7 +1222,7 @@ static void wifi_thread(void *, wait_result_t)
     static const struct lx_platform plat = {
         rtNowMs, rtSleepMs, rtPoll, rtLog, rtHalt,
         rtAlloc, rtFree, rtDmaAlloc, rtDmaFree, rtDmaMap, rtDmaSync,
-        rtFwGet, rtNowNs, rtBoottimeNs, rtBusyDelayUs, nullptr, nullptr,
+        rtFwGet, rtNowNs, rtBoottimeNs, rtBusyDelayUs, _disable_preemption, _enable_preemption,
     };
     static struct nw_board board = {};
     board.bar = reinterpret_cast<void *>(wifi_windows[W_BAR].va);
