@@ -7354,6 +7354,23 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
                 rBud = self->_diagIoSurfaceRejBudget;
                 [self->_ioSurfaceRootCond unlock];
             }
+#if !TARGET_OS_OSX
+            if (n == 64u || n == 256u || n == 1024u || n == 2048u || n == 4096u) {
+                NmPm4FastSyncStats fs{};
+                nm_pm4_a740_get_fast_sync_stats(&fs);
+                char pbuf[96] = {};
+                snprintf(pbuf, sizeof(pbuf),
+                         "PSTAT n=%u g=%llu s=%llu fg=%llu fs=%llu b=%llu/%llu",
+                         n,
+                         (unsigned long long)ps.gmem_emitted,
+                         (unsigned long long)ps.sysmem_emitted,
+                         (unsigned long long)fb.gmem_kept,
+                         (unsigned long long)fb.sysmem_demoted,
+                         (unsigned long long)fs.cs_buf_only,
+                         (unsigned long long)fs.barriers);
+                nm_v2_ios27_stream_err_if_enabled(pbuf);
+            }
+#endif
             os_log(nm_v2_os_log(),
                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "

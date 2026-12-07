@@ -3384,11 +3384,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
+                            const uint32_t fb_guard_tile_cap =
+                                (limits.chip_id == NM_ADRENO840_CHIP_ID) ? 8u : 4u;
+                            const uint64_t fb_guard_prod_cap =
+                                (limits.chip_id == NM_ADRENO840_CHIP_ID) ? 32ULL : 12ULL;
                             if (!pre_vsc_fb_guard_disabled() &&
-                                gmem_active_tiles > 4u &&
+                                gmem_active_tiles > fb_guard_tile_cap &&
                                 (pass_draw_count >= 4u ||
                                  fb_fetch_barrier_count >= 2u ||
-                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL)) {
+                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_guard_prod_cap)) {
                                 fb_fetch_pre_vsc_demote = true;
                             }
                         }
@@ -3571,7 +3575,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     ok = false;
                                 }
                             }
-                            all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
+                            // Adreno 840 has 16 MiB GMEM: full-screen 1179x2556 RGBA16F (EDR HDR glass)
+                            // or BGRA8+Depth is 2 tiles; keep <=4 tiles in on-chip GMEM instead of demoting to DRAM.
+                            const uint32_t max_no_vsc_tiled_tiles =
+                                (limits.chip_id == NM_ADRENO840_CHIP_ID) ? 4u : 1u;
+                            all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > max_no_vsc_tiled_tiles);
                             if (all_persistent_tiled63_1x && vsc_eligible_base &&
                                 vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) {
                                 all_persistent_tiled63_1x = false;

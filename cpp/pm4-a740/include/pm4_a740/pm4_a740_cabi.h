@@ -185,6 +185,15 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
 
+typedef struct NmPm4FastSyncStats {
+    uint64_t barriers;
+    uint64_t cs_buf_only;
+    uint64_t wfi_saved;
+    uint64_t ccu_saved;
+} NmPm4FastSyncStats;
+
+void nm_pm4_a740_get_fast_sync_stats(NmPm4FastSyncStats *out_stats);
+
 int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out, uint32_t *opcode_out);
 
 #ifdef __cplusplus

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/pm4_a740_cabi.h"
 #include "native_metal/fence_contract.h"
 
 #include <algorithm>
@@ -26,6 +27,14 @@ bool log_fast_sync_enabled() {
         return e && e[0] != '\0' && e[0] != '0';
     }();
     return sLog;
+}
+
+bool a840_fb_double_wfi_enabled() {
+    static const bool sDouble = []() {
+        const char *e = std::getenv("NATIVE_METAL_A840_FB_DOUBLE_WFI");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDouble;
 }
 
 std::atomic<uint64_t> g_fs_barriers{0};
@@ -713,7 +722,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
 }
 
 NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
-    if (is_a8xx() || fast_sync_disabled()) {
+    if (fast_sync_disabled()) {
         return emit_a740_barrier(true, true, true);
     }
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -762,8 +771,11 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
         barrier_wfi_done_ = true;
     }
     if (!barrier_cche_invalidated_) {
-        NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
+        // Gen8 (Adreno 840) has no CP_CCHE_INVALIDATE packet; SP/TP share coherent L2 UCHE after WFI.
+        if (!is_a8xx()) {
+            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         barrier_cche_invalidated_ = true;
     }
     return NM_EMIT_OK;
@@ -772,7 +784,7 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
 NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                             uint32_t src_stages, uint32_t dst_stages,
                                             uint32_t resource_hints) {
-    const bool fast_sync = !is_a8xx() && !fast_sync_disabled();
+    const bool fast_sync = !fast_sync_disabled();
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (log_fast_sync_enabled()) {
         if (src_stages == 0u || dst_stages == 0u) {
@@ -864,8 +876,11 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             barrier_wfi_done_ = true;
         }
         if (!barrier_cche_invalidated_) {
-            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
+            // Gen8 (Adreno 840) omits A7XX-only CP_CCHE_INVALIDATE while keeping SP/TP UCHE fast path.
+            if (!is_a8xx()) {
+                NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
+            }
             barrier_cche_invalidated_ = true;
         }
         return NM_EMIT_OK;
@@ -1119,8 +1134,13 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
-    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
+    // On Gen8 (Adreno 840), CP_EVENT_WRITE7 events execute in strict pipeline FIFO order and
+    // CP_WAIT_MEM_WRITES drains CCU_CLEAN_COLOR into on-chip GMEM before CACHE_INVALIDATE7 +
+    // single CP_WAIT_FOR_IDLE (halving per-glass-folder FB-fetch stall latency).
+    if (!is_a8xx() || a840_fb_double_wfi_enabled()) {
+        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     const auto ev0 = CP_EVENT_WRITE7_0(
         .event = CACHE_INVALIDATE7,
         .write_src = EV_WRITE_USER_32B,
@@ -1764,3 +1784,11 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
 }
 
 } // namespace nm::pm4
+
+extern "C" void nm_pm4_a740_get_fast_sync_stats(NmPm4FastSyncStats *out_stats) {
+    if (!out_stats) return;
+    out_stats->barriers = nm::pm4::g_fs_barriers.load(std::memory_order_relaxed);
+    out_stats->cs_buf_only = nm::pm4::g_fs_cs_buf_only.load(std::memory_order_relaxed);
+    out_stats->wfi_saved = nm::pm4::g_fs_wfi_saved.load(std::memory_order_relaxed);
+    out_stats->ccu_saved = nm::pm4::g_fs_ccu_saved.load(std::memory_order_relaxed);
+}
