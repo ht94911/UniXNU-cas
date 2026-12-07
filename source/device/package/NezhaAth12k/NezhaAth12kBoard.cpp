@@ -86,10 +86,10 @@ static WifiWindow wifi_windows[W_NWIN] = {
 };
 
 static constexpr uint64_t WIFI_IOVA = 0x20000000ull;
-static constexpr uint32_t WIFI_DMA_TARGET_BYTES = 64u << 20;   /* 64 MiB contiguous Normal-NC */
-static constexpr uint32_t WIFI_DMA_FALLBACK_BYTES = 32u << 20; /* 32 MiB fallback */
-static constexpr size_t WIFI_TABLE_BYTES = 128u * 4096u;       /* 512 KiB LPAE tables */
-static constexpr uint32_t WIFI_ARENA_CAPACITY = 4096u;
+static constexpr uint32_t WIFI_DMA_TARGET_BYTES = 128u << 20;  /* 128 MiB contiguous Normal-NC (matches Elden) */
+static constexpr uint32_t WIFI_DMA_FALLBACK_BYTES = 64u << 20; /* 64 MiB fallback */
+static constexpr size_t WIFI_TABLE_BYTES = 128u * 4096u;       /* 512 KiB LPAE tables (66 pages for 128 MiB) */
+static constexpr uint32_t WIFI_ARENA_CAPACITY = EldenWifiArenaMaxBlocks; /* 16384 blocks */
 
 static int wifi_fault = 0;
 static unsigned wifi_phase = 0, wifi_bank = 0, wifi_slot = 0;
@@ -109,7 +109,7 @@ static ArmSmmu4KStreamResult wifi_stream_result = {};
 static uint64_t wifi_wcn_lease = 0;
 
 static EldenWifiDmaArena gDmaArena = {};
-static EldenWifiDmaBlock gDmaBlocks[WIFI_ARENA_CAPACITY] = {};
+static EldenWifiDmaBlock *gDmaBlocks = nullptr;
 static IOLock *gDmaLock = nullptr;
 static IOLock *gFwLock = nullptr;
 static const uint32_t gArenaOwnerToken = 0x4e5a3738u;
@@ -657,14 +657,25 @@ static int wifi_dma(void)
     }
     nezha_wifi_domain_unlock();
     if (!err) {
-        /* First 4 KiB page at WIFI_IOVA is reserved as the dedicated MSI write sink. */
-        memset(reinterpret_cast<void *>(wifi_arena), 0, 4096u);
-        int rc = elden_wifi_dma_arena_init(&gDmaArena, &gArenaOwnerToken, gArenaEpoch,
-                                           reinterpret_cast<void *>(wifi_arena + 4096u), WIFI_IOVA + 4096ull,
-                                           wifi_arena_bytes - 4096u, gDmaBlocks, WIFI_ARENA_CAPACITY);
-        if (rc) {
-            printf("NEZHA-WIFI7: DmaArena init failed rc=%d\n", rc);
-            err = EIO;
+        /* DmaArena.c requires power-of-two bytes & IOVA alignment and itself reserves
+         * the first 4 KiB at WIFI_IOVA exclusively as the MSI write sink. */
+        gDmaBlocks = static_cast<EldenWifiDmaBlock *>(IOMallocData(WIFI_ARENA_CAPACITY * sizeof(EldenWifiDmaBlock)));
+        if (!gDmaBlocks) {
+            printf("NEZHA-WIFI7: DmaArena blocks alloc failed\n");
+            err = ENOMEM;
+        } else {
+            memset(gDmaBlocks, 0, WIFI_ARENA_CAPACITY * sizeof(EldenWifiDmaBlock));
+            int rc = elden_wifi_dma_arena_init(&gDmaArena, &gArenaOwnerToken, gArenaEpoch,
+                                               reinterpret_cast<void *>(wifi_arena), WIFI_IOVA,
+                                               wifi_arena_bytes, gDmaBlocks, WIFI_ARENA_CAPACITY);
+            if (rc) {
+                printf("NEZHA-WIFI7: DmaArena init failed rc=%d iova=%#llx bytes=%u\n",
+                       rc, (unsigned long long)WIFI_IOVA, wifi_arena_bytes);
+                err = EIO;
+            } else {
+                printf("NEZHA-WIFI7: DmaArena ready iova=%#llx size=%uMiB cap=%u\n",
+                       (unsigned long long)WIFI_IOVA, wifi_arena_bytes >> 20, WIFI_ARENA_CAPACITY);
+            }
         }
     }
     return err;
@@ -1211,6 +1222,13 @@ static void wifi_thread(void *, wait_result_t)
         return;
     }
 
+    if (!err) {
+        const uint8_t *tmelData = nullptr;
+        size_t tmelSize = 0;
+        int tmelErr = nezha_wifi_firmware_view("tmel_peach_20.elf", &tmelData, &tmelSize);
+        printf("NEZHA-WIFI7: precheck tmel_peach_20.elf rc=%d size=%zu\n", tmelErr, tmelSize);
+    }
+
     err = wifi_hw_bringup();
     if (err) {
         printf("NEZHA-WIFI7: hw bringup failed err=%d at step=%s phase=%u\n", err, wifi_step, wifi_phase);
@@ -1268,7 +1286,8 @@ static void wifi_thread(void *, wait_result_t)
     (void)PE_parse_boot_argn("awdl-probe", &awdlProbe, sizeof(awdlProbe));
     if (awdlProbe) nw_wifi_awdl_probe_set(awdlProbe >= 2u ? NW_AWDL_CMD_ALWAYS_ON : 1);
 
-    bool netStarted = false, scanTriggered = false, firstScanLogged = false;
+    bool netStarted = false, scanTriggered = false;
+    uint32_t lastScanLogged = 0;
     uint32_t lastState = 0xffffffffu, lastIp4 = 0, lastPhy = 0xffffffffu, lastBw = 0;
     uint64_t nextDiagAt = nowMs() + 5000ull;
 
@@ -1283,9 +1302,9 @@ static void wifi_thread(void *, wait_result_t)
             scanTriggered = true;
             printf("NEZHA-WIFI7: ready stage=%u initial scan rc=%d\n", nw_wifi_stats.stage, scRc);
         }
-        if (scanTriggered && !firstScanLogged &&
-            (__atomic_load_n(&gScanDoneCount, __ATOMIC_ACQUIRE) > 0 || nw_wifi_bss_count() > 0)) {
-            firstScanLogged = true;
+        const uint32_t scansNow = __atomic_load_n(&gScanDoneCount, __ATOMIC_ACQUIRE);
+        if (scanTriggered && scansNow > lastScanLogged && lastScanLogged < 5u) {
+            lastScanLogged = scansNow;
             logScanSummary();
         }
 
@@ -1296,7 +1315,17 @@ static void wifi_thread(void *, wait_result_t)
         }
 
         const uint64_t tNow = nowMs();
-        if (netStarted && tNow >= nextDiagAt) {
+        if (!netStarted && tNow >= nextDiagAt) {
+            nextDiagAt = tNow + 5000ull;
+            uint32_t mhistat = 0, mhictrl = 0;
+            (void)wifi_rd(W_BAR, 0x48u, &mhistat);
+            (void)wifi_rd(W_BAR, 0x38u, &mhictrl);
+            printf("NEZHA-WIFI7: bringup tick t=%llums stage=%u last_err=%d mhi=%#x/%#x arena=(used=%u,peak=%u,live=%u,fail=%llu)\n",
+                   (unsigned long long)(tNow - tStart), nw_wifi_stats.stage, nw_wifi_stats.last_err,
+                   mhictrl, mhistat, gDmaArena.used, gDmaArena.peak, gDmaArena.live,
+                   (unsigned long long)gDmaArena.allocation_failures);
+            (void)wifi_dma_health();
+        } else if (netStarted && tNow >= nextDiagAt) {
             nextDiagAt = tNow + 10000ull;
             struct nw_wifi_status st = {};
             nw_wifi_status_get(&st);
@@ -1360,9 +1389,27 @@ extern "C" int elden_wifi_runtime_enable_master(void)
     return 0;
 }
 
-extern "C" int pwrseq_qcom_wcn_set_ol_cpr(void *, const void *, size_t count)
+struct nezha_ol_cpr_param {
+    uint8_t pin_name[32];
+    uint32_t wake_volt_valid;
+    uint32_t wake_volt;
+    uint32_t sleep_volt_valid;
+    uint32_t sleep_volt;
+};
+
+extern "C" int pwrseq_qcom_wcn_set_ol_cpr(void *, const void *raw_params, size_t count)
 {
-    printf("NEZHA-WIFI7: ol_cpr ignored count=%zu\n", count);
+    const auto *params = static_cast<const nezha_ol_cpr_param *>(raw_params);
+    printf("NEZHA-WIFI7: ol_cpr received count=%zu\n", count);
+    if (params) {
+        for (size_t i = 0; i < count && i < 16u; ++i) {
+            char name[33] = {};
+            memcpy(name, params[i].pin_name, 32u);
+            printf("NEZHA-WIFI7: ol_cpr[%zu] pin='%s' wake=%u(%u) sleep=%u(%u)\n",
+                   i, name, params[i].wake_volt, params[i].wake_volt_valid,
+                   params[i].sleep_volt, params[i].sleep_volt_valid);
+        }
+    }
     return 0;
 }
 
@@ -1409,6 +1456,9 @@ extern "C" void nezha_wifi_init(void)
     if (!nezha) return;
     static unsigned started = 0;
     if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
+    /* Publish /chosen/mac-address-wifi0 and /arm-io/wlan/local-mac-address early
+     * before launchd/MobileGestalt starts (matches EldenWifi24B156). */
+    rtBoardMac(gBoardMac);
     if (kernel_thread_start(wifi_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
