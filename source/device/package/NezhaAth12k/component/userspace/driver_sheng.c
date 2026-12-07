@@ -7,6 +7,114 @@
 #include "driver.h"
 #include "nw_control_client.h"
 #include "nw_supplicant_frontend.h"
+#include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static int nw_lan_bench_is_private(uint32_t ip_be)
+{
+  uint32_t ip = ntohl(ip_be);
+  if ((ip & 0xffff0000u) == 0xc0a80000u) return 1; /* 192.168.0.0/16 */
+  if ((ip & 0xff000000u) == 0x0a000000u) return 1; /* 10.0.0.0/8 */
+  if ((ip & 0xfff00000u) == 0xac100000u) return 1; /* 172.16.0.0/12 */
+  if ((ip & 0xff000000u) == 0x7f000000u) return 1; /* 127.0.0.0/8 */
+  return 0;
+}
+
+static uint64_t nw_lan_bench_us(void)
+{
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec;
+}
+
+static void *nw_lan_bench_thread(void *arg)
+{
+  (void)arg;
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  if (srv < 0) return NULL;
+  int one = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in sa;
+  os_memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_ANY);
+  sa.sin_port = htons(5209);
+  if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(srv, 4) < 0) {
+    close(srv);
+    return NULL;
+  }
+  const size_t chunk = 256 * 1024;
+  u8 *buf = os_malloc(chunk);
+  if (!buf) { close(srv); return NULL; }
+  os_memset(buf, 0x5a, chunk);
+  for (;;) {
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    int fd = accept(srv, (struct sockaddr *)&peer, &plen);
+    if (fd < 0) { usleep(50000); continue; }
+    if (!nw_lan_bench_is_private(peer.sin_addr.s_addr)) { close(fd); continue; }
+    int sb = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sb, sizeof(sb));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    char line[128];
+    size_t lpos = 0;
+    while (lpos + 1 < sizeof(line)) {
+      ssize_t n = recv(fd, line + lpos, 1, 0);
+      if (n <= 0) break;
+      if (line[lpos] == '\n') { lpos++; break; }
+      lpos++;
+    }
+    line[lpos] = 0;
+    if (os_strncmp(line, "PING", 4) == 0) {
+      (void)send(fd, "PONG\n", 5, 0);
+    } else if (os_strncmp(line, "RX ", 3) == 0) {
+      unsigned long long total = strtoull(line + 3, NULL, 10);
+      if (total > 1024ull * 1024ull * 1024ull) total = 1024ull * 1024ull * 1024ull;
+      uint64_t t0 = nw_lan_bench_us();
+      unsigned long long got = 0;
+      while (got < total) {
+        size_t want = (total - got) < chunk ? (size_t)(total - got) : chunk;
+        ssize_t n = recv(fd, buf, want, 0);
+        if (n <= 0) break;
+        got += (unsigned long long)n;
+      }
+      uint64_t dt = nw_lan_bench_us() - t0;
+      char resp[128];
+      int rlen = os_snprintf(resp, sizeof(resp), "OK RX %llu %llu\n", got, (unsigned long long)dt);
+      if (rlen > 0) (void)send(fd, resp, (size_t)rlen, 0);
+    } else if (os_strncmp(line, "TX ", 3) == 0) {
+      unsigned long long total = strtoull(line + 3, NULL, 10);
+      if (total > 1024ull * 1024ull * 1024ull) total = 1024ull * 1024ull * 1024ull;
+      unsigned long long sent = 0;
+      while (sent < total) {
+        size_t want = (total - sent) < chunk ? (size_t)(total - sent) : chunk;
+        ssize_t n = send(fd, buf, want, 0);
+        if (n <= 0) break;
+        sent += (unsigned long long)n;
+      }
+    }
+    close(fd);
+  }
+}
+
+static void nw_lan_bench_start(void)
+{
+  static int started;
+  if (started) return;
+  started = 1;
+  pthread_t tid;
+  if (pthread_create(&tid, NULL, nw_lan_bench_thread, NULL) == 0)
+    pthread_detach(tid);
+}
 
 struct sheng_driver {
   void *context;
@@ -529,6 +637,7 @@ static void *sheng_init(void *context, const char *ifname)
   driver->capability.max_scan_ssids = sheng_value(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 1);
   if (driver->capability.max_scan_ssids < 1 || driver->capability.max_scan_ssids > WPAS_MAX_SCAN_SSIDS) goto fail;
   if (eloop_register_read_sock(nw_control_client_fd(driver->client), sheng_read, driver, NULL)) goto fail;
+  nw_lan_bench_start();
   return driver;
 fail:
   eloop_cancel_timeout(sheng_drain, driver, NULL);

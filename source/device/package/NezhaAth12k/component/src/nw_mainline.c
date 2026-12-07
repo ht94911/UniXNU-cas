@@ -339,15 +339,23 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
-  /* The Settings list already identifies candidate channels. Limit only the
-   * first scan, leaving upstream free to expand its search on a later retry. */
-  int best_signal = -200;
+  /* The Settings list already identifies candidate channels. For dual-band SSIDs
+   * without an explicit BSSID, prefer 5 GHz whenever a usable 5 GHz BSS (>= -78 dBm)
+   * is present so the first join scan targets 5 GHz instead of stronger 2.4 GHz RSSI. */
+  int best_any = -200, best_5g = -200;
+  u32 freq_any = 0, freq_5g = 0;
   for (unsigned i = 0; i < bss_count; i++) {
     const struct nw_bss_info *bss = &bsses[i];
     if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
-        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
-    best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
+        (address && !ether_addr_equal(address, bss->bssid))) continue;
+    if (bss->signal_dbm > best_any) { best_any = bss->signal_dbm; freq_any = bss->freq_mhz; }
+    if (!address && bss->freq_mhz >= 5000 && bss->signal_dbm >= -78 && bss->signal_dbm > best_5g) {
+      best_5g = bss->signal_dbm; freq_5g = bss->freq_mhz;
+    }
   }
+  ui.frequency = freq_5g ? freq_5g : freq_any;
+  lx_log(5, "wifi: connect hint freq=%u (5g=%u/%ddBm any=%u/%ddBm)",
+         ui.frequency, freq_5g, best_5g, freq_any, best_any);
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
   join_waiting = true; join_deadline = lx_now_ms() + 30000;

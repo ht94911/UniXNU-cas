@@ -239,6 +239,14 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
     )
     assert wt.count(ss_old) == 1, 'wmi.c scan_start anchor mismatch'
     wt = wt.replace(ss_old, ss_new, 1)
+    vsr_old = '\tar->max_allowed_tx_power = (s8)le32_to_cpu(vdev_start_resp.max_allowed_tx_power);'
+    vsr_new = (
+        '\tar->max_allowed_tx_power = (s8)le32_to_cpu(vdev_start_resp.max_allowed_tx_power);\n'
+        '\tath12k_info(ab, "vdev_start_resp id=%u status=%u max_txpwr=%d\\n",\n'
+        '\t\t    le32_to_cpu(vdev_start_resp.vdev_id), status, ar->max_allowed_tx_power);'
+    )
+    assert wt.count(vsr_old) == 1, 'wmi.c vdev_start_resp anchor mismatch'
+    wt = wt.replace(vsr_old, vsr_new, 1)
     wmi_c.write_text(wt)
 
     # reg.c: fix upstream Linux v7.0.14 single_pdev_only 5 GHz freq_range clobber when supports_6ghz=true
@@ -347,7 +355,104 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
         'EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);',
         1,
     )
+    # 5 GHz / TX stall X-ray telemetry in mac.c (1 line per event, zero spam)
+    vs_old = '\tret = ath12k_wmi_vdev_start(ar, &arg, restart);'
+    vs_new = (
+        '\tath12k_info(ab, "vdev_start id=%u restart=%d freq=%u cf1=%u cf2=%u w=%d mode=%s(%d) pwr=%d/%d pass=%d punct=0x%x\\n",\n'
+        '\t\t    arg.vdev_id, restart ? 1 : 0, arg.freq, arg.band_center_freq1, arg.band_center_freq2,\n'
+        '\t\t    chandef->width, ath12k_mac_phymode_str(arg.mode), arg.mode,\n'
+        '\t\t    arg.max_power, arg.max_reg_power, arg.passive ? 1 : 0, arg.punct_bitmap);\n'
+        '\tret = ath12k_wmi_vdev_start(ar, &arg, restart);'
+    )
+    assert mt.count(vs_old) == 1, 'mac.c vdev_start anchor mismatch'
+    mt = mt.replace(vs_old, vs_new, 1)
+
+    ba_old = (
+        '\tpeer_arg->is_assoc = true;\n'
+        '\tret = ath12k_wmi_send_peer_assoc_cmd(ar, peer_arg);\n'
+        '\tif (ret) {\n'
+        '\t\tath12k_warn(ar->ab, "failed to run peer assoc for %pM vdev %i: %d\\n",'
+    )
+    ba_new = (
+        '\tpeer_arg->is_assoc = true;\n'
+        '\tath12k_info(ar->ab, "bss_assoc vdev=%u aid=%u mode=%s(%d) nss=%u he=%d vht=%d eht=%d hemode=0x%x heops=0x%x twt=%d/%d apsd=%d bw=%d/%d/%d ptk4=%d\\n",\n'
+        '\t\t    arvif->vdev_id, vif->cfg.aid, ath12k_mac_phymode_str(peer_arg->peer_phymode), peer_arg->peer_phymode,\n'
+        '\t\t    peer_arg->peer_nss, peer_arg->he_flag ? 1 : 0, peer_arg->vht_flag ? 1 : 0, peer_arg->eht_flag ? 1 : 0,\n'
+        '\t\t    hemode, peer_arg->peer_he_ops, peer_arg->twt_requester ? 1 : 0, peer_arg->twt_responder ? 1 : 0,\n'
+        '\t\t    peer_arg->apsd_flag ? 1 : 0, peer_arg->bw_40 ? 1 : 0, peer_arg->bw_80 ? 1 : 0, peer_arg->bw_160 ? 1 : 0,\n'
+        '\t\t    peer_arg->need_ptk_4_way ? 1 : 0);\n'
+        '\tret = ath12k_wmi_send_peer_assoc_cmd(ar, peer_arg);\n'
+        '\tif (ret) {\n'
+        '\t\tath12k_warn(ar->ab, "failed to run peer assoc for %pM vdev %i: %d\\n",'
+    )
+    assert mt.count(ba_old) == 1, 'mac.c bss_assoc anchor mismatch'
+    mt = mt.replace(ba_old, ba_new, 1)
+
+    tp_old = '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d\\n",\n\t\t   txpower / 2);'
+    tp_new = (
+        '\tath12k_info(ar->ab, "txpower_recalc set_halfdbm=%d min=%d max=%d lim2g=%d lim5g=%d\\n",\n'
+        '\t\t    txpower, ar->min_tx_power, ar->max_tx_power, ar->txpower_limit_2g, ar->txpower_limit_5g);'
+    )
+    assert mt.count(tp_old) == 1, 'mac.c txpower_recalc anchor mismatch'
+    mt = mt.replace(tp_old, tp_new, 1)
+
+    sa_old = '\tif (vif->type == NL80211_IFTYPE_STATION && arvif->is_up) {\n\t\tret = ath12k_wmi_set_peer_param(ar, arsta->addr,\n\t\t\t\t\t\tarvif->vdev_id,\n\t\t\t\t\t\tWMI_PEER_AUTHORIZE,\n\t\t\t\t\t\t1);'
+    sa_new = (
+        '\tif (vif->type == NL80211_IFTYPE_STATION && arvif->is_up) {\n'
+        '\t\tret = ath12k_wmi_set_peer_param(ar, arsta->addr,\n'
+        '\t\t\t\t\t\tarvif->vdev_id,\n'
+        '\t\t\t\t\t\tWMI_PEER_AUTHORIZE,\n'
+        '\t\t\t\t\t\t1);\n'
+        '\t\tath12k_info(ar->ab, "sta_authorize vdev=%u rc=%d pend=%d\\n",\n'
+        '\t\t\t    arvif->vdev_id, ret, atomic_read(&ar->dp.num_tx_pending));'
+    )
+    assert mt.count(sa_old) == 1, 'mac.c sta_authorize anchor mismatch'
+    mt = mt.replace(sa_old, sa_new, 1)
     mac_c.write_text(mt)
+
+    # wifi7/dp_tx.c: rate-limited X-ray on FW TX drop/TTL and TQM non-ACK release
+    dptx_c = mod / 'out/ath12k-src/wifi7/dp_tx.c'
+    unsym(dptx_c)
+    dt = dptx_c.read_text()
+    fw_old = '\tcase HAL_WBM_REL_HTT_TX_COMP_STATUS_VDEVID_MISMATCH:\n\t\tath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);\n\t\tbreak;'
+    fw_new = (
+        '\tcase HAL_WBM_REL_HTT_TX_COMP_STATUS_VDEVID_MISMATCH:\n'
+        '\t{\n'
+        '\t\tstatic unsigned fw_err_log;\n'
+        '\t\tif (fw_err_log < 40) {\n'
+        '\t\t\tstruct sk_buff *m = desc_params->skb;\n'
+        '\t\t\tu16 pid = le32_get_bits(((struct hal_wbm_completion_ring_tx *)desc)->info3, HAL_WBM_COMPL_TX_INFO3_PEER_ID);\n'
+        '\t\t\tfw_err_log++;\n'
+        '\t\t\tath12k_info(dp->ab, "tx_fw_err #%u st=%u proto=0x%04x len=%u peer=%u ring=%u\\n",\n'
+        '\t\t\t\t    fw_err_log, wbm_status, m ? be16_to_cpu(m->protocol) : 0u,\n'
+        '\t\t\t\t    m ? m->len : 0u, pid, tx_ring->tcl_data_ring_id);\n'
+        '\t\t}\n'
+        '\t\tath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);\n'
+        '\t\tbreak;\n'
+        '\t}'
+    )
+    assert dt.count(fw_old) == 1, 'wifi7/dp_tx.c fw_err anchor mismatch'
+    dt = dt.replace(fw_old, fw_new, 1)
+    tqm_old = '\t\trel_status = le32_get_bits(tx_status->info0,\n\t\t\t\t\t   HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);\n\t\tdp->device_stats.tqm_rel_reason[rel_status]++;'
+    tqm_new = (
+        '\t\trel_status = le32_get_bits(tx_status->info0,\n'
+        '\t\t\t\t\t   HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);\n'
+        '\t\tdp->device_stats.tqm_rel_reason[rel_status]++;\n'
+        '\t\tif (rel_status != HAL_WBM_TQM_REL_REASON_FRAME_ACKED) {\n'
+        '\t\t\tstatic unsigned tqm_err_log;\n'
+        '\t\t\tif (tqm_err_log < 40) {\n'
+        '\t\t\t\tstruct sk_buff *m = desc_params.skb;\n'
+        '\t\t\t\ttqm_err_log++;\n'
+        '\t\t\t\tath12k_info(ab, "tx_tqm_err #%u rel=%u src=%u proto=0x%04x len=%u ring=%u\\n",\n'
+        '\t\t\t\t\t    tqm_err_log, rel_status, buf_rel_source,\n'
+        '\t\t\t\t\t    m ? be16_to_cpu(m->protocol) : 0u, m ? m->len : 0u,\n'
+        '\t\t\t\t\t    tx_ring->tcl_data_ring_id);\n'
+        '\t\t\t}\n'
+        '\t\t}'
+    )
+    assert dt.count(tqm_old) == 1, 'wifi7/dp_tx.c tqm_err anchor mismatch'
+    dt = dt.replace(tqm_old, tqm_new, 1)
+    dptx_c.write_text(dt)
 
     # wow.c: ns_offload stub + ETH_ALEN off-by-one fix
     wow_c = mod / 'out/ath12k-src/wow.c'

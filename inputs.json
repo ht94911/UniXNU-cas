@@ -7,6 +7,7 @@
   "device_revision": "4651f4ebb4d9760fba422e5f0a57668b97257281",
   "files": {
     ".gitattributes": "fb25a78a6381f5646d71aacea4486f6aeeeb03c4d71740227011024be0d20a8f",
+    ".gitignore": "862263fa1f46c20f0d1e4dac5ffcc75abd55c08211b2c3864c5f8764b9d87793",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
     "ci/check-native-userlog.py": "74e7abe9164a853b10d4406a46f55f67670ade42795f066068e84f14b2ebc006",
     "ci/native.py": "1acf153810bc4aa4014e5ebb0a88d9b0196d1a23702488a2cf526e55fcab0f94",
@@ -424,7 +425,7 @@
     "source/device/package/NezhaAth12k/component/src/nw_fils.c": "cb2e3dcb57f2304324258ddd516cb0aa10f0d6b835764213d691efe545c84f28",
     "source/device/package/NezhaAth12k/component/src/nw_mac80211.c": "e2ee8ca4afb216bbe1a12fb53befb3610fa1670a00b19a3c1ca9c46de6ab1fa8",
     "source/device/package/NezhaAth12k/component/src/nw_mac80211.h": "7c6d0a0aebc5922e2343f60de0553924f84e7a75db5c0b547d6385a75468e6f4",
-    "source/device/package/NezhaAth12k/component/src/nw_mainline.c": "9bba8b6b27e20e500c81a9912de2298c5f2be7fee28743ee19b5a99784cad9c8",
+    "source/device/package/NezhaAth12k/component/src/nw_mainline.c": "7bf2dfc5e6f95058191a7629bc20a1aa18b8a19cb4a75cd1ebb2463d34e34f0f",
     "source/device/package/NezhaAth12k/component/src/nw_mainline.h": "0d420f60aeba883d65ee73dd37a48353214ca0694e9e7db84e39b6dd8ff1eafb",
     "source/device/package/NezhaAth12k/component/src/nw_mhi.c": "dc26c79b4468789ce90dafa3698e1085271e7667f5abffde3136546864b2ced4",
     "source/device/package/NezhaAth12k/component/src/nw_mhi.h": "639023d32d1edf7b1f86cf5af41e8f9aeecbfc8742329603c23bac2e81d14213",
@@ -484,7 +485,7 @@
     "source/device/package/NezhaAth12k/component/tools/test-rx-rate.py": "5bb82c3041494d6f32353c2bb3d076c7f385289d88d4115bf4d63a02f391cf75",
     "source/device/package/NezhaAth12k/component/tools/test-supplicant.py": "adfe99006d6cf0a6c19658146af758fc460726ac559ef08ab6174217a85c17a5",
     "source/device/package/NezhaAth12k/component/tools/test-wireless-events.py": "358b4d4e274bb4489d7dc492e6ec9b666bf9771d36564b70e43dfbbf2e2e0b95",
-    "source/device/package/NezhaAth12k/component/userspace/driver_sheng.c": "3da15232567b3e5768a7ca9bd6eb4bef8adb0cb931f4c52e147904d8a06cdf62",
+    "source/device/package/NezhaAth12k/component/userspace/driver_sheng.c": "add543103bc1819c2d48c57fcd644e5e8c4dc2912b2566be8d5d3cfd0998c3f7",
     "source/device/package/NezhaAth12k/component/userspace/l2_packet_sheng.c": "f233302ed2f7288c210607974b4cf5eb2983d17c4b0347c4a6d32e675c292b18",
     "source/device/package/NezhaAth12k/component/userspace/linux/types.h": "7613d230b413e267b8b225a17e603bd74bb9675f64508020f41c9b8d0beef95b",
     "source/device/package/NezhaAth12k/component/userspace/nw_control_client.c": "9443823ce06bed2155e34c314da7ac95fe90a574dabe136b6f758c98dbe6a7ab",
@@ -1697,7 +1698,7 @@
     "source/device/scripts/build-nezha27-sensors.py": "e24dc2b646fe8804340266aad860e93cd7fb35a118d14d5c032d6e16ba3a07cf",
     "source/device/scripts/build-nezha27-shared.py": "a9ef6e648f4ec20ca4178870013215ae754ca6bd650c941529cbdbbb2e6419c2",
     "source/device/scripts/build-nezha27-usb-control.py": "a2cd48a8e07a1cc43cc54488d7492c45f63aaa21121ea85667e34752b83d4971",
-    "source/device/scripts/build-nezha27-wifi.py": "dbc47af5cb817bc0c91e5eece5e07ca4607fcdf710dbc9cb590ddbad1b43ee76",
+    "source/device/scripts/build-nezha27-wifi.py": "39284c42804d43ad0aee282e3c7067a0ebf764e79b3941f4586d5bcd8701877a",
     "source/device/scripts/build-software-aes-iphone.py": "ad408438aca47fcb9e7daae4c53b77fa81c00bd0c9ff34cffca244cb324a08e0",
     "source/device/scripts/check-adreno840-display.py": "f365a626bb23c97ce7f8c8922511ead254efc9dffd14f36ac205eb0d031db75b",
     "source/device/scripts/check-adreno840-fileset.py": "2e58f44166987203508c314f556e56498da82febb0bba08a70911310f53baa7a",
@@ -1905,8 +1906,7 @@
     "source/software-aes/OriginalAESABI.h": "80ff874a6556d6908826e74622e449fb82eb217e99bd4384418fe08e06c95e2f",
     "source/software-aes/README.md": "fb6af9b196316b4a39aa504e3ff92ebbaa7b6a0bb005c35f27bc360490dd52a4",
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
-    "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
-    ".gitignore": "862263fa1f46c20f0d1e4dac5ffcc75abd55c08211b2c3864c5f8764b9d87793"
+    "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4"
   },
   "framework": {
     "ci_gitlink_override": {
