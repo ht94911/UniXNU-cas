@@ -56,7 +56,10 @@ static bool wsSwapchainWcEnabled()
 {
     if(native_adreno_ws_swapchain_wc==~0u) {
         static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-ws-swapchain-wc";
-        uint32_t on=1;PE_parse_boot_argn(kArg,&on,sizeof on);
+        static const char kDpuArg[] __attribute__((section("__DATA_CONST,__const")))="sheng-dpu-scanout";
+        uint32_t dpu=0;PE_parse_boot_argn(kDpuArg,&dpu,sizeof dpu);
+        uint32_t on=(dpu==1u)?1u:0u;
+        PE_parse_boot_argn(kArg,&on,sizeof on);
         native_adreno_ws_swapchain_wc=on?1u:0u;
     }
     return !maintainAll() && native_adreno_ws_swapchain_wc!=0;

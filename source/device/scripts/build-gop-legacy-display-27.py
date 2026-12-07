@@ -439,10 +439,10 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 absolutetime_to_nanoseconds(tMap1-tMap0,&mNs);
                 absolutetime_to_nanoseconds(tFlush1-tFlush0,&fNs);
                 absolutetime_to_nanoseconds(tCopy1-tFlush1,&cNs);
-                IOLog("NEZHA DISPLAY COPY: #%u async=1 wc=%u hit=%u wait_us=%llu map_us=%llu flush_us=%llu copy_us=%llu sub=%u ret=%u\\n",
+                IOLog("NEZHA DISPLAY COPY: #%u async=1 wc=%u hit=%u wait_us=%llu map_us=%llu flush_us=%llu copy_us=%llu sub=%u ret=%u irqw=%u\\n",
                       cseq, bootMappingWc?1u:0u, cpuMapHit?1u:0u, (unsigned long long)(wNs/1000ULL),
                       (unsigned long long)(mNs/1000ULL), (unsigned long long)(fNs/1000ULL),
-                      (unsigned long long)(cNs/1000ULL), logSub, logRet);
+                      (unsigned long long)(cNs/1000ULL), logSub, logRet, cpuFenceWakeSeq);
             }
             struct AsyncDoneArgs { NativeLegacyDisplay *d; int st; } dargs={this,status};
             IOWorkLoop *loop=getWorkLoop();

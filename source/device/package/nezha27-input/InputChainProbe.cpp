@@ -25,7 +25,8 @@ static void observeEvent(OSObject *, OSObject *, void *, OSObject *object, IOOpt
     uint64_t now = mach_absolute_time();
     uint64_t second;
     nanoseconds_to_absolutetime(1000000000ULL, &second);
-    bool dump = ordinal <= 24 || touch != lastTouch || now - lastDump >= second;
+    (void)lastDump; (void)second;
+    bool dump = ordinal <= 8;
     lastTouch = touch;
     if (dump) {
         lastDump = now;

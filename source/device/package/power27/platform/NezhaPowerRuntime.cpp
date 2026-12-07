@@ -1539,9 +1539,11 @@ extern "C" void np_power27_receive(uint64_t epoch, const uint8_t *p, uint32_t n)
     if (!cycle || (r != NP_MCA_REPLY && r != NP_MCA_ERROR)) return;
     if (r == NP_MCA_REPLY) {
         const uint32_t raw = np_le32(mca.reply);
-        IOLog("NEZHA POWER MCA: epoch=%llu seq=%u property=%x raw=%x at=%llu\n",
-              (unsigned long long)epoch,mca.sequence,mca.property,raw,
-              (unsigned long long)io.now_ms(io.context));
+        if (mca.sequence <= 16u || (mca.sequence & 255u) == 0u) {
+            IOLog("NEZHA POWER MCA: epoch=%llu seq=%u property=%x raw=%x at=%llu\n",
+                  (unsigned long long)epoch,mca.sequence,mca.property,raw,
+                  (unsigned long long)io.now_ms(io.context));
+        }
         switch (cursor) {
         case 0:
             if (raw <= 1) { stagingCharger.external = (int32_t)raw; stagingCharger.valid |= NP_BIT(NP_EXTERNAL); }
