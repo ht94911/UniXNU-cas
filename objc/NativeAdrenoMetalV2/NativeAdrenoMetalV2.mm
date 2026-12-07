@@ -21621,7 +21621,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
         const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
         const char *forcePost = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
-        if (optIn && optIn[0] == '1' &&
+#if defined(__APPLE__) && !TARGET_OS_OSX
+        const BOOL defaultSched = YES;
+#else
+        const BOOL defaultSched = NO;
+#endif
+        const BOOL enabled = (optIn && optIn[0] != '\0') ? (optIn[0] == '1') : defaultSched;
+        if (enabled &&
             !(forceSync && forceSync[0] == '1') &&
             !(forcePost && forcePost[0] == '1')) {
             sScheduledPresentEnabled = YES;
@@ -31904,7 +31910,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 508u));
+    if (bindBiPlanarYCbCr && ![self supportsYCBCRFormats]) {
+        // Adreno TPL1 has no hardware YCbCr->RGB matrix; reject combined bi-planar binding so
+        // QuartzCore/backboardd/Photos fall back to dual-plane R8 + RG8 Metal YCbCr->RGB shader!
+        return nil;
+    }
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
