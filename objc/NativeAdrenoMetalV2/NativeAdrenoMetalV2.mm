@@ -21,6 +21,9 @@
 #include <malloc/malloc.h>
 #include <dlfcn.h>
 #include <errno.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <objc/message.h>
@@ -2324,6 +2327,9 @@ static char kNMV2PresentQueueKey = 0;
     uint32_t _rotLogicalW;        // logical descriptor width when _rotation != 0
     uint32_t _rotLogicalH;        // logical descriptor height when _rotation != 0
     uint32_t _rotBpp;             // bytes per pixel when _rotation != 0
+    uint16_t _ycbcrFmt;           // 0=normal, NM_FMT_YCBCR_420V/420F/P010 -> RGBA8 shadow conversion
+    uint8_t _ycbcrMatrix;         // 0=BT.601, 1=BT.709, 2=BT.2020
+    uint8_t _ycbcrFullRange;      // 1=full range (420f/xf20), 0=video range (420v/x420)
     uint32_t _refCount;           // Top-level wrapper refcount (protected by st->_shadowCond)
     NMV2IoSurfaceShadowRootState _state;
     BOOL _reserved;               // Cross-thread exclusive reservation (protected by st->_shadowCond)
@@ -6421,6 +6427,193 @@ nmv2_ios_root_unlocked:
     toReap = nil;
 }
 
+
+static inline uint8_t nm_v2_read_iosurface_ycbcr_matrix(IOSurfaceRef iosurface, uint16_t ycbcrFmt) {
+    // 0 = BT.601, 1 = BT.709, 2 = BT.2020
+    uint8_t mat = (ycbcrFmt == NM_FMT_YCBCR_420F) ? 0u : 1u;
+    if (!iosurface) return mat;
+    CFTypeRef v = IOSurfaceCopyValue(iosurface, CFSTR("IOSurfaceYCbCrMatrix"));
+    if (v) {
+        if (CFGetTypeID(v) == CFStringGetTypeID()) {
+            CFStringRef s = (CFStringRef)v;
+            if (CFStringCompare(s, CFSTR("ITU_R_709_2"), 0) == kCFCompareEqualTo) mat = 1u;
+            else if (CFStringCompare(s, CFSTR("ITU_R_2020"), 0) == kCFCompareEqualTo) mat = 2u;
+            else if (CFStringCompare(s, CFSTR("ITU_R_601_4"), 0) == kCFCompareEqualTo) mat = 0u;
+        }
+        CFRelease(v);
+    }
+    return mat;
+}
+
+static inline uint8_t nm_v2_clamp_u8_i32(int32_t v) {
+    return (v <= 0) ? 0u : ((v >= 255) ? 255u : (uint8_t)v);
+}
+
+// Convert bi-planar YCbCr (420f full-range, 420v video-range, or P010 10-bit) into RGBA8_UNORM.
+// Exact 8-bit fixed-point (shift 8, scale 256):
+//   BT.601 Full:  Y*256 + 359*(Cr-128),  Y*256 - 88*(Cb-128) - 183*(Cr-128),  Y*256 + 454*(Cb-128)
+//   BT.709 Full:  Y*256 + 403*(Cr-128),  Y*256 - 48*(Cb-128) - 120*(Cr-128),  Y*256 + 475*(Cb-128)
+//   BT.2020 Full: Y*256 + 377*(Cr-128),  Y*256 - 42*(Cb-128) - 146*(Cr-128),  Y*256 + 482*(Cb-128)
+//   BT.601 Video: (Y-16)*298 + 409*(Cr-128), (Y-16)*298 - 100*(Cb-128) - 208*(Cr-128), (Y-16)*298 + 516*(Cb-128)
+//   BT.709 Video: (Y-16)*298 + 459*(Cr-128), (Y-16)*298 - 55*(Cb-128) - 136*(Cr-128), (Y-16)*298 + 541*(Cb-128)
+//   BT.2020 Video:(Y-16)*298 + 430*(Cr-128), (Y-16)*298 - 48*(Cb-128) - 166*(Cr-128), (Y-16)*298 + 548*(Cb-128)
+static void nm_v2_ycbcr_to_rgba8(uint16_t ycbcrFmt, uint8_t matrix, uint8_t fullRange,
+                                 uint32_t width, uint32_t height,
+                                 const uint8_t *yBase, size_t yBpr, size_t yH,
+                                 const uint8_t *uvBase, size_t uvBpr, size_t uvH,
+                                 uint8_t *dstBase, size_t dstBpr) {
+    if (!yBase || !uvBase || !dstBase || width == 0u || height == 0u || yH == 0u || uvH == 0u) return;
+    const bool isP010 = (ycbcrFmt == NM_FMT_YCBCR_P010);
+    int32_t cY, yOff, cRv, cGu, cGv, cBu;
+    if (fullRange) {
+        cY = 256; yOff = 0;
+        if (matrix == 1u)      { cRv = 403; cGu = 48;  cGv = 120; cBu = 475; } // BT.709 full
+        else if (matrix == 2u) { cRv = 377; cGu = 42;  cGv = 146; cBu = 482; } // BT.2020 full
+        else                   { cRv = 359; cGu = 88;  cGv = 183; cBu = 454; } // BT.601 full
+    } else {
+        cY = 298; yOff = 16;
+        if (matrix == 0u)      { cRv = 409; cGu = 100; cGv = 208; cBu = 516; } // BT.601 video
+        else if (matrix == 2u) { cRv = 430; cGu = 48;  cGv = 166; cBu = 548; } // BT.2020 video
+        else                   { cRv = 459; cGu = 55;  cGv = 136; cBu = 541; } // BT.709 video
+    }
+
+    const size_t maxYRows = (height < yH) ? (size_t)height : yH;
+#ifdef __ARM_NEON
+    const int16x8_t vYOff = vdupq_n_s16((int16_t)yOff);
+    const int16x8_t v128  = vdupq_n_s16(128);
+    const int32x4_t vCY   = vdupq_n_s32(cY);
+    const int32x4_t vCRv  = vdupq_n_s32(cRv);
+    const int32x4_t vCGu  = vdupq_n_s32(cGu);
+    const int32x4_t vCGv  = vdupq_n_s32(cGv);
+    const int32x4_t vCBu  = vdupq_n_s32(cBu);
+    const int32x4_t vRnd  = vdupq_n_s32(128);
+    const uint8x8_t v255  = vdup_n_u8(255u);
+#endif
+
+    for (size_t y = 0; y < maxYRows; ++y) {
+        const size_t uvRowIdx = (y >> 1) < uvH ? (y >> 1) : (uvH - 1u);
+        const uint8_t *yRow = yBase + y * yBpr;
+        const uint8_t *uvRow = uvBase + uvRowIdx * uvBpr;
+        uint8_t *dstRow = dstBase + y * dstBpr;
+        uint32_t x = 0u;
+
+#ifdef __ARM_NEON
+        if (!isP010 && width >= 8u && yBpr >= width && uvBpr >= ((width + 1u) & ~1u)) {
+            const uint32_t simdEnd = width & ~7u;
+            for (; x < simdEnd; x += 8u) {
+                const uint8x8_t y8 = vld1_u8(yRow + x);
+                const uint8x8_t uv8 = vld1_u8(uvRow + x); // 4 (Cb,Cr) pairs = 8 bytes
+                // Duplicate each Cb and Cr across its 2 horizontal luma pixels:
+                // uv8 = [Cb0,Cr0, Cb1,Cr1, Cb2,Cr2, Cb3,Cr3]
+                const uint8x8x2_t uvPair = vuzp_u8(uv8, uv8); // val[0]=[Cb0..Cb3,...], val[1]=[Cr0..Cr3,...]
+                const uint8x8_t cb8 = vzip_u8(uvPair.val[0], uvPair.val[0]).val[0];
+                const uint8x8_t cr8 = vzip_u8(uvPair.val[1], uvPair.val[1]).val[0];
+
+                const int16x8_t y16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), vYOff);
+                const int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cb8)), v128);
+                const int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cr8)), v128);
+
+                const int32x4_t yLo = vmulq_s32(vmovl_s16(vget_low_s16(y16)), vCY);
+                const int32x4_t yHi = vmulq_s32(vmovl_s16(vget_high_s16(y16)), vCY);
+                const int32x4_t uLo = vmovl_s16(vget_low_s16(u16));
+                const int32x4_t uHi = vmovl_s16(vget_high_s16(u16));
+                const int32x4_t vLo = vmovl_s16(vget_low_s16(v16));
+                const int32x4_t vHi = vmovl_s16(vget_high_s16(v16));
+
+                const int32x4_t rLo = vshrq_n_s32(vaddq_s32(vmlaq_s32(yLo, vLo, vCRv), vRnd), 8);
+                const int32x4_t rHi = vshrq_n_s32(vaddq_s32(vmlaq_s32(yHi, vHi, vCRv), vRnd), 8);
+                const int32x4_t gLo = vshrq_n_s32(vaddq_s32(vmlsq_s32(vmlsq_s32(yLo, uLo, vCGu), vLo, vCGv), vRnd), 8);
+                const int32x4_t gHi = vshrq_n_s32(vaddq_s32(vmlsq_s32(vmlsq_s32(yHi, uHi, vCGu), vHi, vCGv), vRnd), 8);
+                const int32x4_t bLo = vshrq_n_s32(vaddq_s32(vmlaq_s32(yLo, uLo, vCBu), vRnd), 8);
+                const int32x4_t bHi = vshrq_n_s32(vaddq_s32(vmlaq_s32(yHi, uHi, vCBu), vRnd), 8);
+
+                uint8x8x4_t out;
+                out.val[0] = vqmovun_s16(vcombine_s16(vqmovn_s32(rLo), vqmovn_s32(rHi)));
+                out.val[1] = vqmovun_s16(vcombine_s16(vqmovn_s32(gLo), vqmovn_s32(gHi)));
+                out.val[2] = vqmovun_s16(vcombine_s16(vqmovn_s32(bLo), vqmovn_s32(bHi)));
+                out.val[3] = v255;
+                vst4_u8(dstRow + (size_t)x * 4u, out);
+            }
+        }
+#endif
+        for (; x < width; ++x) {
+            int32_t Y, Cb, Cr;
+            if (isP010) {
+                const uint16_t *y16Row = reinterpret_cast<const uint16_t *>(yRow);
+                const uint16_t *uv16Row = reinterpret_cast<const uint16_t *>(uvRow);
+                Y  = (int32_t)(y16Row[x] >> 8);
+                const uint32_t uvIdx = (x >> 1) * 2u;
+                Cb = (int32_t)(uv16Row[uvIdx] >> 8);
+                Cr = (int32_t)(uv16Row[uvIdx + 1u] >> 8);
+            } else {
+                Y  = (int32_t)yRow[x];
+                const uint32_t uvIdx = (x >> 1) * 2u;
+                Cb = (int32_t)uvRow[uvIdx];
+                Cr = (int32_t)uvRow[uvIdx + 1u];
+            }
+            const int32_t yp = (Y - yOff) * cY;
+            const int32_t u = Cb - 128;
+            const int32_t v = Cr - 128;
+            const int32_t R = (yp + cRv * v + 128) >> 8;
+            const int32_t G = (yp - cGu * u - cGv * v + 128) >> 8;
+            const int32_t B = (yp + cBu * u + 128) >> 8;
+            uint8_t *p = dstRow + (size_t)x * 4u;
+            p[0] = nm_v2_clamp_u8_i32(R);
+            p[1] = nm_v2_clamp_u8_i32(G);
+            p[2] = nm_v2_clamp_u8_i32(B);
+            p[3] = 255u;
+        }
+    }
+}
+
+static void nm_v2_rgba8_to_ycbcr(uint16_t ycbcrFmt, uint8_t matrix, uint8_t fullRange,
+                                 uint32_t width, uint32_t height,
+                                 const uint8_t *srcBase, size_t srcBpr,
+                                 uint8_t *yBase, size_t yBpr, size_t yH,
+                                 uint8_t *uvBase, size_t uvBpr, size_t uvH) {
+    if (!srcBase || !yBase || !uvBase || width == 0u || height == 0u || yH == 0u || uvH == 0u) return;
+    const bool isP010 = (ycbcrFmt == NM_FMT_YCBCR_P010);
+    // BT.601 / BT.709 / BT.2020 RGB->YCbCr (scale 256)
+    int32_t yr, yg, yb, ur, ug, ub, vr, vg, vb, yOff;
+    if (fullRange) {
+        yOff = 0;
+        if (matrix == 1u)      { yr = 54; yg = 183; yb = 18; ur = -29; ug = -99; ub = 128; vr = 128; vg = -116; vb = -12; }
+        else if (matrix == 2u) { yr = 67; yg = 174; yb = 15; ur = -36; ug = -92; ub = 128; vr = 128; vg = -118; vb = -10; }
+        else                   { yr = 77; yg = 150; yb = 29; ur = -43; ug = -85; ub = 128; vr = 128; vg = -107; vb = -21; }
+    } else {
+        yOff = 16;
+        if (matrix == 0u)      { yr = 66; yg = 129; yb = 25; ur = -38; ug = -74; ub = 112; vr = 112; vg = -94;  vb = -18; }
+        else if (matrix == 2u) { yr = 58; yg = 149; yb = 13; ur = -31; ug = -81; ub = 112; vr = 112; vg = -103; vb = -9;  }
+        else                   { yr = 47; yg = 157; yb = 16; ur = -26; ug = -86; ub = 112; vr = 112; vg = -102; vb = -10; }
+    }
+    const size_t maxYRows = (height < yH) ? (size_t)height : yH;
+    for (size_t y = 0; y < maxYRows; ++y) {
+        const uint8_t *sRow = srcBase + y * srcBpr;
+        uint8_t *yRow = yBase + y * yBpr;
+        const bool writeUv = ((y & 1u) == 0u) && ((y >> 1) < uvH);
+        uint8_t *uvRow = writeUv ? (uvBase + (y >> 1) * uvBpr) : nullptr;
+        for (uint32_t x = 0u; x < width; ++x) {
+            const uint8_t *p = sRow + (size_t)x * 4u;
+            const int32_t R = p[0], G = p[1], B = p[2];
+            const uint8_t Y = nm_v2_clamp_u8_i32(((yr * R + yg * G + yb * B + 128) >> 8) + yOff);
+            if (isP010) reinterpret_cast<uint16_t *>(yRow)[x] = (uint16_t)Y << 8;
+            else yRow[x] = Y;
+            if (writeUv && (x & 1u) == 0u) {
+                const uint8_t Cb = nm_v2_clamp_u8_i32(((ur * R + ug * G + ub * B + 128) >> 8) + 128);
+                const uint8_t Cr = nm_v2_clamp_u8_i32(((vr * R + vg * G + vb * B + 128) >> 8) + 128);
+                const uint32_t uvIdx = (x >> 1) * 2u;
+                if (isP010) {
+                    reinterpret_cast<uint16_t *>(uvRow)[uvIdx] = (uint16_t)Cb << 8;
+                    reinterpret_cast<uint16_t *>(uvRow)[uvIdx + 1u] = (uint16_t)Cr << 8;
+                } else {
+                    uvRow[uvIdx] = Cb;
+                    uvRow[uvIdx + 1u] = Cr;
+                }
+            }
+        }
+    }
+}
+
 static inline NSUInteger nm_v2_read_texture_descriptor_rotation(MTLTextureDescriptor *desc) {
     if (!desc) return 0u;
     SEL rotSel = NSSelectorFromString(@"rotation");
@@ -6534,6 +6727,9 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
                                 logicalWidth:0u
                                logicalHeight:0u
                                          bpp:0u
+                                    ycbcrFmt:0u
+                                 ycbcrMatrix:0u
+                              ycbcrFullRange:0u
                                        outRc:outRc];
 }
 - (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
@@ -6548,6 +6744,9 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
                                             logicalWidth:(uint32_t)logicalWidth
                                            logicalHeight:(uint32_t)logicalHeight
                                                      bpp:(uint32_t)bpp
+                                                ycbcrFmt:(uint16_t)ycbcrFmt
+                                             ycbcrMatrix:(uint8_t)ycbcrMatrix
+                                          ycbcrFullRange:(uint8_t)ycbcrFullRange
                                                    outRc:(int32_t *)outRc {
     if (outRc) *outRc = NM_V2_OK;
     if (!_dev || !iosurface || origBpr == 0 || planeHeight == 0 ||
@@ -6558,15 +6757,18 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
         return nil;
     }
     const BOOL isRotated = (rotation >= 1u && rotation <= 4u);
-    if (isRotated && (logicalWidth == 0u || logicalHeight == 0u || bpp == 0u)) {
+    const BOOL isYcbcrShadow = (ycbcrFmt != 0u);
+    if ((isRotated || isYcbcrShadow) && (logicalWidth == 0u || logicalHeight == 0u || bpp == 0u)) {
         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
         return nil;
     }
-    const uint64_t rawShadowRowBytes = isRotated
+    const uint64_t rawShadowRowBytes = (isRotated || isYcbcrShadow)
         ? ((uint64_t)logicalWidth * (uint64_t)bpp)
         : (uint64_t)origBpr;
-    const uint64_t effShadowHeight = isRotated ? (uint64_t)logicalHeight : (uint64_t)planeHeight;
+    const uint64_t effShadowHeight = (isRotated || isYcbcrShadow)
+        ? (uint64_t)logicalHeight
+        : (uint64_t)planeHeight;
     if (rawShadowRowBytes == 0ULL || rawShadowRowBytes > (UINT32_MAX - 63u)) {
         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
@@ -6622,7 +6824,10 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
                 r->_rotation == rotation &&
                 r->_rotLogicalW == logicalWidth &&
                 r->_rotLogicalH == logicalHeight &&
-                r->_rotBpp == bpp) {
+                r->_rotBpp == bpp &&
+                r->_ycbcrFmt == ycbcrFmt &&
+                r->_ycbcrMatrix == ycbcrMatrix &&
+                r->_ycbcrFullRange == ycbcrFullRange) {
                 matched = r;
                 break;
             }
@@ -6663,6 +6868,9 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
         placeholder->_rotLogicalW = logicalWidth;
         placeholder->_rotLogicalH = logicalHeight;
         placeholder->_rotBpp = bpp;
+        placeholder->_ycbcrFmt = ycbcrFmt;
+        placeholder->_ycbcrMatrix = ycbcrMatrix;
+        placeholder->_ycbcrFullRange = ycbcrFullRange;
         placeholder->_state = NMV2IoSurfaceShadowRootStateCreating;
         placeholder->_refCount = 0u;
         placeholder->_boGeneration = _nextShadowBoGen++;
@@ -7544,7 +7752,22 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
                 } else {
                     const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
                     uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
-                    if (r->_rotation >= 1u && r->_rotation <= 4u) {
+                    if (r->_ycbcrFmt != 0u) {
+                        const uint8_t *yP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 0);
+                        const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 0);
+                        const size_t yH = IOSurfaceGetHeightOfPlane(r->_iosurface, 0);
+                        const uint8_t *uvP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 1);
+                        const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 1);
+                        const size_t uvH = IOSurfaceGetHeightOfPlane(r->_iosurface, 1);
+                        if (yP && uvP && yBpr > 0 && uvBpr > 0 && yH > 0 && uvH > 0) {
+                            nm_v2_ycbcr_to_rgba8(r->_ycbcrFmt, r->_ycbcrMatrix, r->_ycbcrFullRange,
+                                                 r->_rotLogicalW, r->_rotLogicalH,
+                                                 yP, yBpr, yH, uvP, uvBpr, uvH,
+                                                 dstBase, (size_t)r->_shadowBpr);
+                        } else {
+                            copyOk = NO;
+                        }
+                    } else if (r->_rotation >= 1u && r->_rotation <= 4u) {
                         nm_v2_rotate_copy_plane(r->_rotation, r->_rotLogicalW, r->_rotLogicalH, r->_rotBpp,
                                                 YES, srcBase, r->_origBpr, dstBase, (size_t)r->_shadowBpr);
                     } else {
@@ -7744,7 +7967,20 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
                 r->_physRange.byteExtent <= (uint64_t)allocSize - r->_physRange.relOffset) {
                 const uint8_t *srcBase = (const uint8_t *)r->_res.cpu_ptr;
                 uint8_t *dstBase = (uint8_t *)surfBase + r->_physRange.relOffset;
-                if (r->_rotation >= 1u && r->_rotation <= 4u) {
+                if (r->_ycbcrFmt != 0u) {
+                    uint8_t *yP = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 0);
+                    const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 0);
+                    const size_t yH = IOSurfaceGetHeightOfPlane(r->_iosurface, 0);
+                    uint8_t *uvP = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 1);
+                    const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 1);
+                    const size_t uvH = IOSurfaceGetHeightOfPlane(r->_iosurface, 1);
+                    if (yP && uvP && yBpr > 0 && uvBpr > 0 && yH > 0 && uvH > 0) {
+                        nm_v2_rgba8_to_ycbcr(r->_ycbcrFmt, r->_ycbcrMatrix, r->_ycbcrFullRange,
+                                             r->_rotLogicalW, r->_rotLogicalH,
+                                             srcBase, (size_t)r->_shadowBpr,
+                                             yP, yBpr, yH, uvP, uvBpr, uvH);
+                    }
+                } else if (r->_rotation >= 1u && r->_rotation <= 4u) {
                     nm_v2_rotate_copy_plane(r->_rotation, r->_rotLogicalW, r->_rotLogicalH, r->_rotBpp,
                                             NO, srcBase, (size_t)r->_shadowBpr, dstBase, r->_origBpr);
                 } else {
@@ -31910,12 +32146,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 508u));
-    if (bindBiPlanarYCbCr && ![self supportsYCBCRFormats]) {
-        // Adreno TPL1 has no hardware YCbCr->RGB matrix; reject combined bi-planar binding so
-        // QuartzCore/backboardd/Photos fall back to dual-plane R8 + RG8 Metal YCbCr->RGB shader!
-        return nil;
-    }
+        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 525u));
+    // Adreno TPL1 FMT6_R8_G8B8_2PLANE_420_UNORM has no hardware YCbCr->RGB matrix, whereas
+    // QuartzCore/Photos/Camera expect sample() on MTLPixelFormat 500..525 to return true RGB!
+    // Convert bi-planar YCbCr IOSurfaces into a seed-cached RGBA8(_SRGB) shadow texture via NEON.
+    const BOOL ycbcrToRgbaShadow = bindBiPlanarYCbCr;
+    const BOOL isSrgbYcbcr = (rawMtlFmt == 520u || rawMtlFmt == 521u || rawMtlFmt == 522u || rawMtlFmt == 523u);
+    const uint8_t ycbcrMatrix = ycbcrToRgbaShadow ? nm_v2_read_iosurface_ycbcr_matrix(iosurface, ycbcrFmt) : 0u;
+    const uint8_t ycbcrFullRange = (surfFourCC == 0x34323066u /* '420f' */ || surfFourCC == 0x78663230u /* 'xf20' */) ? 1u : 0u;
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -32012,7 +32250,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
 
-    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
+    const uint16_t fmt = ycbcrToRgbaShadow
+        ? (isSrgbYcbcr ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
+        : (bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt));
     const uint32_t surfId = IOSurfaceGetID(iosurface);
     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
     const NMV2PhysRange p0PhysRange =
@@ -32057,8 +32297,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             ? nm_v2_read_texture_descriptor_rotation(desc)
             : 0u;
     const BOOL isRotatedSurface = (descRotation >= 1u && descRotation <= 4u);
-    const BOOL p0NeedsShadow = isRotatedSurface || nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
-    const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+    const BOOL p0NeedsShadow = ycbcrToRgbaShadow || isRotatedSurface || nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+    const BOOL p1NeedsShadow = (bindBiPlanarYCbCr && !ycbcrToRgbaShadow) && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
     // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
@@ -32242,7 +32482,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     };
 
     // Acquire direct root ONLY if at least one plane is direct (bi-planar mixed alignment).
-    const BOOL needDirectRoot = (!p0NeedsShadow) || (bindBiPlanarYCbCr && !p1NeedsShadow);
+    const BOOL needDirectRoot = (!p0NeedsShadow) || (bindBiPlanarYCbCr && !ycbcrToRgbaShadow && !p1NeedsShadow);
     if (needDirectRoot) {
         const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
         int32_t dRc = NM_V2_OK;
@@ -32267,18 +32507,24 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // Build plane 0 (shadow OR direct).
     if (p0NeedsShadow) {
         int32_t srRc = NM_V2_OK;
+        const NMV2PhysRange p0ShadowRange = ycbcrToRgbaShadow
+            ? nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)surfAddr, 0ULL, (uint64_t)allocSize)
+            : p0PhysRange;
         p0ShadowRoot = [st _acquireShadowRootForDevice:(id<MTLDevice>)self
                                              iosurface:iosurface
-                                             physRange:p0PhysRange
+                                             physRange:p0ShadowRange
                                                  plane:plane
                                                  slice:0
                                                origBpr:bpr
                                            planeHeight:planeHeight
                                       lastRowCopyBytes:p0LastRowBytes
                                               rotation:(uint8_t)descRotation
-                                          logicalWidth:isRotatedSurface ? (uint32_t)desc.width : 0u
-                                         logicalHeight:isRotatedSurface ? (uint32_t)desc.height : 0u
-                                                   bpp:isRotatedSurface ? p0Bpp : 0u
+                                          logicalWidth:(isRotatedSurface || ycbcrToRgbaShadow) ? (uint32_t)desc.width : 0u
+                                         logicalHeight:(isRotatedSurface || ycbcrToRgbaShadow) ? (uint32_t)desc.height : 0u
+                                                   bpp:ycbcrToRgbaShadow ? 4u : (isRotatedSurface ? p0Bpp : 0u)
+                                              ycbcrFmt:ycbcrToRgbaShadow ? ycbcrFmt : 0u
+                                           ycbcrMatrix:ycbcrMatrix
+                                        ycbcrFullRange:ycbcrFullRange
                                                  outRc:&srRc];
         if (!p0ShadowRoot) {
             cleanupPartial();
@@ -32319,8 +32565,19 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         activeGpuRo = ((directRoot->_gpuAccessMask & 2u) == 0u);
     }
 
+    if (ycbcrToRgbaShadow) {
+        static std::atomic<uint32_t> sYcbcrRgbaLog{0u};
+        const uint32_t yi = sYcbcrRgbaLog.fetch_add(1u, std::memory_order_relaxed);
+        if (yi < 8u) {
+            nm_v2_oslog_err("YCBCR_RGBA8#%u sid=%#x 4cc=%#x mtl=%lu fmt=%u mat=%u fr=%u %lux%lu sbpr=%u",
+                            yi, surfId, (unsigned)surfFourCC, (unsigned long)rawMtlFmt,
+                            (unsigned)fmt, (unsigned)ycbcrMatrix, (unsigned)ycbcrFullRange,
+                            (unsigned long)desc.width, (unsigned long)desc.height,
+                            (unsigned)activeGpuBpr);
+        }
+    }
     // Build plane 1 for bi-planar YCbCr (shadow OR direct independently!).
-    if (bindBiPlanarYCbCr) {
+    if (bindBiPlanarYCbCr && !ycbcrToRgbaShadow) {
         if (p1NeedsShadow) {
             int32_t sr1Rc = NM_V2_OK;
             p1ShadowRoot = [st _acquireShadowRootForDevice:(id<MTLDevice>)self
