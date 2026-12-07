@@ -212,7 +212,112 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
             '\t  (void)nw_awdl_probe_rx(0, skb->data, skb->len, status->freq, status->signal); }',
             1,
         )
+    sf_old = '\tcase WMI_SCAN_EVENT_START_FAILED:\n\t\tath12k_warn(ab, "received scan start failure event\\n");'
+    sf_new = (
+        '\tcase WMI_SCAN_EVENT_START_FAILED:\n'
+        '\t\tath12k_warn(ab, "received scan start failure event reason=%u freq=%u req_id=%u scan_id=%u vdev_id=%u\\n",\n'
+        '\t\t\t    le32_to_cpu(scan_ev.reason), le32_to_cpu(scan_ev.channel_freq),\n'
+        '\t\t\t    le32_to_cpu(scan_ev.scan_req_id), le32_to_cpu(scan_ev.scan_id),\n'
+        '\t\t\t    le32_to_cpu(scan_ev.vdev_id));'
+    )
+    assert wt.count(sf_old) == 1, 'wmi.c scan start failure anchor mismatch'
+    wt = wt.replace(sf_old, sf_new, 1)
+    ss_old = '\tcmd->num_chan = cpu_to_le32(arg->num_chan);'
+    ss_new = (
+        '\tcmd->num_chan = cpu_to_le32(arg->num_chan);\n'
+        '\t{\n'
+        '\t\tstatic unsigned scan_cmd_log;\n'
+        '\t\tif (scan_cmd_log < 16) {\n'
+        '\t\t\tscan_cmd_log++;\n'
+        '\t\t\tath12k_info(ar->ab, "scan_start #%u vdev=%u n_chan=%u freq=[%u..%u] passive=%u ssids=%u\\n",\n'
+        '\t\t\t\t    scan_cmd_log, arg->vdev_id, arg->num_chan,\n'
+        '\t\t\t\t    arg->num_chan ? arg->chan_list[0] : 0u,\n'
+        '\t\t\t\t    arg->num_chan ? arg->chan_list[arg->num_chan - 1] : 0u,\n'
+        '\t\t\t\t    arg->scan_f_passive, arg->num_ssids);\n'
+        '\t\t}\n'
+        '\t}'
+    )
+    assert wt.count(ss_old) == 1, 'wmi.c scan_start anchor mismatch'
+    wt = wt.replace(ss_old, ss_new, 1)
     wmi_c.write_text(wt)
+
+    # reg.c: fix upstream Linux v7.0.14 single_pdev_only 5 GHz freq_range clobber when supports_6ghz=true
+    #        and CN regdb has 0 6 GHz rules (ab->reg_freq_6ghz.end_freq==0), plus scan_chan_list telemetry.
+    reg_c = mod / 'out/ath12k-src/reg.c'
+    unsym(reg_c)
+    rt = reg_c.read_text()
+    reg_old = (
+        '\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {\n'
+        '\t\tif (ab->hw_params->single_pdev_only) {\n'
+        '\t\t\tphy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;\n'
+        '\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n'
+        '\t\t}\n'
+        '\n'
+        '\t\tfreq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_5ghz.start_freq);\n'
+        '\t\tfreq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_5ghz.end_freq);\n'
+        '\n'
+        '\t\tath12k_mac_update_freq_range(ar, freq_low, freq_high);\n'
+        '\t}\n'
+        '\n'
+        '\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && ar->supports_6ghz) {\n'
+        '\t\tfreq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_6ghz.start_freq);\n'
+        '\t\tfreq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_6ghz.end_freq);\n'
+        '\n'
+        '\t\tath12k_mac_update_freq_range(ar, freq_low, freq_high);\n'
+        '\t}'
+    )
+    reg_new = (
+        '\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP) {\n'
+        '\t\tif (ab->hw_params->single_pdev_only) {\n'
+        '\t\t\tphy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;\n'
+        '\t\t\treg_cap = &ab->hal_reg_cap[phy_id];\n'
+        '\t\t}\n'
+        '\n'
+        '\t\tif (ab->reg_freq_5ghz.end_freq) {\n'
+        '\t\t\tfreq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_5ghz.start_freq);\n'
+        '\t\t\tfreq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_5ghz.end_freq);\n'
+        '\t\t\tif (freq_low <= freq_high)\n'
+        '\t\t\t\tath12k_mac_update_freq_range(ar, freq_low, freq_high);\n'
+        '\t\t} else if (reg_cap->low_5ghz_chan && reg_cap->high_5ghz_chan) {\n'
+        '\t\t\tath12k_mac_update_freq_range(ar, reg_cap->low_5ghz_chan,\n'
+        '\t\t\t\t\t\t     min_t(u32, reg_cap->high_5ghz_chan, 5925));\n'
+        '\t\t}\n'
+        '\n'
+        '\t\tif (ar->supports_6ghz && ab->reg_freq_6ghz.end_freq) {\n'
+        '\t\t\tfreq_low = max(reg_cap->low_5ghz_chan, ab->reg_freq_6ghz.start_freq);\n'
+        '\t\t\tfreq_high = min(reg_cap->high_5ghz_chan, ab->reg_freq_6ghz.end_freq);\n'
+        '\t\t\tif (freq_low <= freq_high)\n'
+        '\t\t\t\tath12k_mac_update_freq_range(ar, freq_low, freq_high);\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tath12k_info(ab,\n'
+        '\t\t    "regd_update init=%d pdev=%u range=[%u..%u] 2g=[%u..%u] 5g=[%u..%u] 6g=[%u..%u] cap5=[%u..%u] 6g_supp=%d\\n",\n'
+        '\t\t    init, ar->pdev->pdev_id,\n'
+        '\t\t    KHZ_TO_MHZ(ar->freq_range.start_freq), KHZ_TO_MHZ(ar->freq_range.end_freq),\n'
+        '\t\t    ab->reg_freq_2ghz.start_freq, ab->reg_freq_2ghz.end_freq,\n'
+        '\t\t    ab->reg_freq_5ghz.start_freq, ab->reg_freq_5ghz.end_freq,\n'
+        '\t\t    ab->reg_freq_6ghz.start_freq, ab->reg_freq_6ghz.end_freq,\n'
+        '\t\t    reg_cap->low_5ghz_chan, reg_cap->high_5ghz_chan, ar->supports_6ghz);'
+    )
+    assert rt.count(reg_old) == 1, 'reg.c freq_range anchor mismatch'
+    rt = rt.replace(reg_old, reg_new, 1)
+    scl_old = '\tif (wait) {'
+    scl_new = (
+        '\t{\n'
+        '\t\tint c2 = 0, c5 = 0, c6 = 0;\n'
+        '\t\tfor (i = 0; i < num_channels; i++) {\n'
+        '\t\t\tu32 f = arg->channel[i].mhz;\n'
+        '\t\t\tif (f < 4900) c2++; else if (f < 5925) c5++; else c6++;\n'
+        '\t\t}\n'
+        '\t\tath12k_info(ar->ab, "scan_chan_list pdev=%u wait=%d total=%d (2g=%d 5g=%d 6g=%d) range=[%u..%u]\\n",\n'
+        '\t\t\t    arg->pdev_id, wait, num_channels, c2, c5, c6,\n'
+        '\t\t\t    KHZ_TO_MHZ(ar->freq_range.start_freq), KHZ_TO_MHZ(ar->freq_range.end_freq));\n'
+        '\t}\n'
+        '\tif (wait) {'
+    )
+    assert rt.count(scl_old) == 1, 'reg.c scan_chan_list wait anchor mismatch'
+    rt = rt.replace(scl_old, scl_new, 1)
+    reg_c.write_text(rt)
 
     # mac.c: BSS_CHANGED_PS + elden_ath12k_ps_active
     mac_c = mod / 'out/ath12k-src/mac.c'
