@@ -234,8 +234,8 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
     IOLock *cpuCopyLock=nullptr;
     bool cpuCopyWorkerStarted=false, cpuCopyWorkerAlive=false, cpuCopyStop=false, cpuCopyPending=false;
     IOMemoryDescriptor *asyncCpuMem=nullptr;
-    uint64_t asyncCpuStride=0, asyncCpuAlloc=0, asyncCpuLength=0;
-    uint32_t asyncCpuW=0, asyncCpuH=0, asyncCpuDstRow=0, asyncCpuTargetSub=0;
+    uint64_t asyncCpuStride=0, asyncCpuAlloc=0, asyncCpuLength=0, asyncCpuDstRow=0;
+    uint32_t asyncCpuW=0, asyncCpuH=0, asyncCpuTargetSub=0;
     const OriginalLegacySwapRequest *asyncCpuReq=nullptr;
     bool asyncCpuRetired=false;
     void dropCpuMaps() {
@@ -313,8 +313,8 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 return;
             }
             IOMemoryDescriptor *mem=asyncCpuMem; asyncCpuMem=nullptr;
-            const uint64_t srcStride=asyncCpuStride, alloc=asyncCpuAlloc, len=asyncCpuLength;
-            const uint32_t w=asyncCpuW, h=asyncCpuH, dstRow=asyncCpuDstRow, targetSub=asyncCpuTargetSub;
+            const uint64_t srcStride=asyncCpuStride, alloc=asyncCpuAlloc, len=asyncCpuLength, dstRow=asyncCpuDstRow;
+            const uint32_t w=asyncCpuW, h=asyncCpuH, targetSub=asyncCpuTargetSub;
             cpuCopyPending=false;
             IOLockUnlock(cpuCopyLock);
 
@@ -361,12 +361,12 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                         flush_dcache64((addr64_t)srcAddr,(unsigned)srcBytes,false);
                     }
                     tFlush1=mach_absolute_time();
-                    uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+                    uint64_t copyStart;__asm__ volatile("isb; mrs %0, cntpct_el0":"=r"(copyStart));
                     if(native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                         bootMapping->getLength(),dstRow,reinterpret_cast<const void *>(srcAddr),
                         srcBytes,srcStride,w,h)) {
                         __asm__ volatile("dsb sy" ::: "memory");
-                        uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));
+                        uint64_t copyEnd;__asm__ volatile("isb; mrs %0, cntpct_el0":"=r"(copyEnd));
                         native_legacy_copy_timing_observed(copyEnd-copyStart,len);
                         status=0;
                     }
