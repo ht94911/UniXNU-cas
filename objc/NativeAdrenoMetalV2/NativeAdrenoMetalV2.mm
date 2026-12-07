@@ -30513,7 +30513,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsQuadShufflesAndBroadcast { return YES; }
 - (BOOL)supportsQuadReduction { return YES; }
 - (BOOL)supportsInt64 { return YES; }
-- (BOOL)supportsYCBCRFormats { return NO; }
+- (BOOL)supportsYCBCRFormats { return YES; }
+- (BOOL)supportsYCBCRFormats12 { return YES; }
+- (BOOL)supportsYCBCRPackedFormats12 { return YES; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
 - (BOOL)supportsBinaryArchives { return NO; }
 - (BOOL)supportsPipelineLibraries { return NO; }
@@ -32162,6 +32164,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
         }
 
+        if (surfFourCC == 0x34323076u || surfFourCC == 0x34323066u || surfFourCC == 0x78343230u || surfFourCC == 0x78663230u) {
+            static std::atomic<uint32_t> sYcbcrDiag{0};
+            const uint32_t yi = sYcbcrDiag.fetch_add(1u, std::memory_order_relaxed);
+            if (yi < 8u) {
+                nm_v2_oslog_err("YCBCR_OK#%u sid=%#x 4cc=%#x bp=%d pl=%lu mtl=%lu fmt=%u %lux%lu bpr=%zu/%zu",
+                                yi, surfId, (unsigned)surfFourCC, bindBiPlanarYCbCr ? 1 : 0,
+                                (unsigned long)plane, (unsigned long)rawMtlFmt, (unsigned)fmt,
+                                (unsigned long)desc.width, (unsigned long)desc.height, bpr, plane1Bpr);
+            }
+        }
         st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
         NMV2Texture *tex = [[NMV2Texture alloc] init];
         tex->_device = (id<MTLDevice>)self;
@@ -36507,7 +36519,7 @@ static void nm_v2_fill_base_limits(id device);
 // Withhold XR10 wide-gamut formats (BGRA10_XR/BGR10_XR 552..555) so iOS PencilKit/Freeform/QuartzCore
 // pick supported 8-bit BGRA/RGBA16F render targets instead of nil XR10 surfaces.
 - (BOOL)supportsExtendedXR10Formats { return NO; }
-- (BOOL)supportsExtendedYUVFormats { return NO; }
+- (BOOL)supportsExtendedYUVFormats { return YES; }
 // sampleTimestamps:gpuTimestamp: reports nanoseconds.
 - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
