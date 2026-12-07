@@ -131,11 +131,15 @@ extern "C" void nezha_als_native_after_receive(NaAdsp *a) {
     int r=nezha_als_qrtr_poll(&caller.backend);
     if (caller.client.responses!=caller.lastResponses || caller.client.reports!=caller.lastReports ||
         caller.client.phase!=caller.lastPhase || caller.client.match.sensor_uid_valid!=caller.lastUid) {
+        const bool major=(caller.client.phase!=caller.lastPhase || caller.client.match.sensor_uid_valid!=caller.lastUid ||
+                          caller.client.responses!=caller.lastResponses || r<0 || caller.client.reports<=5u || (caller.client.reports%500u)==0u);
         caller.lastResponses=caller.client.responses;caller.lastReports=caller.client.reports;
         caller.lastPhase=caller.client.phase;caller.lastUid=caller.client.match.sensor_uid_valid;
-        printf("NEZHA ALS OWNER: state phase=%u tx=%u replies=%u reports=%u suid=%u samples=%u stale=%u invalid=%u rc=%d\n",
-               caller.client.phase,caller.client.tx_state,caller.client.responses,caller.client.reports,
-               caller.lastUid,caller.client.delivered,caller.client.stale,caller.client.invalid_samples,r);
+        if (major) {
+            printf("NEZHA ALS OWNER: state phase=%u tx=%u replies=%u reports=%u suid=%u samples=%u stale=%u invalid=%u rc=%d\n",
+                   caller.client.phase,caller.client.tx_state,caller.client.responses,caller.client.reports,
+                   caller.lastUid,caller.client.delivered,caller.client.stale,caller.client.invalid_samples,r);
+        }
     }
     if (!r && tx==NezhaAlsTxQueued && caller.client.tx_state==NezhaAlsTxAwaiting) {
         const auto &client=caller.client;

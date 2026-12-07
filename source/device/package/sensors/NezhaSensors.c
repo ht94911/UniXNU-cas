@@ -23,7 +23,7 @@ static int send(void *v,QsscEndpoint ep,uint32_t port,const uint8_t *qmi,size_t 
 static int sample(void *v,const QsscSample *s){
     struct nezha_sensor_adapter *a=v;
     // Bounded console observations join raw SSC time to the actual HID sample.
-    if(s->kind<QSSC_OUTPUT_COUNT&&(s->sequence<=2||s->sequence%50==0||s->kind==QsscProximityKind))
+    if(s->kind<QSSC_OUTPUT_COUNT&&(s->sequence<=2||s->sequence%2000==0||s->kind==QsscProximityKind))
         printf("NEZHA SENSORS SAMPLE: kind=%u seq=%llu ssc=%llu host=%llu status=%u v=%d,%d,%d near=%u adc=%u\n",
             s->kind,(unsigned long long)s->sequence,(unsigned long long)s->ssc_ticks,(unsigned long long)s->timestamp,
             s->status,s->value[0],s->value[1],s->value[2],s->near,s->raw_adc);

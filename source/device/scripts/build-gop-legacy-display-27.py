@@ -223,16 +223,47 @@ require(decl_anchor in text, 'NativeLegacyDisplay.cpp gpu_offer decl')
 text = text.replace(
     decl_anchor,
     '#include <kern/thread.h>\n'
+    'extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation,void *parameter,integer_t priority,thread_t *new_thread);\n'
     'extern "C" bool native_adreno_ring0_fences(uint32_t *submitted,uint32_t *retired);\n'
-    'extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);\n' + decl_anchor,
+    'extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);\n'
+    'extern "C" void native_adreno_set_fence_wake(void (*fn)(void *),void *cookie) __attribute__((weak_import));\n' + decl_anchor,
     1,
 )
 member_anchor = '    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;'
 require(member_anchor in text, 'NativeLegacyDisplay.cpp shadow member anchor')
 cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap *map; uint64_t used; };
     CpuMapSlot cpuMaps[6]={};uint64_t cpuMapTick=0;uint32_t cpuCopySeq=0;
-    IOLock *cpuCopyLock=nullptr;
+    IOLock *cpuCopyLock=nullptr, *cpuFenceLock=nullptr;
+    uint32_t cpuFenceWakeSeq=0;
+    bool bootMappingWc=false;
     bool cpuCopyWorkerStarted=false, cpuCopyWorkerAlive=false, cpuCopyStop=false, cpuCopyPending=false;
+    static void cpuFenceWakeCb(void *cookie) {
+        auto *self=static_cast<NativeLegacyDisplay *>(cookie);
+        if(!self || !self->cpuFenceLock) return;
+        IOLockLock(self->cpuFenceLock);
+        self->cpuFenceWakeSeq=self->cpuFenceWakeSeq+1u;
+        IOLockWakeup(self->cpuFenceLock,&self->cpuFenceWakeSeq,true);
+        IOLockUnlock(self->cpuFenceLock);
+    }
+    static bool copyPixelsFast(bool wc, IOMemoryMap *dstMap, uint64_t dstRow, uint64_t srcAddr, uint64_t srcBytes, uint64_t srcStride, uint32_t w, uint32_t h) {
+        if(!dstMap || !dstMap->getVirtualAddress() || !srcAddr) return false;
+        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(dstMap->getVirtualAddress()),
+            dstMap->getLength(),dstRow,reinterpret_cast<const void *>(srcAddr),srcBytes,srcStride,w,h)) return false;
+        if(wc) {
+            unsigned char *dst=reinterpret_cast<unsigned char *>(dstMap->getVirtualAddress());
+            const unsigned char *src=reinterpret_cast<const unsigned char *>(srcAddr);
+            const size_t rowBytes=(size_t)w*4u;
+            if(dstRow==srcStride && dstRow==rowBytes) {
+                memcpy(dst,src,rowBytes*(size_t)h);
+            } else {
+                for(uint32_t row=0;row<h;++row)
+                    memcpy(dst+(uint64_t)row*dstRow,src+(uint64_t)row*srcStride,rowBytes);
+            }
+            return true;
+        }
+        return native_legacy_copy_pixels(reinterpret_cast<volatile void *>(dstMap->getVirtualAddress()),
+            dstMap->getLength(),dstRow,reinterpret_cast<const void *>(srcAddr),srcBytes,srcStride,w,h)!=0;
+    }
     IOMemoryDescriptor *asyncCpuMem=nullptr;
     uint64_t asyncCpuStride=0, asyncCpuAlloc=0, asyncCpuLength=0, asyncCpuDstRow=0;
     uint32_t asyncCpuW=0, asyncCpuH=0, asyncCpuTargetSub=0;
@@ -242,11 +273,18 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
         for(auto &e: cpuMaps) { OSSafeReleaseNULL(e.map); OSSafeReleaseNULL(e.mem); e.used=0; }
     }
     void stopCpuCopyWorker() {
+        if(&native_adreno_set_fence_wake) native_adreno_set_fence_wake(nullptr,nullptr);
         if(!cpuCopyLock) return;
         IOLockLock(cpuCopyLock);
         cpuCopyStop=true;
         IOLockWakeup(cpuCopyLock,&cpuCopyPending,false);
         IOLockUnlock(cpuCopyLock);
+        if(cpuFenceLock) {
+            IOLockLock(cpuFenceLock);
+            cpuFenceWakeSeq=cpuFenceWakeSeq+1u;
+            IOLockWakeup(cpuFenceLock,&cpuFenceWakeSeq,false);
+            IOLockUnlock(cpuFenceLock);
+        }
         for(unsigned i=0;i<500 && cpuCopyWorkerAlive;++i) IOSleep(1);
         IOLockLock(cpuCopyLock);
         OSSafeReleaseNULL(asyncCpuMem);
@@ -254,6 +292,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
         IOLockUnlock(cpuCopyLock);
         IOLockFree(cpuCopyLock);
         cpuCopyLock=nullptr;
+        if(cpuFenceLock) { IOLockFree(cpuFenceLock); cpuFenceLock=nullptr; }
         cpuCopyWorkerStarted=false;
     }
     IOMemoryMap *acquireCopybackMap(IOMemoryDescriptor *mem, bool *hitOut) {
@@ -327,13 +366,33 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 if(!ok) ok=native_adreno_fences(&curSub,&gpuRet);
                 logRet=gpuRet;
                 if(ok && targetSub!=0u && (int32_t)(targetSub-gpuRet)>0) {
-                    uint64_t waitLimit=0u, fastSpinLimit=0u;
+                    uint64_t waitLimit=0u, stepTick=0u;
                     nanoseconds_to_absolutetime(16000000ULL,&waitLimit);
-                    nanoseconds_to_absolutetime(2000000ULL,&fastSpinLimit);
-                    while((int32_t)(targetSub-gpuRet)>0) {
-                        uint64_t elapsed=mach_absolute_time()-tFence0;
-                        if(elapsed>=waitLimit) break;
-                        IODelay(elapsed<fastSpinLimit ? 50u : 150u);
+                    nanoseconds_to_absolutetime(1000000ULL,&stepTick);
+                    const uint64_t hardDeadline=tFence0+waitLimit;
+                    // Short 150us fast poll for already-finishing frames, then 0%-CPU GPU-IRQ sleep!
+                    for(unsigned fast=0; fast<6u && (int32_t)(targetSub-gpuRet)>0; ++fast) {
+                        IODelay(25u);
+                        bool rok=native_adreno_ring0_fences(&curSub,&gpuRet);
+                        if(!rok) rok=native_adreno_fences(&curSub,&gpuRet);
+                        if(!rok) break;
+                    }
+                    while((int32_t)(targetSub-gpuRet)>0 && !cpuCopyStop) {
+                        const uint64_t nowT=mach_absolute_time();
+                        if(nowT>=hardDeadline) break;
+                        if(cpuFenceLock) {
+                            const uint64_t stepEnd=(nowT+stepTick<hardDeadline)?(nowT+stepTick):hardDeadline;
+                            IOLockLock(cpuFenceLock);
+                            // Re-check fence under wake lock before sleeping so no IRQ edge is lost
+                            bool rok=native_adreno_ring0_fences(&curSub,&gpuRet);
+                            if(!rok) rok=native_adreno_fences(&curSub,&gpuRet);
+                            if(rok && (int32_t)(targetSub-gpuRet)>0 && !cpuCopyStop) {
+                                (void)IOLockSleepDeadline(cpuFenceLock,&cpuFenceWakeSeq,stepEnd,THREAD_UNINT);
+                            }
+                            IOLockUnlock(cpuFenceLock);
+                        } else {
+                            IOSleep(1);
+                        }
                         bool rok=native_adreno_ring0_fences(&curSub,&gpuRet);
                         if(!rok) rok=native_adreno_fences(&curSub,&gpuRet);
                         if(!rok) break;
@@ -362,9 +421,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                     }
                     tFlush1=mach_absolute_time();
                     uint64_t copyStart;__asm__ volatile("isb; mrs %0, cntpct_el0":"=r"(copyStart));
-                    if(native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                        bootMapping->getLength(),dstRow,reinterpret_cast<const void *>(srcAddr),
-                        srcBytes,srcStride,w,h)) {
+                    if(copyPixelsFast(bootMappingWc,bootMapping,dstRow,srcAddr,srcBytes,srcStride,w,h)) {
                         __asm__ volatile("dsb sy" ::: "memory");
                         uint64_t copyEnd;__asm__ volatile("isb; mrs %0, cntpct_el0":"=r"(copyEnd));
                         native_legacy_copy_timing_observed(copyEnd-copyStart,len);
@@ -382,8 +439,8 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 absolutetime_to_nanoseconds(tMap1-tMap0,&mNs);
                 absolutetime_to_nanoseconds(tFlush1-tFlush0,&fNs);
                 absolutetime_to_nanoseconds(tCopy1-tFlush1,&cNs);
-                IOLog("NEZHA DISPLAY COPY: #%u async=1 hit=%u wait_us=%llu map_us=%llu flush_us=%llu copy_us=%llu sub=%u ret=%u\\n",
-                      cseq, cpuMapHit?1u:0u, (unsigned long long)(wNs/1000ULL),
+                IOLog("NEZHA DISPLAY COPY: #%u async=1 wc=%u hit=%u wait_us=%llu map_us=%llu flush_us=%llu copy_us=%llu sub=%u ret=%u\\n",
+                      cseq, bootMappingWc?1u:0u, cpuMapHit?1u:0u, (unsigned long long)(wNs/1000ULL),
                       (unsigned long long)(mNs/1000ULL), (unsigned long long)(fNs/1000ULL),
                       (unsigned long long)(cNs/1000ULL), logSub, logRet);
             }
@@ -402,15 +459,22 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
         if(cpuCopyWorkerStarted) return cpuCopyLock!=nullptr && cpuCopyWorkerAlive;
         cpuCopyWorkerStarted=true;
         cpuCopyLock=IOLockAlloc();
-        if(!cpuCopyLock) return false;
+        cpuFenceLock=IOLockAlloc();
+        if(!cpuCopyLock || !cpuFenceLock) {
+            if(cpuCopyLock){IOLockFree(cpuCopyLock);cpuCopyLock=nullptr;}
+            if(cpuFenceLock){IOLockFree(cpuFenceLock);cpuFenceLock=nullptr;}
+            return false;
+        }
         cpuCopyStop=false;
         cpuCopyPending=false;
         cpuCopyWorkerAlive=true;
+        if(&native_adreno_set_fence_wake) native_adreno_set_fence_wake(&cpuFenceWakeCb,this);
         thread_t t=nullptr;
-        if(kernel_thread_start(cpuCopyThreadEntry,this,&t)!=KERN_SUCCESS) {
+        if(kernel_thread_start_priority(cpuCopyThreadEntry,this,92,&t)!=KERN_SUCCESS) {
+            if(&native_adreno_set_fence_wake) native_adreno_set_fence_wake(nullptr,nullptr);
             cpuCopyWorkerAlive=false;
-            IOLockFree(cpuCopyLock);
-            cpuCopyLock=nullptr;
+            IOLockFree(cpuCopyLock); cpuCopyLock=nullptr;
+            IOLockFree(cpuFenceLock); cpuFenceLock=nullptr;
             return false;
         }
         if(t) thread_deallocate(t);
@@ -514,6 +578,28 @@ flush_replace = """        uint64_t tFlush0=mach_absolute_time();
                   logSub, logRet);
         }"""
 text = text.replace(flush_anchor, flush_replace, 1)
+
+wc_map_anchor = '        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);'
+require(text.count(wc_map_anchor) == 1, 'NativeLegacyDisplay.cpp bootMapping mapDeviceMemoryWithIndex anchor')
+text = text.replace(
+    wc_map_anchor,
+    '        unsigned nezhaWc=1;PE_parse_boot_argn("nezha-fb-wc",&nezhaWc,sizeof(nezhaWc));\n'
+    '        bootMappingWc=(nezhaWc!=0);\n'
+    '        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,bootMappingWc?kIOMapWriteCombineCache:kIOMapInhibitCache);',
+    1,
+)
+
+sync_copy_anchor = (
+    '            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+    '                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+    '                source->getLength(),sourceStride,width,height)) {'
+)
+require(text.count(sync_copy_anchor) == 1, 'NativeLegacyDisplay.cpp sync native_legacy_copy_pixels anchor')
+text = text.replace(
+    sync_copy_anchor,
+    '            if(!copyPixelsFast(bootMappingWc,bootMapping,video.v_rowBytes,source->getVirtualAddress(),source->getLength(),sourceStride,width,height)) {',
+    1,
+)
 (staged/'NativeLegacyDisplay.cpp').write_text(text)
 (staged/'source055.json').write_text(json.dumps(dict(upstream=str(upstream),original_source_sha256=sha(upstream/'NativeLegacyDisplay.cpp'),absent_optional_providers=absent),indent=2))
 link=ROOT/'drivers/GopFramebuffer';require(link.is_symlink(),'Format2 generated GOP module symlink');link.unlink();link.symlink_to(staged,target_is_directory=True)

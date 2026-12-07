@@ -1352,7 +1352,7 @@ static void nz_trace_thread(void *arg,wait_result_t result) {
     (void)arg;(void)result;
     uint64_t budget_ticks, summary_ticks, next_summary=0, emitted=0, batches=0, max_batch_ticks=0;
     nanoseconds_to_absolutetime(NSEC_PER_MSEC,&budget_ticks);
-    nanoseconds_to_absolutetime(NSEC_PER_SEC,&summary_ticks);
+    nanoseconds_to_absolutetime(30ULL*NSEC_PER_SEC,&summary_ticks);
     printf("NEZHA INPUT FLOW PROFILE: ca_details=%u batch=%u period_ms=50 budget_ns=1000000 priority=%d\n",
         __atomic_load_n(&nezha_chain_ca_details,__ATOMIC_RELAXED),NEZHA_CHAIN_FLUSH_MAX,NZ_TRACE_PRIORITY);
     for(;;) {

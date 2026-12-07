@@ -65,9 +65,11 @@ static int sample(void *context, const struct nezha_als_sample *value) {
         return NezhaAlsClientFrontend;
     // Current physical cover/uncover verification needs the received values,
     // not just a report counter. Only accepted real samples reach this point.
-    printf("NEZHA ALS SAMPLE: epoch=%llu seq=%llu ticks=%llu lux=%u\n",
-        (unsigned long long)value->epoch, (unsigned long long)value->sequence,
-        (unsigned long long)value->timestamp, value->integer_lux);
+    if (value->sequence <= 5ULL || (value->sequence % 500ULL) == 0ULL) {
+        printf("NEZHA ALS SAMPLE: epoch=%llu seq=%llu ticks=%llu lux=%u\n",
+            (unsigned long long)value->epoch, (unsigned long long)value->sequence,
+            (unsigned long long)value->timestamp, value->integer_lux);
+    }
     return NezhaAlsClientOkay;
 }
 static int drain_intervals(struct nezha_als_qrtr_backend *b);

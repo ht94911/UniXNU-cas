@@ -1012,7 +1012,7 @@ cpu_loop(void)
 	/* n5-metal-018: the touch boost is a floor at nezha-cpufreq-boost-mhz0/1 (default 1996 / 2227 MHz, the scaling_max_freq Android's
 	 * thermal engine keeps on policy0 / policy6 of this phone in normal use), not the top level; the frame floor default drops to 35 %.
 	 * 017 held 3.6 / 4.3 GHz through every interaction and reached 105 C. */
-	uint32_t boost_ms = 1000, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 1996, 2227 };
+	uint32_t boost_ms = 500, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 1996, 2227 };
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz0", &boost_mhz[0], sizeof(boost_mhz[0]));
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz1", &boost_mhz[1], sizeof(boost_mhz[1]));
 	(void)PE_parse_boot_argn("nezha-th-soft", &th_soft, sizeof(th_soft));
