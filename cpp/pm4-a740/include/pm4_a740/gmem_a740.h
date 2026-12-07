@@ -54,6 +54,8 @@ extern "C" {
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)
 #define NM_A740_TILE_MAX_H              UINT32_C(2032)
+#define NM_A840_TILE_MAX_W              UINT32_C(16416)
+#define NM_A840_TILE_MAX_H              UINT32_C(16384)
 #define NM_A740_GMEM_ALIGN_W            UINT32_C(16)
 #define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
 #define NM_A740_GMEM_MAX_TILES          UINT32_C(256)

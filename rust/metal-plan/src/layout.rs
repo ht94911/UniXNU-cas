@@ -28,6 +28,8 @@ pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
 pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
 pub const ADRENO740_TILE_MAX_W: u32 = 2016;
 pub const ADRENO740_TILE_MAX_H: u32 = 2032;
+pub const ADRENO840_TILE_MAX_W: u32 = 16416;
+pub const ADRENO840_TILE_MAX_H: u32 = 16384;
 pub const ADRENO740_GMEM_ALIGN_W: u32 = 16;
 pub const ADRENO740_GMEM_ALIGN_H: u32 = 4;
 pub const ADRENO740_GMEM_MAX_TILES: u32 = 256;
@@ -1057,9 +1059,11 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+    let tile_max_w = if chip_id == ADRENO840_CHIP_ID { ADRENO840_TILE_MAX_W } else { ADRENO740_TILE_MAX_W };
+    let tile_max_h = if chip_id == ADRENO840_CHIP_ID { ADRENO840_TILE_MAX_H } else { ADRENO740_TILE_MAX_H };
+    let max_w = (tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
         * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+    let max_h = (tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
         * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;

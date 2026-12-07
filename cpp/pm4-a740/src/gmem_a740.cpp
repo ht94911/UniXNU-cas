@@ -1531,11 +1531,15 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
+    const uint32_t chip_tile_max_w =
+        (chip_id == NM_ADRENO840_CHIP_ID) ? NM_A840_TILE_MAX_W : NM_A740_TILE_MAX_W;
+    const uint32_t chip_tile_max_h =
+        (chip_id == NM_ADRENO840_CHIP_ID) ? NM_A840_TILE_MAX_H : NM_A740_TILE_MAX_H;
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(chip_tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(chip_tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     uint32_t best_w = 0u;

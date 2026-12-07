@@ -30513,9 +30513,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsQuadShufflesAndBroadcast { return YES; }
 - (BOOL)supportsQuadReduction { return YES; }
 - (BOOL)supportsInt64 { return YES; }
-- (BOOL)supportsYCBCRFormats { return YES; }
-- (BOOL)supportsYCBCRFormats12 { return YES; }
-- (BOOL)supportsYCBCRPackedFormats12 { return YES; }
+- (BOOL)supportsYCBCRFormats { return NO; }
+- (BOOL)supportsYCBCRFormats12 { return NO; }
+- (BOOL)supportsYCBCRPackedFormats12 { return NO; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
 - (BOOL)supportsBinaryArchives { return NO; }
 - (BOOL)supportsPipelineLibraries { return NO; }
@@ -36519,7 +36519,7 @@ static void nm_v2_fill_base_limits(id device);
 // Withhold XR10 wide-gamut formats (BGRA10_XR/BGR10_XR 552..555) so iOS PencilKit/Freeform/QuartzCore
 // pick supported 8-bit BGRA/RGBA16F render targets instead of nil XR10 surfaces.
 - (BOOL)supportsExtendedXR10Formats { return NO; }
-- (BOOL)supportsExtendedYUVFormats { return YES; }
+- (BOOL)supportsExtendedYUVFormats { return NO; }
 // sampleTimestamps:gpuTimestamp: reports nanoseconds.
 - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
