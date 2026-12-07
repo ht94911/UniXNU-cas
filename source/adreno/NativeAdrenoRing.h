@@ -144,6 +144,7 @@ public:
     uint32_t controlValue() const {return control_;}
     uint64_t ringIova() const {return ring_iova_;}
     uint64_t fenceIova() const {return fence_iova_;}
+    const volatile uint32_t *fenceValuePointer() const {return fence_?&fence_[1]:nullptr;}
     uint64_t bvRptrIova() const {return fence_iova_+8;}
     uint64_t recordIova() const {return record_iova_;}
     uint64_t smmuInfoIova() const {return smmu_iova_;}

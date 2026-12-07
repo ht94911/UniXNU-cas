@@ -201,35 +201,113 @@ for name in absent:
     pattern=re.compile(r'^extern "C"[^\n;]*\b'+name+r'\b[^\n;]*__attribute__\(\(weak_import\)\);$',re.M)
     require(len(pattern.findall(text))==1,'Exact optional display declaration: '+name)
     text=pattern.sub(lambda match:match.group()+'\n#define '+name+' (*(__typeof__(&'+name+'))0) /* No selected hardware provider */',text)
-# u037: Wait lock-free on GPU ring0 fence before CPU scanout copy so backboardd runs 100% async (zero Tile 0 flicker + high FPS).
+# u039: Default 120Hz vsync (overrideable by sheng-vsync=N), real lock-free ring0 GPU fence wait
+# (with native_adreno_fences fallback), and 6-slot cached kIOMapCopybackCache IOMemoryMap* (zero per-frame 3100-page map/unmap).
+vsync_anchor = 'unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));return hz;'
+require(vsync_anchor in text, 'NativeLegacyDisplay.cpp sheng-vsync anchor')
+text = text.replace(
+    vsync_anchor,
+    'unsigned hz=120;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));return hz;',
+    1,
+)
 decl_anchor = 'extern "C" bool native_legacy_gpu_offer('
 require(decl_anchor in text, 'NativeLegacyDisplay.cpp gpu_offer decl')
 text = text.replace(
     decl_anchor,
-    'extern "C" bool native_adreno_ring0_fences(uint32_t *submitted,uint32_t *retired);\n' + decl_anchor,
+    'extern "C" bool native_adreno_ring0_fences(uint32_t *submitted,uint32_t *retired);\n'
+    'extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);\n' + decl_anchor,
     1,
 )
+member_anchor = '    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;'
+require(member_anchor in text, 'NativeLegacyDisplay.cpp shadow member anchor')
+cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap *map; uint64_t used; };
+    CpuMapSlot cpuMaps[6]={};uint64_t cpuMapTick=0;uint32_t cpuCopySeq=0;
+    void dropCpuMaps() {
+        for(auto &e: cpuMaps) { OSSafeReleaseNULL(e.map); OSSafeReleaseNULL(e.mem); e.used=0; }
+    }
+    IOMemoryMap *acquireCopybackMap(IOMemoryDescriptor *mem, bool *hitOut) {
+        if(!mem) return nullptr;
+        for(auto &e: cpuMaps) {
+            if(e.mem==mem && e.map) {
+                e.used=++cpuMapTick;
+                if(hitOut) *hitOut=true;
+                e.map->retain();
+                return e.map;
+            }
+        }
+        if(hitOut) *hitOut=false;
+        IOMemoryMap *m=mem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+        if(!m) return nullptr;
+        unsigned best=0;
+        for(unsigned i=1;i<6;++i) {
+            if(!cpuMaps[i].map || (cpuMaps[best].map && cpuMaps[i].used<cpuMaps[best].used)) best=i;
+        }
+        OSSafeReleaseNULL(cpuMaps[best].map);
+        OSSafeReleaseNULL(cpuMaps[best].mem);
+        mem->retain(); m->retain();
+        cpuMaps[best]={mem,m,++cpuMapTick};
+        return m;
+    }"""
+text = text.replace(member_anchor, member_anchor + '\n' + cache_members, 1)
+
+free_anchor = 'void free() override {stopVsync();'
+require(free_anchor in text, 'NativeLegacyDisplay.cpp free anchor')
+text = text.replace(free_anchor, 'void free() override {dropCpuMaps();stopVsync();', 1)
+
 copy_anchor = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
 require(copy_anchor in text, 'NativeLegacyDisplay.cpp CPU copy anchor')
-fence_wait = '''        {
+fence_and_map = """        uint64_t tFence0=mach_absolute_time(), tFence1=tFence0;
+        uint32_t logSub=0u, logRet=0u;
+        {
             uint32_t gpuSub = 0u, gpuRet = 0u;
-            if (native_adreno_ring0_fences(&gpuSub, &gpuRet) && gpuSub != 0u && (int32_t)(gpuSub - gpuRet) > 0) {
-                uint64_t waitStart = mach_absolute_time();
+            bool ok = native_adreno_ring0_fences(&gpuSub, &gpuRet);
+            if (!ok) ok = native_adreno_fences(&gpuSub, &gpuRet);
+            logSub = gpuSub; logRet = gpuRet;
+            if (ok && gpuSub != 0u && (int32_t)(gpuSub - gpuRet) > 0) {
                 uint64_t waitLimit = 0u, fastSpinLimit = 0u;
                 nanoseconds_to_absolutetime(16000000ULL, &waitLimit);
                 nanoseconds_to_absolutetime(2000000ULL, &fastSpinLimit);
                 while ((int32_t)(gpuSub - gpuRet) > 0) {
-                    uint64_t elapsed = mach_absolute_time() - waitStart;
+                    uint64_t elapsed = mach_absolute_time() - tFence0;
                     if (elapsed >= waitLimit) break;
                     IODelay(elapsed < fastSpinLimit ? 50u : 150u);
                     uint32_t curSub = 0u;
-                    if (!native_adreno_ring0_fences(&curSub, &gpuRet)) break;
+                    bool rok = native_adreno_ring0_fences(&curSub, &gpuRet);
+                    if (!rok) rok = native_adreno_fences(&curSub, &gpuRet);
+                    if (!rok) break;
                 }
+                logRet = gpuRet;
                 __asm__ volatile("dsb sy" ::: "memory");
             }
+            tFence1 = mach_absolute_time();
         }
-'''
-text = text.replace(copy_anchor, fence_wait + copy_anchor, 1)
+        bool cpuMapHit=false;
+        uint64_t tMap0=tFence1;
+        IOMemoryMap *source=acquireCopybackMap(memory,&cpuMapHit);
+        uint64_t tMap1=mach_absolute_time();"""
+text = text.replace(copy_anchor, fence_and_map, 1)
+
+flush_anchor = '        flush_dcache64((addr64_t)sourceAddress,(unsigned)sourceBytes,false);'
+require(flush_anchor in text, 'NativeLegacyDisplay.cpp flush_dcache64 anchor')
+flush_replace = """        uint64_t tFlush0=mach_absolute_time();
+        static int noFlushCfg=-1;
+        if(noFlushCfg<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-no-flush",&v,sizeof v);noFlushCfg=(v==1)?1:0;}
+        if(!noFlushCfg || !cpuMapHit) {
+            flush_dcache64((addr64_t)sourceAddress,(unsigned)sourceBytes,false);
+        }
+        uint64_t tFlush1=mach_absolute_time();
+        const uint32_t cseq=++cpuCopySeq;
+        if(cseq<=8u || (cseq%200u)==0u) {
+            uint64_t wNs=0, mNs=0, fNs=0;
+            absolutetime_to_nanoseconds(tFence1-tFence0,&wNs);
+            absolutetime_to_nanoseconds(tMap1-tMap0,&mNs);
+            absolutetime_to_nanoseconds(tFlush1-tFlush0,&fNs);
+            IOLog("NEZHA DISPLAY COPY: #%u hit=%u wait_us=%llu map_us=%llu flush_us=%llu sub=%u ret=%u\\n",
+                  cseq, cpuMapHit?1u:0u, (unsigned long long)(wNs/1000ULL),
+                  (unsigned long long)(mNs/1000ULL), (unsigned long long)(fNs/1000ULL),
+                  logSub, logRet);
+        }"""
+text = text.replace(flush_anchor, flush_replace, 1)
 (staged/'NativeLegacyDisplay.cpp').write_text(text)
 (staged/'source055.json').write_text(json.dumps(dict(upstream=str(upstream),original_source_sha256=sha(upstream/'NativeLegacyDisplay.cpp'),absent_optional_providers=absent),indent=2))
 link=ROOT/'drivers/GopFramebuffer';require(link.is_symlink(),'Format2 generated GOP module symlink');link.unlink();link.symlink_to(staged,target_is_directory=True)

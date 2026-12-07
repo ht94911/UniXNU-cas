@@ -2089,6 +2089,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
+    __atomic_store_n(&native_adreno_ring0_memptrs_fence,ring?ring->fenceValuePointer():nullptr,__ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_ring0_submitted,ring?ring->lastSubmitted():0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_ring1_memptrs_fence,nullptr,__ATOMIC_RELEASE);
+    __atomic_store_n(&native_adreno_ring1_submitted,0u,__ATOMIC_RELEASE);
     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
     g.context=NativeAdrenoGpuContextObject();
     IOReturn switching=g.context?g.context->enableSwitching():kIOReturnNotReady;
