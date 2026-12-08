@@ -108,6 +108,12 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
     shutil.copy2(sup_tgz, mod / 'deps' / sup_tgz.name)
     with tarfile.open(sup_tgz) as tf:
         tf.extractall(mod / 'deps', filter='data')
+    wpa_scan_c = mod / 'deps/wpa_supplicant-2.12/wpa_supplicant/scan.c'
+    wsc = wpa_scan_c.read_text()
+    snr_old = '\tif (snr_a && snr_b && (abs(snr_b - snr_a) < 7 ||'
+    snr_new = '\tif (snr_a && snr_b && (abs(snr_b - snr_a) < 18 ||'
+    assert wsc.count(snr_old) == 1, 'wpa_supplicant scan.c snr_old anchor mismatch'
+    wpa_scan_c.write_text(wsc.replace(snr_old, snr_new, 1))
 
     (mod / 'out').mkdir(exist_ok=True)
     (mod / 'tools/fetch-sources.py').write_text('import sys\nprint("offline verified ok")\n')
@@ -239,6 +245,13 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
     )
     assert wt.count(ss_old) == 1, 'wmi.c scan_start anchor mismatch'
     wt = wt.replace(ss_old, ss_new, 1)
+    dw_one_old = '\tcmd->dwell_time_active = cpu_to_le32(arg->dwell_time_active);'
+    dw_one_new = (
+        '\tcmd->dwell_time_active = cpu_to_le32((arg->num_chan > 0 && arg->num_chan <= 2 &&\n'
+        '\t\t!arg->scan_f_passive && arg->dwell_time_active < 95) ? 95u : arg->dwell_time_active);'
+    )
+    assert wt.count(dw_one_old) == 1, 'wmi.c single-chan dwell anchor mismatch'
+    wt = wt.replace(dw_one_old, dw_one_new, 1)
     vsr_old = '\tar->max_allowed_tx_power = (s8)le32_to_cpu(vdev_start_resp.max_allowed_tx_power);'
     vsr_new = (
         '\tar->max_allowed_tx_power = (s8)le32_to_cpu(vdev_start_resp.max_allowed_tx_power);\n'
@@ -408,6 +421,104 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
     )
     assert mt.count(sa_old) == 1, 'mac.c sta_authorize anchor mismatch'
     mt = mt.replace(sa_old, sa_new, 1)
+
+    # n27-wifi7-006: Fix 5785 MHz (HT-2027 / HT 2016 5G) first-beacon TX death on Peach HW2.0
+    # 1) Disable STA TWT requester cap & skip AP-style WMI_TWT_ENABLE_CMDID in STA mode
+    twt_cap_old = '\t\the_cap_elem->mac_cap_info[0] |= IEEE80211_HE_MAC_CAP0_TWT_REQ;'
+    twt_cap_new = '\t\the_cap_elem->mac_cap_info[0] &= ~IEEE80211_HE_MAC_CAP0_TWT_REQ;'
+    assert mt.count(twt_cap_old) == 1, 'mac.c TWT_REQ cap anchor mismatch'
+    mt = mt.replace(twt_cap_old, twt_cap_new, 1)
+
+    twt_cmd_old = (
+        '\tif (changed & BSS_CHANGED_TWT) {\n'
+        '\t\tif (info->twt_requester || info->twt_responder)\n'
+        '\t\t\tath12k_wmi_send_twt_enable_cmd(ar, ar->pdev->pdev_id);\n'
+        '\t\telse\n'
+        '\t\t\tath12k_wmi_send_twt_disable_cmd(ar, ar->pdev->pdev_id);\n'
+        '\t}'
+    )
+    twt_cmd_new = (
+        '\tif (changed & BSS_CHANGED_TWT) {\n'
+        '\t\tif (vif->type == NL80211_IFTYPE_AP) {\n'
+        '\t\t\tif (info->twt_requester || info->twt_responder)\n'
+        '\t\t\t\tath12k_wmi_send_twt_enable_cmd(ar, ar->pdev->pdev_id);\n'
+        '\t\t\telse\n'
+        '\t\t\t\tath12k_wmi_send_twt_disable_cmd(ar, ar->pdev->pdev_id);\n'
+        '\t\t} else {\n'
+        '\t\t\tath12k_info(ar->ab, "twt_skip_sta vdev=%u req=%d resp=%d\\n",\n'
+        '\t\t\t\t    arvif->vdev_id, info->twt_requester ? 1 : 0, info->twt_responder ? 1 : 0);\n'
+        '\t\t}\n'
+        '\t}'
+    )
+    assert mt.count(twt_cmd_old) == 1, 'mac.c BSS_CHANGED_TWT anchor mismatch'
+    mt = mt.replace(twt_cmd_old, twt_cmd_new, 1)
+
+    # 2) Never send CCK Short/Long WMI_VDEV_PARAM_PREAMBLE on 5/6 GHz OFDM channels
+    pre_old = (
+        '\tif (changed & BSS_CHANGED_ERP_PREAMBLE) {\n'
+        '\t\tu32 preamble;\n'
+        '\n'
+        '\t\tif (info->use_short_preamble)\n'
+        '\t\t\tpreamble = WMI_VDEV_PREAMBLE_SHORT;\n'
+        '\t\telse\n'
+        '\t\t\tpreamble = WMI_VDEV_PREAMBLE_LONG;\n'
+        '\n'
+        '\t\tparam_id = WMI_VDEV_PARAM_PREAMBLE;\n'
+        '\t\tret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n'
+        '\t\t\t\t\t\t    param_id, preamble);'
+    )
+    pre_new = (
+        '\tif (changed & BSS_CHANGED_ERP_PREAMBLE) {\n'
+        '\t\tu32 preamble;\n'
+        '\t\tbool _skip_pre = (!ath12k_mac_vif_link_chan(vif, arvif->link_id, &def) &&\n'
+        '\t\t\t\t  def.chan->band != NL80211_BAND_2GHZ);\n'
+        '\n'
+        '\t\tif (info->use_short_preamble)\n'
+        '\t\t\tpreamble = WMI_VDEV_PREAMBLE_SHORT;\n'
+        '\t\telse\n'
+        '\t\t\tpreamble = WMI_VDEV_PREAMBLE_LONG;\n'
+        '\n'
+        '\t\tparam_id = WMI_VDEV_PARAM_PREAMBLE;\n'
+        '\t\tif (_skip_pre) {\n'
+        '\t\t\tath12k_info(ar->ab, "preamble_skip_5g vdev=%u pre=%u\\n", arvif->vdev_id, preamble);\n'
+        '\t\t\tret = 0;\n'
+        '\t\t} else\n'
+        '\t\t\tret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n'
+        '\t\t\t\t\t\t\t    param_id, preamble);'
+    )
+    assert mt.count(pre_old) == 1, 'mac.c BSS_CHANGED_ERP_PREAMBLE anchor mismatch'
+    mt = mt.replace(pre_old, pre_new, 1)
+
+    # 3) Skip redundant WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G while STA vdev is UP & txpower >= 46 (23 dBm)
+    tpx_old = (
+        '\tath12k_info(ar->ab, "txpower_recalc set_halfdbm=%d min=%d max=%d lim2g=%d lim5g=%d\\n",\n'
+        '\t\t    txpower, ar->min_tx_power, ar->max_tx_power, ar->txpower_limit_2g, ar->txpower_limit_5g);'
+    )
+    tpx_new = (
+        '\t{ bool _sta_up = false;\n'
+        '\t  list_for_each_entry(arvif, &ar->arvifs, list) {\n'
+        '\t\tif (arvif->is_up && arvif->ahvif && arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA)\n'
+        '\t\t\t_sta_up = true;\n'
+        '\t  }\n'
+        '\t  ath12k_info(ar->ab, "txpower_recalc set_halfdbm=%d min=%d max=%d lim2g=%d lim5g=%d up=%d\\n",\n'
+        '\t\t      txpower, ar->min_tx_power, ar->max_tx_power, ar->txpower_limit_2g, ar->txpower_limit_5g, _sta_up ? 1 : 0);\n'
+        '\t  if (_sta_up && txpower >= 46) return 0; }'
+    )
+    assert mt.count(tpx_old) == 1, 'mac.c txpower_recalc up-guard anchor mismatch'
+    mt = mt.replace(tpx_old, tpx_new, 1)
+
+    # 4) 1-line X-ray on bss_info_changed when STA vdev is UP
+    bchg_old = '\tif (changed & BSS_CHANGED_BEACON_INT) {'
+    bchg_new = (
+        '\tif (arvif->is_up && changed && vif->type == NL80211_IFTYPE_STATION)\n'
+        '\t\tath12k_info(ar->ab, "bss_chg vdev=%u chg=0x%llx dtim=%u pwr=%d pre=%d twt=%d/%d\\n",\n'
+        '\t\t\t    arvif->vdev_id, (unsigned long long)changed, info->dtim_period, info->txpower,\n'
+        '\t\t\t    info->use_short_preamble ? 1 : 0, info->twt_requester ? 1 : 0, info->twt_responder ? 1 : 0);\n'
+        '\tif (changed & BSS_CHANGED_BEACON_INT) {'
+    )
+    assert mt.count(bchg_old) == 1, 'mac.c bss_chg anchor mismatch'
+    mt = mt.replace(bchg_old, bchg_new, 1)
+
     mac_c.write_text(mt)
 
     # wifi7/dp_tx.c: rate-limited X-ray on FW TX drop/TTL and TQM non-ACK release

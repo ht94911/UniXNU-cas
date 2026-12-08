@@ -247,6 +247,67 @@ static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
     return sheng_invalid(&b);
   return sheng_rpc(driver, &b, &reply);
 }
+static unsigned int sheng_est_throughput(u32 freq, int level, const u8 *ies, size_t ie_len)
+{
+  int width = 20;
+  int has_he = 0, has_eht = 0;
+  size_t pos = 0;
+  while (pos + 2 <= ie_len) {
+    u8 id = ies[pos];
+    u8 len = ies[pos + 1];
+    if (pos + 2 + len > ie_len) break;
+    const u8 *d = ies + pos + 2;
+    if (id == 61 && len >= 2) { /* HT Operation */
+      if ((d[1] & 0x03) != 0 && width < 40) width = 40;
+    } else if (id == 191 && len >= 4) { /* VHT Capabilities */
+      u8 supp_cw = (d[0] >> 2) & 0x03;
+      if (supp_cw >= 1 && width < 160) width = 160;
+      else if (width < 80) width = 80;
+    } else if (id == 192 && len >= 3) { /* VHT Operation */
+      u8 cw = d[0];
+      u8 seg0 = d[1], seg1 = d[2];
+      if (cw == 2 || cw == 3 || (cw == 1 && seg1 && (seg1 > seg0 ? seg1 - seg0 : seg0 - seg1) == 8)) {
+        if (width < 160) width = 160;
+      } else if (cw == 1 && width < 80) {
+        width = 80;
+      }
+    } else if (id == 255 && len >= 1) { /* Extension */
+      u8 ext = d[0];
+      if (ext == 35) { /* HE Capabilities */
+        has_he = 1;
+        if (len >= 12 && (d[7] & 0x08) && width < 160) width = 160;
+        else if (freq >= 5000 && width < 80) width = 80;
+      } else if (ext == 108) { /* EHT Capabilities */
+        has_eht = 1;
+      } else if (ext == 106 && len >= 7) { /* EHT Operation */
+        has_eht = 1;
+        if (d[1] & 0x01) { /* EHT Operation Information Present */
+          u8 cw = d[5] & 0x07;
+          if (cw >= 3 && width < 160) width = 160;
+          else if (cw == 2 && width < 80) width = 80;
+        }
+      }
+    }
+    pos += 2 + len;
+  }
+  int sig = level;
+  if (sig < -100) sig = -100;
+  if (sig > -10) sig = -10;
+  unsigned int rssi_bonus = (unsigned int)(sig + 100);
+  if (freq >= 5000) {
+    if (level < -78) {
+      return 80000u + rssi_bonus * 500u;
+    }
+    unsigned int base = 350000u;
+    if (width >= 160) base = 2400000u;
+    else if (width >= 80) base = 1200000u;
+    else if (width >= 40) base = 600000u;
+    if (has_eht) base += 200000u;
+    else if (has_he) base += 100000u;
+    return base + rssi_bonus * 1000u;
+  }
+  return 150000u + rssi_bonus * 500u;
+}
 static struct wpa_scan_results *sheng_scan_results(void *priv)
 {
   struct sheng_driver *driver = priv;
@@ -278,6 +339,7 @@ static struct wpa_scan_results *sheng_scan_results(void *priv)
     entry->age = sheng_value(&reply, NW_CONTROL_ATTR_AGE, 0);
     entry->ie_len = ie_length;
     os_memcpy(entry + 1, ies, ie_length);
+    entry->est_throughput = sheng_est_throughput(entry->freq, entry->level, ies, ie_length);
     struct wpa_scan_res **updated = os_realloc_array(results->res, results->num + 1, sizeof(*updated));
     if (!updated) { os_free(entry); goto fail; }
     results->res = updated; results->res[results->num++] = entry;
