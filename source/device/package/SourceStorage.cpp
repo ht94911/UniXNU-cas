@@ -175,6 +175,7 @@ static void source_storage_start_body(void)
 // or create a second USB worker, and never touch UFS on a failed USB gate.
 extern "C" volatile uint32_t native_source_storage_boot_state;
 extern "C" volatile unsigned nezha27_usb_reset_owner_ready;
+extern "C" void sm8850_usb_domain_publish(unsigned ready);
 volatile uint32_t native_source_storage_boot_state; // 1 queued, 2 wait USB, 3 UFS, 4 done, 5 thread error, 6 USB unavailable
 static void source_storage_after_usb(void *, wait_result_t)
 {
@@ -228,6 +229,9 @@ extern "C" void native_source_storage_start(void)
         native_source_storage_boot_state = 4;
         if (!nezha27_usb_reset_owner_ready)
             nezha27_usb_reset_owner_ready = 1;
+        unsigned usb_dbg = 1;
+        if (PE_parse_boot_argn("qcom-usb-debug", &usb_dbg, sizeof(usb_dbg)) && usb_dbg == 0)
+            sm8850_usb_domain_publish(1);
         return;
     }
     native_source_storage_boot_state = 1;

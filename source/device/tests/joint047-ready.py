@@ -20,6 +20,7 @@ prefix = r'''
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#define QCOM_USB_DEBUG_DISABLED 1
 #define QCOM_USB_DEBUG_ACTIVE 7
 struct qcom_usb_debug_status { unsigned phase,dma_lease_active,domain_result; };
 static struct qcom_usb_debug_status status;
