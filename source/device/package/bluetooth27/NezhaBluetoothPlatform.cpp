@@ -18,7 +18,6 @@ extern "C" {
 #include <kern/task.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
-#include <pexpert/pexpert.h>
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 extern "C" int armcpu_spi_mask(uint32_t, bool);
 extern "C" void nezha_wifi_domain_lock(void);
@@ -369,12 +368,10 @@ extern "C" int nezha_wcn_power_get(unsigned owner, uint64_t *lease) {
     if (shared.lease[owner - 1]) { *lease = shared.lease[owner - 1]; return 0; }
     /* Voltage values match N0 and the qualified Wi-Fi path. S2J occurs once,
      * despite three logical BT supplies. No FMD/PDC/NVM programming. */
-    /* Match Run 050 (WifiProbe-coherent46.cpp) & Android DT 30mA loads: vote NPM (mode=7)
-     * on all 7 WLAN rails including S8F_E0 (1880mV rfa1), L2G_E0 (aon), L3G_E0 (io12). */
     static const struct { const char *name; uint16_t mv; uint8_t mode; } rails[] = {
-        {"L3G_E0", 1200, 7}, {"L2G_E0", 1800, 7}, {"S2J_E1", 892, 7},
-        {"S8F_E0", 1880, 7}, {"S7F_E0", 1328, 7}, {"L6K_E1", 1800, 0},
-        {"L3K_E1", 1200, 7}, {"S1J_E1", 892, 7}
+        {"L3G_E0", 1200, 5}, {"L2G_E0", 1800, 5}, {"S2J_E1", 892, 0},
+        {"S8F_E0", 1876, 0}, {"S7F_E0", 1328, 7}, {"L6K_E1", 1800, 0},
+        {"L3K_E1", 1200, 7}, {"S1J_E1", 892, 0}
     };
     unsigned wanted = owner == NEZHA_WCN_WLAN ? 0xdfu : 0x3fu;
     *lease = shared.lease[owner - 1] = ++shared.generation;
@@ -393,15 +390,9 @@ extern "C" int nezha_wcn_power_get(unsigned owner, uint64_t *lease) {
     }
     e = vote("C1A_E0", 4, 1);
     if (!e) {
-        uint32_t pre0 = shared.sw.va[0], pre1 = shared.sw.va[1];
-        int nosw = 0;
-        (void)PE_parse_boot_argn("nezha_wifi_nosw", &nosw, sizeof(nosw));
-        IOLog("NEZHA WCN: NPM rails voted owner=%u GPIO18 pre=%#x/%#x nosw=%d\n", owner, pre0, pre1, nosw);
-        if (nosw != 1) {
-            uint32_t cfg = (pre0 & ~0x3cu) | (1u << 2);
-            shared.sw.va[0] = cfg; barrier();
-            if (shared.sw.va[0] != cfg) e = -EIO;
-        }
+        uint32_t cfg = (shared.sw.va[0] & ~0x3cu) | (1u << 2);
+        shared.sw.va[0] = cfg; barrier();
+        if (shared.sw.va[0] != cfg) e = -EIO;
     }
     if (e) shared.failed = true;
     return e;

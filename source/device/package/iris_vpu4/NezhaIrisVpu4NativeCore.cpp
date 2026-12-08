@@ -825,6 +825,21 @@ extern "C" int nezha_iris_core_session_open(struct nezha_iris_session_open *req)
         HFI_PAYLOAD_U32, &def_hdr, sizeof(def_hdr));
     (void)hfi_send_pkt(n);
 
+    /* Match proven SM8750/SM8850 EldenIris24B156:4183-4187: emit DEC_START_RAP=1 and
+     * DECODE_ORDER_OUTPUT=1 on PORT_BITSTREAM before START so VideoToolbox H.264/HEVC
+     * preroll receives frame #1 immediately instead of stalling on min_out=7 DPB reorder. */
+    uint32_t start_rap = 1u;
+    n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+        s.session_id, HFI_PROP_DEC_START_RAP, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
+        HFI_PAYLOAD_U32, &start_rap, sizeof(start_rap));
+    (void)hfi_send_pkt(n);
+
+    uint32_t dec_order = 1u;
+    n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
+        s.session_id, HFI_PROP_DECODE_ORDER_OUTPUT, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
+        HFI_PAYLOAD_U32, &dec_order, sizeof(dec_order));
+    (void)hfi_send_pkt(n);
+
     uint32_t host_max_cnt = 64u;
     n = nezha_hfi_build_session_prop(&g_core.hfi, g_core.cmd_pkt, sizeof(g_core.cmd_pkt),
         s.session_id, HFI_PROP_BUFFER_HOST_MAX_COUNT, HFI_HOST_FLAGS_NONE, HFI_PORT_BITSTREAM,
@@ -1108,7 +1123,10 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
         bool slot_done = (submitted_slot >= MaxInputSlots) || !s.in_in_fw[submitted_slot];
         if (slot_done && !input_done_at_once) {
             input_done_at_once = true;
-            input_done_grace = now_ms() + (s.output_started ? 8ULL : 40ULL);
+            /* Give first IDR frame after PSC 80ms (matching EldenIris24B156 drainGraceDeadline)
+             * so H.264 852x480 never prematurely returns need_more_input at 11ms. */
+            const uint64_t grace_ms = !s.output_started ? 40ULL : (g_core.frames_decoded == 0ULL ? 80ULL : 20ULL);
+            input_done_grace = now_ms() + grace_ms;
         }
         if (input_done_at_once && input_done_grace && now_ms() >= input_done_grace) {
             static uint32_t s_nmi_logs = 0u;
@@ -1130,7 +1148,7 @@ extern "C" int nezha_iris_core_session_decode(struct nezha_iris_decode_req *req)
     uint32_t in_mask = 0u, out_mask = 0u;
     for (uint32_t i = 0; i < MaxInputSlots; ++i) if (s.in_in_fw[i]) in_mask |= (1u << i);
     for (uint32_t i = 0; i < s.out_slot_count && i < 32u; ++i) if (s.out_in_fw[i]) out_mask |= (1u << i);
-    {
+    if (!flush_out_only) {
         static uint32_t s_to_logs = 0u;
         if (s_to_logs < 8u) {
             s_to_logs++;
@@ -1171,7 +1189,7 @@ extern "C" int nezha_iris_core_session_flush(struct nezha_iris_session_ctl *req)
         s.session_id, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,
         HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32, &resume_reason, sizeof(resume_reason));
     (void)hfi_send_pkt(n);
-    s.ready_head = s.ready_tail = s.ready_count = 0u;
+    /* Preserve drained frames in s.ready_queue so finishDelayedFrames() FLUSH_OUT can emit them! */
     for (uint32_t i = 0; i < MaxInputSlots; ++i) s.in_in_fw[i] = false;
     req->status = 0;
     iris_lock_leave();

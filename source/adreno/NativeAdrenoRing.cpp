@@ -725,3 +725,46 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
         if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
     }
 }
+
+IOReturn NativeAdrenoRing::nudgePreemptYield(uint32_t hw_wptr)
+{
+    if(!attached_ || poisoned_ || !preempt_)return kIOReturnNotReady;
+    const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+    if(hw_wptr>=size_words)return kIOReturnBadArgument;
+    if(next_!=hw_wptr) {
+        if(io_.barrier(io_.cookie))return poison();
+        if(writeWptr(next_))return kIOReturnIOError;
+        restore_wptr_=false;
+        return kIOReturnSuccess;
+    }
+    uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+    if(status)return status;
+    const uint32_t used=(next_-rptr)&mask;
+    if(RingYieldWords+8>size_words-used)return kIOReturnNoResources;
+    uint32_t words[RingYieldWords]={0};
+    const uint32_t floor[4]={0,0,1,0};
+    if(packet(words,0,RingContextSwitchYield,floor,4)!=RingYieldWords)return poison();
+    for(uint32_t i=0;i<RingYieldWords;++i)ring_[(next_+i)&mask]=words[i];
+    const uint32_t end=(next_+RingYieldWords)&mask;
+    if(cache_.publish(cache_.cookie,ring_,ring_bytes_) || io_.barrier(io_.cookie))return poison();
+    if(writeWptr(end))return kIOReturnIOError;
+    next_=end;
+    restore_wptr_=false;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::bvProgressState(uint32_t out[5])
+{
+    if(!out)return kIOReturnBadArgument;
+    if(!attached_)return kIOReturnNotReady;
+    if(chip_ && chip_->generation==8) {
+        for(unsigned i=0;i<5;++i)out[i]=0;
+        return kIOReturnSuccess;
+    }
+    enum : uint32_t {BvRptr=0x0a66,BvIb1Base=0x0a6d,BvIb1Rem=0x0a70,BvIb2Base=0x0a71,BvIb2Rem=0x0a74,BvRoqAvailIb1=0x0a90,BvRoqAvailIb2=0x0a91};
+    uint32_t roq1=0,roq2=0;
+    if(io_.read32(io_.cookie,BvRptr,&out[0]) || io_.read32(io_.cookie,BvIb1Base,&out[1]) || io_.read32(io_.cookie,BvIb2Base,&out[2]) ||
+        io_.read32(io_.cookie,BvIb1Rem,&out[3]) || io_.read32(io_.cookie,BvIb2Rem,&out[4]) ||
+        io_.read32(io_.cookie,BvRoqAvailIb1,&roq1) || io_.read32(io_.cookie,BvRoqAvailIb2,&roq2))return kIOReturnIOError;
+    out[3]+=roq1>>16;out[4]+=roq2>>16;
+    return kIOReturnSuccess;
+}

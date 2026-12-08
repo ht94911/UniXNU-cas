@@ -112,13 +112,7 @@ IOReturn NativeAdrenoPreempt::detach()
 /* Both rings' records as the CPU sees them: read pointer, write pointer, errno, info. */
 void NativeAdrenoPreempt::snapshot(volatile uint32_t *row,unsigned first) const
 {
-#if defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile("dsb sy":::"memory");
-#elif defined(NATIVE_ADRENO_HOST_TEST)
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#else
-#error "GPU driver requires ARM64; use NATIVE_ADRENO_HOST_TEST only for register peers"
-#endif
     for(unsigned r=0;r<NativeAdrenoPreemptRingCount;++r) {
         const uint8_t *rec=rings_.record_cpu[r];
         row[first+r*4+0]=recordWord(rec,20);row[first+r*4+1]=recordWord(rec,24);
@@ -189,7 +183,49 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
 bool NativeAdrenoPreempt::timedOut(uint32_t limit_us) const
 {
     if(!armed_ || !now_us_)return false;
-    return now_us_(clock_cookie_)-trigger_us_>limit_us;
+    const uint64_t now=now_us_(clock_cookie_);
+    return now>trigger_us_ && now-trigger_us_>limit_us;
+}
+bool NativeAdrenoPreempt::idleStuck(uint32_t *hw_wptr) const
+{
+    if(!attached_ || !armed_ || !hw_wptr)return false;
+    uint32_t cntl=0,status=0,rptr=0,wptr=0;
+    if(io_.read32(io_.cookie,PreemptCntl,&cntl) || !(cntl&CntlStop))return false;
+    if(io_.read32(io_.cookie,RegRbbmStatus,&status) || (status&~1u))return false;
+    if(io_.read32(io_.cookie,RegCpRbRptr,&rptr) || io_.read32(io_.cookie,RegCpRbWptr,&wptr))return false;
+    if(rptr!=wptr)return false;
+    *hw_wptr=wptr;
+    return true;
+}
+bool NativeAdrenoPreempt::rearm(uint32_t cntl)
+{
+    if(!attached_ || !armed_ || next_>=NativeAdrenoPreemptRingCount)return false;
+    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,1))return false;
+    keepalive_=true;
+    if(io_.barrier(io_.cookie))return false;
+    /* Clear STOP first so writing `cntl` creates a clean 0 -> 1 rising edge in CP hardware. */
+    if(io_.write32(io_.cookie,PreemptCntl,0) || io_.barrier(io_.cookie))return false;
+    const uint64_t info=rings_.smmu_info[next_],record=rings_.record[next_];
+    if(io_.write32(io_.cookie,PreemptSmmuInfo,(uint32_t)info) ||
+        io_.write32(io_.cookie,PreemptSmmuInfo+1,(uint32_t)(info>>32)) ||
+        io_.write32(io_.cookie,PreemptRestoreAddr,(uint32_t)record) ||
+        io_.write32(io_.cookie,PreemptRestoreAddr+1,(uint32_t)(record>>32)) ||
+        io_.barrier(io_.cookie))return false;
+    if(io_.write32(io_.cookie,PreemptCntl,cntl) || io_.barrier(io_.cookie))return false;
+    return true;
+}
+void NativeAdrenoPreempt::debugRegs(uint32_t out[12]) const
+{
+    if(!out)return;
+    for(unsigned i=0;i<12;++i)out[i]=0xffffffffu;
+    if(!attached_ || !io_.read32)return;
+    static const uint32_t regs[10]={PreemptCntl,0x08ab,PreemptSmmuInfo,PreemptSmmuInfo+1,
+        PreemptRestoreAddr,PreemptRestoreAddr+1,0x0800,0x0801,0x0823,RegRbbmInt0Status};
+    for(unsigned i=0;i<10;++i)(void)io_.read32(io_.cookie,regs[i],&out[i]);
+    if(io_.write32) {
+        if(!io_.write32(io_.cookie,0x0908,0))(void)io_.read32(io_.cookie,0x0909,&out[10]);
+        if(!io_.write32(io_.cookie,0x0a87,0))(void)io_.read32(io_.cookie,0x0a88,&out[11]);
+    }
 }
 uint32_t NativeAdrenoPreempt::readCntl() const
 {
@@ -206,7 +242,8 @@ bool NativeAdrenoPreempt::complete()
     closeEvent(1);
     loaded_=next_;armed_=false;
     if(trigger_us_ && now_us_) {
-        const uint64_t us=now_us_(clock_cookie_)-trigger_us_;
+        const uint64_t now=now_us_(clock_cookie_);
+        const uint64_t us=now>trigger_us_?now-trigger_us_:0;
         stats_.last_us=uint32_t(us>UINT32_MAX?UINT32_MAX:us);
     }
     stats_.completed=stats_.completed+1;
@@ -217,5 +254,7 @@ bool NativeAdrenoPreempt::releaseKeepalive()
 {
     if(!keepalive_)return true;
     if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,0))return false;
-    keepalive_=false;return true;
+    keepalive_=false;
+    if(io_.barrier && io_.barrier(io_.cookie))return false;
+    return true;
 }

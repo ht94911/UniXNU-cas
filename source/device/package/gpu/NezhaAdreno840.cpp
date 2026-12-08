@@ -34,6 +34,9 @@ static void nezhaGpuBoPhases(const NativeAdrenoBoTrace *trace)
                           thread_tid(current_thread()));
 }
 
+extern "C" IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
+extern "C" IOReturn armcpu_spi_mask(uint32_t,bool);
+extern "C" void native_adreno_gpu_interrupt(uint32_t status);
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *,NativeAdrenoRing *,
     const NativeAdrenoRingClock *,const NativeAdrenoTimer *,const NativeAdrenoAbiDeviceInfo *,uint32_t,uint32_t);
 extern "C" IOService *native_adreno_accelerator_allocate(void);
@@ -127,6 +130,22 @@ int write32(void *,uint32_t reg,uint32_t value)
     return -1; // Ring poisons and retains all outstanding resources.
 }
 int barrier(void *) {__asm__ volatile("dsb sy":::"memory");return 0;}
+uint32_t gpuIrqEmptyRun=0;
+void gpuIrqHandler(void *)
+{
+    if(!platform.gpu || platform.gpu_bytes<(0x6au+1u)*4u)return;
+    volatile uint32_t *regs=reinterpret_cast<volatile uint32_t *>(platform.gpu);
+    const uint32_t st=regs[0x6au]; /* A8XX RBBM_INT_0_STATUS */
+    __asm__ volatile("dmb oshld":::"memory");
+    if(st==0u) {
+        if(++gpuIrqEmptyRun>=64u)(void)armcpu_spi_mask(332u,true);
+        return;
+    }
+    gpuIrqEmptyRun=0u;
+    regs[0x61u]=st; /* A8XX RBBM_INT_CLEAR_CMD */
+    __asm__ volatile("dsb sy":::"memory");
+    native_adreno_gpu_interrupt(st);
+}
 int publish(void *,const volatile uint32_t *words,size_t bytes)
 {
     if(!context)return -1;
@@ -296,6 +315,19 @@ IOReturn bringUp()
     native_adreno_stall_read_words=readStallWords;
     status=native_adreno_publish(vm,&submit,&ring,&clock,&timer,&info,context->inputBits(),report.output_bits);
     if(checkpoint(13,status,"NativeAdreno user client"))return status;
+    {
+        int gpu_irq_en=1;
+        PE_parse_boot_argn("nezha-gpu-irq",&gpu_irq_en,sizeof gpu_irq_en);
+        if(gpu_irq_en && platform.gpu && platform.gpu_bytes>=(0x6au+1u)*4u) {
+            volatile uint32_t *regs=reinterpret_cast<volatile uint32_t *>(platform.gpu);
+            const uint32_t stale=regs[0x6au];
+            if(stale) {regs[0x61u]=stale;__asm__ volatile("dsb sy":::"memory");}
+            uint32_t rb=0;uint64_t rt=0;
+            const IOReturn irc=armcpu_spi_attach(332u,false,gpuIrqHandler,nullptr,&rb,&rt);
+            IOLog("NEZHA A840: GPU IRQ INTID 332 attach rc=%#x rb=%#x route=%#llx stale=%#x\n",
+                  unsigned(irc),rb,(unsigned long long)rt,stale);
+        }
+    }
     if(native_gpu_trace_enabled() && !native_adreno_bo_hook) {
         native_adreno_bo_hook=nezhaGpuBoPhases;
         IOLog("NEZHA GPU BO: existing phase hook installed; >=256KiB and >=10ms on event65\n");

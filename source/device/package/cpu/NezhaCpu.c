@@ -587,7 +587,7 @@ static const uint32_t th_mhz[3][TH_STAGES] = {
 	{ 0, 3398, 2880, 2438, 2112, 1747 },   /* domain 1, cpus 6-7 */
 	{ 0, 826, 726, 646, 578, 500 },        /* GPU */
 };
-static uint32_t th_stage, th_hot_rounds, th_cool_rounds, th_steps, th_soft = 750, th_hard = 850;
+static uint32_t th_stage, th_hot_rounds, th_cool_rounds, th_steps, th_soft = 800, th_hard = 900;
 static int32_t th_max = INT32_MIN, th_win_max = INT32_MIN;
 static uint32_t th_max_at, th_win_max_at, th_win_stage_max;
 static uint32_t cpu_scap[2] = { ~0u, ~0u }, gpu_scap, gpu_tcap95;
@@ -748,19 +748,22 @@ cpu_thermal(void)
 		}
 		uint32_t stage = th_stage;
 		if (tmax != INT32_MIN && (int32_t)th_hard > 0 && tmax >= (int32_t)th_hard) {
-			stage = TH_STAGES - 1;
-			th_hot_rounds = th_cool_rounds = 0;
+			th_cool_rounds = 0;
+			if (++th_hot_rounds >= 2) {
+				stage = TH_STAGES - 1;
+				th_hot_rounds = 0;
+			}
 		} else if (tmax != INT32_MIN && (int32_t)th_soft > 0 && tmax >= (int32_t)th_soft) {
 			th_cool_rounds = 0;
-			if (th_hot_rounds == 0 && stage < TH_STAGES - 1) {
+			if (++th_hot_rounds == 2 && stage < TH_STAGES - 1) {
 				stage++;
 			}
-			if (++th_hot_rounds >= 5) {
-				th_hot_rounds = 0;
+			if (th_hot_rounds >= 6) {
+				th_hot_rounds = 1;
 			}
 		} else if (tmax != INT32_MIN && tmax < (int32_t)th_soft - 30) {
 			th_hot_rounds = 0;
-			if (stage && ++th_cool_rounds >= 10) {
+			if (stage && ++th_cool_rounds >= 5) {
 				th_cool_rounds = 0;
 				stage--;
 			}
@@ -1012,7 +1015,7 @@ cpu_loop(void)
 	/* n5-metal-018: the touch boost is a floor at nezha-cpufreq-boost-mhz0/1 (default 1996 / 2227 MHz, the scaling_max_freq Android's
 	 * thermal engine keeps on policy0 / policy6 of this phone in normal use), not the top level; the frame floor default drops to 35 %.
 	 * 017 held 3.6 / 4.3 GHz through every interaction and reached 105 C. */
-	uint32_t boost_ms = 1000, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 1996, 2227 };
+	uint32_t boost_ms = 500, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 1996, 2227 };
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz0", &boost_mhz[0], sizeof(boost_mhz[0]));
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz1", &boost_mhz[1], sizeof(boost_mhz[1]));
 	(void)PE_parse_boot_argn("nezha-th-soft", &th_soft, sizeof(th_soft));

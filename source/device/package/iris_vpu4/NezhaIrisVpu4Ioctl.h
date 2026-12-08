@@ -95,4 +95,13 @@ struct nezha_iris_session_ctl {
 #define NEZHA_IRIS_IOCTL_SESSION_FLUSH  _IOWR('V', 4, struct nezha_iris_session_ctl)
 #define NEZHA_IRIS_IOCTL_SESSION_CLOSE  _IOWR('V', 5, struct nezha_iris_session_ctl)
 
+
+struct nezha_iris_diag_msg {
+    uint32_t handle;
+    uint32_t code;
+    char     text[120];
+};
+
+#define NEZHA_IRIS_IOCTL_LOG_DIAG       _IOW('V', 6, struct nezha_iris_diag_msg)
+
 #endif

@@ -32,7 +32,10 @@ static inline uint32_t nezha_gpu_perf_dynamic_level(
             } else state->down_windows=0;
         } else if(!recent)wanted=3;
     }
-    if(recent && wanted<10)wanted=10;
+    if(recent) {
+        const uint32_t floor_lv=(busy_permille>=180u)?10u:((pending || busy_permille>=100u)?8u:5u);
+        if(wanted<floor_lv)wanted=floor_lv;
+    }
     if(wanted>top)wanted=top;
     return wanted?wanted:1;
 }

@@ -61,6 +61,18 @@ static int iris_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct
         int rc = nezha_iris_core_session_close((struct nezha_iris_session_ctl *)data);
         return rc < 0 ? -rc : rc;
     }
+    case NEZHA_IRIS_IOCTL_LOG_DIAG: {
+        static uint32_t diag_lines = 0;
+        if (diag_lines < 64u) {
+            const struct nezha_iris_diag_msg *m = (const struct nezha_iris_diag_msg *)data;
+            char buf[121];
+            memcpy(buf, m->text, 120);
+            buf[120] = '\0';
+            diag_lines++;
+            printf("NEZHA AVD: [h=%u c=%u] %s\n", m->handle, m->code, buf);
+        }
+        return 0;
+    }
     default:
         return ENOTTY;
     }
@@ -115,7 +127,8 @@ boolean_t nezha_iris_ioctl_allowed(vfs_context_t ctx, vnode_t vp, u_long cmd)
         cmd != NEZHA_IRIS_IOCTL_SESSION_OPEN &&
         cmd != NEZHA_IRIS_IOCTL_SESSION_DECODE &&
         cmd != NEZHA_IRIS_IOCTL_SESSION_FLUSH &&
-        cmd != NEZHA_IRIS_IOCTL_SESSION_CLOSE) {
+        cmd != NEZHA_IRIS_IOCTL_SESSION_CLOSE &&
+        cmd != NEZHA_IRIS_IOCTL_LOG_DIAG) {
         return FALSE;
     }
     return nezha_iris_vnode(ctx, vp, NULL);

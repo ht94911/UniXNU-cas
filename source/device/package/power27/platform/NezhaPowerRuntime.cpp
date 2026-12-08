@@ -324,9 +324,13 @@ void auxiliary_done(int error,const uint8_t *bytes,size_t length,uint64_t now) {
          state==NP_BUCK_POLICY_FCC_CHECK)))refreshAt=0;
     IOLockUnlock(controlLock);
     uint32_t value=!error&&length?(length==1?bytes[0]:np_le32(bytes)):0;
-    IOLog("NEZHA POWER AUX: control=%u write=%u id=%llu property=%x requested=%u result=%d observed=%u state=%u blocked=%u decoded=%d\n",
-      (unsigned)auxiliaryCommand.control,(unsigned)auxiliaryCommand.write,(unsigned long long)auxiliaryCommand.id,
-      auxiliaryCommand.property,auxiliaryCommand.value,error,value,state,blocked,decoded);
+    static uint32_t auxLogSeq=0;
+    const uint32_t aseq=++auxLogSeq;
+    if(error!=0 || aseq<=8u || (aseq%100u)==0u) {
+        IOLog("NEZHA POWER AUX: control=%u write=%u id=%llu property=%x requested=%u result=%d observed=%u state=%u blocked=%u decoded=%d\n",
+          (unsigned)auxiliaryCommand.control,(unsigned)auxiliaryCommand.write,(unsigned long long)auxiliaryCommand.id,
+          auxiliaryCommand.property,auxiliaryCommand.value,error,value,state,blocked,decoded);
+    }
     log_aux(error,decoded,bytes,length,now,state,blocked,backend,confirmation);
     auxiliaryActive=false;outgoing=false;
 }
@@ -1535,9 +1539,11 @@ extern "C" void np_power27_receive(uint64_t epoch, const uint8_t *p, uint32_t n)
     if (!cycle || (r != NP_MCA_REPLY && r != NP_MCA_ERROR)) return;
     if (r == NP_MCA_REPLY) {
         const uint32_t raw = np_le32(mca.reply);
-        IOLog("NEZHA POWER MCA: epoch=%llu seq=%u property=%x raw=%x at=%llu\n",
-              (unsigned long long)epoch,mca.sequence,mca.property,raw,
-              (unsigned long long)io.now_ms(io.context));
+        if (mca.sequence <= 16u || (mca.sequence & 255u) == 0u) {
+            IOLog("NEZHA POWER MCA: epoch=%llu seq=%u property=%x raw=%x at=%llu\n",
+                  (unsigned long long)epoch,mca.sequence,mca.property,raw,
+                  (unsigned long long)io.now_ms(io.context));
+        }
         switch (cursor) {
         case 0:
             if (raw <= 1) { stagingCharger.external = (int32_t)raw; stagingCharger.valid |= NP_BIT(NP_EXTERNAL); }

@@ -1211,7 +1211,11 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 				continue;
 			}
 			uint32_t rseq = (resp[1] >> 20) & 0xfff;
-			printf("PANDORA GPU: HFI response %08x for %08x error %u\n", resp[0], resp[1], resp[2]);
+			static uint32_t hfi_ok_logs = 0;
+			if (resp[2] != 0 || hfi_ok_logs < 16u) {
+				if (resp[2] == 0) hfi_ok_logs++;
+				printf("PANDORA GPU: HFI response %08x for %08x error %u\n", resp[0], resp[1], resp[2]);
+			}
 			if (rseq != seq) {
 				continue;
 			}

@@ -129,6 +129,8 @@ public:
     IOReturn executedTable(uint64_t *ttbr0);
     /* The write pointer that waits for a switch (a ring that is not the CP's own appends without moving CP_RB_WPTR). */
     bool restorePending() const {return restore_wptr_;}
+    void clearRestoreWptr() {restore_wptr_=false;}
+    IOReturn nudgePreemptYield(uint32_t hw_wptr);
     void setCurrent(bool current) {current_=current;}
     bool current() const {return current_;}
     /* Gives the waiting write pointer again; after a switch into this ring, and after a restart. */
@@ -142,6 +144,7 @@ public:
     uint32_t controlValue() const {return control_;}
     uint64_t ringIova() const {return ring_iova_;}
     uint64_t fenceIova() const {return fence_iova_;}
+    const volatile uint32_t *fenceValuePointer() const {return fence_?&fence_[1]:nullptr;}
     uint64_t bvRptrIova() const {return fence_iova_+8;}
     uint64_t recordIova() const {return record_iova_;}
     uint64_t smmuInfoIova() const {return smmu_iova_;}
@@ -190,6 +193,7 @@ public:
     /* a6xx_progress's CP state: IB1 base (lo, hi), IB2 base (lo, hi), IB1 remaining and IB2 remaining dwords, each remaining count plus
      * what the ROQ fetched but the SQE has not consumed (CP_ROQ_AVAIL_IB1/IB2 bits 31:16). */
     IOReturn progressState(uint32_t out[6]);
+    IOReturn bvProgressState(uint32_t out[5]);
     /* a6xx_bus_clear_pending_transactions(gx_off): with gx_off the GX side of GBIF first (RBBM_GBIF_HALT), then new client requests and
      * all AXI requests, each until acknowledged (spin_until: bounded here by `spins` reads), then the halt cleared. */
     IOReturn busHalt(bool gx_off,unsigned spins);
