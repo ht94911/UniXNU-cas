@@ -174,6 +174,7 @@ static void source_storage_start_body(void)
 // reach the existing USB worker first. Never initialize USB in a console/IRQ
 // or create a second USB worker, and never touch UFS on a failed USB gate.
 extern "C" volatile uint32_t native_source_storage_boot_state;
+extern "C" volatile unsigned nezha27_usb_reset_owner_ready;
 volatile uint32_t native_source_storage_boot_state; // 1 queued, 2 wait USB, 3 UFS, 4 done, 5 thread error, 6 USB unavailable
 static void source_storage_after_usb(void *, wait_result_t)
 {
@@ -222,7 +223,11 @@ extern "C" void native_source_storage_start(void)
     // NEZHA_GPU_STARTUP_DIAG_END
     PE_parse_boot_argn("native-source-storage-require-usb", &require_usb, sizeof(require_usb));
     if (require_usb != 1) {
+        native_source_storage_boot_state = 3;
         source_storage_start_body();
+        native_source_storage_boot_state = 4;
+        if (!nezha27_usb_reset_owner_ready)
+            nezha27_usb_reset_owner_ready = 1;
         return;
     }
     native_source_storage_boot_state = 1;

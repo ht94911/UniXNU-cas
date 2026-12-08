@@ -566,7 +566,7 @@
     "source/device/package/ShengUfs/pinned-file-root.patch": "00053c6dfd93fe39fff873c92423af6b43390213637d3a73e0bcfb98cca161c7",
     "source/device/package/SourceRootBinding.cpp": "f395a15d37b89a10bc9e965d9093dc29d0ff54d5eb61ded87ef623300cdf0f20",
     "source/device/package/SourceRootPolicies.cpp": "714af8d95b5a8db89058be9f14a7e71a5fc2e97ded4d067c39e04299f0db27d5",
-    "source/device/package/SourceStorage.cpp": "9cd0abce36ca590c38952e7fe3467d674b01e5dd3464b63439fed161a7ffc6d8",
+    "source/device/package/SourceStorage.cpp": "849d0c1a8f34fa9a64da0a8030104fd67affd87581af3b51ba25a7dae7b1763b",
     "source/device/package/als-owner/NezhaAlsNativeCaller.cpp": "589838dff3e111ef7891e18ae1f3203c1c1393e310555430917c03cf88ad68ec",
     "source/device/package/als-owner/NezhaAlsNativeCaller.h": "d139a7a20319d469790d520f9471e0b43cfd490bed91421a4ba99117c5467ce3",
     "source/device/package/als-owner/core/AudioDriver.h": "b2c04b2d6a842e529ce68ef794fe51c79a67a57e863da42af1b198e56e881e63",
