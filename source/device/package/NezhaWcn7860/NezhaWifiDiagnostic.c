@@ -43,7 +43,10 @@ int nezha_wifi_platform_ready(void)
     /* Touch only programs its inherited fixed streams during initial start;
      * USB owns a permanent translated lease before ACTIVE. UFS retains SID60.
      * GPU uses the separate 0x03da0000 SMMU. Never race initial apps claims. */
-    int usb_ok = (s.phase == QCOM_USB_DEBUG_DISABLED) ||
+    unsigned usb_dbg = 1;
+    int usb_disabled = (PE_parse_boot_argn("qcom-usb-debug", &usb_dbg, sizeof(usb_dbg)) && usb_dbg == 0) ||
+        (s.phase == QCOM_USB_DEBUG_DISABLED);
+    int usb_ok = usb_disabled ||
         (s.phase == QCOM_USB_DEBUG_ACTIVE && s.dma_lease_active && s.domain_result == 0);
     return usb_ok && __atomic_load_n(&nezha_touch_stage, __ATOMIC_ACQUIRE) == 7 &&
         data_ready;

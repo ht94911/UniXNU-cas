@@ -24,19 +24,23 @@ prefix = r'''
 #define QCOM_USB_DEBUG_ACTIVE 7
 struct qcom_usb_debug_status { unsigned phase,dma_lease_active,domain_result; };
 static struct qcom_usb_debug_status status;
-static unsigned boot_persist,boot_present;
+static unsigned boot_persist,boot_present,usb_dbg_val,usb_dbg_present;
 static volatile int nezha_touch_stage,native_owner_data_stage,native_owner_data_status;
 static volatile uint32_t native_data_persist_state;
 static volatile uint64_t native_data_persist_writes,native_data_persist_errors;
 static int ufs_ready;
 static int native_ufs_store_ready(void) { return ufs_ready; }
-static int PE_parse_boot_argn(const char *n,void *p,int bytes)
-{ assert(!strcmp(n,"sheng-data-persist") && bytes==4); memcpy(p,&boot_persist,4); return boot_present; }
+static int PE_parse_boot_argn(const char *n,void *p,int bytes) {
+ assert(bytes==4);
+ if (!strcmp(n,"sheng-data-persist")) { memcpy(p,&boot_persist,4); return boot_present; }
+ if (!strcmp(n,"qcom-usb-debug")) { memcpy(p,&usb_dbg_val,4); return usb_dbg_present; }
+ assert(0); return 0;
+}
 static void qcom_usb_debug_get_status(struct qcom_usb_debug_status *out) { *out=status; }
 '''
 tests = r'''
 static void reset(void) {
- status=(struct qcom_usb_debug_status){7,1,0};boot_present=1;boot_persist=2;
+ status=(struct qcom_usb_debug_status){7,1,0};boot_present=1;boot_persist=2;usb_dbg_present=0;usb_dbg_val=1;
  nezha_touch_stage=7;native_data_persist_state=2;native_data_persist_writes=500;
  native_data_persist_errors=0;native_owner_data_stage=4;native_owner_data_status=0;ufs_ready=1;
 }
@@ -55,7 +59,9 @@ int main(void) {
  reset();boot_persist=1;assert(!nezha_wifi_platform_ready());
  reset();boot_persist=0;native_data_persist_state=0;native_data_persist_writes=0;
  assert(nezha_wifi_platform_ready());native_data_persist_writes=1;assert(!nezha_wifi_platform_ready());
- puts("PASS 21 radio-ready cases: mounted persistent Data accepts writes, invalid states refuse, original RAM gate and USB/touch gates retained");
+ reset();status.phase=0;status.dma_lease_active=0;usb_dbg_present=1;usb_dbg_val=0;assert(nezha_wifi_platform_ready());
+ reset();status.phase=0;status.dma_lease_active=0;usb_dbg_present=1;usb_dbg_val=1;assert(!nezha_wifi_platform_ready());
+ puts("PASS 23 radio-ready cases: mounted persistent Data accepts writes, invalid states refuse, original RAM gate and USB/touch gates retained");
 }
 '''
 a.out.mkdir(parents=True, exist_ok=True)
