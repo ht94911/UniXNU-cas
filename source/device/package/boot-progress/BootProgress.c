@@ -873,6 +873,18 @@ static void crash_banner(unsigned now) {
     for(unsigned i=0;i<3 && i<c;++i)snprintf(rows[n++],120,"%s",native_wi_log[(c-1-i)%4]);
   }
   if(&native_cpufreq_row && native_cpufreq_row[0])snprintf(rows[n++],120,"CPU   %.110s",native_cpufreq_row);
+  if(sample_count && n<24) {
+    unsigned sc=sample_count;
+    for(unsigned g=0;g<2 && n<26;++g) {
+      char line[120]; unsigned pos=(unsigned)snprintf(line,sizeof(line),"SAMP%u ",g);
+      for(unsigned k=0;k<2 && (g*2+k)<sc;++k) {
+        struct pc_sample s=samples[(sc-1-(g*2+k))%8];
+        if(pos<114) pos+=(unsigned)snprintf(line+pos,sizeof(line)-pos,"%s%us p%d %.16s %llx",
+          k?" | ":"",s.second,s.pid,s.name[0]?s.name:"?",(unsigned long long)s.pc);
+      }
+      snprintf(rows[n++],120,"%s",line);
+    }
+  }
   // The extension slots are drawn only on the boot page (display bound); the GPU slots 2-7 also go to the live banner.
   // Slots 2 and 3 carry the IPI self-test and the exec observer from the GPU probe once it has run (before that they hold the early
   // zap/interrupt lines, which are worth seeing too), so the banner shows slots 2-7 as GPU1-GPU6.

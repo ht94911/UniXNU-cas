@@ -214,6 +214,35 @@ static void source_storage_after_usb(void *, wait_result_t)
     return;
 }
 
+#if XNU_QCOM_USB_DEBUG
+static void source_storage_usb_fallback(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "nezha-usb-fallback");
+    qcom_usb_debug_status status = {};
+    for (unsigned i = 0; i < 160u; ++i) {
+        qcom_usb_debug_get_status(&status);
+        if (status.phase == QCOM_USB_DEBUG_ACTIVE) {
+            (void)thread_terminate(current_thread());
+            return;
+        }
+        if (status.phase == QCOM_USB_DEBUG_DISABLED ||
+            status.phase == QCOM_USB_DEBUG_REFUSED ||
+            status.phase == QCOM_USB_DEBUG_STOPPED ||
+            status.phase == QCOM_USB_DEBUG_IO_FAILED) {
+            printf("SourceStorage: standalone USB unavailable phase=%u error=%u; publishing usb_domain\n",
+                   status.phase, status.error);
+            sm8850_usb_domain_publish(1);
+            (void)thread_terminate(current_thread());
+            return;
+        }
+        IOSleep(50);
+    }
+    printf("SourceStorage: standalone USB fallback timeout phase=%u; publishing usb_domain\n", status.phase);
+    sm8850_usb_domain_publish(1);
+    (void)thread_terminate(current_thread());
+}
+#endif
+
 extern "C" void native_source_storage_start(void)
 {
     unsigned enabled = 0, require_usb = 0;
@@ -230,8 +259,20 @@ extern "C" void native_source_storage_start(void)
         if (!nezha27_usb_reset_owner_ready)
             nezha27_usb_reset_owner_ready = 1;
         unsigned usb_dbg = 1;
-        if (PE_parse_boot_argn("qcom-usb-debug", &usb_dbg, sizeof(usb_dbg)) && usb_dbg == 0)
+        if (PE_parse_boot_argn("qcom-usb-debug", &usb_dbg, sizeof(usb_dbg)) && usb_dbg == 0) {
             sm8850_usb_domain_publish(1);
+        } else {
+#if XNU_QCOM_USB_DEBUG
+            thread_t fb_thread = THREAD_NULL;
+            if (kernel_thread_start(source_storage_usb_fallback, nullptr, &fb_thread) == KERN_SUCCESS) {
+                thread_deallocate(fb_thread);
+            } else {
+                sm8850_usb_domain_publish(1);
+            }
+#else
+            sm8850_usb_domain_publish(1);
+#endif
+        }
         return;
     }
     native_source_storage_boot_state = 1;
