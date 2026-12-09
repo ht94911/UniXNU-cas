@@ -459,3 +459,86 @@ unsigned boot_cpu_kick(char *out,unsigned size) {
  ml_set_interrupts_enabled(irq);
  return sent;
 }
+
+// Read-only snapshot of all CPUs' state/pri/pending IPI + top 2 kernel_task threads by CPU time delta.
+// Used only by BootProgress live diagnostic overlay (zero cost when boot-diag-overlay=0).
+struct bt_kprev { uint64_t tid, cpu; uint32_t cs; };
+static struct bt_kprev khot_prev[256];
+static unsigned khot_prev_n;
+
+unsigned boot_cpu_khot_report(char rows[][120], unsigned max) {
+ unsigned n = 0;
+ if (!max) return 0;
+ // Row 0: per-CPU state, current_pri, and pending cpu_signal (nonzero g = CPU has IRQs masked/stuck)
+ {
+  char line[120]; int at = snprintf(line, sizeof(line), "KCPU ");
+  const bool irq = ml_set_interrupts_enabled(false);
+  for (int i = 0; i <= ml_get_max_cpu_number() && at > 0 && (unsigned)at < sizeof(line) - 1; ++i) {
+   processor_t p = processor_array[i]; if (!p) continue;
+   cpu_data_t *cd = processor_to_cpu_datap(p); if (!cd) continue;
+   at += snprintf(line + at, sizeof(line) - (unsigned)at, " c%d:%d/%d/%x",
+                  p->cpu_id, (int)p->state, p->current_pri, (unsigned)cd->cpu_signal);
+  }
+  ml_set_interrupts_enabled(irq);
+  snprintf(rows[n++], 120, "%s", line);
+ }
+ if (n >= max) return n;
+
+ // Rows 1..2: top 2 kernel_task threads by recount_thread_time_mach delta since last call
+ if (!task_lock_try(kernel_task)) return n;
+ struct bt_kcur { uint64_t tid, cpu, dcpu, ev, lr; uint32_t cs, dcs; unsigned st; int pri, last; char name[32]; };
+ static struct bt_kprev next_prev[256];
+ unsigned next_n = 0;
+ struct bt_kcur top[2]; memset(top, 0, sizeof(top));
+ thread_t thread;
+ queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
+  uint64_t tid = 0, cpu = 0, ev = 0, lr = 0; uint32_t cs = 0; unsigned st = 0; int pri = 0, last = -1;
+  char tn[32]; tn[0] = 0;
+  thread_get_thread_name(thread, tn); tn[sizeof(tn) - 1] = 0;
+  bool irq = ml_set_interrupts_enabled(false);
+  if (simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
+   tid = thread->thread_id;
+   cpu = recount_thread_time_mach(thread);
+   cs = thread->c_switch;
+   st = (unsigned)thread->state;
+   pri = thread->sched_pri;
+   ev = (uint64_t)thread->wait_event;
+   if (thread->last_processor) last = thread->last_processor->cpu_id;
+   uint64_t kf[BT_KFRAMES]; bt_kernel_stack(thread, kf); lr = kf[0];
+   thread_unlock(thread);
+  }
+  ml_set_interrupts_enabled(irq);
+  if (!tid) continue;
+  uint64_t dcpu = 0; uint32_t dcs = 0;
+  for (unsigned k = 0; k < khot_prev_n; ++k) {
+   if (khot_prev[k].tid == tid) {
+    dcpu = cpu >= khot_prev[k].cpu ? cpu - khot_prev[k].cpu : 0;
+    dcs = cs - khot_prev[k].cs;
+    break;
+   }
+  }
+  if (next_n < 256) next_prev[next_n++] = (struct bt_kprev){tid, cpu, cs};
+  if (dcpu > top[0].dcpu) {
+   top[1] = top[0];
+   top[0] = (struct bt_kcur){tid, cpu, dcpu, ev, lr, cs, dcs, st, pri, last, {0}};
+   memcpy(top[0].name, tn, sizeof(top[0].name));
+  } else if (dcpu > top[1].dcpu) {
+   top[1] = (struct bt_kcur){tid, cpu, dcpu, ev, lr, cs, dcs, st, pri, last, {0}};
+   memcpy(top[1].name, tn, sizeof(top[1].name));
+  }
+ }
+ task_unlock(kernel_task);
+ memcpy(khot_prev, next_prev, next_n * sizeof(struct bt_kprev));
+ khot_prev_n = next_n;
+
+ for (unsigned i = 0; i < 2 && n < max; ++i) {
+  if (!top[i].tid) continue;
+  uint64_t ns = 0; absolutetime_to_nanoseconds(top[i].dcpu, &ns);
+  snprintf(rows[n++], 120, "KHOT%u %.20s id=%llu d=%llums c=%d st=%x p=%d cs=%u lr=%llx ev=%llx",
+           i, top[i].name[0] ? top[i].name : "?", (unsigned long long)top[i].tid,
+           (unsigned long long)(ns / 1000000ULL), top[i].last, top[i].st, top[i].pri, top[i].dcs,
+           (unsigned long long)(top[i].lr ? VM_KERNEL_UNSLIDE(top[i].lr) : 0ULL),
+           (unsigned long long)(top[i].ev ? VM_KERNEL_UNSLIDE_OR_PERM(top[i].ev) : 0ULL));
+ }
+ return n;
+}

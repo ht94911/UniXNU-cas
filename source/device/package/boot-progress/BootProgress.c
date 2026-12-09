@@ -92,6 +92,7 @@ extern unsigned boot_ui_trace_role_rows(unsigned,char [][120],unsigned,unsigned)
 extern unsigned boot_ui_trace_hot_rows(char [][120],unsigned) __attribute__((weak_import));
 // NEZHA_GPU_STARTUP_DIAG_BEGIN
 extern int boot_kthread_report(const char *,char *,unsigned) __attribute__((weak_import));
+extern unsigned boot_cpu_khot_report(char (*)[120],unsigned) __attribute__((weak_import));
 // NEZHA_GPU_STARTUP_DIAG_END
 extern volatile unsigned boot_ui_trace_phase __attribute__((weak_import));
 extern volatile unsigned boot_ui_trace_index __attribute__((weak_import));
@@ -617,16 +618,26 @@ void boot_progress_irq(uint64_t pc,uint64_t psr,uint64_t sp) {
   if (!enabled || state.frozen || !take()) return;
   ++irq_count;last_pc=pc;last_psr=psr;last_sp=sp;boot_progress_last_pc=pc;
   unsigned now=seconds();
-  if(now!=sample_second) {
-    struct pc_sample *sample=&samples[sample_count++%8];
-    sample->pc=pc;sample->psr=psr;sample->second=now;sample->pid=0;sample->name[0]=0;
+  if(now!=sample_second || (sample_count && samples[(sample_count-1)%8].pid==0 &&
+     (samples[(sample_count-1)%8].name[0]==0 || !strncmp(samples[(sample_count-1)%8].name,"idle",4)))) {
+    int cur_pid=0; char cur_name[64]; cur_name[0]=0;
     if(started && nprocs>0){
-      sample->pid=proc_selfpid();
-      if(sample->pid)proc_selfname(sample->name,sizeof(sample->name));
-      else thread_get_thread_name(current_thread(),sample->name);
-      sample->name[sizeof(sample->name)-1]=0;
+      cur_pid=proc_selfpid();
+      if(cur_pid)proc_selfname(cur_name,sizeof(cur_name));
+      else thread_get_thread_name(current_thread(),cur_name);
+      cur_name[sizeof(cur_name)-1]=0;
     }
-    sample_second=now;
+    int cur_idle=(cur_pid==0 && (cur_name[0]==0 || !strncmp(cur_name,"idle",4)));
+    if(now!=sample_second) {
+      struct pc_sample *sample=&samples[sample_count++%8];
+      sample->pc=pc;sample->psr=psr;sample->second=now;sample->pid=cur_pid;
+      memcpy(sample->name,cur_name,sizeof(sample->name));
+      sample_second=now;
+    } else if(!cur_idle && sample_count) {
+      struct pc_sample *sample=&samples[(sample_count-1)%8];
+      sample->pc=pc;sample->psr=psr;sample->second=now;sample->pid=cur_pid;
+      memcpy(sample->name,cur_name,sizeof(sample->name));
+    }
   }
   release();
   boot_progress_poll();
@@ -873,17 +884,19 @@ static void crash_banner(unsigned now) {
     for(unsigned i=0;i<3 && i<c;++i)snprintf(rows[n++],120,"%s",native_wi_log[(c-1-i)%4]);
   }
   if(&native_cpufreq_row && native_cpufreq_row[0])snprintf(rows[n++],120,"CPU   %.110s",native_cpufreq_row);
-  if(sample_count && n<24) {
+  if(boot_cpu_khot_report && n<23) {
+    char kh[3][120]; unsigned kn=boot_cpu_khot_report(kh,3);
+    for(unsigned i=0;i<kn && n<25;++i)snprintf(rows[n++],120,"%s",kh[i]);
+  }
+  if(sample_count && n<26) {
     unsigned sc=sample_count;
-    for(unsigned g=0;g<2 && n<26;++g) {
-      char line[120]; unsigned pos=(unsigned)snprintf(line,sizeof(line),"SAMP%u ",g);
-      for(unsigned k=0;k<2 && (g*2+k)<sc;++k) {
-        struct pc_sample s=samples[(sc-1-(g*2+k))%8];
-        if(pos<114) pos+=(unsigned)snprintf(line+pos,sizeof(line)-pos,"%s%us p%d %.16s %llx",
-          k?" | ":"",s.second,s.pid,s.name[0]?s.name:"?",(unsigned long long)s.pc);
-      }
-      snprintf(rows[n++],120,"%s",line);
+    char line[120]; unsigned pos=(unsigned)snprintf(line,sizeof(line),"SAMP  ");
+    for(unsigned k=0;k<2 && k<sc;++k) {
+      struct pc_sample s=samples[(sc-1-k)%8];
+      if(pos<114) pos+=(unsigned)snprintf(line+pos,sizeof(line)-pos,"%s%us p%d %.16s %llx",
+        k?" | ":"",s.second,s.pid,s.name[0]?s.name:"?",(unsigned long long)s.pc);
     }
+    snprintf(rows[n++],120,"%s",line);
   }
   // The extension slots are drawn only on the boot page (display bound); the GPU slots 2-7 also go to the live banner.
   // Slots 2 and 3 carry the IPI self-test and the exec observer from the GPU probe once it has run (before that they hold the early
