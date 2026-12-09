@@ -1624,7 +1624,7 @@
     "source/device/patches/xnu-12377/nezha-wifi-addon-truncate.patch": "c3b980c547fbc138ac7aedfd735d350cfef85d2a32ff78ec7bef894c4068ce63",
     "source/device/patches/xnu-12377/nezha-wifi-kernel-events.patch": "967cf792a5202711d0063463fe08bda58c554621b690b87f66904c18f81d057f",
     "source/device/patches/xnu-12377/nezha-wifi-mmio-recovery.patch": "89642756f4fe3179d44f076fbfd4786d21d0089ec7786943cb717b3eb78ecbe1",
-    "source/device/patches/xnu-12377/series": "27b8d9de46ac5a6c3fe5a480a4bb2987b83b8be38408a49664a7f2dac3336287",
+    "source/device/patches/xnu-12377/series": "a7c4ae008bb9f3ca34d605ca398f76d9e702ba7fe21d5ecb06549b0d99ba2e74",
     "source/device/patches/xnu-12377/source-storage-runtime.patch": "25c377c60db417b15fcc137acf380f0319cbff9d5ba012af1907f3485602b584",
     "source/device/patches/xnu-12377/vmwait-dyld-pager-source-release.patch": "916c930f4b6b2e7515329bafc8d2ab52ba014d4dacbc8c706e8cc5d603ff5a32",
     "source/device/patches/xnu-12377/vmwait-shared-region-source-release.patch": "892db3781f37ca6e22d6231d6ad8dbc51cad97db2a29ad895b4f440aa56c639f",
@@ -1904,7 +1904,8 @@
     "source/software-aes/OriginalAESABI.h": "80ff874a6556d6908826e74622e449fb82eb217e99bd4384418fe08e06c95e2f",
     "source/software-aes/README.md": "fb6af9b196316b4a39aa504e3ff92ebbaa7b6a0bb005c35f27bc360490dd52a4",
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
-    "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4"
+    "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "40f7c81c1448e5860580ee2b20d0eb980d10df235a48fc002466515a09606150"
   },
   "framework": {
     "ci_gitlink_override": {

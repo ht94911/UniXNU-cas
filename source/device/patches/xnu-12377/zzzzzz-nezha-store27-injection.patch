@@ -1,0 +1,176 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7011,6 +7011,44 @@
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+ 	}
++
++	/* Stage 1 Store/Account compatibility injection (opt-in via nezha-store=1).
++	 * Exact 24A446 CodeDirectory identity + 20-byte CDHash is enforced after
++	 * load_machfile by AMFI call90 in security/mac_base.c. */
++	unsigned store_mode = 0;
++	if (PE_parse_boot_argn("nezha-store", &store_mode, sizeof(store_mode)) && store_mode == 1 && imgp->ip_ndp) {
++		static const struct { const char *name; size_t len; } store_targets[] = {
++		{ "akd", sizeof("akd") - 1 },
++		{ "appstored", sizeof("appstored") - 1 },
++		{ "amsaccountsd", sizeof("amsaccountsd") - 1 },
++		{ "amsengagementd", sizeof("amsengagementd") - 1 },
++		{ "accountsd", sizeof("accountsd") - 1 },
++		{ "appleaccountd", sizeof("appleaccountd") - 1 },
++		{ "itunesstored", sizeof("itunesstored") - 1 },
++		{ "storekitd", sizeof("storekitd") - 1 },
++		{ "jetpackassetd", sizeof("jetpackassetd") - 1 },
++		{ "mobileactivationd", sizeof("mobileactivationd") - 1 },
++		{ "installd", sizeof("installd") - 1 },
++		{ "AppStore", sizeof("AppStore") - 1 },
++		{ "Preferences", sizeof("Preferences") - 1 },
++		};
++		bool matched_store_target = false;
++		for (size_t i = 0; i < sizeof(store_targets) / sizeof(store_targets[0]); i++) {
++			if (imgp->ip_ndp->ni_cnd.cn_namelen == store_targets[i].len &&
++			    !memcmp(imgp->ip_ndp->ni_cnd.cn_nameptr, store_targets[i].name, store_targets[i].len)) {
++				matched_store_target = true;
++				break;
++			}
++		}
++		if (matched_store_target) {
++			static const char store_lib_env[] = "DYLD_INSERT_LIBRARIES=/usr/lib/libNezhaStore27.dylib";
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(store_lib_env), UIO_SYSSPACE, TRUE);
++			if (error) goto bad;
++			if (imgp->ip_argspace < new_ptr_size) { error = E2BIG; goto bad; }
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+@@ -8952,4 +8952,16 @@
+ 	}
++	/* Stage 1 Store daemon (/usr/libexec/nezha-stored) & dylib (/usr/lib/libNezhaStore27.dylib) when nezha-store=1. */
++	unsigned store_addon_mode = 0;
++	if (PE_parse_boot_argn("nezha-store", &store_addon_mode, sizeof(store_addon_mode)) && store_addon_mode == 1) {
++		static const char sb_src[] = "/private/var/ngpu/store-bin", sb_pt[] = "/usr/libexec";
++		static const char sl_src[] = "/private/var/ngpu/store-lib", sl_pt[] = "/usr/lib";
++		static volatile int sb_stage, sb_status, sl_stage, sl_status;
++		native_gpu_addon_mount(p, scratch, 0x600, sb_src, sizeof(sb_src), sb_pt, sizeof(sb_pt),
++		    "/usr/libexec/launchd_cache_loader", "/usr/libexec/nezha-stored", &sb_stage, &sb_status);
++		native_gpu_addon_mount(p, scratch, 0x600, sl_src, sizeof(sl_src), sl_pt, sizeof(sl_pt),
++		    "/usr/lib/libSystem.B.dylib", "/usr/lib/libNezhaStore27.dylib", &sl_stage, &sl_status);
++		printf("NEZHA STORE27: bin=%d/%d lib=%d/%d\n", sb_stage, sb_status, sl_stage, sl_status);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1579,6 +1579,85 @@
+ 	        (!strcmp(identity, "com.apple.lsd") && !memcmp(hash, lsd_hash, sizeof(hash))) ||
+ 	        (!strcmp(identity, "com.apple.camera") && !memcmp(hash, camera_hash, sizeof(hash))));
+ }
++
++/* Exact 24A446 signed identity + 20-byte CDHash allowlist for nezha-store=1.
++ * Only these 13 Apple platform processes receive DYLD_INSERT_LIBRARIES policy
++ * bits in AMFI call90; every other process and AMFI check remains untouched. */
++static bool
++nezha_store_dyld_owner(proc_t p)
++{
++	unsigned mode = 0;
++	if (!PE_parse_boot_argn("nezha-store", &mode, sizeof(mode)) || mode != 1 ||
++	    proc_original_ppid(p) != 1 || !(proc_getcsflags(p) & CS_VALID)) {
++		return false;
++	}
++	struct cs_blob *blob = csvnode_get_blob(p->p_textvp, p->p_textoff);
++	const char *identity = blob ? csblob_get_identity(blob) : NULL;
++	uint8_t hash[CS_CDHASH_LEN];
++	if (!identity || proc_getcdhash(p, hash) != 0) {
++		return false;
++	}
++	static const struct { const char *id; uint8_t cdhash[CS_CDHASH_LEN]; } allow[] = {
++		{ "com.apple.akd", {
++		    0x26, 0x78, 0xbb, 0x11, 0x5b, 0xc3, 0xdf, 0xa6, 0x7c, 0x91,
++		    0xb8, 0x91, 0xc6, 0x42, 0x25, 0x02, 0x6a, 0xda, 0x4e, 0x4d
++		} },
++		{ "com.apple.appstored", {
++		    0x46, 0x7d, 0xb2, 0x50, 0x38, 0x4a, 0x3a, 0x50, 0xae, 0x46,
++		    0xf1, 0x07, 0xfd, 0x68, 0x5f, 0x68, 0xf7, 0xdf, 0x74, 0xc8
++		} },
++		{ "com.apple.amsaccountsd", {
++		    0x4e, 0xe0, 0xf3, 0xc1, 0x94, 0xac, 0x7c, 0x3a, 0x55, 0xf7,
++		    0x9e, 0xba, 0x6d, 0xed, 0x45, 0x86, 0x1d, 0xf8, 0xe8, 0x01
++		} },
++		{ "com.apple.amsengagementd", {
++		    0xbb, 0x8c, 0xa1, 0x4c, 0x5e, 0xa5, 0xb2, 0x90, 0xc3, 0x57,
++		    0xa8, 0xd3, 0x28, 0xf5, 0x87, 0x4a, 0x67, 0x9a, 0x13, 0x9f
++		} },
++		{ "com.apple.accountsd", {
++		    0x60, 0x35, 0x80, 0x42, 0x99, 0xd3, 0x69, 0x69, 0x93, 0x67,
++		    0x43, 0xa3, 0xb9, 0xc2, 0x8c, 0x73, 0x75, 0x72, 0x91, 0x97
++		} },
++		{ "com.apple.appleaccountd", {
++		    0xe2, 0x82, 0xc3, 0x79, 0x34, 0xd9, 0xc7, 0xa8, 0x46, 0x0e,
++		    0xc5, 0x9f, 0x47, 0x2c, 0xe3, 0xff, 0x50, 0xdd, 0x99, 0x9f
++		} },
++		{ "com.apple.itunesstored", {
++		    0xd2, 0xfe, 0x90, 0x63, 0xbf, 0xac, 0x7b, 0x57, 0x87, 0x9e,
++		    0x33, 0x53, 0x3f, 0x2e, 0x6e, 0xbc, 0xc0, 0x78, 0xe4, 0x40
++		} },
++		{ "com.apple.storekitd", {
++		    0x76, 0x32, 0xc4, 0x82, 0xd1, 0x9b, 0x2d, 0x02, 0x4d, 0x6e,
++		    0xe6, 0x02, 0x30, 0x0b, 0x19, 0xfd, 0x54, 0x8b, 0xc3, 0x75
++		} },
++		{ "com.apple.jetpackassetd", {
++		    0xed, 0x09, 0x77, 0xe2, 0x5c, 0x16, 0x30, 0xf9, 0x94, 0xc4,
++		    0x62, 0x58, 0x34, 0xd0, 0x72, 0x7f, 0x71, 0x1f, 0x42, 0xbc
++		} },
++		{ "com.apple.mobileactivationd", {
++		    0x6b, 0xf5, 0x96, 0x4a, 0x5d, 0x0f, 0x8b, 0x1b, 0xa5, 0xd3,
++		    0xc2, 0x7f, 0x93, 0x72, 0x05, 0x5d, 0xa0, 0x20, 0xcf, 0xca
++		} },
++		{ "com.apple.installd", {
++		    0xeb, 0xb8, 0x3d, 0xa9, 0x2c, 0xb5, 0xd4, 0x5d, 0xf0, 0x3f,
++		    0x12, 0x99, 0x3d, 0xc7, 0xe9, 0x6f, 0x10, 0xaf, 0x83, 0x02
++		} },
++		{ "com.apple.AppStore", {
++		    0xb5, 0x2d, 0xf4, 0xb0, 0x30, 0x27, 0xd1, 0x03, 0x28, 0x5d,
++		    0x3c, 0x16, 0xf0, 0x2b, 0x25, 0x6b, 0x31, 0xf4, 0xa8, 0xec
++		} },
++		{ "com.apple.Preferences", {
++		    0x5c, 0xf3, 0x0f, 0xe0, 0xa1, 0x11, 0x09, 0xab, 0x4d, 0x11,
++		    0x1a, 0x98, 0x4b, 0xee, 0xa8, 0xb7, 0x6f, 0x33, 0xe6, 0xf3
++		} },
++	};
++	for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
++		if (!strcmp(identity, allow[i].id) && !memcmp(hash, allow[i].cdhash, sizeof(hash))) {
++			return true;
++		}
++	}
++	return false;
++}
+ 
+ /*
+  * __mac_syscall: Perform a MAC policy system call
+@@ -1648,18 +1648,18 @@
+ done:
+-	if (error == 0 && uap->call == 90 && !strcmp(target, "AMFI") &&
+-	    nezha_camera_dyld_owner(p)) {
++	if (error == 0 && uap->call == 90 && !strcmp(target, "AMFI") &&
++	    (nezha_camera_dyld_owner(p) || nezha_store_dyld_owner(p))) {
+ 		/* Actual dyld _amfi_check_dyld_policy_self passes two64-bit
+ 		 * fields: input flags and the user pointer to output flags. */
+ 		struct { uint64_t input; user_addr_t output; } policy;
+ 		uint64_t flags = 0;
+ 		error = copyin(uap->arg, &policy, sizeof(policy));
+ 		if (error == 0) error = copyin(policy.output, &flags, sizeof(flags));
+ 		if (error == 0) {
+ 			const uint64_t original = flags;
+ 			flags |= (UINT64_C(1) << 1) | (UINT64_C(1) << 4);
+ 			error = copyout(&flags, policy.output, sizeof(flags));
+ 			if (error == 0) {
+-				printf("NEZHA CAMERA: dyld policy pid=%d before=%llx after=%llx\n",
+-				    proc_getpid(p), (unsigned long long)original, (unsigned long long)flags);
++				printf("NEZHA DYLD_POLICY: pid=%d before=%llx after=%llx\n",
++				    proc_getpid(p), (unsigned long long)original, (unsigned long long)flags);
+ 			}
+ 		}
+ 	}
