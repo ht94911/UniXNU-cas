@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.unixnu.nezha.stored</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/nezha-stored</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>ExitTimeOut</key>
+	<integer>3</integer>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>64</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>48</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>64</integer>
+		<key>JetsamPriority</key>
+		<integer>80</integer>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>/private/var/nezha_store/stored.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/nezha_store/stored.log</string>
+</dict>
+</plist>
