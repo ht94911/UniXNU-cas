@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/mig_errors.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 typedef uint32_t io_object_t;
@@ -186,10 +187,43 @@ static kern_return_t my_IOServiceOpen(io_service_t service, task_port_t owningTa
 static kern_return_t my_IOConnectCallStructMethod(mach_port_t connection, uint32_t selector, const void *inS, size_t inCnt, void *outS, size_t *outCnt) {
     (void)selector; (void)inS; (void)inCnt;
     if (connection == FAKE_FPCNN) {
+        fprintf(stderr, "[INPROC] IO selector=%u in_bytes=%zu out_capacity=%zu route=adapter\n",
+                selector, inCnt, outCnt ? *outCnt : 0);
         if (outS && outCnt && *outCnt > 0) memset(outS, 0, *outCnt);
         return KERN_SUCCESS;
     }
     return IOConnectCallStructMethod(connection, selector, inS, inCnt, outS, outCnt);
+}
+
+/* Record only headers and OS results from the two imported components.
+ * Request/reply bodies and account data never enter this log. */
+static mach_msg_return_t my_mach_msg(mach_msg_header_t *msg, mach_msg_option_t options,
+                                    mach_msg_size_t send_size, mach_msg_size_t receive_size,
+                                    mach_port_name_t receive_name, mach_msg_timeout_t timeout,
+                                    mach_port_name_t notify) {
+    Dl_info origin = {0};
+    int observed = dladdr(__builtin_return_address(0), &origin) && origin.dli_fname &&
+        (strstr(origin.dli_fname, "CoreFP") || strstr(origin.dli_fname, "fairplayd_ios"));
+    static unsigned int emitted;
+    observed = observed && __sync_fetch_and_add(&emitted, 1) < 64;
+    mach_msg_id_t request_id = msg ? msg->msgh_id : 0;
+    if (observed)
+        fprintf(stderr, "[INPROC] IPC begin id=%d options=0x%x send=%u receive=%u\n",
+                request_id, (unsigned int)options, send_size, receive_size);
+    mach_msg_return_t result = mach_msg(msg, options, send_size, receive_size,
+                                        receive_name, timeout, notify);
+    int saved_errno = errno;
+    if (observed) {
+        int received = result == MACH_MSG_SUCCESS && (options & MACH_RCV_MSG) && msg;
+        fprintf(stderr, "[INPROC] IPC end id=%d rc=0x%x reply_id=%d reply_bytes=%u\n",
+                request_id, (unsigned int)result, received ? msg->msgh_id : 0,
+                received ? msg->msgh_size : 0);
+        if (received && msg->msgh_size == sizeof(mig_reply_error_t) &&
+            !(msg->msgh_bits & MACH_MSGH_BITS_COMPLEX))
+            fprintf(stderr, "[INPROC] IPC mig_error=%d\n", ((mig_reply_error_t *)msg)->RetCode);
+    }
+    errno = saved_errno;
+    return result;
 }
 
 static const char *remap_path(const char *path, char *buf, size_t bufsz) {
@@ -323,6 +357,7 @@ DYLD_INTERPOSE(my_IORegistryEntryCreateCFProperty, IORegistryEntryCreateCFProper
 DYLD_INTERPOSE(my_IOObjectRelease, IOObjectRelease)
 DYLD_INTERPOSE(my_IOServiceOpen, IOServiceOpen)
 DYLD_INTERPOSE(my_IOConnectCallStructMethod, IOConnectCallStructMethod)
+DYLD_INTERPOSE(my_mach_msg, mach_msg)
 DYLD_INTERPOSE(my_open, open)
 DYLD_INTERPOSE(my_stat, stat)
 DYLD_INTERPOSE(my_lstat, lstat)

@@ -119,6 +119,11 @@ static void *worker_thread(void *arg) {
             int rc_dv = amp_impdv(gctx, dv.bytes, (uint32_t)dv.length);
             printf("[WAIT] FPImportDiversityBag rc=%d\n", rc_dv);
         }
+        if (getenv("FP_DIVERSITY_ONLY") && strcmp(getenv("FP_DIVERSITY_ONLY"), "1") == 0) {
+            printf("[WAIT] DIVERSITY_DIAGNOSTIC_COMPLETE keybag_skipped=1\n");
+            fflush(stdout);
+            _exit(0);
+        }
         NSData *kb = [NSData dataWithContentsOfFile:@"/var/containers/Bundle/Application/f.app/arm64e_enroll/server_kb.bin"];
         if (kb.length > 0) {
             int rc_ik = amp_impkb(gctx, kb.bytes, (uint32_t)kb.length);

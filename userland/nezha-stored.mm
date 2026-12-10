@@ -3448,6 +3448,7 @@ nezha_read_file_str(const char *path, size_t max_bytes)
 }
 
 static pid_t g_enroll_pid = -1;
+static bool g_enroll_diversity_only = false;
 
 static void
 handle_lan_enroll_client(int cfd)
@@ -3652,6 +3653,8 @@ handle_lan_enroll_client(int cfd)
 
 	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/enroll/start")) {
 		std::string mac, dsid, uuid, serial;
+		std::string diagnostic;
+		(void)nezha_url_param(full_path.c_str(), "diagnostic", diagnostic);
 		(void)nezha_url_param(full_path.c_str(), "mac", mac);
 		(void)nezha_url_param(full_path.c_str(), "dsid", dsid);
 		(void)nezha_url_param(full_path.c_str(), "uuid", uuid);
@@ -3694,13 +3697,16 @@ handle_lan_enroll_client(int cfd)
 		std::string e_dsid = "FP_DSID=" + dsid;
 		std::string e_uuid = "FP_UUID=" + (uuid.empty() ? std::string("00000000-0000-0000-0000-000000000000") : uuid);
 		std::string e_ser = "FP_SERIAL=" + (serial.empty() ? std::string("C02000000000") : serial);
-		char *envp[7] = {
+		g_enroll_diversity_only = diagnostic == "diversity-only";
+		std::string e_diagnostic = std::string("FP_DIVERSITY_ONLY=") + (g_enroll_diversity_only ? "1" : "0");
+		char *envp[8] = {
 			(char *)"PATH=/usr/libexec:/usr/bin:/bin",
 			(char *)e_root.c_str(),
 			(char *)e_mac.c_str(),
 			(char *)e_dsid.c_str(),
 			(char *)e_uuid.c_str(),
 			(char *)e_ser.c_str(),
+			(char *)e_diagnostic.c_str(),
 			NULL,
 		};
 		char *argv_w[2] = { (char *)"/usr/libexec/e2e_arm64e_wait", NULL };
@@ -3755,7 +3761,8 @@ handle_lan_enroll_client(int cfd)
 		std::string div_s = bs.substr(0, nl);
 		std::string kb_s = bs.substr(nl + 1u);
 		std::vector<uint8_t> div_b, kb_b;
-		if (!nezha_b64_decode(div_s, div_b) || !nezha_b64_decode(kb_s, kb_b) || div_b.empty() || kb_b.empty()) {
+		if (!nezha_b64_decode(div_s, div_b) || div_b.empty() ||
+		    (!g_enroll_diversity_only && (!nezha_b64_decode(kb_s, kb_b) || kb_b.empty()))) {
 			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"b64_decode_failed\"}");
 			close(cfd);
 			return;
@@ -3781,6 +3788,12 @@ handle_lan_enroll_client(int cfd)
 		}
 		std::string sidb = nezha_read_file_str("/var/containers/Bundle/Application/f.app/arm64e_enroll/SC Info/SC Info.sidb", 16384);
 		std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 65536);
+		if (g_enroll_diversity_only) {
+			std::string response = "{\"status\":\"diagnostic\",\"keybag_imported\":false,\"log\":\"" + rw_json_escape(lg) + "\"}";
+			send_http_json(cfd, 200, "OK", response);
+			close(cfd);
+			return;
+		}
 		std::string sidb_b64 = sidb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)sidb.data(), sidb.size());
 		std::string resp = "{\"status\":\"" + std::string(!sidb.empty() ? "ok" : "error") +
 		    "\",\"sidb_len\":" + std::to_string(sidb.size()) +
