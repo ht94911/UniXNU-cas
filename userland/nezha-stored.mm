@@ -55,6 +55,7 @@ extern char **environ;
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "store27_nac_config.h"
 
 #define RW_ANI_DEFAULT_PORT      6969u
 #define RW_ANI_DEFAULT_STATE_DIR "/private/var/nezha_store/adi"
@@ -3582,6 +3583,71 @@ handle_lan_enroll_client(int cfd)
 			body.insert(body.end(), sbuf, sbuf + n);
 		}
 	}
+
+
+    if (path_is_endpoint(full_path.c_str(), "/v1/account/nac/configure")) {
+        if (method != "POST" || body.empty() || body.size() > 1024u || body.size() != content_len) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"expected_complete_nac_configuration\"}");
+            close(cfd);
+            return;
+        }
+        NSData *raw = [NSData dataWithBytes:body.data() length:body.size()];
+        id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"nac_configuration_json\"}");
+            close(cfd);
+            return;
+        }
+        NSDictionary *config = (NSDictionary *)obj;
+        id enabled = config[@"enabled"];
+        if ([enabled isKindOfClass:[NSNumber class]] && ![(NSNumber *)enabled boolValue]) {
+            int rc = unlink(RW_NAC_SIGNER_CONF_PATH);
+            bool ok = rc == 0 || errno == ENOENT;
+            send_http_json(cfd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                           ok ? "{\"status\":\"disabled\"}" : "{\"error\":\"nac_disable_failed\"}");
+            close(cfd);
+            return;
+        }
+        id endpoint = config[@"endpoint"];
+        id nonce = config[@"nonce"];
+        if (![endpoint isKindOfClass:[NSString class]] || ![nonce isKindOfClass:[NSString class]]) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"nac_endpoint_and_nonce_required\"}");
+            close(cfd);
+            return;
+        }
+        NSString *text = [NSString stringWithFormat:@"endpoint=%@\nnonce=%@\ndiag=1\n", endpoint, nonce];
+        NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+        rw_nac_signer_conf_t parsed;
+        if (bytes == nil || !rw_nac_signer_parse_conf((const char *)bytes.bytes, bytes.length, &parsed) ||
+            !parsed.bridge_enabled) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"nac_configuration_invalid\"}");
+            close(cfd);
+            return;
+        }
+        nezha_mkdir_p("/private/var/nezha_store", 0700);
+        const char *tmp = "/private/var/nezha_store/.nac_signer.conf.tmp";
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        bool ok = fd >= 0;
+        if (ok) {
+            ok = fchmod(fd, 0600) == 0 && fchown(fd, 0, 0) == 0;
+            const uint8_t *p = (const uint8_t *)bytes.bytes;
+            size_t offset = 0u;
+            while (ok && offset < bytes.length) {
+                ssize_t n = write(fd, p + offset, bytes.length - offset);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { ok = false; break; }
+                offset += (size_t)n;
+            }
+            ok = ok && fsync(fd) == 0;
+            close(fd);
+            ok = ok && rename(tmp, RW_NAC_SIGNER_CONF_PATH) == 0;
+        }
+        if (!ok) (void)unlink(tmp);
+        send_http_json(cfd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                       ok ? "{\"status\":\"configured\"}" : "{\"error\":\"nac_configuration_write\"}");
+        close(cfd);
+        return;
+    }
 
 	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/enroll/start")) {
 		std::string mac, dsid, uuid, serial;
