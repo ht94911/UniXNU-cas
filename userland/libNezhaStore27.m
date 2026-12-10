@@ -4736,7 +4736,7 @@ hook_acd_kc_add(id self, SEL _cmd, id service, id username, id accessGroup,
 	if (optChanged && __atomic_fetch_add(&g_acd_kc_strip_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
 		rw_log("nezha_store27[accountsd]: ACDKeychain addItem sanitized options\n");
 	}
-	NSError *localErr = nil;
+	__autoreleasing NSError *localErr = nil;
 	NSError *__autoreleasing *errPtr = error != NULL ? error : &localErr;
 	if (orig_acd_kc_add != NULL) {
 		orig_acd_kc_add(self, _cmd, service, username, accessGroup, passwordData, effOpts, errPtr);
@@ -4766,7 +4766,7 @@ hook_acd_kc_update(id self, SEL _cmd, id service, id username, id accessGroup,
 		rw_log("nezha_store27[accountsd]: ACDKeychain updateItem sanitized (val=%d opt=%d)\n",
 		    vChanged ? 1 : 0, oChanged ? 1 : 0);
 	}
-	NSError *localErr = nil;
+	__autoreleasing NSError *localErr = nil;
 	NSError *__autoreleasing *errPtr = error != NULL ? error : &localErr;
 	if (orig_acd_kc_update != NULL) {
 		orig_acd_kc_update(self, _cmd, service, username, accessGroup, effVals, effOpts, errPtr);
