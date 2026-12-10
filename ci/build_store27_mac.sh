@@ -128,7 +128,7 @@ codesign --verify --strict "$OUT/libNezhaStore27.dylib"
   -Wl,-not_for_dyld_shared_cache \
   "$ROOT/userland/libinproc_fpd.c" \
   "$WORK/libxpc_interpose_stub.tbd" \
-  "$WORK/libsysk_ptrace_stub.tbd" \
+  -Wl,-U,_ptrace \
   -framework CoreFoundation -framework IOKit \
   -o "$OUT/libinproc_fpd.dylib"
 
