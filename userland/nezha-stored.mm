@@ -453,6 +453,7 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 #define RW_FPDEC_MODEL_V2_SIZE       4184u
 #define RW_FPDEC_ARMED_MARKER_NAME   ".rw_fpdec_armed"
 #define RW_FPDEC_REQ_PREFIX          ".rw_fpdec_req_"
+#define RW_FPDEC_DONE_PREFIX         ".rw_fpdec_done_"
 #define RW_FPDEC_SYNC_TIMEOUT_MS     45000LL
 
 typedef struct {
@@ -2419,7 +2420,8 @@ struct FairPlayAutoDecrypt {
 		}
 	}
 
-	std::string run_fpdec_argv_sync(const char *trigger, char *const argv_cmd[], bool single_bundle) {
+	std::string run_fpdec_argv_sync(const char *trigger, char *const argv_cmd[], bool single_bundle, int *exit_rc_out = NULL) {
+		if (exit_rc_out != NULL) *exit_rc_out = -1;
 		pthread_mutex_lock(&scan_mu);
 		std::vector<std::string> sels;
 		size_t cred_cnt = list_credentials(sels);
@@ -2531,6 +2533,7 @@ struct FairPlayAutoDecrypt {
 			break;
 		}
 		int exit_rc = (waited && !timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+		if (exit_rc_out != NULL) *exit_rc_out = exit_rc;
 
 		char clean[RW_FPDEC_MAX_STDOUT_BYTES + 64u];
 		(void)rw_fpdec_sanitize_scan_summary(cap_out.data(), cap_out.size(), clean, sizeof(clean));
@@ -2582,7 +2585,8 @@ struct FairPlayAutoDecrypt {
 		return run_fpdec_argv_sync(trigger, argv_scan, false);
 	}
 
-	std::string run_bundle_sync(const char *trigger, const std::string &raw_bundle_path) {
+	std::string run_bundle_sync(const char *trigger, const std::string &raw_bundle_path, int *exit_rc_out = NULL) {
+		if (exit_rc_out != NULL) *exit_rc_out = -1;
 		char norm[1024];
 		if (!rw_fpdec_normalize_bundle_path(apps_root.c_str(), raw_bundle_path.c_str(), norm, sizeof(norm))) {
 			return "{\"status\":\"error\",\"error\":\"invalid_bundle_path\"}";
@@ -2608,7 +2612,7 @@ struct FairPlayAutoDecrypt {
 			(char *)"--json",
 			NULL,
 		};
-		return run_fpdec_argv_sync(trigger, argv_bun, true);
+		return run_fpdec_argv_sync(trigger, argv_bun, true, exit_rc_out);
 	}
 
 	bool process_pending_requests(void) {
@@ -2637,9 +2641,44 @@ struct FairPlayAutoDecrypt {
 				}
 				close(fd);
 			}
+			int prepare_rc = -1;
+			std::string prepared = "{\"status\":\"error\",\"error\":\"empty_request\"}";
 			if (got > 0u) {
 				buf[got] = '\0';
-				(void)run_bundle_sync("installd_req", std::string(buf));
+				prepared = run_bundle_sync("installd_req", std::string(buf), &prepare_rc);
+			}
+			uint64_t inspected = 0ULL, unmatched = 0ULL, errors = 0ULL;
+			bool fields = rw_fpdec_extract_json_u64_field(prepared.c_str(), "binaries_inspected", &inspected) &&
+			    rw_fpdec_extract_json_u64_field(prepared.c_str(), "binaries_unmatched", &unmatched) &&
+			    rw_fpdec_extract_json_u64_field(prepared.c_str(), "errors", &errors);
+			bool ready = fields && prepare_rc == 0 && inspected > 0ULL &&
+			    unmatched == 0ULL && errors == 0ULL;
+			char receipt[256];
+			int receipt_len = snprintf(receipt, sizeof(receipt),
+			    "{\"status\":\"%s\",\"rc\":%d,\"inspected\":%llu,\"unmatched\":%llu,\"errors\":%llu}\n",
+			    ready ? "ready" : "error", prepare_rc, (unsigned long long)inspected,
+			    (unsigned long long)unmatched, (unsigned long long)errors);
+			std::string suffix = fn.substr(sizeof(RW_FPDEC_REQ_PREFIX) - 1u);
+			std::string done = apps_root + "/" + RW_FPDEC_DONE_PREFIX + suffix;
+			std::string pending = done + ".tmp";
+			int reply_fd = open(pending.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+			if (reply_fd >= 0) {
+				ssize_t count = receipt_len > 0 && (size_t)receipt_len < sizeof(receipt) ?
+				    write(reply_fd, receipt, (size_t)receipt_len) : -1;
+				close(reply_fd);
+				if (count == receipt_len) {
+					(void)rename(pending.c_str(), done.c_str());
+				} else {
+					(void)unlink(pending.c_str());
+				}
+			}
+			char logline[160];
+			int loglen = snprintf(logline, sizeof(logline),
+			    "redwood_fpdec[prepare]: rc=%d inspected=%llu unmatched=%llu errors=%llu ready=%d\n",
+			    prepare_rc, (unsigned long long)inspected, (unsigned long long)unmatched,
+			    (unsigned long long)errors, ready ? 1 : 0);
+			if (loglen > 0 && (size_t)loglen < sizeof(logline)) {
+				append_summary_log(logline, (size_t)loglen);
 			}
 			(void)unlink(full.c_str());
 		}

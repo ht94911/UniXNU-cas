@@ -35,6 +35,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
           which cmake make openssl
           cmake --version
+      - name: Verify native install completion and successful preparation receipts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
+          python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
       - name: Build nezha-stored and libNezhaStore27.dylib (arm64e iOS 27.0)
         run: |
           set -euo pipefail

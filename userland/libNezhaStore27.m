@@ -10773,58 +10773,53 @@ hook_mi_validate_sinf(id self, SEL _cmd, NSError *__autoreleasing *error)
 static BOOL (*orig_mi_finalize_installation)(id, SEL, NSError *__autoreleasing *);
 static volatile uint32_t g_installd_fin_seq = 0u;
 
+/* NEZHA_INSTALL_PREPARE_V2: the completed bundle is prepared before the
+ * successful installation reply is returned to SpringBoard. */
 static bool
-nezha_installd_http_decrypt_sync(const char *bundle_path)
-{
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0) return false;
-	struct timeval tv = { 45, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	struct sockaddr_in sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons(6969);
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-		close(fd);
-		return false;
-	}
-	size_t blen = strlen(bundle_path);
-	char hdr[256];
-	int hn = snprintf(hdr, sizeof(hdr),
-	    "POST /v1/fairplay/decrypt HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-	    blen);
-	if (hn <= 0 || (size_t)hn >= sizeof(hdr)) { close(fd); return false; }
-	ssize_t w1 = send(fd, hdr, (size_t)hn, 0);
-	ssize_t w2 = (w1 == hn) ? send(fd, bundle_path, blen, 0) : -1;
-	if (w2 != (ssize_t)blen) { close(fd); return false; }
-	char resp[512];
-	ssize_t rn = recv(fd, resp, sizeof(resp) - 1u, 0);
-	close(fd);
-	if (rn > 0) {
-		resp[rn] = '\0';
-		return strstr(resp, " 200 ") != NULL;
-	}
-	return false;
-}
-
-static void
 nezha_installd_dropbox_decrypt_sync(const char *bundle_path)
 {
 	uint32_t seq = __atomic_fetch_add(&g_installd_fin_seq, 1u, __ATOMIC_RELAXED);
-	char req_path[256];
+	char req_path[256], done_path[256];
 	snprintf(req_path, sizeof(req_path), "/private/var/containers/Bundle/Application/.rw_fpdec_req_%d_%u",
 	    (int)getpid(), seq);
+	snprintf(done_path, sizeof(done_path), "/private/var/containers/Bundle/Application/.rw_fpdec_done_%d_%u",
+	    (int)getpid(), seq);
+	(void)unlink(done_path);
 	int fd = open(req_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-	if (fd < 0) return;
-	(void)write(fd, bundle_path, strlen(bundle_path));
+	if (fd < 0) return false;
+	size_t path_len = strlen(bundle_path);
+	ssize_t written = write(fd, bundle_path, path_len);
 	close(fd);
+	if (written != (ssize_t)path_len) {
+		(void)unlink(req_path);
+		return false;
+	}
+	bool ready = false;
 	for (int i = 0; i < 450; i++) {
-		if (access(req_path, F_OK) != 0) break;
+		int rfd = open(done_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (rfd >= 0) {
+			char reply_bytes[512];
+			ssize_t count = read(rfd, reply_bytes, sizeof(reply_bytes));
+			close(rfd);
+			if (count > 0) {
+				NSData *data = [NSData dataWithBytes:reply_bytes length:(NSUInteger)count];
+				id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+				if ([parsed isKindOfClass:[NSDictionary class]]) {
+					NSDictionary *reply = (NSDictionary *)parsed;
+					ready = [reply[@"status"] isEqual:@"ready"] &&
+					    [reply[@"inspected"] unsignedLongLongValue] > 0ULL &&
+					    [reply[@"errors"] unsignedLongLongValue] == 0ULL &&
+					    [reply[@"unmatched"] unsignedLongLongValue] == 0ULL &&
+					    [reply[@"rc"] intValue] == 0;
+				}
+			}
+			break;
+		}
 		usleep(100000);
 	}
 	(void)unlink(req_path);
+	(void)unlink(done_path);
+	return ready;
 }
 
 static NSString *
@@ -10857,17 +10852,28 @@ nezha_installd_extract_bundle_path(id self)
 static BOOL
 hook_mi_finalize_installation(id self, SEL _cmd, NSError *__autoreleasing *error)
 {
+	NSString *before_path = nezha_installd_extract_bundle_path(self);
+	BOOL installed = orig_mi_finalize_installation ?
+	    orig_mi_finalize_installation(self, _cmd, error) : YES;
+	if (!installed) return NO;
 	if (access("/private/var/containers/Bundle/Application/.rw_fpdec_armed", F_OK) == 0) {
 		NSString *bpath = nezha_installd_extract_bundle_path(self);
+		if (bpath == nil) bpath = before_path;
 		if (bpath != nil && bpath.length > 0) {
-			const char *cp = bpath.UTF8String;
-			rw_log("nezha_store27[installd]: sync FairPlay decrypt before finalize path=%.160s\n", cp);
-			if (!nezha_installd_http_decrypt_sync(cp)) {
-				nezha_installd_dropbox_decrypt_sync(cp);
+			rw_log("nezha_store27[installd]: prepare completed bundle before install reply path=%.160s\n",
+			    bpath.UTF8String);
+			if (!nezha_installd_dropbox_decrypt_sync(bpath.UTF8String)) {
+				if (error) {
+					*error = [NSError errorWithDomain:NSCocoaErrorDomain
+					    code:NSFileReadUnknownError userInfo:@{
+					        NSLocalizedDescriptionKey: @"应用准备未完成，请重试下载"
+					    }];
+				}
+				return NO;
 			}
 		}
 	}
-	return orig_mi_finalize_installation ? orig_mi_finalize_installation(self, _cmd, error) : YES;
+	return installed;
 }
 
 static bool
