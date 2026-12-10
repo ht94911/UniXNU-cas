@@ -3291,7 +3291,8 @@ install_fp_ipc_hooks(void)
 extern int bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp);
 extern int bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp,
     pid_t target_pid, uint64_t flags);
-extern void *xpc_connection_create_mach_service(const char *name, void *targetq, uint64_t flags);
+extern void *nezha_orig_xpc_connection_create_mach_service(const char *name, void *targetq, uint64_t flags)
+    __asm("_xpc_connection_create_mach_service");
 
 static void
 rw_ensure_xpc_helper_syms(void)
@@ -3409,9 +3410,9 @@ interpose_xpc_connection_create_mach_service(const char *name, void *targetq, ui
 			}
 		}
 	}
-	return xpc_connection_create_mach_service(name, targetq, flags);
+	return nezha_orig_xpc_connection_create_mach_service(name, targetq, flags);
 }
-DYLD_INTERPOSE(interpose_xpc_connection_create_mach_service, xpc_connection_create_mach_service)
+DYLD_INTERPOSE(interpose_xpc_connection_create_mach_service, nezha_orig_xpc_connection_create_mach_service)
 #endif
 
 
