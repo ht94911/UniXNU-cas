@@ -129,7 +129,8 @@ codesign --verify --strict "$OUT/libNezhaStore27.dylib"
   "$ROOT/userland/libinproc_fpd.c" \
   "$WORK/libxpc_interpose_stub.tbd" \
   -Wl,-U,_ptrace \
-  -framework CoreFoundation -framework IOKit \
+  -Wl,-U,_SecTaskCreateWithAuditToken -Wl,-U,_SecTaskCopyValueForEntitlement -Wl,-U,_proc_pidpath \
+  -framework CoreFoundation -framework IOKit -framework Security \
   -o "$OUT/libinproc_fpd.dylib"
 
 codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \

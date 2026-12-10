@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/sysctl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
@@ -33,6 +34,11 @@ extern CFTypeRef IORegistryEntryCreateCFProperty(io_registry_entry_t entry, CFSt
 extern kern_return_t IOObjectRelease(io_object_t object);
 extern kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
 extern kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint32_t selector, const void *inputStruct, size_t inputStructCnt, void *outputStruct, size_t *outputStructCnt);
+extern io_registry_entry_t IORegistryEntryFromPath(mach_port_t mainPort, const char *path);
+extern int proc_pidpath(int pid, void *buffer, uint32_t bufferSize);
+typedef struct __SecTask *SecTaskRef;
+extern SecTaskRef SecTaskCreateWithAuditToken(CFAllocatorRef allocator, audit_token_t token);
+extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
 #define DYLD_INTERPOSE(_replacement, _replacee) \
     __attribute__((used)) static struct { const void *replacement; const void *replacee; } _interpose_##_replacee \
@@ -195,6 +201,51 @@ static kern_return_t my_IOConnectCallStructMethod(mach_port_t connection, uint32
     return IOConnectCallStructMethod(connection, selector, inS, inCnt, outS, outCnt);
 }
 
+static io_registry_entry_t my_IORegistryEntryFromPath(mach_port_t mainPort, const char *path) {
+    io_registry_entry_t result = IORegistryEntryFromPath(mainPort, path);
+    int saved_errno = errno;
+    fprintf(stderr, "[INPROC] CONTEXT registry_path=%s present=%d\n", path ? path : "(null)", result != 0);
+    errno = saved_errno;
+    return result;
+}
+
+static int my_proc_pidpath(int pid, void *buffer, uint32_t bufferSize) {
+    int result = proc_pidpath(pid, buffer, bufferSize);
+    int saved_errno = errno;
+    fprintf(stderr, "[INPROC] CONTEXT process_path self=%d rc=%d errno=%d\n",
+            pid == getpid(), result, result <= 0 ? saved_errno : 0);
+    errno = saved_errno;
+    return result;
+}
+
+static int my_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int result = sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    int saved_errno = errno;
+    fprintf(stderr, "[INPROC] CONTEXT sysctl=%s rc=%d bytes=%zu errno=%d\n",
+            name ? name : "(null)", result, oldlenp ? *oldlenp : 0, result ? saved_errno : 0);
+    errno = saved_errno;
+    return result;
+}
+
+static SecTaskRef my_SecTaskCreateWithAuditToken(CFAllocatorRef allocator, audit_token_t token) {
+    SecTaskRef result = SecTaskCreateWithAuditToken(allocator, token);
+    int saved_errno = errno;
+    fprintf(stderr, "[INPROC] CONTEXT task self=%d present=%d\n", token.val[5] == (uint32_t)getpid(), result != NULL);
+    errno = saved_errno;
+    return result;
+}
+
+static CFTypeRef my_SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
+    CFTypeRef result = SecTaskCopyValueForEntitlement(task, entitlement, error);
+    int saved_errno = errno;
+    char name[192] = {0};
+    if (entitlement) CFStringGetCString(entitlement, name, sizeof(name), kCFStringEncodingUTF8);
+    int boolean = result && CFGetTypeID(result) == CFBooleanGetTypeID() ? CFBooleanGetValue(result) : -1;
+    fprintf(stderr, "[INPROC] CONTEXT entitlement=%s present=%d boolean=%d\n", name, result != NULL, boolean);
+    errno = saved_errno;
+    return result;
+}
+
 /* Record only headers and OS results from the two imported components.
  * Request/reply bodies and account data never enter this log. */
 static mach_msg_return_t my_mach_msg(mach_msg_header_t *msg, mach_msg_option_t options,
@@ -210,6 +261,13 @@ static mach_msg_return_t my_mach_msg(mach_msg_header_t *msg, mach_msg_option_t o
     if (observed)
         fprintf(stderr, "[INPROC] IPC begin id=%d options=0x%x send=%u receive=%u\n",
                 request_id, (unsigned int)options, send_size, receive_size);
+    if (observed && msg && (options & MACH_SEND_MSG) && (msg->msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
+        send_size >= sizeof(*msg) + sizeof(mach_msg_body_t) + sizeof(mach_msg_ool_descriptor_t)) {
+        const mach_msg_body_t *body = (const mach_msg_body_t *)(msg + 1);
+        const mach_msg_ool_descriptor_t *ool = (const mach_msg_ool_descriptor_t *)(body + 1);
+        if (body->msgh_descriptor_count == 1 && ool->type == MACH_MSG_OOL_DESCRIPTOR)
+            fprintf(stderr, "[INPROC] IPC shape descriptors=1 ool_bytes=%u copy=%u\n", ool->size, ool->copy);
+    }
     mach_msg_return_t result = mach_msg(msg, options, send_size, receive_size,
                                         receive_name, timeout, notify);
     int saved_errno = errno;
@@ -299,6 +357,22 @@ static void *my_dlopen(const char *path, int mode) {
     errno = saved_errno; return result;
 }
 
+static CFURLRef my_CFURLCreateFromFileSystemRepresentation(CFAllocatorRef allocator, const UInt8 *bytes,
+                                                          CFIndex length, Boolean isDirectory) {
+    if (!bytes || length < 0 || length >= 512)
+        return CFURLCreateFromFileSystemRepresentation(allocator, bytes, length, isDirectory);
+    char path[512], mapped_path[512];
+    memcpy(path, bytes, (size_t)length);
+    path[length] = 0;
+    const char *mapped = remap_path(path, mapped_path, sizeof(mapped_path));
+    CFURLRef result = CFURLCreateFromFileSystemRepresentation(allocator, mapped == path ? bytes : (const UInt8 *)mapped,
+                                                             mapped == path ? length : (CFIndex)strlen(mapped), isDirectory);
+    int saved_errno = errno;
+    log_file_result("CFURL", path, mapped, result ? 0 : -1, saved_errno);
+    errno = saved_errno;
+    return result;
+}
+
 static int my_statfs(const char *path, struct statfs *st) {
     char buf[512];
     const char *mapped = remap_path(path, buf, sizeof(buf));
@@ -354,10 +428,15 @@ DYLD_INTERPOSE(my_IOServiceGetMatchingService, IOServiceGetMatchingService)
 DYLD_INTERPOSE(my_IOIteratorNext, IOIteratorNext)
 DYLD_INTERPOSE(my_IORegistryEntryGetParentEntry, IORegistryEntryGetParentEntry)
 DYLD_INTERPOSE(my_IORegistryEntryCreateCFProperty, IORegistryEntryCreateCFProperty)
+DYLD_INTERPOSE(my_IORegistryEntryFromPath, IORegistryEntryFromPath)
 DYLD_INTERPOSE(my_IOObjectRelease, IOObjectRelease)
 DYLD_INTERPOSE(my_IOServiceOpen, IOServiceOpen)
 DYLD_INTERPOSE(my_IOConnectCallStructMethod, IOConnectCallStructMethod)
 DYLD_INTERPOSE(my_mach_msg, mach_msg)
+DYLD_INTERPOSE(my_proc_pidpath, proc_pidpath)
+DYLD_INTERPOSE(my_sysctlbyname, sysctlbyname)
+DYLD_INTERPOSE(my_SecTaskCreateWithAuditToken, SecTaskCreateWithAuditToken)
+DYLD_INTERPOSE(my_SecTaskCopyValueForEntitlement, SecTaskCopyValueForEntitlement)
 DYLD_INTERPOSE(my_open, open)
 DYLD_INTERPOSE(my_stat, stat)
 DYLD_INTERPOSE(my_lstat, lstat)
@@ -365,3 +444,4 @@ DYLD_INTERPOSE(my_statfs, statfs)
 DYLD_INTERPOSE(my_opendir, opendir)
 DYLD_INTERPOSE(my_mkdir, mkdir)
 DYLD_INTERPOSE(my_dlopen, dlopen)
+DYLD_INTERPOSE(my_CFURLCreateFromFileSystemRepresentation, CFURLCreateFromFileSystemRepresentation)

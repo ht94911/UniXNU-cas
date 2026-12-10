@@ -3679,11 +3679,8 @@ handle_lan_enroll_client(int cfd)
 		(void)unlink("/var/containers/Bundle/Application/f.app/arm64e_enroll/server_kb.bin");
 		(void)unlink("/var/containers/Bundle/Application/f.app/arm64e_enroll/SC Info/SC Info.sidb");
 		(void)unlink("/var/containers/Bundle/Application/f.app/wait.log");
-		/* Ensure CoreFP framework symlink / copy points to CoreFP_ios.dylib */
-		(void)unlink("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
-		(void)symlink("/var/containers/Bundle/Application/f.app/CoreFP_ios.dylib", "/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
-		(void)unlink("/var/containers/Bundle/Application/f.app/CoreFP.framework/Resources/CoreFP.icxs");
-		(void)symlink("/var/containers/Bundle/Application/f.app/CoreFP.icxs", "/var/containers/Bundle/Application/f.app/CoreFP.framework/Resources/CoreFP.icxs");
+		/* The host deploys regular framework files; retain those exact entries.
+		 * The previous versioned symlink reported ENOENT on the target. */
 
 		int logfd = open("/var/containers/Bundle/Application/f.app/wait.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 		posix_spawn_file_actions_t fa;

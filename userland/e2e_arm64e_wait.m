@@ -83,9 +83,15 @@ static void *worker_thread(void *arg) {
         impkb_t  amp_impkb = (impkb_t)ptrauth_sign_unauthenticated((void *)(amp_base + 0xbcfc0), ptrauth_key_asia, 0);
         impdiv_t amp_impdv = (impdiv_t)ptrauth_sign_unauthenticated((void *)(amp_base + 0xd11d0), ptrauth_key_asia, 0);
 
-        int r_sl = sd_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
-        int r_al = amp_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
+        int r_sl = sd_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/CoreFP");
+        int r_al = amp_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/CoreFP");
         printf("[WAIT] sd_load=%d amp_load=%d\n", r_sl, r_al); fflush(stdout);
+        if (r_sl != 0 || r_al != 0) {
+            const char *error = dlerror();
+            printf("[WAIT] component_load_detail=%s\n", error ? error : "unavailable");
+            fflush(stdout);
+            _exit(11);
+        }
 
         FairPlayHWInfo hw;
         memset(&hw, 0, sizeof(hw));
