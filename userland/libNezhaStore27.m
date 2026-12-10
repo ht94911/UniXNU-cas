@@ -7131,6 +7131,14 @@ rw_read_cached_nac_conf(rw_nac_signer_conf_t *out)
 	rw_nac_signer_conf_t parsed;
 	memset(&parsed, 0, sizeof(parsed));
 	int fd = rw_open_retry(RW_NAC_SIGNER_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd < 0 && errno != ENOENT) {
+		static uint32_t read_error_count;
+		int read_errno = errno;
+		if (__atomic_fetch_add(&read_error_count, 1u, __ATOMIC_RELAXED) < 4u) {
+			rw_log("nezha_store27[%s]: NAC config read failed uid=%u gid=%u errno=%d\n",
+			       g_proc, (unsigned)getuid(), (unsigned)getgid(), read_errno);
+		}
+	}
 	if (fd >= 0) {
 		struct stat st;
 		if (fstat(fd, &st) == 0 &&

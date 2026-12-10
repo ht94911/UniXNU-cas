@@ -3624,12 +3624,13 @@ handle_lan_enroll_client(int cfd)
             close(cfd);
             return;
         }
-        nezha_mkdir_p("/private/var/nezha_store", 0700);
+        nezha_mkdir_p("/private/var/nezha_store", 0755);
+        bool directory_ok = chmod("/private/var/nezha_store", 0755) == 0;
         const char *tmp = "/private/var/nezha_store/.nac_signer.conf.tmp";
-        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int fd = directory_ok ? open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640) : -1;
         bool ok = fd >= 0;
         if (ok) {
-            ok = fchmod(fd, 0600) == 0 && fchown(fd, 0, 0) == 0;
+            ok = fchmod(fd, 0640) == 0 && fchown(fd, 0, 501) == 0;
             const uint8_t *p = (const uint8_t *)bytes.bytes;
             size_t offset = 0u;
             while (ok && offset < bytes.length) {
