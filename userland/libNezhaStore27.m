@@ -6913,8 +6913,24 @@ hook_aa_login_resp_init(__attribute__((ns_consumed)) id self, SEL _cmd, id httpR
 				}
 			}
 		}
-		rw_log("nezha_store27[Preferences]: AALoginAccountResponse path=%s http=%ld len=%zu %s\n",
-		    path, code, dlen, bodyDiag);
+		NSMutableString *rh = [NSMutableString string];
+		if ([httpResp isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSDictionary *ah = ((NSHTTPURLResponse *)httpResp).allHeaderFields;
+			for (id hk in ah) {
+				NSString *ks2 = [hk isKindOfClass:[NSString class]] ? (NSString *)hk : [hk description];
+				NSString *kl = [ks2 lowercaseString];
+				if ([kl containsString:@"cookie"] || [kl containsString:@"token"] || [kl containsString:@"auth"]) {
+					continue;
+				}
+				id hv = ah[hk];
+				NSString *vs = [hv isKindOfClass:[NSString class]] ? (NSString *)hv : [hv description];
+				if (rh.length > 0) [rh appendString:@";"];
+				if (rh.length > 220) break;
+				[rh appendFormat:@"%@=%.40s", ks2, vs.UTF8String ?: ""];
+			}
+		}
+		rw_log("nezha_store27[Preferences]: AALoginAccountResponse path=%s http=%ld len=%zu %s rhdr=[%.220s]\n",
+		    path, code, dlen, bodyDiag, rh.UTF8String);
 	}
 	return obj;
 }
@@ -6936,10 +6952,34 @@ hook_aa_login_req_urlreq(id self, SEL _cmd)
 			[ks appendFormat:@"%@", k];
 		}
 		NSString *ci = hdrs[@"X-MMe-Client-Info"];
-		rw_log("nezha_store27[Preferences]: AALoginAccountRequest url=%s%s body=%lu hdr_keys=[%.200s] ci=%.90s\n",
+		NSString *auth = hdrs[@"Authorization"];
+		char authScheme[24] = "-";
+		if ([auth isKindOfClass:[NSString class]] && auth.length > 0) {
+			NSRange sp = [auth rangeOfString:@" "];
+			NSString *pref = (sp.location != NSNotFound) ? [auth substringToIndex:sp.location] : @"raw";
+			snprintf(authScheme, sizeof(authScheme), "%.20s(%lu)", pref.UTF8String ?: "?", (unsigned long)auth.length);
+		}
+		NSMutableString *bkeys = [NSMutableString string];
+		if (r.HTTPBody.length > 0 && r.HTTPBody.length <= 16384) {
+			id bp = [NSPropertyListSerialization propertyListWithData:r.HTTPBody options:0 format:NULL error:nil];
+			if ([bp isKindOfClass:[NSDictionary class]]) {
+				for (id bk in (NSDictionary *)bp) {
+					if (bkeys.length > 0) [bkeys appendString:@","];
+					if (bkeys.length > 140) break;
+					[bkeys appendFormat:@"%@", bk];
+				}
+			}
+		}
+		NSString *udid = hdrs[@"Device-UDID"];
+		NSString *devId = hdrs[@"X-Mme-Device-Id"];
+		rw_log("nezha_store27[Preferences]: AALoginAccountRequest url=%s%s body=%lu auth=%s udid_len=%lu devid_len=%lu bkeys=[%.140s] hdr_keys=[%.200s] ci=%.90s\n",
 		    r.URL.host ? r.URL.host.UTF8String : "?",
 		    r.URL.path ? r.URL.path.UTF8String : "?",
 		    (unsigned long)r.HTTPBody.length,
+		    authScheme,
+		    (unsigned long)([udid isKindOfClass:[NSString class]] ? udid.length : 0),
+		    (unsigned long)([devId isKindOfClass:[NSString class]] ? devId.length : 0),
+		    bkeys.UTF8String,
 		    ks.UTF8String,
 		    [ci isKindOfClass:[NSString class]] ? ci.UTF8String : "-");
 	}
@@ -9223,6 +9263,18 @@ rw_dd_sinf_cache_load(uint64_t itemId, NSString *bundleId, const char **srcOut)
 	return nil;
 }
 
+static void (*orig_post_purchase_sheet_main)(id, SEL, void (^)(NSError *));
+static void
+hook_post_purchase_sheet_main(id self, SEL _cmd, void (^completionHandler)(NSError *))
+{
+	(void)self;
+	(void)_cmd;
+	rw_log("nezha_store27[appstored]: PostPurchaseInstallSheetTask bypassed (skip hung managedappdistributiond XPC)\n");
+	if (completionHandler != nil) {
+		completionHandler(nil);
+	}
+}
+
 static void (*orig_app_install_dl_main)(id, SEL, id);
 static _Thread_local int t_in_app_dl_hook = 0;
 static void (*orig_app_install_inst_main)(id, SEL);
@@ -9256,8 +9308,12 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 			}
 			NSString *baseStr = rw_anisette_configured_url();
 			bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
+			bool willRewrite = rw_dd_should_rewrite_package(g_is_appstored, loopback, dpLen, itemId);
+			rw_log("nezha_store27[appstored]: AppInstallDownloadTask enter item=%llu dp=%zu loopback=%d rewrite=%d pkg_keys=%lu\n",
+			    (unsigned long long)itemId, dpLen, loopback ? 1 : 0, willRewrite ? 1 : 0,
+			    (unsigned long)pkgProps.count);
 
-			if (rw_dd_should_rewrite_package(g_is_appstored, loopback, dpLen, itemId)) {
+			if (willRewrite) {
 				uint64_t evid = rw_obj_to_u64(instProps[@"evid"]);
 				if (evid == 0ULL) evid = rw_obj_to_u64(pkgProps[@"evid"]);
 				if (evid == 0ULL) evid = rw_obj_to_u64(instProps[@"store_software_version_id"]);
@@ -9422,8 +9478,17 @@ install_appstored_download_hooks(void)
 {
 	static bool done_app_dl = false;
 	static bool done_app_inst = false;
+	static bool done_post_sheet = false;
 	if (!g_is_appstored) {
 		return;
+	}
+	if (!done_post_sheet && objc_getClass("_TtC9appstored28PostPurchaseInstallSheetTask") != Nil) {
+		if (rw_hook_method("_TtC9appstored28PostPurchaseInstallSheetTask", "mainWithCompletionHandler:", false,
+		        (IMP)hook_post_purchase_sheet_main, (IMP *)&orig_post_purchase_sheet_main)) {
+			done_post_sheet = true;
+			rw_record_boot_hooks(RW_GRP_IPA, 1);
+			rw_log("nezha_store27[appstored]: PostPurchaseInstallSheetTask bypass armed\n");
+		}
 	}
 	if (!done_app_dl && objc_getClass("AppInstallDownloadTask") != Nil) {
 		if (rw_hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false,
