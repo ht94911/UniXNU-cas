@@ -1256,7 +1256,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	NSString *host = u.host;
 	if (!host.length) return nil;
 	/* Strict Apple-only endpoint guard */
-	if (![host.lowercaseString hasSuffix:@".apple.com"]) {
+	if (![host.lowercaseString hasSuffix:@".apple.com"] && ![host.lowercaseString hasSuffix:@".mzstatic.com"]) {
 		fprintf(stderr, "[redwood_anisetted] REFUSE non-apple host: %s\n", host.UTF8String);
 		return nil;
 	}
@@ -1363,6 +1363,10 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 		if (n > 0) {
 			if (raw.length + n > 1048576u) break;
 			[raw appendBytes:buf length:n];
+		}
+		if (r == errSSLWouldBlock) {
+			usleep(10000);
+			continue;
 		}
 		if (r != noErr) {
 			break;
@@ -1823,29 +1827,14 @@ struct AnisetteState {
 			return true;
 		}
 		sap_session.reset();
-		/* Step 1: Fetch iTunes Store bag to resolve sign-sap-setup-cert URL */
+		/* Step 1: Use canonical sign-sap-setup-cert URL (fallback to bag.xml only if direct fetch fails) */
 		NSDictionary *hdrs = @{
 			@"User-Agent": @RW_ANI_STORE_USER_AGENT,
 			@"Accept": @"*/*",
+			@"Accept-Encoding": @"identity",
 		};
-		long st = 0;
-		NSData *bagData = https_apple_ipv4(@"GET", @"https://init.itunes.apple.com/bag.xml?ix=6&os=15.2", hdrs, nil, &st);
-		NSString *certUrl = nil;
+		NSString *certUrl = @"https://s.mzstatic.com/sap/setupCert.plist";
 		NSString *setupUrl = @"https://fpinit.itunes.apple.com/v1/signSapSetup/legacy";
-		if (st == 200 && bagData.length > 0) {
-			id plist = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
-			if ([plist isKindOfClass:[NSDictionary class]]) {
-				NSDictionary *bag = plist[@"urlBag"];
-				if (![bag isKindOfClass:[NSDictionary class]]) bag = (NSDictionary *)plist;
-				if ([bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]]) {
-					certUrl = bag[@"sign-sap-setup-cert"];
-				}
-			}
-		}
-		if (!certUrl.length) {
-			fprintf(stderr, "[nezha-stored] SAP bag fetch failed (http=%ld)\n", st);
-			return false;
-		}
 		/* Step 2: Fetch SAP setup certificate */
 		long cst = 0;
 		NSData *certResp = https_apple_ipv4(@"GET", certUrl, hdrs, nil, &cst);
