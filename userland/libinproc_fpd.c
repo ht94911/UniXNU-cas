@@ -218,7 +218,6 @@ static void *my_dlopen(const char *path, int mode) { char b[512]; return dlopen(
 typedef void *xpc_object_t;
 typedef void *xpc_connection_t;
 typedef void *xpc_type_t;
-typedef void *dispatch_queue_t;
 extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags);
 extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
 extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
