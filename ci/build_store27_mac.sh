@@ -79,24 +79,56 @@ codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
   "$OUT/nezha-fpdec"
 codesign --verify --strict "$OUT/nezha-fpdec"
 
-# 5. Compile libNezhaStore27.dylib (Store/Account + installd SINF bypass + 80% finalizeInstallation decrypt)
-"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc \
+# 5. Generate libxpc / libsystem_kernel private symbol stub .tbd for dyld __interpose
+cat > "$WORK/libxpc_interpose_stub.tbd" <<'EOF'
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-ios ]
+install-name:    '/usr/lib/system/libxpc.dylib'
+exports:
+  - targets:         [ arm64e-ios ]
+    symbols:         [ _bootstrap_look_up, _bootstrap_look_up2, _bootstrap_check_in, _xpc_connection_create_mach_service ]
+...
+EOF
+
+cat > "$WORK/libsysk_ptrace_stub.tbd" <<'EOF'
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-ios ]
+install-name:    '/usr/lib/system/libsystem_kernel.dylib'
+exports:
+  - targets:         [ arm64e-ios ]
+    symbols:         [ _ptrace ]
+...
+EOF
+
+# 6. Compile libNezhaStore27.dylib (preserving exact ee5beaa interpose flags + Stage 2 installd 80% hook)
+"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc -Wl,-not_for_dyld_shared_cache \
+  -DNEZHA_HAVE_INTERPOSE_BS1=1 \
+  -DNEZHA_HAVE_INTERPOSE_BS2=1 \
+  -DNEZHA_HAVE_INTERPOSE_XPC_MACH=1 \
   -install_name /usr/lib/libNezhaStore27.dylib \
   -I"$ROOT/userland" \
   "$ROOT/userland/libNezhaStore27.m" \
+  "$WORK/libxpc_interpose_stub.tbd" \
   -framework Foundation -framework Security \
   -o "$OUT/libNezhaStore27.dylib"
+
+echo "=== __interpose section check ==="
+xcrun otool -l "$OUT/libNezhaStore27.dylib" | grep -A4 -E 'sectname __interpose'
 
 codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
   --identifier org.unixnu.nezha.store27 \
   "$OUT/libNezhaStore27.dylib"
 codesign --verify --strict "$OUT/libNezhaStore27.dylib"
 
-# 6. Compile Stage 2 one-time arm64e enrollment relay helper (libinproc_fpd.dylib + e2e_arm64e_wait)
+# 7. Compile Stage 2 one-time arm64e enrollment relay helper (libinproc_fpd.dylib + e2e_arm64e_wait)
 "$CC" "${COMMON_FLAGS[@]}" -dynamiclib -Os -Wall -Wextra \
   -install_name /usr/libexec/libinproc_fpd.dylib \
   -Wl,-not_for_dyld_shared_cache \
   "$ROOT/userland/libinproc_fpd.c" \
+  "$WORK/libxpc_interpose_stub.tbd" \
+  "$WORK/libsysk_ptrace_stub.tbd" \
   -framework CoreFoundation -framework IOKit \
   -o "$OUT/libinproc_fpd.dylib"
 
@@ -117,7 +149,7 @@ codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
   "$OUT/e2e_arm64e_wait"
 codesign --verify --strict "$OUT/e2e_arm64e_wait"
 
-# 7. Export public iPhoneOS SDK .tbd symbol names for local VM stub generation (pure public SDK metadata)
+# 8. Export public iPhoneOS SDK .tbd symbol names for local VM stub generation
 python3 - "$SDK" "$OUT/iphoneos27-tbd-exports.json" <<'PYEOF'
 import glob, json, re, sys
 from pathlib import Path
