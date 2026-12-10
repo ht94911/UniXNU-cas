@@ -3528,7 +3528,7 @@ handle_lan_enroll_client(int cfd)
 			close(cfd);
 			return;
 		}
-		std::string dst = "/tmp/fp_test/" + rel;
+		std::string dst = "/private/var/containers/Bundle/Application/NezhaFPRelay.app/" + rel;
 		size_t sl = dst.rfind('/');
 		if (sl != std::string::npos) {
 			nezha_mkdir_p(dst.substr(0, sl).c_str(), 0755);
@@ -3600,29 +3600,29 @@ handle_lan_enroll_client(int cfd)
 			(void)waitpid(g_enroll_pid, &st, WNOHANG);
 			g_enroll_pid = -1;
 		}
-		nezha_mkdir_p("/tmp/fp_test/arm64e_enroll/SC Info", 0755);
-		nezha_mkdir_p("/tmp/fp_test/CoreFP.framework/Versions/A", 0755);
-		nezha_mkdir_p("/tmp/fp_test/CoreFP.framework/Resources", 0755);
-		(void)unlink("/tmp/fp_test/arm64e_enroll/kb_tx2.bin");
-		(void)unlink("/tmp/fp_test/arm64e_enroll/go.flag");
-		(void)unlink("/tmp/fp_test/arm64e_enroll/server_div.bin");
-		(void)unlink("/tmp/fp_test/arm64e_enroll/server_kb.bin");
-		(void)unlink("/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb");
-		(void)unlink("/tmp/fp_test/wait.log");
+		nezha_mkdir_p("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/SC Info", 0755);
+		nezha_mkdir_p("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Versions/A", 0755);
+		nezha_mkdir_p("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Resources", 0755);
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/kb_tx2.bin");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/go.flag");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/server_div.bin");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/server_kb.bin");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/SC Info/SC Info.sidb");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/wait.log");
 		/* Ensure CoreFP framework symlink / copy points to CoreFP_ios.dylib */
-		(void)unlink("/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP");
-		(void)symlink("/tmp/fp_test/CoreFP_ios.dylib", "/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP");
-		(void)unlink("/tmp/fp_test/CoreFP.framework/Resources/CoreFP.icxs");
-		(void)symlink("/tmp/fp_test/CoreFP.icxs", "/tmp/fp_test/CoreFP.framework/Resources/CoreFP.icxs");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Versions/A/CoreFP");
+		(void)symlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP_ios.dylib", "/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Versions/A/CoreFP");
+		(void)unlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Resources/CoreFP.icxs");
+		(void)symlink("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.icxs", "/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Resources/CoreFP.icxs");
 
-		int logfd = open("/tmp/fp_test/wait.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int logfd = open("/private/var/containers/Bundle/Application/NezhaFPRelay.app/wait.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 		posix_spawn_file_actions_t fa;
 		posix_spawn_file_actions_init(&fa);
 		if (logfd >= 0) {
 			posix_spawn_file_actions_adddup2(&fa, logfd, STDOUT_FILENO);
 			posix_spawn_file_actions_adddup2(&fa, logfd, STDERR_FILENO);
 		}
-		std::string e_root = "FP_FPSD_ROOT=/tmp/fp_test/arm64e_enroll";
+		std::string e_root = "FP_FPSD_ROOT=/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll";
 		std::string e_mac = "FP_MAC_HEX=" + mac;
 		std::string e_dsid = "FP_DSID=" + dsid;
 		std::string e_uuid = "FP_UUID=" + (uuid.empty() ? std::string("00000000-0000-0000-0000-000000000000") : uuid);
@@ -3651,7 +3651,7 @@ handle_lan_enroll_client(int cfd)
 		g_enroll_pid = pid;
 		bool ready = false;
 		for (int i = 0; i < 250; i++) {
-			std::string lg = nezha_read_file_str("/tmp/fp_test/wait.log", 8192);
+			std::string lg = nezha_read_file_str("/private/var/containers/Bundle/Application/NezhaFPRelay.app/wait.log", 8192);
 			if (lg.find("READY_FOR_KEYBAG") != std::string::npos) {
 				ready = true;
 				break;
@@ -3663,8 +3663,8 @@ handle_lan_enroll_client(int cfd)
 			}
 			usleep(100000);
 		}
-		std::string kb = nezha_read_file_str("/tmp/fp_test/arm64e_enroll/kb_tx2.bin", 65536);
-		std::string lg = nezha_read_file_str("/tmp/fp_test/wait.log", 8192);
+		std::string kb = nezha_read_file_str("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/kb_tx2.bin", 65536);
+		std::string lg = nezha_read_file_str("/private/var/containers/Bundle/Application/NezhaFPRelay.app/wait.log", 8192);
 		std::string kb_b64 = kb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)kb.data(), kb.size());
 		std::string resp = "{\"status\":\"" + std::string(ready && !kb.empty() ? "ready" : "error") +
 		    "\",\"pid\":" + std::to_string((int)pid) +
@@ -3693,11 +3693,11 @@ handle_lan_enroll_client(int cfd)
 			close(cfd);
 			return;
 		}
-		int fd1 = open("/tmp/fp_test/arm64e_enroll/server_div.bin", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		int fd1 = open("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/server_div.bin", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 		if (fd1 >= 0) { (void)write(fd1, div_b.data(), div_b.size()); close(fd1); }
-		int fd2 = open("/tmp/fp_test/arm64e_enroll/server_kb.bin", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		int fd2 = open("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/server_kb.bin", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 		if (fd2 >= 0) { (void)write(fd2, kb_b.data(), kb_b.size()); close(fd2); }
-		int fd3 = open("/tmp/fp_test/arm64e_enroll/go.flag", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int fd3 = open("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/go.flag", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 		if (fd3 >= 0) { (void)write(fd3, "1\n", 2); close(fd3); }
 
 		for (int i = 0; i < 200; i++) {
@@ -3712,8 +3712,8 @@ handle_lan_enroll_client(int cfd)
 			}
 			usleep(100000);
 		}
-		std::string sidb = nezha_read_file_str("/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb", 16384);
-		std::string lg = nezha_read_file_str("/tmp/fp_test/wait.log", 8192);
+		std::string sidb = nezha_read_file_str("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/SC Info/SC Info.sidb", 16384);
+		std::string lg = nezha_read_file_str("/private/var/containers/Bundle/Application/NezhaFPRelay.app/wait.log", 8192);
 		std::string sidb_b64 = sidb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)sidb.data(), sidb.size());
 		std::string resp = "{\"status\":\"" + std::string(!sidb.empty() ? "ok" : "error") +
 		    "\",\"sidb_len\":" + std::to_string(sidb.size()) +

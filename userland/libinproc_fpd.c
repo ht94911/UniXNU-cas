@@ -187,11 +187,11 @@ static kern_return_t my_IOConnectCallStructMethod(mach_port_t connection, uint32
 
 static const char *remap_path(const char *path, char *buf, size_t bufsz) {
     if (!path) return path;
-    const char *root = getenv("FP_FPSD_ROOT") ? getenv("FP_FPSD_ROOT") : "/tmp/fp_test/arm64e_enroll";
+    const char *root = getenv("FP_FPSD_ROOT") ? getenv("FP_FPSD_ROOT") : "/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll";
     const char *corefp_pfx = "/System/Library/PrivateFrameworks/CoreFP.framework";
     size_t cpl = strlen(corefp_pfx);
     if (strncmp(path, corefp_pfx, cpl) == 0) {
-        snprintf(buf, bufsz, "/tmp/fp_test/CoreFP.framework%s", path + cpl);
+        snprintf(buf, bufsz, "/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework%s", path + cpl);
         return buf;
     }
     const char *p1 = "/private/var/db/fpsd";

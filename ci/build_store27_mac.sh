@@ -145,7 +145,7 @@ codesign --verify --strict "$OUT/libinproc_fpd.dylib"
 
 codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
   --identifier org.unixnu.nezha.e2ewait \
-  --entitlements "$ROOT/userland/nezha-stored-entitlements.plist" \
+  --entitlements "$ROOT/userland/e2e-wait-entitlements.plist" \
   "$OUT/e2e_arm64e_wait"
 codesign --verify --strict "$OUT/e2e_arm64e_wait"
 
