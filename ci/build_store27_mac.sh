@@ -58,7 +58,7 @@ else
   echo "All 3 libxpc interpose symbols present in SDK libSystem.tbd"
 fi
 
-"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc   -DNEZHA_HAVE_INTERPOSE_BS1=1   -DNEZHA_HAVE_INTERPOSE_BS2=1   -DNEZHA_HAVE_INTERPOSE_XPC_MACH=1   -install_name /usr/lib/libNezhaStore27.dylib   -I"$ROOT/userland"   "$ROOT/userland/libNezhaStore27.m"   "${INTERPOSE_EXTRA_LIBS[@]}"   -framework Foundation -framework Security   -o "$OUT/libNezhaStore27.dylib"
+"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc -Wl,-not_for_dyld_shared_cache   -DNEZHA_HAVE_INTERPOSE_BS1=1   -DNEZHA_HAVE_INTERPOSE_BS2=1   -DNEZHA_HAVE_INTERPOSE_XPC_MACH=1   -install_name /usr/lib/libNezhaStore27.dylib   -I"$ROOT/userland"   "$ROOT/userland/libNezhaStore27.m"   "${INTERPOSE_EXTRA_LIBS[@]}"   -framework Foundation -framework Security   -o "$OUT/libNezhaStore27.dylib"
 
 echo "=== __interpose section check ==="
 xcrun otool -l "$OUT/libNezhaStore27.dylib" | grep -A4 -E 'sectname __interpose'
