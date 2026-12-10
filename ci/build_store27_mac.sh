@@ -31,8 +31,39 @@ cmake --build "$WORK/aa-build" -j"$(sysctl -n hw.ncpu)"
 codesign --force --sign - --pagesize 4096 --digest-algorithm sha256   --identifier org.unixnu.nezha.stored   --entitlements "$ROOT/userland/nezha-stored-entitlements.plist"   "$OUT/nezha-stored"
 codesign --verify --strict "$OUT/nezha-stored"
 
-# 4. Compile libNezhaStore27.dylib (iOS 27 24A446 Store/Account + Stage 1 installd SINF bypass)
-"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc   -install_name /usr/lib/libNezhaStore27.dylib   -I"$ROOT/userland"   "$ROOT/userland/libNezhaStore27.m"   -framework Foundation -framework Security   -o "$OUT/libNezhaStore27.dylib"
+# 4. Compile libNezhaStore27.dylib (iOS 27 24A446 Store/Account + native dyld __interpose)
+INTERPOSE_EXTRA_LIBS=()
+MISSING_XPC_SYMS=()
+for sym in _bootstrap_look_up _bootstrap_look_up2 _xpc_connection_create_mach_service; do
+  if ! grep -rqE "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" "$SDK/usr/lib/libSystem.tbd" "$SDK/usr/lib/system" 2>/dev/null; then
+    MISSING_XPC_SYMS+=("$sym")
+  fi
+done
+if [ "${#MISSING_XPC_SYMS[@]}" -gt 0 ]; then
+  SYM_LIST=$(printf ", %s" "${MISSING_XPC_SYMS[@]}")
+  SYM_LIST="${SYM_LIST:2}"
+  cat > "$WORK/libxpc_interpose_stub.tbd" <<EOF
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-ios ]
+install-name:    '/usr/lib/system/libxpc.dylib'
+exports:
+  - targets:         [ arm64e-ios ]
+    symbols:         [ $SYM_LIST ]
+...
+EOF
+  echo "Generated libxpc_interpose_stub.tbd for: $SYM_LIST"
+  INTERPOSE_EXTRA_LIBS+=("$WORK/libxpc_interpose_stub.tbd")
+else
+  echo "All 3 libxpc interpose symbols present in SDK libSystem.tbd"
+fi
+
+"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc   -DNEZHA_HAVE_INTERPOSE_BS1=1   -DNEZHA_HAVE_INTERPOSE_BS2=1   -DNEZHA_HAVE_INTERPOSE_XPC_MACH=1   -install_name /usr/lib/libNezhaStore27.dylib   -I"$ROOT/userland"   "$ROOT/userland/libNezhaStore27.m"   "${INTERPOSE_EXTRA_LIBS[@]}"   -framework Foundation -framework Security   -o "$OUT/libNezhaStore27.dylib"
+
+echo "=== __interpose section check ==="
+xcrun otool -l "$OUT/libNezhaStore27.dylib" | grep -A4 -E 'sectname __interpose'
+echo "=== interpose symbol refs ==="
+xcrun nm -u "$OUT/libNezhaStore27.dylib" | grep -E 'SecItem(Add|Update)|bootstrap_look_up|xpc_connection_create_mach_service' || true
 
 codesign --force --sign - --pagesize 4096 --digest-algorithm sha256   --identifier org.unixnu.nezha.store27   "$OUT/libNezhaStore27.dylib"
 codesign --verify --strict "$OUT/libNezhaStore27.dylib"

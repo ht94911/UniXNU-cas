@@ -43,6 +43,28 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
+#include <os/log.h>
+#if __has_include(<mach-o/dyld-interposing.h>)
+#include <mach-o/dyld-interposing.h>
+#else
+#if __has_feature(ptrauth_intrinsics) && __has_include(<ptrauth.h>)
+#include <ptrauth.h>
+#define __NEZHA_INTERPOSE_PTRAUTH(_rep, _orig, _field) \
+    __ptrauth(ptrauth_key_process_independent_code, 1, \
+        __builtin_ptrauth_string_discriminator("DYLD_INTERPOSE" __FILE_NAME__ #_rep #_orig "::" #_field))
+#else
+#define __NEZHA_INTERPOSE_PTRAUTH(_rep, _orig, _field)
+#endif
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+    __attribute__((used)) static struct { \
+        const void *__NEZHA_INTERPOSE_PTRAUTH(_replacement, _replacee, replacement) replacement; \
+        const void *__NEZHA_INTERPOSE_PTRAUTH(_replacement, _replacee, replacee) replacee; \
+    } _interpose_##_replacee __attribute__((section("__DATA,__interpose,interposing"))) = { \
+        (const void *)(unsigned long)&_replacement, \
+        (const void *)(unsigned long)&_replacee \
+    };
+#endif
 
 #include "redwood_anisette_util.h"
 
@@ -77,7 +99,11 @@ static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_needs_kc_compat = false;
+static bool g_needs_fp_ipc_guard = false;
 static bool g_fp_force_probe = false;
+static volatile uint32_t g_kc_downgrade_cnt = 0u;
+static volatile uint32_t g_kc_retry_cnt = 0u;
+static void rw_ensure_proc_flags(void);
 static volatile int g_itunescloudd_all_done = 0;
 static volatile int g_fp_guard_only_all_done = 0;
 
@@ -2135,6 +2161,19 @@ rw_log(const char *fmt, ...)
 			line[n] = '\0';
 		}
 	}
+	{
+		char osbuf[1024];
+		size_t olen = (size_t)n;
+		if (olen >= sizeof(osbuf)) {
+			olen = sizeof(osbuf) - 1u;
+		}
+		memcpy(osbuf, line, olen);
+		while (olen > 0u && (osbuf[olen - 1u] == '\n' || osbuf[olen - 1u] == '\r')) {
+			olen--;
+		}
+		osbuf[olen] = '\0';
+		os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[nezha_store27] %{public}s", osbuf);
+	}
 	fd = rw_open_retry("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd >= 0) {
 		ssize_t wr;
@@ -2284,29 +2323,17 @@ rw_resolve_mshook(void)
 static bool
 rw_fp_daemon_files_present(void)
 {
-	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
-	if (cached != 0) {
-		return cached > 0;
-	}
 	/*
-	 * Check ONLY LaunchDaemon plists: stock read-only APFS still contains
-	 * /usr/sbin/fairplayd.H2 even when launchd has no LaunchDaemon plist to
-	 * register com.apple.fairplayd{,.versioned,.xpc}.
+	 * On nezha iOS 27 (SM8850, no SEP), stock read-only APFS still contains
+	 * /System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist, causing launchd
+	 * to keep com.apple.fairplayd{,.versioned,.xpc} registered while fairplayd.H2
+	 * immediately calls exit(0) in 25ms and throttle-loops every 10s. Every
+	 * synchronous caller (AppStore, appstored, jetpackassetd) hangs indefinitely
+	 * waiting on Mach RPC. Treat native fairplayd as unavailable unless
+	 * RW_FAIRPLAYD_FORCE_PROBE=1 is explicitly set.
 	 */
-	static const char *const k_paths[] = {
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
-	};
-	bool found = false;
-	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
-		if (access(k_paths[i], F_OK) == 0) {
-			found = true;
-			break;
-		}
-	}
-	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
-	return found;
+	__atomic_store_n(&g_fp_disk_cache, -1, __ATOMIC_RELEASE);
+	return false;
 }
 
 static bool
@@ -3254,6 +3281,139 @@ install_fp_ipc_hooks(void)
 		}
 	}
 }
+
+/*
+ * Native arm64e PAC dyld __DATA,__interpose for FairPlay C-IPC short-circuit
+ * (replaces MSHookFunction on nezha where libsubstrate is absent).
+ * Only blocks com.apple.fairplayd{,.versioned,.xpc}; never touches
+ * com.apple.fairplaydeviceidentityd or any other Mach service.
+ */
+extern int bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp);
+extern int bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp,
+    pid_t target_pid, uint64_t flags);
+extern void *xpc_connection_create_mach_service(const char *name, void *targetq, uint64_t flags);
+
+static void
+rw_ensure_xpc_helper_syms(void)
+{
+	static dispatch_once_t xpcOnce;
+	dispatch_once(&xpcOnce, ^{
+		__atomic_store_n(&g_fn_xpc_create,
+		    (rw_xpc_create_anon_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_create"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_ep_create,
+		    (rw_xpc_ep_create_fn_t)dlsym(RTLD_DEFAULT, "xpc_endpoint_create"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_create_from_ep,
+		    (rw_xpc_create_from_ep_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_create_from_endpoint"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_set_tq,
+		    (rw_xpc_set_tq_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_target_queue"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_set_ev,
+		    (rw_xpc_set_ev_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_cancel,
+		    (rw_xpc_void_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_cancel"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_resume,
+		    (rw_xpc_void_fn_t)dlsym(RTLD_DEFAULT, "xpc_connection_resume"), __ATOMIC_RELEASE);
+		__atomic_store_n(&g_fn_xpc_release,
+		    (rw_xpc_void_fn_t)dlsym(RTLD_DEFAULT, "xpc_release"), __ATOMIC_RELEASE);
+	});
+}
+
+#if defined(NEZHA_HAVE_INTERPOSE_BS1) && NEZHA_HAVE_INTERPOSE_BS1
+static int
+interpose_bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp)
+{
+	rw_ensure_proc_flags();
+	if (g_needs_fp_ipc_guard && rw_store_should_short_circuit_bootstrap(true, service_name)) {
+		if (sp != NULL) {
+			*sp = 0u;
+		}
+		uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
+		if (prior < 4u) {
+			rw_log("nezha_store27[%s]: interpose short-circuited bootstrap_look_up(%s) #%u\n",
+			    g_proc, service_name, prior + 1u);
+		}
+		return RW_FP_BOOTSTRAP_UNKNOWN_SERVICE;
+	}
+	return bootstrap_look_up(bp, service_name, sp);
+}
+DYLD_INTERPOSE(interpose_bootstrap_look_up, bootstrap_look_up)
+#endif
+
+#if defined(NEZHA_HAVE_INTERPOSE_BS2) && NEZHA_HAVE_INTERPOSE_BS2
+static int
+interpose_bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp,
+    pid_t target_pid, uint64_t flags)
+{
+	rw_ensure_proc_flags();
+	if (g_needs_fp_ipc_guard && rw_store_should_short_circuit_bootstrap(true, service_name)) {
+		if (sp != NULL) {
+			*sp = 0u;
+		}
+		uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
+		if (prior < 4u) {
+			rw_log("nezha_store27[%s]: interpose short-circuited bootstrap_look_up2(%s) #%u\n",
+			    g_proc, service_name, prior + 1u);
+		}
+		return RW_FP_BOOTSTRAP_UNKNOWN_SERVICE;
+	}
+	return bootstrap_look_up2(bp, service_name, sp, target_pid, flags);
+}
+DYLD_INTERPOSE(interpose_bootstrap_look_up2, bootstrap_look_up2)
+#endif
+
+#if defined(NEZHA_HAVE_INTERPOSE_XPC_MACH) && NEZHA_HAVE_INTERPOSE_XPC_MACH
+static void *
+interpose_xpc_connection_create_mach_service(const char *name, void *targetq, uint64_t flags)
+{
+	rw_ensure_proc_flags();
+	if (t_in_fp_xpc_hook == 0 && g_needs_fp_ipc_guard &&
+	    rw_store_should_short_circuit_bootstrap(true, name)) {
+		rw_ensure_xpc_helper_syms();
+		rw_xpc_create_anon_fn_t fn_create = __atomic_load_n(&g_fn_xpc_create, __ATOMIC_ACQUIRE);
+		rw_xpc_ep_create_fn_t fn_ep = __atomic_load_n(&g_fn_xpc_ep_create, __ATOMIC_ACQUIRE);
+		rw_xpc_create_from_ep_fn_t fn_from_ep = __atomic_load_n(&g_fn_xpc_create_from_ep, __ATOMIC_ACQUIRE);
+		rw_xpc_set_tq_fn_t fn_set_tq = __atomic_load_n(&g_fn_xpc_set_tq, __ATOMIC_ACQUIRE);
+		rw_xpc_set_ev_fn_t fn_set_ev = __atomic_load_n(&g_fn_xpc_set_ev, __ATOMIC_ACQUIRE);
+		rw_xpc_void_fn_t fn_cancel = __atomic_load_n(&g_fn_xpc_cancel, __ATOMIC_ACQUIRE);
+		rw_xpc_void_fn_t fn_resume = __atomic_load_n(&g_fn_xpc_resume, __ATOMIC_ACQUIRE);
+		rw_xpc_void_fn_t fn_release = __atomic_load_n(&g_fn_xpc_release, __ATOMIC_ACQUIRE);
+		if (fn_create != NULL && fn_ep != NULL && fn_from_ep != NULL &&
+		    fn_set_ev != NULL && fn_cancel != NULL && fn_resume != NULL && fn_release != NULL) {
+			static void (^const k_noop_ev)(void *) = ^(void *ev) {
+				(void)ev;
+			};
+			t_in_fp_xpc_hook++;
+			void *client = NULL;
+			void *listener = fn_create(NULL, NULL);
+			if (listener != NULL) {
+				void *ep = fn_ep(listener);
+				if (ep != NULL) {
+					client = fn_from_ep(ep);
+					if (client != NULL && targetq != NULL && fn_set_tq != NULL) {
+						fn_set_tq(client, targetq);
+					}
+					fn_release(ep);
+				}
+				fn_set_ev(listener, (__bridge void *)k_noop_ev);
+				fn_cancel(listener);
+				fn_resume(listener);
+				fn_release(listener);
+			}
+			t_in_fp_xpc_hook--;
+			if (client != NULL) {
+				uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
+				if (prior < 4u) {
+					rw_log("nezha_store27[%s]: interpose short-circuited xpc_mach(%s) #%u\n",
+					    g_proc, name, prior + 1u);
+				}
+				return client;
+			}
+		}
+	}
+	return xpc_connection_create_mach_service(name, targetq, flags);
+}
+DYLD_INTERPOSE(interpose_xpc_connection_create_mach_service, xpc_connection_create_mach_service)
+#endif
+
 
 static void
 install_fp_guard_hooks(void)
@@ -4485,24 +4645,116 @@ rw_adjust_kc_dict(CFDictionaryRef dict)
 	}
 	CFTypeRef ac = CFDictionaryGetValue(dict, kSecAttrAccessControl);
 	CFTypeRef acc = CFDictionaryGetValue(dict, kSecAttrAccessible);
-	if (ac != NULL) {
+	CFTypeRef authCtx = CFDictionaryGetValue(dict, kSecUseAuthenticationContext);
+	bool is_passcode_set = (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
+	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly));
+	if (ac != NULL || authCtx != NULL || is_passcode_set) {
 		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
 		if (copy != NULL) {
-			CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
-			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
-		}
-		return copy;
-	}
-	if (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
-	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly)) {
-		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
-		if (copy != NULL) {
-			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+			if (ac != NULL) {
+				CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+			}
+			if (authCtx != NULL) {
+				CFDictionaryRemoveValue(copy, kSecUseAuthenticationContext);
+			}
+			if (ac != NULL || is_passcode_set) {
+				CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+			}
 		}
 		return copy;
 	}
 	return NULL;
 }
+
+static CFDictionaryRef
+rw_force_cku_kc_dict(CFDictionaryRef dict)
+{
+	if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+		return NULL;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+	if (copy != NULL) {
+		CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+		CFDictionaryRemoveValue(copy, kSecUseAuthenticationContext);
+		CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+	}
+	return copy;
+}
+
+static OSStatus
+interpose_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
+{
+	rw_ensure_proc_flags();
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemAdd(attrs, result);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
+	OSStatus st;
+	if (adj != NULL) {
+		st = SecItemAdd(adj, result);
+		CFRelease(adj);
+		uint32_t prior = __atomic_fetch_add(&g_kc_downgrade_cnt, 1u, __ATOMIC_RELAXED);
+		if (prior < 6u) {
+			rw_log("nezha_store27[%s]: SecItemAdd downgraded -> st=%d (#%u)\n", g_proc, (int)st, prior + 1u);
+		}
+	} else {
+		st = SecItemAdd(attrs, result);
+		if (st == errSecAuthFailed) {
+			CFDictionaryRef forced = rw_force_cku_kc_dict(attrs);
+			if (forced != NULL) {
+				st = SecItemAdd(forced, result);
+				CFRelease(forced);
+				uint32_t prior = __atomic_fetch_add(&g_kc_retry_cnt, 1u, __ATOMIC_RELAXED);
+				if (prior < 6u) {
+					rw_log("nezha_store27[%s]: SecItemAdd -25293 retry(cku) -> st=%d (#%u)\n",
+					    g_proc, (int)st, prior + 1u);
+				}
+			}
+		}
+	}
+	t_in_sec_item--;
+	return st;
+}
+
+static OSStatus
+interpose_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
+{
+	rw_ensure_proc_flags();
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemUpdate(query, attrs);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
+	OSStatus st;
+	if (adj != NULL) {
+		st = SecItemUpdate(query, adj);
+		CFRelease(adj);
+		uint32_t prior = __atomic_fetch_add(&g_kc_downgrade_cnt, 1u, __ATOMIC_RELAXED);
+		if (prior < 6u) {
+			rw_log("nezha_store27[%s]: SecItemUpdate downgraded -> st=%d (#%u)\n", g_proc, (int)st, prior + 1u);
+		}
+	} else {
+		st = SecItemUpdate(query, attrs);
+		if (st == errSecAuthFailed) {
+			CFDictionaryRef forced = rw_force_cku_kc_dict(attrs);
+			if (forced != NULL) {
+				st = SecItemUpdate(query, forced);
+				CFRelease(forced);
+				uint32_t prior = __atomic_fetch_add(&g_kc_retry_cnt, 1u, __ATOMIC_RELAXED);
+				if (prior < 6u) {
+					rw_log("nezha_store27[%s]: SecItemUpdate -25293 retry(cku) -> st=%d (#%u)\n",
+					    g_proc, (int)st, prior + 1u);
+				}
+			}
+		}
+	}
+	t_in_sec_item--;
+	return st;
+}
+
+DYLD_INTERPOSE(interpose_SecItemAdd, SecItemAdd)
+DYLD_INTERPOSE(interpose_SecItemUpdate, SecItemUpdate)
 
 static OSStatus
 hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
@@ -9475,42 +9727,77 @@ install_nezha_installd_sinf_hook(void)
 	}
 }
 
+static void
+rw_ensure_proc_flags(void)
+{
+	static volatile int proc_flags_state = 0; /* 0=init, 1=running, 2=done */
+	if (__atomic_load_n(&proc_flags_state, __ATOMIC_ACQUIRE) == 2) {
+		return;
+	}
+	int expected = 0;
+	if (__atomic_compare_exchange_n(&proc_flags_state, &expected, 1, false,
+	        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		const char *pn = getprogname();
+		if (pn != NULL && *pn != '\0') {
+			strlcpy(g_proc, pn, sizeof(g_proc));
+		}
+		g_store_verbose = rw_store_verbose_enabled(getenv("RW_STORE_VERBOSE"));
+		g_fp_force_probe = rw_store_force_fp_probe_enabled(getenv("RW_FAIRPLAYD_FORCE_PROBE"));
+		g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
+		g_is_appstored = (strcmp(g_proc, "appstored") == 0);
+		g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
+		g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
+		g_is_preferences = rw_proc_is_preferences_only(g_proc);
+		g_is_passd = false;
+		g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
+		g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
+		g_is_akd = (strcmp(g_proc, "akd") == 0);
+		g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
+		g_wants_vfx = false;
+		g_is_store_proc = g_is_appstore || g_is_accountsd ||
+		    strcmp(g_proc, "appstored") == 0 ||
+		    strcmp(g_proc, "amsaccountsd") == 0 ||
+		    strcmp(g_proc, "amsengagementd") == 0 ||
+		    strcmp(g_proc, "storekitd") == 0 ||
+		    strcmp(g_proc, "jetpackassetd") == 0 ||
+		    strcmp(g_proc, "itunesstored") == 0;
+		g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
+		    g_is_preferences || g_is_appstore ||
+		    strcmp(g_proc, "itunesstored") == 0 ||
+		    strcmp(g_proc, "appstored") == 0 ||
+		    strcmp(g_proc, "amsaccountsd") == 0 ||
+		    strcmp(g_proc, "amsengagementd") == 0 ||
+		    strcmp(g_proc, "storekitd") == 0;
+		g_needs_fp_ipc_guard = (!g_fp_force_probe) &&
+		    (g_is_store_proc || g_is_akd || g_is_appleaccountd ||
+		     g_is_preferences || g_is_fp_guard_only);
+		__atomic_store_n(&proc_flags_state, 2, __ATOMIC_RELEASE);
+	} else {
+		while (__atomic_load_n(&proc_flags_state, __ATOMIC_ACQUIRE) != 2) {
+			sched_yield();
+		}
+	}
+}
+
 __attribute__((constructor))
 static void
 redwood_store26_init(void)
 {
 	char hooks_buf[256];
-	const char *pn = getprogname();
-	if (pn != NULL && *pn != '\0') {
-		strlcpy(g_proc, pn, sizeof(g_proc));
-	}
-	g_store_verbose = rw_store_verbose_enabled(getenv("RW_STORE_VERBOSE"));
-	g_fp_force_probe = rw_store_force_fp_probe_enabled(getenv("RW_FAIRPLAYD_FORCE_PROBE"));
+	rw_ensure_proc_flags();
 	rw_store_boot_summary_init(&g_boot_summary);
 	g_storefront = @DEFAULT_STOREFRONT;
 
-	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
-	g_is_appstored = (strcmp(g_proc, "appstored") == 0);
 	if (g_is_appstored) {
 		rw_store_log_reset_on_boot();
 	}
-	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
-	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
-	g_is_preferences = rw_proc_is_preferences_only(g_proc);
-	g_is_passd = rw_proc_is_passd_only(g_proc);
-	g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
-	g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
-	g_is_akd = (strcmp(g_proc, "akd") == 0);
-	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
-	g_wants_vfx = rw_store_proc_wants_vfx(g_proc);
 	if (strcmp(g_proc, "installd") == 0) {
 		install_nezha_installd_sinf_hook();
 		return;
 	}
-	g_is_passd = false;
-	g_wants_vfx = false;
 	if (g_is_mad) {
 		install_mad_hooks();
+		rw_log("nezha_store27[mobileactivationd]: loaded\n");
 		return;
 	}
 	if (g_is_passd) {
@@ -9541,33 +9828,18 @@ redwood_store26_init(void)
 	}
 	if (g_is_preferences) {
 		rw_install_all_objc_hooks();
-		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
-			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-			rw_log("redwood_store[Preferences]: loaded (aa_anisette_only=1 hooks=%s)\n", hooks_buf);
-		}
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		rw_log("nezha_store27[Preferences]: loaded (kc=%d fpipc=%d hooks=%s)\n",
+		    g_needs_kc_compat ? 1 : 0, g_needs_fp_ipc_guard ? 1 : 0, hooks_buf);
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();
 			rw_register_add_image_cb();
 		}
 		return;
 	}
-	g_is_store_proc = g_is_appstore || g_is_accountsd ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0 ||
-	    strcmp(g_proc, "jetpackassetd") == 0 ||
-	    strcmp(g_proc, "itunesstored") == 0;
 	if (rw_store_proc_needs_storefront(g_is_store_proc)) {
 		rw_load_storefront();
 	}
-	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
-	    g_is_appstore ||
-	    strcmp(g_proc, "itunesstored") == 0 ||
-	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0 ||
-	    strcmp(g_proc, "amsengagementd") == 0 ||
-	    strcmp(g_proc, "storekitd") == 0;
 
 	rw_install_all_objc_hooks();
 	if (g_wants_vfx) {
@@ -9575,13 +9847,12 @@ redwood_store26_init(void)
 	}
 	/* nezha iOS 27 K1 (AppleKeyStoreState/securityd) is native; no libsubstrate SecItem hook needed. */
 	install_fp_ipc_hooks();
-	if (rw_store_should_log_boot_banner(g_is_appstored, g_is_appstore, g_store_verbose)) {
-		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-		rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d sf=%s hooks=%s)\n",
-		    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
-		    g_needs_kc_compat ? 1 : 0, g_storefront != nil ? g_storefront.UTF8String : DEFAULT_STOREFRONT,
-		    hooks_buf);
-	}
+	rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+	rw_log("nezha_store27[%s]: loaded (store=%d appstore=%d akd=%d kc=%d fpipc=%d sf=%s hooks=%s)\n",
+	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
+	    g_needs_kc_compat ? 1 : 0, g_needs_fp_ipc_guard ? 1 : 0,
+	    g_storefront != nil ? g_storefront.UTF8String : DEFAULT_STOREFRONT,
+	    hooks_buf);
 	if (!rw_store_hooks_complete_for_proc() || g_wants_vfx) {
 		install_bundle_rehook();
 		rw_register_add_image_cb();
