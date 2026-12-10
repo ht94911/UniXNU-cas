@@ -98,6 +98,7 @@ static bool g_is_itunescloudd = false;
 static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
+static bool g_is_installd = false;
 static bool g_needs_kc_compat = false;
 static bool g_needs_fp_ipc_guard = false;
 static bool g_fp_force_probe = false;
@@ -10138,37 +10139,53 @@ rw_load_storefront(void)
 
 /* ============================================================================
  * PART 3C: nezha iOS 27 Stage 1 installd SINF bypass (strictly scoped to installd)
- * Ignores MIInstallerErrorDomain Code=120 (-42056) and Code=174 (-42057) when
- * installing App Store IPA bundles without SEP FairPlay silicon. Zero network I/O.
+ * Directly short-circuits -[MIExecutableBundle validateSinfWithError:] without
+ * calling into unavailable fairplayd IPC (which otherwise hangs ~18s per binary
+ * and fails with -42184 across app + embedded frameworks/appex). Zero network I/O.
  * ============================================================================ */
 static BOOL (*orig_mi_validate_sinf)(id, SEL, NSError *__autoreleasing *);
+static volatile int g_installd_sinf_hooked = 0;
+static volatile uint32_t g_installd_sinf_log_cnt = 0u;
+
 static BOOL
 hook_mi_validate_sinf(id self, SEL _cmd, NSError *__autoreleasing *error)
 {
-	NSError *localErr = nil;
-	BOOL ok = orig_mi_validate_sinf ? orig_mi_validate_sinf(self, _cmd, &localErr) : NO;
-	if (ok) {
-		if (error) *error = localErr;
-		return YES;
+	if (__atomic_fetch_add(&g_installd_sinf_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		const char *bid = "?";
+		if ([self respondsToSelector:@selector(identifier)]) {
+			id v = ((id (*)(id, SEL))objc_msgSend)(self, @selector(identifier));
+			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+				bid = [(NSString *)v UTF8String];
+			}
+		}
+		rw_log("nezha_store27[installd]: direct SINF validation bypass id=%.96s\n", bid);
 	}
-	if (localErr != nil &&
-	    [localErr.domain isEqualToString:@"MIInstallerErrorDomain"] &&
-	    (localErr.code == 120 || localErr.code == 174)) {
-		rw_log("nezha_store27[installd]: bypassing FairPlay SINF validation error code=%ld\n",
-		    (long)localErr.code);
-		if (error) *error = nil;
-		return YES;
+	if (error) *error = nil;
+	return YES;
+}
+
+static bool
+install_nezha_installd_sinf_hook(void)
+{
+	if (__atomic_load_n(&g_installd_sinf_hooked, __ATOMIC_ACQUIRE) != 0) {
+		return true;
 	}
-	if (error) *error = localErr;
-	return NO;
+	if (rw_hook_method("MIExecutableBundle", "validateSinfWithError:", false,
+	        (IMP)hook_mi_validate_sinf, (IMP *)&orig_mi_validate_sinf)) {
+		__atomic_store_n(&g_installd_sinf_hooked, 1, __ATOMIC_RELEASE);
+		rw_log("nezha_store27[installd]: installed -[MIExecutableBundle validateSinfWithError:]\n");
+		return true;
+	}
+	return false;
 }
 
 static void
-install_nezha_installd_sinf_hook(void)
+nezha_installd_add_image_cb(const struct mach_header *mh, intptr_t slide)
 {
-	if (rw_hook_method("MIExecutableBundle", "validateSinfWithError:", false,
-	        (IMP)hook_mi_validate_sinf, (IMP *)&orig_mi_validate_sinf)) {
-		rw_log("nezha_store27[installd]: installed -[MIExecutableBundle validateSinfWithError:]\n");
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_installd_sinf_hooked, __ATOMIC_ACQUIRE) == 0) {
+		(void)install_nezha_installd_sinf_hook();
 	}
 }
 
@@ -10195,7 +10212,8 @@ rw_ensure_proc_flags(void)
 		g_is_preferences = rw_proc_is_preferences_only(g_proc);
 		g_is_passd = false;
 		g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
-		g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc);
+		g_is_installd = (strcmp(g_proc, "installd") == 0);
+		g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc) || g_is_installd;
 		g_is_akd = (strcmp(g_proc, "akd") == 0);
 		g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 		g_wants_vfx = false;
@@ -10236,8 +10254,13 @@ redwood_store26_init(void)
 	if (g_is_appstored) {
 		rw_store_log_reset_on_boot();
 	}
-	if (strcmp(g_proc, "installd") == 0) {
-		install_nezha_installd_sinf_hook();
+	if (g_is_installd) {
+		install_fp_ipc_hooks();
+		bool ok = install_nezha_installd_sinf_hook();
+		if (!ok) {
+			_dyld_register_func_for_add_image(nezha_installd_add_image_cb);
+		}
+		rw_log("nezha_store27[installd]: loaded (fpipc=1 sinf_hook=%d)\n", ok ? 1 : 0);
 		return;
 	}
 	if (g_is_mad) {
