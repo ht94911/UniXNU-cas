@@ -93,13 +93,16 @@ static kern_return_t my_bootstrap_look_up(mach_port_t bp, const char *service_na
                 mach_port_t p = g_svcs[i].port;
                 mach_port_mod_refs(mach_task_self(), p, MACH_PORT_RIGHT_SEND, 1);
                 *sp = p;
+                fprintf(stderr, "[INPROC] lookup service=%s route=local rc=0\n", service_name);
                 pthread_mutex_unlock(&g_svc_lock);
                 return KERN_SUCCESS;
             }
         }
         pthread_mutex_unlock(&g_svc_lock);
     }
-    return bootstrap_look_up(bp, service_name, sp);
+    kern_return_t kr = bootstrap_look_up(bp, service_name, sp);
+    fprintf(stderr, "[INPROC] lookup service=%s route=system rc=%d\n", service_name ? service_name : "(null)", kr);
+    return kr;
 }
 
 static kern_return_t my_IOServiceGetMatchingServices(mach_port_t mainPort, CFDictionaryRef matching, io_iterator_t *existing) {
@@ -207,6 +210,25 @@ static const char *remap_path(const char *path, char *buf, size_t bufsz) {
     return path;
 }
 
+/* Keep the original result/errno, including calls whose path needs no remap.
+ * Those direct paths were absent from the 007 log and can locate an actual
+ * resource or data-directory failure without changing the component logic. */
+static int fp_file_path(const char *path) {
+    return path && (strstr(path, "CoreFP") || strstr(path, "SC Info") ||
+                    strstr(path, "/fpsd") || strstr(path, "arm64e_enroll"));
+}
+
+static void log_file_result(const char *api, const char *path, const char *mapped,
+                            int result, int saved_errno) {
+    /* The existing worker polls this coordination marker ten times a second. */
+    if (result < 0 && saved_errno == ENOENT && path &&
+        strstr(path, "/arm64e_enroll/go.flag")) return;
+    if (result < 0 || mapped != path || fp_file_path(path))
+        fprintf(stderr, "[INPROC] FS %s path=%s mapped=%s rc=%d errno=%d\n",
+                api, path ? path : "(null)", mapped ? mapped : "(null)",
+                result, result < 0 ? saved_errno : 0);
+}
+
 static int my_open(const char *path, int oflag, ...) {
     mode_t mode = 0;
     if (oflag & O_CREAT) { va_list ap; va_start(ap, oflag); mode = (mode_t)va_arg(ap, int); va_end(ap); }
@@ -214,23 +236,41 @@ static int my_open(const char *path, int oflag, ...) {
     const char *mapped = remap_path(path, buf, sizeof(buf));
     int result = open(mapped, oflag, mode);
     int saved_errno = errno;
-    if (result < 0 && mapped != path)
-        fprintf(stderr, "[INPROC] FS open mapped=1 errno=%d\n", saved_errno);
+    log_file_result("open", path, mapped, result, saved_errno);
     errno = saved_errno;
     return result;
 }
-static int my_stat(const char *path, struct stat *st) { char b[512]; return stat(remap_path(path, b, sizeof(b)), st); }
-static int my_lstat(const char *path, struct stat *st) { char b[512]; return lstat(remap_path(path, b, sizeof(b)), st); }
-static int my_mkdir(const char *path, mode_t m) { char b[512]; return mkdir(remap_path(path, b, sizeof(b)), m); }
-static void *my_dlopen(const char *path, int mode) { char b[512]; return dlopen(remap_path(path, b, sizeof(b)), mode); }
+static int my_stat(const char *path, struct stat *st) {
+    char b[512]; const char *mapped = remap_path(path, b, sizeof(b));
+    int result = stat(mapped, st); int saved_errno = errno;
+    log_file_result("stat", path, mapped, result, saved_errno);
+    errno = saved_errno; return result;
+}
+static int my_lstat(const char *path, struct stat *st) {
+    char b[512]; const char *mapped = remap_path(path, b, sizeof(b));
+    int result = lstat(mapped, st); int saved_errno = errno;
+    log_file_result("lstat", path, mapped, result, saved_errno);
+    errno = saved_errno; return result;
+}
+static int my_mkdir(const char *path, mode_t mode) {
+    char b[512]; const char *mapped = remap_path(path, b, sizeof(b));
+    int result = mkdir(mapped, mode); int saved_errno = errno;
+    log_file_result("mkdir", path, mapped, result, saved_errno);
+    errno = saved_errno; return result;
+}
+static void *my_dlopen(const char *path, int mode) {
+    char b[512]; const char *mapped = remap_path(path, b, sizeof(b));
+    void *result = dlopen(mapped, mode); int saved_errno = errno;
+    log_file_result("dlopen", path, mapped, result ? 0 : -1, saved_errno);
+    errno = saved_errno; return result;
+}
 
 static int my_statfs(const char *path, struct statfs *st) {
     char buf[512];
     const char *mapped = remap_path(path, buf, sizeof(buf));
     int result = statfs(mapped, st);
     int saved_errno = errno;
-    if (mapped != path)
-        fprintf(stderr, "[INPROC] FS statfs mapped=1 rc=%d errno=%d\n", result, result < 0 ? saved_errno : 0);
+    log_file_result("statfs", path, mapped, result, saved_errno);
     errno = saved_errno;
     return result;
 }
@@ -240,8 +280,7 @@ static DIR *my_opendir(const char *path) {
     const char *mapped = remap_path(path, buf, sizeof(buf));
     DIR *result = opendir(mapped);
     int saved_errno = errno;
-    if (mapped != path)
-        fprintf(stderr, "[INPROC] FS opendir mapped=1 rc=%d errno=%d\n", result ? 0 : -1, result ? 0 : saved_errno);
+    log_file_result("opendir", path, mapped, result ? 0 : -1, saved_errno);
     errno = saved_errno;
     return result;
 }

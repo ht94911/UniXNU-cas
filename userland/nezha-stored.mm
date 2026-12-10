@@ -3718,7 +3718,7 @@ handle_lan_enroll_client(int cfd)
 		g_enroll_pid = pid;
 		bool ready = false;
 		for (int i = 0; i < 250; i++) {
-			std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 8192);
+			std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 65536);
 			if (lg.find("READY_FOR_KEYBAG") != std::string::npos) {
 				ready = true;
 				break;
@@ -3731,7 +3731,7 @@ handle_lan_enroll_client(int cfd)
 			usleep(100000);
 		}
 		std::string kb = nezha_read_file_str("/var/containers/Bundle/Application/f.app/arm64e_enroll/kb_tx2.bin", 65536);
-		std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 8192);
+		std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 65536);
 		std::string kb_b64 = kb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)kb.data(), kb.size());
 		std::string resp = "{\"status\":\"" + std::string(ready && !kb.empty() ? "ready" : "error") +
 		    "\",\"pid\":" + std::to_string((int)pid) +
@@ -3780,7 +3780,7 @@ handle_lan_enroll_client(int cfd)
 			usleep(100000);
 		}
 		std::string sidb = nezha_read_file_str("/var/containers/Bundle/Application/f.app/arm64e_enroll/SC Info/SC Info.sidb", 16384);
-		std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 8192);
+		std::string lg = nezha_read_file_str("/var/containers/Bundle/Application/f.app/wait.log", 65536);
 		std::string sidb_b64 = sidb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)sidb.data(), sidb.size());
 		std::string resp = "{\"status\":\"" + std::string(!sidb.empty() ? "ok" : "error") +
 		    "\",\"sidb_len\":" + std::to_string(sidb.size()) +
