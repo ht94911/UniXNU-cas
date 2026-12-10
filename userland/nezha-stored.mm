@@ -3352,7 +3352,7 @@ handle_client(int cfd)
 /* ============================================================================
  * nezha Stage 2 RFC1918-only LAN FairPlay Enrollment & Import Bridge (port 6970)
  * Active ONLY while cred_count == 0 or /private/var/nezha_store/.enroll_lan exists.
- * Strictly rejects non-RFC1918/non-loopback peers and exposes ONLY /v1/fairplay/*.
+ * Strictly rejects non-RFC1918/non-loopback peers and exposes ONLY /v1/fairplay endpoints.
  * ============================================================================ */
 static bool
 nezha_is_rfc1918_or_loopback(uint32_t host_ip)

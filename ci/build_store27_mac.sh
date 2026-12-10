@@ -71,7 +71,6 @@ codesign --verify --strict "$OUT/nezha-stored"
 # 4. Compile nezha-fpdec (pure-C FairPlay cryptid=1 decryptor + in-process libunixnu-ldid resign)
 "$CC" "${COMMON_FLAGS[@]}" -std=c11 -I"$ROOT/userland" \
   "$ROOT/userland/redwood_fpdec.c" \
-  "$ROOT/userland/redwood_fp_f2.c" \
   -o "$OUT/nezha-fpdec"
 
 codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
