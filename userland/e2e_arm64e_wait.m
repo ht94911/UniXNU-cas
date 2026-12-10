@@ -138,6 +138,7 @@ int main(void) {
     void *h_fpd = dlopen("/var/containers/Bundle/Application/f.app/fairplayd_ios_bypass.bundle", RTLD_NOW | RTLD_LOCAL);
     if (!h_fpd) { printf("dlopen fpd err: %s\n", dlerror()); return 1; }
     uintptr_t fpd_base = find_base("fairplayd_ios_bypass.bundle");
+    printf("[WAIT] fpd_base=0x%lx entering fpd_main\n", (unsigned long)fpd_base);
 
     pthread_t wtid;
     pthread_attr_t attr;

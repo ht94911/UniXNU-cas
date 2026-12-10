@@ -87,7 +87,7 @@ targets:         [ arm64e-ios ]
 install-name:    '/usr/lib/system/libxpc.dylib'
 exports:
   - targets:         [ arm64e-ios ]
-    symbols:         [ _bootstrap_look_up, _bootstrap_look_up2, _bootstrap_check_in, _xpc_connection_create_mach_service ]
+    symbols:         [ _bootstrap_look_up, _bootstrap_look_up2, _bootstrap_check_in, _xpc_connection_create_mach_service, _xpc_connection_create, _xpc_connection_set_target_queue, _xpc_get_type, __xpc_type_connection ]
 ...
 EOF
 

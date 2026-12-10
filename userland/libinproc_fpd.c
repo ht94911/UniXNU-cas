@@ -71,6 +71,7 @@ static kern_return_t my_bootstrap_check_in(mach_port_t bp, const char *service_n
     if (kr == KERN_SUCCESS) {
         mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND);
         if (g_svc_cnt < 16) {
+            fprintf(stderr, "[INPROC] bootstrap_check_in(%s) -> port=0x%x\n", service_name ? service_name : "", p);
             strncpy(g_svcs[g_svc_cnt].name, service_name ? service_name : "", 127);
             g_svcs[g_svc_cnt].port = p;
             g_svc_cnt++;
@@ -214,7 +215,35 @@ static int my_lstat(const char *path, struct stat *st) { char b[512]; return lst
 static int my_mkdir(const char *path, mode_t m) { char b[512]; return mkdir(remap_path(path, b, sizeof(b)), m); }
 static void *my_dlopen(const char *path, int mode) { char b[512]; return dlopen(remap_path(path, b, sizeof(b)), mode); }
 
+typedef void *xpc_object_t;
+typedef void *xpc_connection_t;
+typedef void *xpc_type_t;
+typedef void *dispatch_queue_t;
+extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags);
+extern xpc_connection_t xpc_connection_create(const char *name, dispatch_queue_t targetq);
+extern void xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t targetq);
+extern xpc_type_t xpc_get_type(xpc_object_t object);
+extern const char _xpc_type_connection;
+
+static xpc_connection_t my_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags) {
+    fprintf(stderr, "[INPROC] xpc_create_mach_service(%s, flags=0x%llx)\n", name ? name : "(null)", (unsigned long long)flags);
+    if (flags & 1ULL) {
+        return xpc_connection_create(NULL, targetq);
+    }
+    return xpc_connection_create_mach_service(name, targetq, flags);
+}
+
+static void my_xpc_connection_set_target_queue(xpc_connection_t conn, dispatch_queue_t targetq) {
+    if (!conn || xpc_get_type(conn) != (xpc_type_t)&_xpc_type_connection) {
+        fprintf(stderr, "[INPROC] xpc_set_target_queue ignored non-connection %p\n", conn);
+        return;
+    }
+    xpc_connection_set_target_queue(conn, targetq);
+}
+
 DYLD_INTERPOSE(my_ptrace, ptrace)
+DYLD_INTERPOSE(my_xpc_connection_create_mach_service, xpc_connection_create_mach_service)
+DYLD_INTERPOSE(my_xpc_connection_set_target_queue, xpc_connection_set_target_queue)
 DYLD_INTERPOSE(my_bootstrap_check_in, bootstrap_check_in)
 DYLD_INTERPOSE(my_bootstrap_look_up, bootstrap_look_up)
 DYLD_INTERPOSE(my_IOServiceGetMatchingServices, IOServiceGetMatchingServices)
