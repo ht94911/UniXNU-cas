@@ -43,6 +43,8 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <os/log.h>
 #if __has_include(<mach-o/dyld-interposing.h>)
