@@ -54,10 +54,10 @@ static void *worker_thread(void *arg) {
         for (int i = 0; i < 40 && !(is_ready && is_ready()); i++) usleep(100000);
         usleep(400000);
 
-        dlopen("/private/var/containers/Bundle/Application/NezhaFPRelay.app/libmacstub_sd.dylib", RTLD_NOW | RTLD_GLOBAL);
-        void *h_sd = dlopen("/private/var/containers/Bundle/Application/NezhaFPRelay.app/storedownloadd_ios.bundle", RTLD_NOW | RTLD_LOCAL);
-        dlopen("/private/var/containers/Bundle/Application/NezhaFPRelay.app/libmacstub_amp.dylib", RTLD_NOW | RTLD_GLOBAL);
-        void *h_amp = dlopen("/private/var/containers/Bundle/Application/NezhaFPRelay.app/AMPLibraryAgent_ios.bundle", RTLD_NOW | RTLD_LOCAL);
+        dlopen("/var/containers/Bundle/Application/f.app/libmacstub_sd.dylib", RTLD_NOW | RTLD_GLOBAL);
+        void *h_sd = dlopen("/var/containers/Bundle/Application/f.app/storedownloadd_ios.bundle", RTLD_NOW | RTLD_LOCAL);
+        dlopen("/var/containers/Bundle/Application/f.app/libmacstub_amp.dylib", RTLD_NOW | RTLD_GLOBAL);
+        void *h_amp = dlopen("/var/containers/Bundle/Application/f.app/AMPLibraryAgent_ios.bundle", RTLD_NOW | RTLD_LOCAL);
         if (!h_sd || !h_amp) _exit(11);
 
         uintptr_t sd_base = find_base("storedownloadd_ios.bundle");
@@ -78,15 +78,15 @@ static void *worker_thread(void *arg) {
         impkb_t  amp_impkb = (impkb_t)ptrauth_sign_unauthenticated((void *)(amp_base + 0xbcfc0), ptrauth_key_asia, 0);
         impdiv_t amp_impdv = (impdiv_t)ptrauth_sign_unauthenticated((void *)(amp_base + 0xd11d0), ptrauth_key_asia, 0);
 
-        sd_load("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Versions/A/CoreFP");
-        amp_load("/private/var/containers/Bundle/Application/NezhaFPRelay.app/CoreFP.framework/Versions/A/CoreFP");
+        sd_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
+        amp_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
 
         FairPlayHWInfo hw;
         memset(&hw, 0, sizeof(hw));
         hw.IDLength = 6;
         for (int i = 0; i < 6; i++) { unsigned int v = 0; sscanf(mh + i * 2, "%2x", &v); hw.ID[i] = (uint8_t)v; }
 
-        const char *sc_dir = getenv("FP_SC_DIR") ? getenv("FP_SC_DIR") : "/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/SC Info";
+        const char *sc_dir = getenv("FP_SC_DIR") ? getenv("FP_SC_DIR") : "/var/containers/Bundle/Application/f.app/arm64e_enroll/SC Info";
         uint32_t gctx = 0;
         int rc_ctx = sd_ctx(0, &hw, sc_dir, &gctx);
         printf("[WAIT] FPContextCreate rc=%d gctx=0x%x\n", rc_ctx, gctx);
@@ -96,7 +96,7 @@ static void *worker_thread(void *arg) {
         int rc2 = sd_kbsync(gctx, dsid, 0, 2, &kb2, &kb2_len);
         printf("[WAIT] kbsync(tx=2) rc=%d len=%u\n", rc2, kb2_len);
         if (rc2 == 0 && kb2 && kb2_len > 0) {
-            write_bin("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/kb_tx2.bin", kb2, kb2_len);
+            write_bin("/var/containers/Bundle/Application/f.app/arm64e_enroll/kb_tx2.bin", kb2, kb2_len);
             sd_free(kb2);
         }
         printf("READY_FOR_KEYBAG\n");
@@ -104,16 +104,16 @@ static void *worker_thread(void *arg) {
 
         for (int i = 0; i < 2400; i++) {
             struct stat st;
-            if (stat("/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/go.flag", &st) == 0) break;
+            if (stat("/var/containers/Bundle/Application/f.app/arm64e_enroll/go.flag", &st) == 0) break;
             usleep(100000);
         }
 
-        NSData *dv = [NSData dataWithContentsOfFile:@"/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/server_div.bin"];
+        NSData *dv = [NSData dataWithContentsOfFile:@"/var/containers/Bundle/Application/f.app/arm64e_enroll/server_div.bin"];
         if (dv.length > 0) {
             int rc_dv = amp_impdv(gctx, dv.bytes, (uint32_t)dv.length);
             printf("[WAIT] FPImportDiversityBag rc=%d\n", rc_dv);
         }
-        NSData *kb = [NSData dataWithContentsOfFile:@"/private/var/containers/Bundle/Application/NezhaFPRelay.app/arm64e_enroll/server_kb.bin"];
+        NSData *kb = [NSData dataWithContentsOfFile:@"/var/containers/Bundle/Application/f.app/arm64e_enroll/server_kb.bin"];
         if (kb.length > 0) {
             int rc_ik = amp_impkb(gctx, kb.bytes, (uint32_t)kb.length);
             printf("[WAIT] FPImportKeybag rc=%d\n", rc_ik);
@@ -134,8 +134,8 @@ int main(void) {
     signal(SIGALRM, on_alarm);
     alarm(300);
 
-    dlopen("/private/var/containers/Bundle/Application/NezhaFPRelay.app/libfpdstub.dylib", RTLD_NOW | RTLD_GLOBAL);
-    void *h_fpd = dlopen("/private/var/containers/Bundle/Application/NezhaFPRelay.app/fairplayd_ios_bypass.bundle", RTLD_NOW | RTLD_LOCAL);
+    dlopen("/var/containers/Bundle/Application/f.app/libfpdstub.dylib", RTLD_NOW | RTLD_GLOBAL);
+    void *h_fpd = dlopen("/var/containers/Bundle/Application/f.app/fairplayd_ios_bypass.bundle", RTLD_NOW | RTLD_LOCAL);
     if (!h_fpd) { printf("dlopen fpd err: %s\n", dlerror()); return 1; }
     uintptr_t fpd_base = find_base("fairplayd_ios_bypass.bundle");
 
