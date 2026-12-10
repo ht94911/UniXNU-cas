@@ -40,6 +40,11 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/work/logs"
           python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
+      - name: Verify native account readers and exact single retry
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
+          python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
       - name: Build nezha-stored and libNezhaStore27.dylib (arm64e iOS 27.0)
         run: |
           set -euo pipefail

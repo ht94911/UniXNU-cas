@@ -4789,6 +4789,116 @@ hook_acd_kc_update(id self, SEL _cmd, id service, id username, id accessGroup,
 	}
 }
 
+/* BEGIN NEZHA_ACD_READ_COMPAT */
+static volatile uint32_t g_acd_kc_read_public_cnt = 0u;
+static volatile uint32_t g_acd_kc_read_private_cnt = 0u;
+static volatile uint32_t g_acd_kc_read_stderr_cnt = 0u;
+
+static BOOL
+rw_acd_is_read_auth_kc_error(NSError *error)
+{
+	if (error == nil || ![error isKindOfClass:[NSError class]]) {
+		return NO;
+	}
+	long code = (long)error.code;
+	return code == -25293 || code == -25330 || code == -25308;
+}
+
+static void
+rw_acd_kc_read_stderr(const char *path, uint32_t call_count, id result,
+    NSError *first_error, NSError *final_error, BOOL changed,
+    BOOL retried, BOOL retry_changed)
+{
+	if (__atomic_fetch_add(&g_acd_kc_read_stderr_cnt, 1u, __ATOMIC_RELAXED) >= 64u) {
+		return;
+	}
+	BOOL first_valid = [first_error isKindOfClass:[NSError class]];
+	BOOL final_valid = [final_error isKindOfClass:[NSError class]];
+	const char *first_domain = first_valid ? first_error.domain.UTF8String : "none";
+	const char *final_domain = final_valid ? final_error.domain.UTF8String : "none";
+	dprintf(STDERR_FILENO,
+	    "nezha_store27[accountsd]: ACDKeychain read=%s n=%u result=%d "
+	    "first_domain=%.64s first_code=%ld domain=%.64s code=%ld "
+	    "changed=%d retry=%d retry_changed=%d\n",
+	    path, call_count, result != nil ? 1 : 0,
+	    first_domain != NULL ? first_domain : "none",
+	    first_valid ? (long)first_error.code : 0L,
+	    final_domain != NULL ? final_domain : "none",
+	    final_valid ? (long)final_error.code : 0L,
+	    changed ? 1 : 0, retried ? 1 : 0, retry_changed ? 1 : 0);
+}
+
+static id (*orig_acd_kc_password)(id, SEL, id, id, id,
+    NSDictionary *, NSError *__autoreleasing *);
+static id
+hook_acd_kc_password(id self, SEL _cmd, id service, id username,
+    id accessGroup, NSDictionary *options, NSError *__autoreleasing *error)
+{
+	if (orig_acd_kc_password == NULL) {
+		return nil;
+	}
+	BOOL changed = NO;
+	NSDictionary *effective_options = rw_acd_sanitize_kc_options(options, NO, &changed);
+	__autoreleasing NSError *local_error = nil;
+	NSError *__autoreleasing *error_ptr = error != NULL ? error : &local_error;
+	id result = orig_acd_kc_password(self, _cmd, service, username,
+	    accessGroup, effective_options, error_ptr);
+	uint32_t count = __atomic_fetch_add(&g_acd_kc_read_public_cnt, 1u,
+	    __ATOMIC_RELAXED) + 1u;
+	rw_acd_kc_read_stderr("public", count, result, *error_ptr, *error_ptr,
+	    changed, NO, NO);
+	return result;
+}
+
+static id (*orig_acd_kc_password_keybag)(id, SEL, id, id, id, BOOL,
+    NSDictionary *, NSError *__autoreleasing *);
+static id
+hook_acd_kc_password_keybag(id self, SEL _cmd, id service, id username,
+    id accessGroup, BOOL checkInKeybag, NSDictionary *options,
+    NSError *__autoreleasing *error)
+{
+	if (orig_acd_kc_password_keybag == NULL) {
+		return nil;
+	}
+	BOOL changed = NO;
+	NSDictionary *effective_options = rw_acd_sanitize_kc_options(options, NO, &changed);
+	__autoreleasing NSError *local_error = nil;
+	NSError *__autoreleasing *error_ptr = error != NULL ? error : &local_error;
+	id result = orig_acd_kc_password_keybag(self, _cmd, service, username,
+	    accessGroup, checkInKeybag, effective_options, error_ptr);
+	NSError *first_error = *error_ptr;
+	BOOL retried = NO;
+	BOOL retry_changed = NO;
+	if (result == nil && rw_acd_is_read_auth_kc_error(first_error)) {
+		NSDictionary *retry_options = rw_acd_sanitize_kc_options(options, YES, &retry_changed);
+		*error_ptr = nil;
+		retried = YES;
+		result = orig_acd_kc_password_keybag(self, _cmd, service, username,
+		    accessGroup, checkInKeybag, retry_options, error_ptr);
+	}
+	uint32_t count = __atomic_fetch_add(&g_acd_kc_read_private_cnt, 1u,
+	    __ATOMIC_RELAXED) + 1u;
+	rw_acd_kc_read_stderr("private", count, result, first_error, *error_ptr,
+	    changed, retried, retry_changed);
+	return result;
+}
+
+static int
+rw_acd_install_kc_read_hooks(void)
+{
+	int count = 0;
+	count += rw_hook_method("ACDKeychain",
+	    "passwordForServiceName:username:accessGroup:options:error:",
+	    true, (IMP)hook_acd_kc_password, (IMP *)&orig_acd_kc_password) ? 1 : 0;
+	count += rw_hook_method("ACDKeychain",
+	    "_passwordForServiceName:username:accessGroup:checkInKeybag:options:error:",
+	    true, (IMP)hook_acd_kc_password_keybag,
+	    (IMP *)&orig_acd_kc_password_keybag) ? 1 : 0;
+	return count;
+}
+
+/* END NEZHA_ACD_READ_COMPAT */
+
 static void
 install_store_hooks(void)
 {
@@ -4829,6 +4939,7 @@ install_store_hooks(void)
 		kcnt += rw_hook_method("ACDKeychain",
 		    "updateItemForServiceName:username:accessGroup:newValues:options:error:",
 		    true, (IMP)hook_acd_kc_update, (IMP *)&orig_acd_kc_update) ? 1 : 0;
+		kcnt += rw_acd_install_kc_read_hooks();
 		if (kcnt > 0) {
 			done_acd_kc = true;
 			rw_record_boot_hooks(RW_GRP_KC, kcnt);

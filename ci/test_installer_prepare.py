@@ -136,7 +136,8 @@ int main(int argc,char **argv)
 target=args.work/'installer-prepare-test.m'
 target.write_text(headers+production+fixture)
 clang=subprocess.check_output(['xcrun','--sdk','macosx','--find','clang'],text=True).strip()
+sdk=subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
 binary=args.work/'installer-prepare-test'
-subprocess.run([clang,'-O2','-fobjc-arc','-framework','Foundation',str(target),'-o',str(binary)],check=True)
+subprocess.run([clang,'-isysroot',sdk,'-O2','-fobjc-arc','-framework','Foundation',str(target),'-o',str(binary)],check=True)
 subprocess.run([str(binary),str(apps)],check=True,timeout=60)
 
