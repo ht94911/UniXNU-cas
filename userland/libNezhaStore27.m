@@ -45,6 +45,8 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
 #include <sched.h>
 #include <os/log.h>
 #if __has_include(<mach-o/dyld-interposing.h>)
@@ -6795,6 +6797,583 @@ hook_ak_public_aps_token(id self, SEL _cmd)
 	return nil;
 }
 
+/* Source: GIT-LINCC/nx789j-hakios-ios26 0ced619, NAC callback and framing. */
+#define RW_NAC_SIGNER_CONF_PATH       "/private/var/nezha_store/nac_signer.conf"
+#define RW_NAC_SIGNER_CONF_MAX_BYTES  512LL
+#define RW_NAC_SIGNER_CONF_CACHE_MS   5000LL
+#define RW_NAC_SIGNER_MAX_BODY_BYTES  (1024u * 1024u)
+#define RW_NAC_SIGNER_MAX_REPLY_BYTES 32768u
+#define RW_NAC_SIGNER_NONCE_MIN_LEN   8u
+#define RW_NAC_SIGNER_NONCE_MAX_LEN   128u
+
+#define RW_POSIX_MODE_IFMT            0170000u
+#define RW_POSIX_MODE_IFREG           0100000u
+#define RW_POSIX_MODE_IWGRP           0000020u
+#define RW_POSIX_MODE_IROTH           0000004u
+#define RW_POSIX_MODE_IWOTH           0000002u
+
+static inline __attribute__((unused)) bool
+rw_proc_wants_nac_signer_hooks(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool nac_bridge_active)
+{
+	if (nac_bridge_active) {
+		return false;
+	}
+	return rw_aa_should_skip_absinthe(anisette_enabled, has_completion);
+}
+
+static inline __attribute__((unused)) bool
+rw_cache_is_fresh(int64_t cached_at_ms, int64_t now_ms, int64_t ttl_ms)
+{
+	if (cached_at_ms <= 0LL || ttl_ms <= 0LL || now_ms < cached_at_ms) {
+		return false;
+	}
+	return (now_ms - cached_at_ms) < ttl_ms;
+}
+
+typedef struct {
+	bool bridge_enabled;
+	bool diag_enabled;
+	uint16_t port;
+	uint32_t address;
+	char nonce[RW_NAC_SIGNER_NONCE_MAX_LEN + 1u];
+} rw_nac_signer_conf_t;
+
+static inline __attribute__((unused)) bool
+rw_nac_conf_validate_stat(uint32_t st_mode, uint32_t st_uid, int64_t st_size)
+{
+	if ((st_mode & RW_POSIX_MODE_IFMT) != RW_POSIX_MODE_IFREG) {
+		return false;
+	}
+	if (st_uid != 0u) {
+		return false;
+	}
+	if ((st_mode & (RW_POSIX_MODE_IWGRP | RW_POSIX_MODE_IWOTH)) != 0u) {
+		return false;
+	}
+	if (st_size <= 0LL || st_size > RW_NAC_SIGNER_CONF_MAX_BYTES) {
+		return false;
+	}
+	return true;
+}
+
+/* The Nezha host connection uses Wi-Fi; accept an explicitly configured
+ * loopback or RFC1918 IPv4 peer while preserving the upstream nonce protocol. */
+static inline __attribute__((unused)) bool
+rw_nac_parse_endpoint(const char *val, size_t len, uint16_t *port_out, uint32_t *address_out)
+{
+    if (port_out != NULL) *port_out = 0u;
+    if (address_out != NULL) *address_out = 0u;
+    if (val == NULL || port_out == NULL || address_out == NULL || len < 9u || len > 21u) return false;
+    const char *colon = (const char *)memchr(val, ':', len);
+    if (colon == NULL) return false;
+    size_t host_len = (size_t)(colon - val);
+    size_t port_len = len - host_len - 1u;
+    if (host_len == 0u || host_len > 15u || port_len == 0u || port_len > 5u) return false;
+    char host[16];
+    memcpy(host, val, host_len);
+    host[host_len] = '\0';
+    struct in_addr address;
+    if (inet_pton(AF_INET, host, &address) != 1) return false;
+    uint32_t ip = ntohl(address.s_addr);
+    bool local = ip == 0x7f000001u || (ip >> 24) == 10u ||
+        (ip >> 20) == 0xac1u || (ip >> 16) == 0xc0a8u;
+    if (!local) return false;
+    uint32_t port = 0u;
+    for (size_t i = host_len + 1u; i < len; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c < '0' || c > '9') return false;
+        port = port * 10u + (uint32_t)(c - '0');
+    }
+    if (port == 0u || port > 65535u) return false;
+    *port_out = (uint16_t)port;
+    *address_out = address.s_addr;
+    return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_nac_validate_nonce(const char *val, size_t len, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (val == NULL || out == NULL || cap <= RW_NAC_SIGNER_NONCE_MAX_LEN) {
+		return false;
+	}
+	if (len < RW_NAC_SIGNER_NONCE_MIN_LEN || len > RW_NAC_SIGNER_NONCE_MAX_LEN) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		bool ok = (c >= '0' && c <= '9') ||
+		    (c >= 'a' && c <= 'z') ||
+		    (c >= 'A' && c <= 'Z') ||
+		    c == '-' || c == '_' || c == '.';
+		if (!ok) {
+			out[0] = '\0';
+			return false;
+		}
+		out[i] = (char)c;
+	}
+	out[len] = '\0';
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_nac_parse_bool_tok(const char *val, size_t len, bool *out_val)
+{
+	if (val == NULL || out_val == NULL || len == 0u || len > 5u) {
+		return false;
+	}
+	if (len == 1u && val[0] == '1') {
+		*out_val = true;
+		return true;
+	}
+	if (len == 1u && val[0] == '0') {
+		*out_val = false;
+		return true;
+	}
+	char lo[8];
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		lo[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+	}
+	lo[len] = '\0';
+	if (strcmp(lo, "on") == 0 || strcmp(lo, "true") == 0 || strcmp(lo, "yes") == 0) {
+		*out_val = true;
+		return true;
+	}
+	if (strcmp(lo, "off") == 0 || strcmp(lo, "false") == 0 || strcmp(lo, "no") == 0) {
+		*out_val = false;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Parse /private/var/nezha_store/nac_signer.conf:
+ *   Supported key=value lines (comments start with '#', blank lines ignored):
+ *     endpoint=127.0.0.1:<port>
+ *     nonce=<8..128 safe ASCII token>
+ *     diag=0|1|on|off|true|false
+ *     enabled=0|1|on|off|true|false  (optional; defaults to enabled when endpoint+nonce present)
+ *   Also accepts a single-line shorthand: "127.0.0.1:<port> <nonce>"
+ *   Bridge activates ONLY when a valid loopback/RFC1918 IPv4 endpoint AND a valid nonce are both configured
+ *   and enabled is not explicitly false. Any malformed endpoint/nonce disables bridge safely.
+ */
+static inline __attribute__((unused)) bool
+rw_nac_signer_parse_conf(const char *raw, size_t raw_len, rw_nac_signer_conf_t *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (raw == NULL || raw_len == 0u || raw_len > (size_t)RW_NAC_SIGNER_CONF_MAX_BYTES) {
+		return false;
+	}
+	bool has_endpoint = false;
+	bool has_nonce = false;
+	bool explicitly_disabled = false;
+	bool invalid_bridge_field = false;
+	uint16_t parsed_port = 0u;
+	uint32_t parsed_address = 0u;
+	char parsed_nonce[RW_NAC_SIGNER_NONCE_MAX_LEN + 1u];
+	parsed_nonce[0] = '\0';
+
+	size_t pos = 0u;
+	while (pos < raw_len) {
+		size_t line_start = pos;
+		while (pos < raw_len && raw[pos] != '\n') {
+			if (raw[pos] == '\0') {
+				memset(out, 0, sizeof(*out));
+				return false;
+			}
+			pos++;
+		}
+		size_t line_end = pos;
+		if (pos < raw_len && raw[pos] == '\n') {
+			pos++;
+		}
+		if (line_end > line_start && raw[line_end - 1u] == '\r') {
+			line_end--;
+		}
+		while (line_start < line_end && (raw[line_start] == ' ' || raw[line_start] == '\t')) {
+			line_start++;
+		}
+		while (line_end > line_start && (raw[line_end - 1u] == ' ' || raw[line_end - 1u] == '\t')) {
+			line_end--;
+		}
+		if (line_start >= line_end || raw[line_start] == '#') {
+			continue;
+		}
+		const char *line = raw + line_start;
+		size_t llen = line_end - line_start;
+
+		const char *eq = (const char *)memchr(line, '=', llen);
+		if (eq != NULL) {
+			size_t klen = (size_t)(eq - line);
+			while (klen > 0u && (line[klen - 1u] == ' ' || line[klen - 1u] == '\t')) {
+				klen--;
+			}
+			const char *val = eq + 1;
+			size_t vlen = llen - (size_t)(val - line);
+			while (vlen > 0u && (*val == ' ' || *val == '\t')) {
+				val++;
+				vlen--;
+			}
+			while (vlen > 0u && (val[vlen - 1u] == ' ' || val[vlen - 1u] == '\t')) {
+				vlen--;
+			}
+			if (klen == 8u && memcmp(line, "endpoint", 8u) == 0) {
+				if (rw_nac_parse_endpoint(val, vlen, &parsed_port, &parsed_address)) {
+					has_endpoint = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			} else if (klen == 5u && memcmp(line, "nonce", 5u) == 0) {
+				if (rw_nac_validate_nonce(val, vlen, parsed_nonce, sizeof(parsed_nonce))) {
+					has_nonce = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			} else if (klen == 4u && memcmp(line, "diag", 4u) == 0) {
+				bool dv = false;
+				if (rw_nac_parse_bool_tok(val, vlen, &dv)) {
+					out->diag_enabled = dv;
+				}
+			} else if (klen == 7u && memcmp(line, "enabled", 7u) == 0) {
+				bool ev = false;
+				if (rw_nac_parse_bool_tok(val, vlen, &ev)) {
+					if (!ev) {
+						explicitly_disabled = true;
+					}
+				} else {
+					invalid_bridge_field = true;
+				}
+			}
+		} else {
+			/* Shorthand: "127.0.0.1:<port> <nonce>" */
+			size_t sp = 0u;
+			while (sp < llen && line[sp] != ' ' && line[sp] != '\t') {
+				sp++;
+			}
+			if (sp == 0u || sp >= llen) {
+				bool ev = false;
+				if (rw_nac_parse_bool_tok(line, llen, &ev) && !ev) {
+					explicitly_disabled = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+				continue;
+			}
+			size_t nstart = sp;
+			while (nstart < llen && (line[nstart] == ' ' || line[nstart] == '\t')) {
+				nstart++;
+			}
+			if (rw_nac_parse_endpoint(line, sp, &parsed_port, &parsed_address) &&
+			    rw_nac_validate_nonce(line + nstart, llen - nstart, parsed_nonce, sizeof(parsed_nonce))) {
+				has_endpoint = true;
+				has_nonce = true;
+			} else {
+				invalid_bridge_field = true;
+			}
+		}
+	}
+
+	if (!explicitly_disabled && !invalid_bridge_field && has_endpoint && has_nonce) {
+		out->bridge_enabled = true;
+		out->port = parsed_port;
+		out->address = parsed_address;
+		memcpy(out->nonce, parsed_nonce, strlen(parsed_nonce) + 1u);
+	}
+	return out->bridge_enabled || out->diag_enabled;
+}
+
+/*
+ * Stage 1 AAAbsintheSigner diagnostic observer + optional loopback NAC signer bridge
+ * (Preferences / appleaccountd only). Default OFF: activates only when root-owned
+ * /private/var/nezha_store/nac_signer.conf explicitly configures a loopback/RFC1918 endpoint + nonce.
+ * Never logs account identifiers, passwords, nonces, request bodies, or raw signatures.
+ */
+static pthread_mutex_t g_nac_conf_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_conf_cached_at_ms = 0LL;
+static rw_nac_signer_conf_t g_nac_conf_cache;
+static pthread_mutex_t g_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_backoff_state_t g_nac_cb = { 0u, 0LL };
+static uint64_t g_nac_req_seq = 0ULL;
+static uint32_t g_nac_diag_log_cnt = 0;
+
+static void
+rw_read_cached_nac_conf(rw_nac_signer_conf_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	int64_t now_ms = rw_monotonic_ms();
+	pthread_mutex_lock(&g_nac_conf_mu);
+	if (rw_cache_is_fresh(g_nac_conf_cached_at_ms, now_ms, RW_NAC_SIGNER_CONF_CACHE_MS)) {
+		*out = g_nac_conf_cache;
+		pthread_mutex_unlock(&g_nac_conf_mu);
+		return;
+	}
+	pthread_mutex_unlock(&g_nac_conf_mu);
+
+	rw_nac_signer_conf_t parsed;
+	memset(&parsed, 0, sizeof(parsed));
+	int fd = rw_open_retry(RW_NAC_SIGNER_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    rw_nac_conf_validate_stat((uint32_t)st.st_mode, (uint32_t)st.st_uid, (int64_t)st.st_size)) {
+			char raw[RW_NAC_SIGNER_CONF_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_NAC_SIGNER_CONF_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				(void)rw_nac_signer_parse_conf(raw, (size_t)n, &parsed);
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_nac_conf_mu);
+	g_nac_conf_cached_at_ms = now_ms;
+	g_nac_conf_cache = parsed;
+	*out = parsed;
+	pthread_mutex_unlock(&g_nac_conf_mu);
+}
+
+static bool
+rw_nac_read_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nr = read(fd, p + off, len - off);
+		if (nr < 0 && errno == EINTR) {
+			continue;
+		}
+		if (nr <= 0) {
+			return false;
+		}
+		off += (size_t)nr;
+	}
+	return true;
+}
+
+static bool
+rw_nac_write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nw = write(fd, p + off, len - off);
+		if (nw < 0 && errno == EINTR) {
+			continue;
+		}
+		if (nw <= 0) {
+			return false;
+		}
+		off += (size_t)nw;
+	}
+	return true;
+}
+
+static NSData *
+rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
+{
+	if (conf == NULL || !conf->bridge_enabled || conf->port == 0u || conf->nonce[0] == '\0' ||
+	    body == nil || body.length == 0u || body.length > RW_NAC_SIGNER_MAX_BODY_BYTES) {
+		return nil;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return nil;
+	}
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return nil;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(conf->port);
+	addr.sin_addr.s_addr = conf->address;
+
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return nil;
+		}
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
+		int pr;
+		do {
+			pr = poll(&pfd, 1, 2000);
+		} while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return nil;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) {
+		close(fd);
+		return nil;
+	}
+	struct timeval snd_tv = { 4, 0 };
+	struct timeval rcv_tv = { 8, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+
+	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
+	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
+	NSString *bodyEnc = [body base64EncodedStringWithOptions:0];
+	if (nonceStr == nil || bodyEnc == nil) {
+		close(fd);
+		return nil;
+	}
+	NSDictionary *reqObj = @{
+		@"op": @"nac-sign",
+		@"nonce": nonceStr,
+		@"request": @(req_id),
+		@"body": bodyEnc,
+	};
+	NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
+	if (wireReq == nil || wireReq.length == 0u || wireReq.length > 1500000u) {
+		close(fd);
+		return nil;
+	}
+	uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
+	if (!rw_nac_write_all(fd, &reqLenNet, sizeof(reqLenNet)) ||
+	    !rw_nac_write_all(fd, wireReq.bytes, wireReq.length)) {
+		close(fd);
+		return nil;
+	}
+
+	uint32_t repLenNet = 0u;
+	if (!rw_nac_read_all(fd, &repLenNet, sizeof(repLenNet))) {
+		close(fd);
+		return nil;
+	}
+	uint32_t repLen = ntohl(repLenNet);
+	if (repLen == 0u || repLen > RW_NAC_SIGNER_MAX_REPLY_BYTES) {
+		close(fd);
+		return nil;
+	}
+	NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
+	if (wireRep == nil || !rw_nac_read_all(fd, wireRep.mutableBytes, repLen)) {
+		close(fd);
+		return nil;
+	}
+	close(fd);
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return nil;
+	}
+	NSDictionary *rep = (NSDictionary *)parsed;
+	id repNonce = rep[@"nonce"];
+	id repReq = rep[@"request"];
+	id repSig = rep[@"signature"];
+	if (![repNonce isKindOfClass:[NSString class]] || ![(NSString *)repNonce isEqualToString:nonceStr] ||
+	    ![repReq isKindOfClass:[NSNumber class]] || [(NSNumber *)repReq unsignedLongLongValue] != req_id ||
+	    ![repSig isKindOfClass:[NSString class]] || [(NSString *)repSig length] == 0u) {
+		return nil;
+	}
+	NSData *outSig = [[NSData alloc] initWithBase64EncodedString:(NSString *)repSig options:0];
+	if (outSig == nil || outSig.length == 0u || outSig.length > 16384u) {
+		return nil;
+	}
+	return outSig;
+}
+
+static void (*orig_aa_absinthe_signer_sig)(id, SEL, NSData *, void (^)(NSData *, NSError *));
+static void
+hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *))
+{
+	void (*orig_fn)(id, SEL, NSData *, void (^)(NSData *, NSError *)) =
+	    __atomic_load_n(&orig_aa_absinthe_signer_sig, __ATOMIC_ACQUIRE);
+	rw_nac_signer_conf_t conf;
+	rw_read_cached_nac_conf(&conf);
+	bool diag = conf.diag_enabled || g_store_verbose;
+	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
+
+	if (conf.bridge_enabled && completion != nil &&
+	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= RW_NAC_SIGNER_MAX_BODY_BYTES &&
+	    !rw_cb_is_open(&g_nac_cb_mu, &g_nac_cb)) {
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		NSData *bodyCopy = [data copy];
+		rw_nac_signer_conf_t confCopy = conf;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			@autoreleasepool {
+				NSData *outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
+				if (outSig != nil) {
+					rw_cb_ok(&g_nac_cb_mu, &g_nac_cb);
+					if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+						rw_log("nezha_store27[%s]: AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
+						    g_proc, in_len, (unsigned long)outSig.length);
+					}
+					cb(outSig, nil);
+					return;
+				}
+				rw_cb_fail(&g_nac_cb_mu, &g_nac_cb, 2000LL, 15000LL);
+				if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("nezha_store27[%s]: AAAbsintheSigner bridge unavailable/timeout -> orig fallback (in_len=%zu)\n",
+					    g_proc, in_len);
+				}
+				if (orig_fn != NULL) {
+					orig_fn(self, _cmd, bodyCopy, cb);
+				} else {
+					cb(nil, nil);
+				}
+			}
+		});
+		return;
+	}
+
+	if (diag && completion != nil && orig_fn != NULL) {
+		void (^orig_cb)(NSData *, NSError *) = [completion copy];
+		orig_fn(self, _cmd, data, ^(NSData *sigOut, NSError *errOut) {
+			if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				const char *edom = (errOut != nil && errOut.domain != nil && errOut.domain.UTF8String != NULL)
+				    ? errOut.domain.UTF8String : "none";
+				long ecode = errOut != nil ? (long)errOut.code : 0L;
+				unsigned long slen = [sigOut isKindOfClass:[NSData class]] ? (unsigned long)sigOut.length : 0UL;
+				rw_log("nezha_store27[%s]: AAAbsintheSigner orig done (in_len=%zu sig_len=%lu err=%s:%ld)\n",
+				    g_proc, in_len, slen, edom, ecode);
+			}
+			orig_cb(sigOut, errOut);
+		});
+		return;
+	}
+
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, data, completion);
+	}
+}
+
 /*
  * AppleAccount (Preferences / appleaccountd / accountsd):
  * 23G90 -[AADeviceProvisioningSession deviceProvisioningInfo] (0x1b953417c) calls static
@@ -6854,7 +7433,13 @@ static uint32_t g_aa_absinthe_log_cnt = 0;
 static void
 hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
 {
-	if (rw_aa_should_skip_absinthe(rw_anisette_configured_url() != nil, completion != nil)) {
+	bool nac_bridge_active = false;
+	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
+		rw_nac_signer_conf_t nac_conf;
+		rw_read_cached_nac_conf(&nac_conf);
+		nac_bridge_active = nac_conf.bridge_enabled;
+	}
+	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
 		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("redwood_store[%s]: AAURLSessionContext skip local Absinthe (omit X-MMe-Nas-E)\n",
 			    g_proc);
@@ -7006,6 +7591,7 @@ install_anisette_hooks(void)
 	static bool done_akd_aps = false;
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
+	static bool done_aa_nac = false;
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
@@ -7049,6 +7635,16 @@ install_anisette_hooks(void)
 				done_aa_login_diag = true;
 				rw_log("nezha_store27[Preferences]: AALoginAccountResponse/Request diag armed (%d)\n", dcnt);
 			}
+		}
+	}
+
+	if (rw_proc_wants_nac_signer_hooks(g_proc) && !done_aa_nac &&
+	    objc_getClass("AAAbsintheSigner") != Nil) {
+		if (rw_hook_method("AAAbsintheSigner", "signatureForData:completion:", false,
+		        (IMP)hook_aa_absinthe_signer_sig, (IMP *)&orig_aa_absinthe_signer_sig)) {
+			done_aa_nac = true;
+			rw_record_boot_hooks(RW_GRP_AA, 1);
+			rw_log("nezha_store27[%s]: AAAbsintheSigner native bridge armed\n", g_proc);
 		}
 	}
 
