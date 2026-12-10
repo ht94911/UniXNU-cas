@@ -54,10 +54,15 @@ static void *worker_thread(void *arg) {
         for (int i = 0; i < 40 && !(is_ready && is_ready()); i++) usleep(100000);
         usleep(400000);
 
-        dlopen("/var/containers/Bundle/Application/f.app/libmacstub_sd.dylib", RTLD_NOW | RTLD_GLOBAL);
+        void *h_sdstub = dlopen("/var/containers/Bundle/Application/f.app/libmacstub_sd.dylib", RTLD_NOW | RTLD_GLOBAL);
+        if (!h_sdstub) printf("[WAIT] sdstub err: %s\n", dlerror());
         void *h_sd = dlopen("/var/containers/Bundle/Application/f.app/storedownloadd_ios.bundle", RTLD_NOW | RTLD_LOCAL);
-        dlopen("/var/containers/Bundle/Application/f.app/libmacstub_amp.dylib", RTLD_NOW | RTLD_GLOBAL);
+        if (!h_sd) printf("[WAIT] sd err: %s\n", dlerror());
+        void *h_ampstub = dlopen("/var/containers/Bundle/Application/f.app/libmacstub_amp.dylib", RTLD_NOW | RTLD_GLOBAL);
+        if (!h_ampstub) printf("[WAIT] ampstub err: %s\n", dlerror());
         void *h_amp = dlopen("/var/containers/Bundle/Application/f.app/AMPLibraryAgent_ios.bundle", RTLD_NOW | RTLD_LOCAL);
+        if (!h_amp) printf("[WAIT] amp err: %s\n", dlerror());
+        fflush(stdout);
         if (!h_sd || !h_amp) _exit(11);
 
         uintptr_t sd_base = find_base("storedownloadd_ios.bundle");
@@ -78,8 +83,9 @@ static void *worker_thread(void *arg) {
         impkb_t  amp_impkb = (impkb_t)ptrauth_sign_unauthenticated((void *)(amp_base + 0xbcfc0), ptrauth_key_asia, 0);
         impdiv_t amp_impdv = (impdiv_t)ptrauth_sign_unauthenticated((void *)(amp_base + 0xd11d0), ptrauth_key_asia, 0);
 
-        sd_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
-        amp_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
+        int r_sl = sd_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
+        int r_al = amp_load("/var/containers/Bundle/Application/f.app/CoreFP.framework/Versions/A/CoreFP");
+        printf("[WAIT] sd_load=%d amp_load=%d\n", r_sl, r_al); fflush(stdout);
 
         FairPlayHWInfo hw;
         memset(&hw, 0, sizeof(hw));
