@@ -6,6 +6,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -208,12 +211,40 @@ static int my_open(const char *path, int oflag, ...) {
     mode_t mode = 0;
     if (oflag & O_CREAT) { va_list ap; va_start(ap, oflag); mode = (mode_t)va_arg(ap, int); va_end(ap); }
     char buf[512];
-    return open(remap_path(path, buf, sizeof(buf)), oflag, mode);
+    const char *mapped = remap_path(path, buf, sizeof(buf));
+    int result = open(mapped, oflag, mode);
+    int saved_errno = errno;
+    if (result < 0 && mapped != path)
+        fprintf(stderr, "[INPROC] FS open mapped=1 errno=%d\n", saved_errno);
+    errno = saved_errno;
+    return result;
 }
 static int my_stat(const char *path, struct stat *st) { char b[512]; return stat(remap_path(path, b, sizeof(b)), st); }
 static int my_lstat(const char *path, struct stat *st) { char b[512]; return lstat(remap_path(path, b, sizeof(b)), st); }
 static int my_mkdir(const char *path, mode_t m) { char b[512]; return mkdir(remap_path(path, b, sizeof(b)), m); }
 static void *my_dlopen(const char *path, int mode) { char b[512]; return dlopen(remap_path(path, b, sizeof(b)), mode); }
+
+static int my_statfs(const char *path, struct statfs *st) {
+    char buf[512];
+    const char *mapped = remap_path(path, buf, sizeof(buf));
+    int result = statfs(mapped, st);
+    int saved_errno = errno;
+    if (mapped != path)
+        fprintf(stderr, "[INPROC] FS statfs mapped=1 rc=%d errno=%d\n", result, result < 0 ? saved_errno : 0);
+    errno = saved_errno;
+    return result;
+}
+
+static DIR *my_opendir(const char *path) {
+    char buf[512];
+    const char *mapped = remap_path(path, buf, sizeof(buf));
+    DIR *result = opendir(mapped);
+    int saved_errno = errno;
+    if (mapped != path)
+        fprintf(stderr, "[INPROC] FS opendir mapped=1 rc=%d errno=%d\n", result ? 0 : -1, result ? 0 : saved_errno);
+    errno = saved_errno;
+    return result;
+}
 
 typedef void *xpc_object_t;
 typedef void *xpc_connection_t;
@@ -256,5 +287,7 @@ DYLD_INTERPOSE(my_IOConnectCallStructMethod, IOConnectCallStructMethod)
 DYLD_INTERPOSE(my_open, open)
 DYLD_INTERPOSE(my_stat, stat)
 DYLD_INTERPOSE(my_lstat, lstat)
+DYLD_INTERPOSE(my_statfs, statfs)
+DYLD_INTERPOSE(my_opendir, opendir)
 DYLD_INTERPOSE(my_mkdir, mkdir)
 DYLD_INTERPOSE(my_dlopen, dlopen)
