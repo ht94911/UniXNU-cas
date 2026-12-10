@@ -29,11 +29,12 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
-      - name: Install host build tools
+      - name: Verify preinstalled host tools (skip slow brew)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
-          brew install cmake ninja openssl@3 > "$RUNNER_TEMP/ios27/setup-logs/brew.log" 2>&1
+          which cmake make openssl
+          cmake --version
       - name: Build nezha-stored and libNezhaStore27.dylib (arm64e iOS 27.0)
         run: |
           set -euo pipefail
@@ -43,7 +44,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          export PATH="/usr/local/opt/openssl@3/bin:/opt/homebrew/opt/openssl@3/bin:$PATH"
           python3 task/ci/native.py collect --framework task --work "$RUNNER_TEMP/ios27/work" --sealed "$RUNNER_TEMP/ios27/sealed"
       - name: Upload only the encrypted artifact
         if: always()
