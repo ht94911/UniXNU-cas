@@ -3535,7 +3535,7 @@ handle_lan_enroll_client(int cfd)
 		}
 		int fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
 		if (fd < 0) {
-			send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"open_failed\"}");
+			char eb[256]; int e = errno; snprintf(eb, sizeof(eb), "{\"error\":\"open_failed\",\"errno\":%d,\"detail\":\"%s\"}", e, strerror(e)); send_http_json(cfd, 500, "Internal Server Error", eb);
 			close(cfd);
 			return;
 		}
