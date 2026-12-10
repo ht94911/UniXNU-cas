@@ -441,7 +441,7 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 #define RW_FPDEC_CRED_DIR_DEFAULT    "/private/var/nezha_store/fairplay"
 #define RW_FPDEC_APPS_ROOT_DEFAULT   "/private/var/containers/Bundle/Application"
 #define RW_FPDEC_BIN_DEFAULT         "/usr/libexec/nezha-fpdec"
-#define RW_FPDEC_LDID_DEFAULT        "/var/jb/usr/bin/ldid"
+#define RW_FPDEC_LDID_DEFAULT        "/usr/lib/libunixnu-ldid.dylib"
 #define RW_FPDEC_LOG_PATH_DEFAULT    "/var/log/redwood_fpdec.log"
 #define RW_FPDEC_DEBOUNCE_MS         1500u
 #define RW_FPDEC_MAX_DEBOUNCE_MS     10000u
@@ -3348,6 +3348,471 @@ handle_client(int cfd)
 	}
 }
 
+
+/* ============================================================================
+ * nezha Stage 2 RFC1918-only LAN FairPlay Enrollment & Import Bridge (port 6970)
+ * Active ONLY while cred_count == 0 or /private/var/nezha_store/.enroll_lan exists.
+ * Strictly rejects non-RFC1918/non-loopback peers and exposes ONLY /v1/fairplay/*.
+ * ============================================================================ */
+static bool
+nezha_is_rfc1918_or_loopback(uint32_t host_ip)
+{
+	uint8_t a = (uint8_t)(host_ip >> 24);
+	uint8_t b = (uint8_t)((host_ip >> 16) & 0xffu);
+	if (a == 127u) return true;
+	if (a == 10u) return true;
+	if (a == 172u && b >= 16u && b <= 31u) return true;
+	if (a == 192u && b == 168u) return true;
+	return false;
+}
+
+static void
+nezha_mkdir_p(const char *path, mode_t mode)
+{
+	char tmp[512];
+	size_t len = strlcpy(tmp, path, sizeof(tmp));
+	if (len == 0 || len >= sizeof(tmp)) return;
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(tmp, mode);
+			*p = '/';
+		}
+	}
+	(void)mkdir(tmp, mode);
+}
+
+static bool
+nezha_url_param(const char *path, const char *key, std::string &out)
+{
+	out.clear();
+	const char *q = strchr(path, '?');
+	if (!q) return false;
+	q++;
+	size_t klen = strlen(key);
+	while (*q) {
+		const char *amp = strchr(q, '&');
+		size_t plen = amp ? (size_t)(amp - q) : strlen(q);
+		if (plen > klen + 1u && strncmp(q, key, klen) == 0 && q[klen] == '=') {
+			out.assign(q + klen + 1u, plen - klen - 1u);
+			return true;
+		}
+		if (!amp) break;
+		q = amp + 1;
+	}
+	return false;
+}
+
+static std::string
+nezha_b64_encode(const uint8_t *buf, size_t len)
+{
+	@autoreleasepool {
+		NSData *d = [NSData dataWithBytes:buf length:len];
+		NSString *s = [d base64EncodedStringWithOptions:0];
+		return s ? std::string(s.UTF8String) : std::string();
+	}
+}
+
+static bool
+nezha_b64_decode(const std::string &s, std::vector<uint8_t> &out)
+{
+	out.clear();
+	@autoreleasepool {
+		NSString *ns = [NSString stringWithUTF8String:s.c_str()];
+		if (!ns) return false;
+		NSData *d = [[NSData alloc] initWithBase64EncodedString:ns options:NSDataBase64DecodingIgnoreUnknownCharacters];
+		if (!d) return false;
+		const uint8_t *p = (const uint8_t *)d.bytes;
+		out.assign(p, p + d.length);
+		return true;
+	}
+}
+
+static std::string
+nezha_read_file_str(const char *path, size_t max_bytes)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return std::string();
+	std::string out;
+	char buf[4096];
+	while (out.size() < max_bytes) {
+		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n <= 0) break;
+		size_t take = (size_t)n;
+		if (out.size() + take > max_bytes) take = max_bytes - out.size();
+		out.append(buf, take);
+	}
+	close(fd);
+	return out;
+}
+
+static pid_t g_enroll_pid = -1;
+
+static void
+handle_lan_enroll_client(int cfd)
+{
+	struct timeval tv = { 30, 0 };
+	(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	/* Read HTTP headers up to 8 KiB */
+	std::string hdrs;
+	hdrs.reserve(1024);
+	size_t hdr_end = std::string::npos;
+	char buf[4096];
+	while (hdrs.size() < 8192u) {
+		ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+		if (n <= 0) { close(cfd); return; }
+		hdrs.append(buf, (size_t)n);
+		size_t pos = hdrs.find("\r\n\r\n");
+		if (pos != std::string::npos) {
+			hdr_end = pos + 4u;
+			break;
+		}
+	}
+	if (hdr_end == std::string::npos) {
+		send_http_json(cfd, 400, "Bad Request", "{\"error\":\"bad_headers\"}");
+		close(cfd);
+		return;
+	}
+
+	size_t rl_end = hdrs.find("\r\n");
+	std::string rl = hdrs.substr(0, rl_end);
+	size_t sp1 = rl.find(' ');
+	size_t sp2 = (sp1 != std::string::npos) ? rl.find(' ', sp1 + 1u) : std::string::npos;
+	if (sp1 == std::string::npos || sp2 == std::string::npos) {
+		send_http_json(cfd, 400, "Bad Request", "{\"error\":\"bad_request_line\"}");
+		close(cfd);
+		return;
+	}
+	std::string method = rl.substr(0, sp1);
+	std::string full_path = rl.substr(sp1 + 1u, sp2 - sp1 - 1u);
+
+	/* Parse Content-Length (allow up to 48 MiB for streaming upload) */
+	size_t content_len = 0u;
+	{
+		std::string hlow = hdrs.substr(0, hdr_end);
+		for (char &c : hlow) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		size_t clp = hlow.find("\r\ncontent-length:");
+		if (clp != std::string::npos) {
+			const char *v = hlow.c_str() + clp + 17u;
+			while (*v == ' ' || *v == '\t') v++;
+			content_len = (size_t)strtoull(v, NULL, 10);
+		}
+	}
+	if (content_len > 48u * 1024u * 1024u) {
+		send_http_json(cfd, 413, "Payload Too Large", "{\"error\":\"too_large\"}");
+		close(cfd);
+		return;
+	}
+
+	const uint8_t *initial_body = (const uint8_t *)hdrs.data() + hdr_end;
+	size_t initial_len = hdrs.size() - hdr_end;
+	if (initial_len > content_len) initial_len = content_len;
+
+	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/status")) {
+		send_http_json(cfd, 200, "OK", g_fpdec.build_status_json());
+		close(cfd);
+		return;
+	}
+	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/scan")) {
+		send_http_json(cfd, 200, "OK", g_fpdec.run_scan_sync("lan_http"));
+		close(cfd);
+		return;
+	}
+	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/enroll/upload")) {
+		std::string rel;
+		if (!nezha_url_param(full_path.c_str(), "path", rel) || rel.empty() ||
+		    rel[0] == '/' || rel.find("..") != std::string::npos || rel.size() > 180u) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_relpath\"}");
+			close(cfd);
+			return;
+		}
+		std::string dst = "/tmp/fp_test/" + rel;
+		size_t sl = dst.rfind('/');
+		if (sl != std::string::npos) {
+			nezha_mkdir_p(dst.substr(0, sl).c_str(), 0755);
+		}
+		int fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+		if (fd < 0) {
+			send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"open_failed\"}");
+			close(cfd);
+			return;
+		}
+		size_t written = 0u;
+		if (initial_len > 0u) {
+			ssize_t w = write(fd, initial_body, initial_len);
+			if (w > 0) written += (size_t)w;
+		}
+		uint8_t sbuf[65536];
+		while (written < content_len) {
+			size_t want = content_len - written;
+			if (want > sizeof(sbuf)) want = sizeof(sbuf);
+			ssize_t n = recv(cfd, sbuf, want, 0);
+			if (n <= 0) break;
+			size_t off = 0u;
+			while (off < (size_t)n) {
+				ssize_t w = write(fd, sbuf + off, (size_t)n - off);
+				if (w <= 0) { close(fd); send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"write_failed\"}"); close(cfd); return; }
+				off += (size_t)w;
+			}
+			written += (size_t)n;
+		}
+		close(fd);
+		(void)chmod(dst.c_str(), 0755);
+		char out[320];
+		snprintf(out, sizeof(out), "{\"status\":\"ok\",\"path\":\"%s\",\"bytes\":%zu,\"expected\":%zu}",
+		    rw_json_escape(dst).c_str(), written, content_len);
+		send_http_json(cfd, written == content_len ? 200 : 400, written == content_len ? "OK" : "Bad Request", out);
+		close(cfd);
+		return;
+	}
+
+	/* Read small body (<= 2 MiB) for start / finish / import */
+	std::vector<uint8_t> body;
+	if (content_len <= 2u * 1024u * 1024u) {
+		body.reserve(content_len);
+		body.insert(body.end(), initial_body, initial_body + initial_len);
+		uint8_t sbuf[8192];
+		while (body.size() < content_len) {
+			size_t want = content_len - body.size();
+			if (want > sizeof(sbuf)) want = sizeof(sbuf);
+			ssize_t n = recv(cfd, sbuf, want, 0);
+			if (n <= 0) break;
+			body.insert(body.end(), sbuf, sbuf + n);
+		}
+	}
+
+	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/enroll/start")) {
+		std::string mac, dsid, uuid, serial;
+		(void)nezha_url_param(full_path.c_str(), "mac", mac);
+		(void)nezha_url_param(full_path.c_str(), "dsid", dsid);
+		(void)nezha_url_param(full_path.c_str(), "uuid", uuid);
+		(void)nezha_url_param(full_path.c_str(), "serial", serial);
+		if (mac.size() != 12u || dsid.empty()) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"need_mac_and_dsid\"}");
+			close(cfd);
+			return;
+		}
+		if (g_enroll_pid > 0) {
+			(void)kill(g_enroll_pid, SIGKILL);
+			int st = 0;
+			(void)waitpid(g_enroll_pid, &st, WNOHANG);
+			g_enroll_pid = -1;
+		}
+		nezha_mkdir_p("/tmp/fp_test/arm64e_enroll/SC Info", 0755);
+		nezha_mkdir_p("/tmp/fp_test/CoreFP.framework/Versions/A", 0755);
+		nezha_mkdir_p("/tmp/fp_test/CoreFP.framework/Resources", 0755);
+		(void)unlink("/tmp/fp_test/arm64e_enroll/kb_tx2.bin");
+		(void)unlink("/tmp/fp_test/arm64e_enroll/go.flag");
+		(void)unlink("/tmp/fp_test/arm64e_enroll/server_div.bin");
+		(void)unlink("/tmp/fp_test/arm64e_enroll/server_kb.bin");
+		(void)unlink("/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb");
+		(void)unlink("/tmp/fp_test/wait.log");
+		/* Ensure CoreFP framework symlink / copy points to CoreFP_ios.dylib */
+		(void)unlink("/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP");
+		(void)symlink("/tmp/fp_test/CoreFP_ios.dylib", "/tmp/fp_test/CoreFP.framework/Versions/A/CoreFP");
+		(void)unlink("/tmp/fp_test/CoreFP.framework/Resources/CoreFP.icxs");
+		(void)symlink("/tmp/fp_test/CoreFP.icxs", "/tmp/fp_test/CoreFP.framework/Resources/CoreFP.icxs");
+
+		int logfd = open("/tmp/fp_test/wait.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		if (logfd >= 0) {
+			posix_spawn_file_actions_adddup2(&fa, logfd, STDOUT_FILENO);
+			posix_spawn_file_actions_adddup2(&fa, logfd, STDERR_FILENO);
+		}
+		std::string e_root = "FP_FPSD_ROOT=/tmp/fp_test/arm64e_enroll";
+		std::string e_mac = "FP_MAC_HEX=" + mac;
+		std::string e_dsid = "FP_DSID=" + dsid;
+		std::string e_uuid = "FP_UUID=" + (uuid.empty() ? std::string("00000000-0000-0000-0000-000000000000") : uuid);
+		std::string e_ser = "FP_SERIAL=" + (serial.empty() ? std::string("C02000000000") : serial);
+		char *envp[7] = {
+			(char *)"PATH=/usr/libexec:/usr/bin:/bin",
+			(char *)e_root.c_str(),
+			(char *)e_mac.c_str(),
+			(char *)e_dsid.c_str(),
+			(char *)e_uuid.c_str(),
+			(char *)e_ser.c_str(),
+			NULL,
+		};
+		char *argv_w[2] = { (char *)"/usr/libexec/e2e_arm64e_wait", NULL };
+		pid_t pid = -1;
+		int sp = posix_spawn(&pid, "/usr/libexec/e2e_arm64e_wait", &fa, NULL, argv_w, envp);
+		posix_spawn_file_actions_destroy(&fa);
+		if (logfd >= 0) close(logfd);
+		if (sp != 0 || pid <= 0) {
+			char out[192];
+			snprintf(out, sizeof(out), "{\"status\":\"error\",\"error\":\"spawn_failed\",\"errno\":%d}", sp);
+			send_http_json(cfd, 500, "Internal Server Error", out);
+			close(cfd);
+			return;
+		}
+		g_enroll_pid = pid;
+		bool ready = false;
+		for (int i = 0; i < 250; i++) {
+			std::string lg = nezha_read_file_str("/tmp/fp_test/wait.log", 8192);
+			if (lg.find("READY_FOR_KEYBAG") != std::string::npos) {
+				ready = true;
+				break;
+			}
+			int st = 0;
+			if (waitpid(pid, &st, WNOHANG) == pid) {
+				g_enroll_pid = -1;
+				break;
+			}
+			usleep(100000);
+		}
+		std::string kb = nezha_read_file_str("/tmp/fp_test/arm64e_enroll/kb_tx2.bin", 65536);
+		std::string lg = nezha_read_file_str("/tmp/fp_test/wait.log", 8192);
+		std::string kb_b64 = kb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)kb.data(), kb.size());
+		std::string resp = "{\"status\":\"" + std::string(ready && !kb.empty() ? "ready" : "error") +
+		    "\",\"pid\":" + std::to_string((int)pid) +
+		    ",\"kb_tx2_len\":" + std::to_string(kb.size()) +
+		    ",\"kb_tx2_b64\":\"" + kb_b64 +
+		    "\",\"log\":\"" + rw_json_escape(lg) + "\"}";
+		send_http_json(cfd, (ready && !kb.empty()) ? 200 : 500, (ready && !kb.empty()) ? "OK" : "Internal Server Error", resp);
+		close(cfd);
+		return;
+	}
+
+	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/enroll/finish")) {
+		/* Body is 2 lines: line1 = div_b64, line2 = kb_b64 */
+		std::string bs((const char *)body.data(), body.size());
+		size_t nl = bs.find('\n');
+		if (nl == std::string::npos) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"expected_two_lines_div_kb_b64\"}");
+			close(cfd);
+			return;
+		}
+		std::string div_s = bs.substr(0, nl);
+		std::string kb_s = bs.substr(nl + 1u);
+		std::vector<uint8_t> div_b, kb_b;
+		if (!nezha_b64_decode(div_s, div_b) || !nezha_b64_decode(kb_s, kb_b) || div_b.empty() || kb_b.empty()) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"b64_decode_failed\"}");
+			close(cfd);
+			return;
+		}
+		int fd1 = open("/tmp/fp_test/arm64e_enroll/server_div.bin", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		if (fd1 >= 0) { (void)write(fd1, div_b.data(), div_b.size()); close(fd1); }
+		int fd2 = open("/tmp/fp_test/arm64e_enroll/server_kb.bin", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		if (fd2 >= 0) { (void)write(fd2, kb_b.data(), kb_b.size()); close(fd2); }
+		int fd3 = open("/tmp/fp_test/arm64e_enroll/go.flag", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		if (fd3 >= 0) { (void)write(fd3, "1\n", 2); close(fd3); }
+
+		for (int i = 0; i < 200; i++) {
+			if (g_enroll_pid > 0) {
+				int st = 0;
+				if (waitpid(g_enroll_pid, &st, WNOHANG) == g_enroll_pid) {
+					g_enroll_pid = -1;
+					break;
+				}
+			} else {
+				break;
+			}
+			usleep(100000);
+		}
+		std::string sidb = nezha_read_file_str("/tmp/fp_test/arm64e_enroll/SC Info/SC Info.sidb", 16384);
+		std::string lg = nezha_read_file_str("/tmp/fp_test/wait.log", 8192);
+		std::string sidb_b64 = sidb.empty() ? std::string() : nezha_b64_encode((const uint8_t *)sidb.data(), sidb.size());
+		std::string resp = "{\"status\":\"" + std::string(!sidb.empty() ? "ok" : "error") +
+		    "\",\"sidb_len\":" + std::to_string(sidb.size()) +
+		    ",\"sidb_b64\":\"" + sidb_b64 +
+		    "\",\"log\":\"" + rw_json_escape(lg) + "\"}";
+		send_http_json(cfd, !sidb.empty() ? 200 : 500, !sidb.empty() ? "OK" : "Internal Server Error", resp);
+		close(cfd);
+		return;
+	}
+
+	if (path_is_endpoint(full_path.c_str(), "/v1/fairplay/import")) {
+		std::string sel;
+		(void)nezha_url_param(full_path.c_str(), "selector", sel);
+		if (body.size() != 16u && body.size() != 4184u) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"cred_must_be_16_or_4184_bytes\"}");
+			close(cfd);
+			return;
+		}
+		g_fpdec.ensure_cred_dir();
+		const char *tmp_cred = "/private/var/tmp/my_cred.bin";
+		(void)unlink(tmp_cred);
+		int fd = open(tmp_cred, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd < 0) {
+			send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"tmp_cred_open_failed\"}");
+			close(cfd);
+			return;
+		}
+		(void)write(fd, body.data(), body.size());
+		close(fd);
+		char *argv_imp[10];
+		int ai = 0;
+		argv_imp[ai++] = (char *)g_fpdec.fpdec_bin.c_str();
+		argv_imp[ai++] = (char *)"--import";
+		argv_imp[ai++] = (char *)tmp_cred;
+		if (!sel.empty()) {
+			argv_imp[ai++] = (char *)"--selector";
+			argv_imp[ai++] = (char *)sel.c_str();
+		}
+		argv_imp[ai++] = (char *)"--cred-dir";
+		argv_imp[ai++] = (char *)g_fpdec.cred_dir.c_str();
+		argv_imp[ai++] = (char *)"--json";
+		argv_imp[ai] = NULL;
+		pid_t ipid = -1;
+		int sp = posix_spawn(&ipid, g_fpdec.fpdec_bin.c_str(), NULL, NULL, argv_imp, environ);
+		int ist = 0;
+		if (sp == 0 && ipid > 0) (void)waitpid(ipid, &ist, 0);
+		(void)unlink(tmp_cred);
+		std::string scan_res = g_fpdec.run_scan_sync("import");
+		std::string st_res = g_fpdec.build_status_json();
+		std::string resp = "{\"import_rc\":" + std::to_string((sp == 0 && WIFEXITED(ist)) ? WEXITSTATUS(ist) : -1) +
+		    ",\"status\":" + st_res + ",\"scan\":" + scan_res + "}";
+		send_http_json(cfd, 200, "OK", resp);
+		close(cfd);
+		return;
+	}
+
+	send_http_json(cfd, 404, "Not Found", "{\"error\":\"not_found\"}");
+	close(cfd);
+}
+
+static void *
+nezha_lan_enroll_thread(void *arg)
+{
+	(void)arg;
+	int lfd = socket(AF_INET, SOCK_STREAM, 0);
+	if (lfd < 0) return NULL;
+	rw_set_socket_flags(lfd);
+	int one = 1;
+	(void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(6970);
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 8) != 0) {
+		close(lfd);
+		return NULL;
+	}
+	fprintf(stderr, "[nezha_stored] RFC1918 FairPlay enroll/import bridge listening on :6970\n");
+	while (!g_stop) {
+		struct pollfd pfd = { lfd, POLLIN, 0 };
+		int pr = poll(&pfd, 1, 1000);
+		if (pr <= 0) continue;
+		struct sockaddr_in peer;
+		socklen_t plen = sizeof(peer);
+		int cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
+		if (cfd < 0) continue;
+		uint32_t hip = ntohl(peer.sin_addr.s_addr);
+		if (!nezha_is_rfc1918_or_loopback(hip)) {
+			close(cfd);
+			continue;
+		}
+		rw_set_socket_flags(cfd);
+		handle_lan_enroll_client(cfd);
+	}
+	close(lfd);
+	return NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3406,6 +3871,16 @@ main(int argc, char **argv)
 	    (unsigned)port, g_state.state_dir.c_str(), apple_auth::version());
 
 	g_fpdec.start();
+	{
+		std::vector<std::string> init_sels;
+		size_t init_creds = g_fpdec.list_credentials(init_sels);
+		if (init_creds == 0u || access("/private/var/nezha_store/.enroll_lan", F_OK) == 0) {
+			pthread_t lan_tid;
+			if (pthread_create(&lan_tid, NULL, nezha_lan_enroll_thread, NULL) == 0) {
+				pthread_detach(lan_tid);
+			}
+		}
+	}
 
 	while (!g_stop) {
 		struct pollfd pfd;

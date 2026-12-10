@@ -10164,16 +10164,119 @@ hook_mi_validate_sinf(id self, SEL _cmd, NSError *__autoreleasing *error)
 	return YES;
 }
 
+static BOOL (*orig_mi_finalize_installation)(id, SEL, NSError *__autoreleasing *);
+static volatile uint32_t g_installd_fin_seq = 0u;
+
+static bool
+nezha_installd_http_decrypt_sync(const char *bundle_path)
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return false;
+	struct timeval tv = { 45, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(6969);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(fd);
+		return false;
+	}
+	size_t blen = strlen(bundle_path);
+	char hdr[256];
+	int hn = snprintf(hdr, sizeof(hdr),
+	    "POST /v1/fairplay/decrypt HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+	    blen);
+	if (hn <= 0 || (size_t)hn >= sizeof(hdr)) { close(fd); return false; }
+	ssize_t w1 = send(fd, hdr, (size_t)hn, 0);
+	ssize_t w2 = (w1 == hn) ? send(fd, bundle_path, blen, 0) : -1;
+	if (w2 != (ssize_t)blen) { close(fd); return false; }
+	char resp[512];
+	ssize_t rn = recv(fd, resp, sizeof(resp) - 1u, 0);
+	close(fd);
+	if (rn > 0) {
+		resp[rn] = '\0';
+		return strstr(resp, " 200 ") != NULL;
+	}
+	return false;
+}
+
+static void
+nezha_installd_dropbox_decrypt_sync(const char *bundle_path)
+{
+	uint32_t seq = __atomic_fetch_add(&g_installd_fin_seq, 1u, __ATOMIC_RELAXED);
+	char req_path[256];
+	snprintf(req_path, sizeof(req_path), "/private/var/containers/Bundle/Application/.rw_fpdec_req_%d_%u",
+	    (int)getpid(), seq);
+	int fd = open(req_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	(void)write(fd, bundle_path, strlen(bundle_path));
+	close(fd);
+	for (int i = 0; i < 450; i++) {
+		if (access(req_path, F_OK) != 0) break;
+		usleep(100000);
+	}
+	(void)unlink(req_path);
+}
+
+static NSString *
+nezha_installd_extract_bundle_path(id self)
+{
+	SEL sels[] = { @selector(bundleContainer), @selector(existingBundleContainer), @selector(bundle) };
+	for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+		if (![self respondsToSelector:sels[i]]) continue;
+		id obj = ((id (*)(id, SEL))objc_msgSend)(self, sels[i]);
+		if (obj == nil) continue;
+		id url = nil;
+		if ([obj respondsToSelector:@selector(bundleURL)]) {
+			url = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(bundleURL));
+		} else if ([obj respondsToSelector:@selector(bundle)]) {
+			id inner = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(bundle));
+			if ([inner respondsToSelector:@selector(bundleURL)]) {
+				url = ((id (*)(id, SEL))objc_msgSend)(inner, @selector(bundleURL));
+			}
+		}
+		if ([url isKindOfClass:[NSURL class]]) {
+			NSString *p = [(NSURL *)url path];
+			if ([p isKindOfClass:[NSString class]] && [p containsString:@"/containers/Bundle/Application/"] && [p hasSuffix:@".app"]) {
+				return p;
+			}
+		}
+	}
+	return nil;
+}
+
+static BOOL
+hook_mi_finalize_installation(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (access("/private/var/containers/Bundle/Application/.rw_fpdec_armed", F_OK) == 0) {
+		NSString *bpath = nezha_installd_extract_bundle_path(self);
+		if (bpath != nil && bpath.length > 0) {
+			const char *cp = bpath.UTF8String;
+			rw_log("nezha_store27[installd]: sync FairPlay decrypt before finalize path=%.160s\n", cp);
+			if (!nezha_installd_http_decrypt_sync(cp)) {
+				nezha_installd_dropbox_decrypt_sync(cp);
+			}
+		}
+	}
+	return orig_mi_finalize_installation ? orig_mi_finalize_installation(self, _cmd, error) : YES;
+}
+
 static bool
 install_nezha_installd_sinf_hook(void)
 {
 	if (__atomic_load_n(&g_installd_sinf_hooked, __ATOMIC_ACQUIRE) != 0) {
 		return true;
 	}
-	if (rw_hook_method("MIExecutableBundle", "validateSinfWithError:", false,
-	        (IMP)hook_mi_validate_sinf, (IMP *)&orig_mi_validate_sinf)) {
+	bool ok1 = rw_hook_method("MIExecutableBundle", "validateSinfWithError:", false,
+	    (IMP)hook_mi_validate_sinf, (IMP *)&orig_mi_validate_sinf);
+	bool ok2 = rw_hook_method("MIInstallableBundle", "finalizeInstallationWithError:", false,
+	    (IMP)hook_mi_finalize_installation, (IMP *)&orig_mi_finalize_installation);
+	if (ok1) {
 		__atomic_store_n(&g_installd_sinf_hooked, 1, __ATOMIC_RELEASE);
-		rw_log("nezha_store27[installd]: installed -[MIExecutableBundle validateSinfWithError:]\n");
+		rw_log("nezha_store27[installd]: installed validateSinf=%d finalizeInstall=%d\n", ok1 ? 1 : 0, ok2 ? 1 : 0);
 		return true;
 	}
 	return false;

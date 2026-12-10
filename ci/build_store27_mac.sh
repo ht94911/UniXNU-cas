@@ -17,61 +17,131 @@ MBED_SRC="$WORK/mbedtls-3.6.3"
 if [ ! -d "$MBED_SRC" ]; then
   curl -sSL https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.3/mbedtls-3.6.3.tar.bz2 | tar -xj -C "$WORK"
 fi
-cmake -S "$MBED_SRC" -B "$WORK/mbed-build"   -DCMAKE_SYSTEM_NAME=iOS   -DCMAKE_OSX_SYSROOT="$SDK"   -DCMAKE_OSX_ARCHITECTURES=arm64e   -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0   -DCMAKE_C_COMPILER="$CC"   -DCMAKE_C_FLAGS="-target arm64e-apple-ios27.0 -O2"   -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
+cmake -S "$MBED_SRC" -B "$WORK/mbed-build" \
+  -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT="$SDK" \
+  -DCMAKE_OSX_ARCHITECTURES=arm64e \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
+  -DCMAKE_C_COMPILER="$CC" \
+  -DCMAKE_C_FLAGS="-target arm64e-apple-ios27.0 -O2" \
+  -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF -DUSE_SHARED_MBEDTLS_LIBRARY=OFF
 cmake --build "$WORK/mbed-build" --target mbedcrypto mbedx509 -j"$(sysctl -n hw.ncpu)"
 
-# 2. Build static apple_auth (core + store_core, with apple-auth-store-v1-md.patch already applied)
-cmake -S "$ROOT/apple-auth" -B "$WORK/aa-build"   -DCMAKE_SYSTEM_NAME=iOS   -DCMAKE_OSX_SYSROOT="$SDK"   -DCMAKE_OSX_ARCHITECTURES=arm64e   -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0   -DCMAKE_C_COMPILER="$CC"   -DCMAKE_CXX_COMPILER="$CXX"   -DCMAKE_CXX_FLAGS="-target arm64e-apple-ios27.0 -O2"   -DBUILD_SHARED_LIBS=OFF   -DAPPLE_AUTH_WITH_CLIENT=OFF   -DAPPLE_AUTH_WITH_CURL=OFF   -DAPPLE_AUTH_BUILD_EXAMPLES=OFF   -DMbedTLS_ROOT="$WORK/mbed-build"   -DMbedTLS_INCLUDE_DIR="$MBED_SRC/include"   -DMbedTLS_CRYPTO_LIBRARY="$WORK/mbed-build/library/libmbedcrypto.a"   -DMbedTLS_X509_LIBRARY="$WORK/mbed-build/library/libmbedx509.a"
+# 2. Build static apple_auth (core + store_core)
+cmake -S "$ROOT/apple-auth" -B "$WORK/aa-build" \
+  -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT="$SDK" \
+  -DCMAKE_OSX_ARCHITECTURES=arm64e \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
+  -DCMAKE_C_COMPILER="$CC" \
+  -DCMAKE_CXX_COMPILER="$CXX" \
+  -DCMAKE_CXX_FLAGS="-target arm64e-apple-ios27.0 -O2" \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DAPPLE_AUTH_WITH_CLIENT=OFF \
+  -DAPPLE_AUTH_WITH_CURL=OFF \
+  -DAPPLE_AUTH_BUILD_EXAMPLES=OFF \
+  -DMbedTLS_ROOT="$WORK/mbed-build" \
+  -DMbedTLS_INCLUDE_DIR="$MBED_SRC/include" \
+  -DMbedTLS_CRYPTO_LIBRARY="$WORK/mbed-build/library/libmbedcrypto.a" \
+  -DMbedTLS_X509_LIBRARY="$WORK/mbed-build/library/libmbedx509.a"
 cmake --build "$WORK/aa-build" -j"$(sysctl -n hw.ncpu)"
 
-"$CXX" "${COMMON_FLAGS[@]}" -std=c++20 -DAPPLE_AUTH_STATIC_DEFINE -I"$ROOT/apple-auth/include" -I"$WORK/aa-build/include" -I"$ROOT/apple-auth/src" -I"$MBED_SRC/include" -c "$ROOT/apple-auth/src/store/core.cpp" -o "$WORK/store_core.o"
-# 3. Compile unified nezha-stored (Anisette + Store AMD + kbsync + SAP /sign)
-"$CXX" "${COMMON_FLAGS[@]}" -std=c++20 -fobjc-arc -ObjC++ -DAPPLE_AUTH_STATIC_DEFINE   -I"$ROOT/apple-auth/include" -I"$WORK/aa-build/include"   -I"$ROOT/userland"   "$ROOT/userland/nezha-stored.mm"   "$WORK/aa-build/libapple_auth.a"   "$WORK/store_core.o"   "$WORK/mbed-build/library/libmbedcrypto.a"   "$WORK/mbed-build/library/libmbedx509.a"   -framework Foundation -framework Security -framework SystemConfiguration   -o "$OUT/nezha-stored"
+"$CXX" "${COMMON_FLAGS[@]}" -std=c++20 -DAPPLE_AUTH_STATIC_DEFINE \
+  -I"$ROOT/apple-auth/include" -I"$WORK/aa-build/include" -I"$ROOT/apple-auth/src" -I"$MBED_SRC/include" \
+  -c "$ROOT/apple-auth/src/store/core.cpp" -o "$WORK/store_core.o"
 
-codesign --force --sign - --pagesize 4096 --digest-algorithm sha256   --identifier org.unixnu.nezha.stored   --entitlements "$ROOT/userland/nezha-stored-entitlements.plist"   "$OUT/nezha-stored"
+# 3. Compile unified nezha-stored
+"$CXX" "${COMMON_FLAGS[@]}" -std=c++20 -fobjc-arc -ObjC++ -DAPPLE_AUTH_STATIC_DEFINE \
+  -I"$ROOT/apple-auth/include" -I"$WORK/aa-build/include" \
+  -I"$ROOT/userland" \
+  "$ROOT/userland/nezha-stored.mm" \
+  "$WORK/aa-build/libapple_auth.a" \
+  "$WORK/store_core.o" \
+  "$WORK/mbed-build/library/libmbedcrypto.a" \
+  "$WORK/mbed-build/library/libmbedx509.a" \
+  -framework Foundation -framework Security -framework SystemConfiguration \
+  -o "$OUT/nezha-stored"
+
+codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+  --identifier org.unixnu.nezha.stored \
+  --entitlements "$ROOT/userland/nezha-stored-entitlements.plist" \
+  "$OUT/nezha-stored"
 codesign --verify --strict "$OUT/nezha-stored"
 
-# 4. Compile libNezhaStore27.dylib (iOS 27 24A446 Store/Account + native dyld __interpose)
-INTERPOSE_EXTRA_LIBS=()
-MISSING_XPC_SYMS=()
-for sym in _bootstrap_look_up _bootstrap_look_up2 _xpc_connection_create_mach_service; do
-  if ! grep -rqE "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" "$SDK/usr/lib/libSystem.tbd" "$SDK/usr/lib/system" 2>/dev/null; then
-    MISSING_XPC_SYMS+=("$sym")
-  fi
-done
-if [ "${#MISSING_XPC_SYMS[@]}" -gt 0 ]; then
-  SYM_LIST=$(printf ", %s" "${MISSING_XPC_SYMS[@]}")
-  SYM_LIST="${SYM_LIST:2}"
-  cat > "$WORK/libxpc_interpose_stub.tbd" <<EOF
---- !tapi-tbd
-tbd-version:     4
-targets:         [ arm64e-ios ]
-install-name:    '/usr/lib/system/libxpc.dylib'
-exports:
-  - targets:         [ arm64e-ios ]
-    symbols:         [ $SYM_LIST ]
-...
-EOF
-  echo "Generated libxpc_interpose_stub.tbd for: $SYM_LIST"
-  INTERPOSE_EXTRA_LIBS+=("$WORK/libxpc_interpose_stub.tbd")
-else
-  echo "All 3 libxpc interpose symbols present in SDK libSystem.tbd"
-fi
+# 4. Compile nezha-fpdec (pure-C FairPlay cryptid=1 decryptor + in-process libunixnu-ldid resign)
+"$CC" "${COMMON_FLAGS[@]}" -std=c11 -I"$ROOT/userland" \
+  "$ROOT/userland/redwood_fpdec.c" \
+  "$ROOT/userland/redwood_fp_f2.c" \
+  -o "$OUT/nezha-fpdec"
 
-"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc -Wl,-not_for_dyld_shared_cache   -DNEZHA_HAVE_INTERPOSE_BS1=1   -DNEZHA_HAVE_INTERPOSE_BS2=1   -DNEZHA_HAVE_INTERPOSE_XPC_MACH=1   -install_name /usr/lib/libNezhaStore27.dylib   -I"$ROOT/userland"   "$ROOT/userland/libNezhaStore27.m"   "${INTERPOSE_EXTRA_LIBS[@]}"   -framework Foundation -framework Security   -o "$OUT/libNezhaStore27.dylib"
+codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+  --identifier org.unixnu.nezha.fpdec \
+  --entitlements "$ROOT/userland/nezha-stored-entitlements.plist" \
+  "$OUT/nezha-fpdec"
+codesign --verify --strict "$OUT/nezha-fpdec"
 
-echo "=== __interpose section check ==="
-xcrun otool -l "$OUT/libNezhaStore27.dylib" | grep -A4 -E 'sectname __interpose'
-echo "=== interpose symbol refs ==="
-xcrun nm -u "$OUT/libNezhaStore27.dylib" | grep -E 'SecItem(Add|Update)|bootstrap_look_up|xpc_connection_create_mach_service' || true
+# 5. Compile libNezhaStore27.dylib (Store/Account + installd SINF bypass + 80% finalizeInstallation decrypt)
+"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc \
+  -install_name /usr/lib/libNezhaStore27.dylib \
+  -I"$ROOT/userland" \
+  "$ROOT/userland/libNezhaStore27.m" \
+  -framework Foundation -framework Security \
+  -o "$OUT/libNezhaStore27.dylib"
 
-codesign --force --sign - --pagesize 4096 --digest-algorithm sha256   --identifier org.unixnu.nezha.store27   "$OUT/libNezhaStore27.dylib"
+codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+  --identifier org.unixnu.nezha.store27 \
+  "$OUT/libNezhaStore27.dylib"
 codesign --verify --strict "$OUT/libNezhaStore27.dylib"
 
-# 5. Audit linkages (no /var/jb or private framework hard links)
-echo "=== otool -L nezha-stored ==="
-xcrun otool -L "$OUT/nezha-stored"
-echo "=== otool -L libNezhaStore27.dylib ==="
-xcrun otool -L "$OUT/libNezhaStore27.dylib"
-! xcrun otool -L "$OUT/nezha-stored" "$OUT/libNezhaStore27.dylib" | grep -q '/var/jb'
-echo "BUILD OK: $OUT/nezha-stored & $OUT/libNezhaStore27.dylib"
+# 6. Compile Stage 2 one-time arm64e enrollment relay helper (libinproc_fpd.dylib + e2e_arm64e_wait)
+"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -Os -Wall -Wextra \
+  -install_name /usr/libexec/libinproc_fpd.dylib \
+  "$ROOT/userland/libinproc_fpd.c" \
+  -framework CoreFoundation -framework IOKit \
+  -o "$OUT/libinproc_fpd.dylib"
+
+codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+  --identifier org.unixnu.nezha.inprocfpd \
+  "$OUT/libinproc_fpd.dylib"
+codesign --verify --strict "$OUT/libinproc_fpd.dylib"
+
+"$CC" "${COMMON_FLAGS[@]}" -fobjc-arc \
+  "$ROOT/userland/e2e_arm64e_wait.m" \
+  "$OUT/libinproc_fpd.dylib" \
+  -framework Foundation \
+  -o "$OUT/e2e_arm64e_wait"
+
+codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+  --identifier org.unixnu.nezha.e2ewait \
+  --entitlements "$ROOT/userland/nezha-stored-entitlements.plist" \
+  "$OUT/e2e_arm64e_wait"
+codesign --verify --strict "$OUT/e2e_arm64e_wait"
+
+# 7. Export public iPhoneOS SDK .tbd symbol names for local VM stub generation (pure public SDK metadata)
+python3 - "$SDK" "$OUT/iphoneos27-tbd-exports.json" <<'PYEOF'
+import glob, json, re, sys
+from pathlib import Path
+sdk, out_p = sys.argv[1], sys.argv[2]
+exports, objc_cls = set(), set()
+for tf in glob.glob(f"{sdk}/**/*.tbd", recursive=True):
+    txt = Path(tf).read_text(errors="ignore")
+    exports.update(re.findall(r"_[A-Za-z0-9_$]+", txt))
+    for m in re.findall(r"objc-classes:\s*\[([^\]]+)\]", txt, re.S):
+        objc_cls.update(re.findall(r"[A-Za-z0-9_]+", m))
+fw_tbds = {}
+for fw in ("CoreFoundation", "Foundation", "Security", "IOKit"):
+    p = Path(f"{sdk}/System/Library/Frameworks/{fw}.framework/{fw}.tbd")
+    if p.exists():
+        fw_tbds[fw] = p.read_text(errors="ignore")
+Path(out_p).write_text(json.dumps({
+    "exports": sorted(exports),
+    "objc_cls": sorted(objc_cls),
+    "fw_tbds": fw_tbds,
+}), encoding="utf-8")
+print(f"Exported SDK tbd symbols: {len(exports)} exports, {len(objc_cls)} classes")
+PYEOF
+
+echo "=== otool -L all Stage 2 binaries ==="
+xcrun otool -L "$OUT/nezha-stored" "$OUT/nezha-fpdec" "$OUT/libNezhaStore27.dylib" "$OUT/libinproc_fpd.dylib" "$OUT/e2e_arm64e_wait"
+! xcrun otool -L "$OUT/nezha-stored" "$OUT/nezha-fpdec" "$OUT/libNezhaStore27.dylib" "$OUT/libinproc_fpd.dylib" "$OUT/e2e_arm64e_wait" | grep -q '/var/jb'
+echo "BUILD OK: Stage 2 userland suite complete"
