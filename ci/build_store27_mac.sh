@@ -95,6 +95,7 @@ codesign --verify --strict "$OUT/libNezhaStore27.dylib"
 # 6. Compile Stage 2 one-time arm64e enrollment relay helper (libinproc_fpd.dylib + e2e_arm64e_wait)
 "$CC" "${COMMON_FLAGS[@]}" -dynamiclib -Os -Wall -Wextra \
   -install_name /usr/libexec/libinproc_fpd.dylib \
+  -Wl,-not_for_dyld_shared_cache \
   "$ROOT/userland/libinproc_fpd.c" \
   -framework CoreFoundation -framework IOKit \
   -o "$OUT/libinproc_fpd.dylib"
