@@ -356,7 +356,9 @@ rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
 		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) {
-		return (errno == ENOENT) ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
+		/* On iOS 27 accountsd runs inside Protobox, which may return EPERM/EACCES on /private/var/nezha_store. */
+		return (errno == ENOENT || errno == EPERM || errno == EACCES)
+		    ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
 	}
 	if (fstat(fd, &st) != 0 ||
 	    !rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {

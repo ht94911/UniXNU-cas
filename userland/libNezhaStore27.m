@@ -4185,8 +4185,67 @@ static NSString *rw_anisette_configured_url(void);
  */
 static volatile int g_auth_native_log_cnt = 0;
 
+static void
+rw_log_auth_native_result(id result, id error, const char *reqPath)
+{
+	static volatile uint32_t auth_res_cnt = 0u;
+	if (__atomic_fetch_add(&auth_res_cnt, 1u, __ATOMIC_RELAXED) >= 12u) {
+		return;
+	}
+	long httpSt = -1;
+	size_t dataLen = 0u;
+	char summary[256] = "";
+	if (result != nil) {
+		if ([result respondsToSelector:@selector(response)]) {
+			id respObj = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
+			if ([respObj isKindOfClass:[NSHTTPURLResponse class]]) {
+				httpSt = (long)[(NSHTTPURLResponse *)respObj statusCode];
+			}
+		}
+		if ([result respondsToSelector:sel_registerName("data")]) {
+			NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+			if ([d isKindOfClass:[NSData class]]) {
+				dataLen = (size_t)d.length;
+				if (d.length > 0 && d.length <= 65536) {
+					id obj = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:nil];
+					if (obj == nil) {
+						obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+					}
+					if ([obj isKindOfClass:[NSDictionary class]]) {
+						NSDictionary *dict = (NSDictionary *)obj;
+						id ft = dict[@"failureType"];
+						id st = dict[@"status"];
+						id cm = dict[@"customerMessage"];
+						id ma = dict[@"m-allowed"];
+						id pb = dict[@"passwordToken"];
+						id ac = dict[@"accountInfo"];
+						snprintf(summary, sizeof(summary),
+						    "keys=%lu ft=%s st=%s m_allowed=%s has_ptok=%d has_acct=%d msg=%.80s",
+						    (unsigned long)dict.count,
+						    ft != nil ? [[ft description] UTF8String] : "-",
+						    st != nil ? [[st description] UTF8String] : "-",
+						    ma != nil ? [[ma description] UTF8String] : "-",
+						    pb != nil ? 1 : 0,
+						    ac != nil ? 1 : 0,
+						    [cm isKindOfClass:[NSString class]] ? [(NSString *)cm UTF8String] : "-");
+					}
+				}
+			}
+		}
+	}
+	const char *errDom = "-";
+	long errCode = 0;
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *ne = (NSError *)error;
+		errDom = ne.domain != nil ? ne.domain.UTF8String : "-";
+		errCode = (long)ne.code;
+	}
+	rw_log("nezha_store27[accountsd]: auth_native resp path=%s http=%ld len=%zu err=%s:%ld %s\n",
+	    reqPath != NULL ? reqPath : "?", httpSt, dataLen, errDom, errCode, summary);
+}
+
 static id
-rw_rewrite_accountsd_auth_request(id req)
+rw_rewrite_accountsd_auth_request(id req, const char *via)
 {
 	if (!g_is_accountsd || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
 		return req;
@@ -4205,6 +4264,7 @@ rw_rewrite_accountsd_auth_request(id req)
 		return req;
 	}
 	if (rw_anisette_configured_url() == nil) {
+		rw_log("nezha_store27[accountsd]: auth_native skip (no anisette url, via=%s)\n", via ? via : "?");
 		return req;
 	}
 	rw_auth_native_mode_t rawMode = rw_auth_native_read_mode_uid(RW_AUTH_NATIVE_MODE_PATH, (uid_t)0);
@@ -4220,30 +4280,50 @@ rw_rewrite_accountsd_auth_request(id req)
 		if (newURL == nil) {
 			return req;
 		}
+		/* Preserve AMSURLRequest subclass when req is already mutable! */
+		if ([req isKindOfClass:[NSMutableURLRequest class]]) {
+			[(NSMutableURLRequest *)req setURL:newURL];
+			if (__atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+				rw_log("nezha_store27[accountsd]: auth_native mode=fast(inplace) path=/auth/v1/native -> /auth/v1/native/fast via=%s\n",
+				    via ? via : "?");
+			}
+			return req;
+		}
 		NSMutableURLRequest *mreq = [urlReq mutableCopy];
 		if (mreq == nil) {
 			return req;
 		}
 		mreq.URL = newURL;
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
-			rw_log("redwood_store[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
+		if (__atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("nezha_store27[accountsd]: auth_native mode=fast(copy) path=/auth/v1/native -> /auth/v1/native/fast via=%s\n",
+			    via ? via : "?");
 		}
 		return mreq;
 	}
 	if (effMode == RW_AUTH_NATIVE_ITUNES_UA) {
-		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		NSMutableURLRequest *mreq = [req isKindOfClass:[NSMutableURLRequest class]]
+		    ? (NSMutableURLRequest *)req : [urlReq mutableCopy];
 		if (mreq == nil) {
 			return req;
 		}
 		[mreq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR forHTTPHeaderField:@"User-Agent"];
-		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
-		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
-			rw_log("redwood_store[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13\n");
+		if (__atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("nezha_store27[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13 via=%s\n",
+			    via ? via : "?");
 		}
 		return mreq;
 	}
+	rw_log("nezha_store27[accountsd]: auth_native bypassed rawMode=%d effMode=%d via=%s\n",
+	    (int)rawMode, (int)effMode, via ? via : "?");
 	return req;
+}
+
+static id (*orig_sess_prepare_req)(id, SEL, id, id);
+static id
+hook_sess_prepare_req(id self, SEL _cmd, id req, id logUUID)
+{
+	id effReq = g_is_accountsd ? rw_rewrite_accountsd_auth_request(req, "prepare") : req;
+	return orig_sess_prepare_req != NULL ? orig_sess_prepare_req(self, _cmd, effReq, logUUID) : effReq;
 }
 
 static void rw_dd_capture_request_headers(id req);
@@ -4255,7 +4335,27 @@ static void
 hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
 {
 	if (g_is_accountsd) {
-		id effReq = rw_rewrite_accountsd_auth_request(req);
+		id effReq = rw_rewrite_accountsd_auth_request(req, "create");
+		bool isAuthHost = false;
+		NSString *effPath = nil;
+		if ([effReq isKindOfClass:[NSURLRequest class]]) {
+			NSURL *u = [(NSURLRequest *)effReq URL];
+			if (u.host != nil && [u.host caseInsensitiveCompare:@"auth.itunes.apple.com"] == NSOrderedSame) {
+				isAuthHost = true;
+				effPath = [u.path copy];
+			}
+		}
+		if (isAuthHost && h2 != nil) {
+			void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+			void (^wrapped)(id, id) = ^(id result, id error) {
+				rw_log_auth_native_result(result, error, effPath != nil ? effPath.UTF8String : "?");
+				origDone(result, error);
+			};
+			if (orig_sess_create != NULL) {
+				orig_sess_create(self, _cmd, effReq, sp, activity, h1, wrapped);
+			}
+			return;
+		}
 		if (orig_sess_create != NULL) {
 			orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
 		}
@@ -4519,6 +4619,171 @@ hook_ams_should_enable_rp(id self, SEL _cmd, id task)
 	return orig_ams_should_enable_rp != NULL ? orig_ams_should_enable_rp(self, _cmd, task) : nil;
 }
 
+/*
+ * accountsd iOS 27 (24A446) AccountsDaemon ObjC Keychain hooks:
+ * DYLD_INTERPOSE does not patch intra-DSC AccountsDaemon -> Security.framework SecItemAdd calls.
+ * Hook ACDKeychainManager & ACDKeychain directly to strip requiresTouchID / SecAccessControl /
+ * kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly and prevent -25330 / -25293 on GrandSlam tokens.
+ */
+static volatile uint32_t g_acd_kc_strip_cnt = 0u;
+static volatile uint32_t g_acd_kc_retry_cnt = 0u;
+
+static BOOL
+rw_acd_is_passcode_accessibility(id acc)
+{
+	if (acc == nil || ![acc isKindOfClass:[NSString class]]) {
+		return NO;
+	}
+	return [(NSString *)acc isEqualToString:(__bridge NSString *)kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly];
+}
+
+static NSDictionary *
+rw_acd_sanitize_kc_options(NSDictionary *dict, BOOL force_cku, BOOL *changed_out)
+{
+	if (changed_out != NULL) {
+		*changed_out = NO;
+	}
+	if (dict != nil && ![dict isKindOfClass:[NSDictionary class]]) {
+		return dict;
+	}
+	id acKey = (__bridge id)kSecAttrAccessControl;
+	id accKey = (__bridge id)kSecAttrAccessible;
+	id authCtxKey = (__bridge id)kSecUseAuthenticationContext;
+	BOOL hasAc = (dict != nil && dict[acKey] != nil);
+	BOOL hasAuthCtx = (dict != nil && dict[authCtxKey] != nil);
+	BOOL isPasscode = (dict != nil && rw_acd_is_passcode_accessibility(dict[accKey]));
+	if (!force_cku && !hasAc && !hasAuthCtx && !isPasscode) {
+		return dict;
+	}
+	NSMutableDictionary *md = dict != nil ? [dict mutableCopy] : [NSMutableDictionary dictionaryWithCapacity:2];
+	if (md == nil) {
+		return dict;
+	}
+	[md removeObjectForKey:acKey];
+	[md removeObjectForKey:authCtxKey];
+	md[accKey] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+	if (changed_out != NULL) {
+		*changed_out = YES;
+	}
+	return md;
+}
+
+static BOOL
+rw_acd_is_auth_kc_error(NSError *err)
+{
+	if (err == nil || ![err isKindOfClass:[NSError class]]) {
+		return NO;
+	}
+	long c = (long)err.code;
+	return (c == -25293 || c == -25330);
+}
+
+static void (*orig_acd_kcm_set_item)(id, SEL, id, id, id, id, id, BOOL, BOOL, id, NSError *__autoreleasing *);
+static void
+hook_acd_kcm_set_item(id self, SEL _cmd, id item, id service, id username, id accessGroup,
+    id accessibility, BOOL syncable, BOOL requiresTouchID, id options, NSError *__autoreleasing *error)
+{
+	BOOL optChanged = NO;
+	NSDictionary *effOpts = [options isKindOfClass:[NSDictionary class]]
+	    ? rw_acd_sanitize_kc_options((NSDictionary *)options, requiresTouchID, &optChanged)
+	    : options;
+	BOOL touchDowngraded = requiresTouchID;
+	BOOL accDowngraded = rw_acd_is_passcode_accessibility(accessibility);
+	id effAcc = (touchDowngraded || accDowngraded)
+	    ? (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+	    : accessibility;
+	BOOL effTouch = NO;
+	if ((touchDowngraded || accDowngraded || optChanged) &&
+	    __atomic_fetch_add(&g_acd_kc_strip_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("nezha_store27[accountsd]: ACDKeychainManager _setItem downgraded (touch=%d acc=%d opt=%d)\n",
+		    touchDowngraded ? 1 : 0, accDowngraded ? 1 : 0, optChanged ? 1 : 0);
+	}
+	if (orig_acd_kcm_set_item != NULL) {
+		orig_acd_kcm_set_item(self, _cmd, item, service, username, accessGroup,
+		    effAcc, syncable, effTouch, effOpts, error);
+	}
+}
+
+static void (*orig_acd_kcm_lock_add)(id, SEL, id, id, id, id, id, BOOL, BOOL, NSError *__autoreleasing *);
+static void
+hook_acd_kcm_lock_add(id self, SEL _cmd, id item, id service, id username, id accessGroup,
+    id accessibility, BOOL syncable, BOOL requiresTouchID, NSError *__autoreleasing *error)
+{
+	BOOL touchDowngraded = requiresTouchID;
+	BOOL accDowngraded = rw_acd_is_passcode_accessibility(accessibility);
+	id effAcc = (touchDowngraded || accDowngraded)
+	    ? (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+	    : accessibility;
+	BOOL effTouch = NO;
+	if ((touchDowngraded || accDowngraded) &&
+	    __atomic_fetch_add(&g_acd_kc_strip_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("nezha_store27[accountsd]: ACDKeychainManager _keychainLock_addItem downgraded (touch=%d acc=%d)\n",
+		    touchDowngraded ? 1 : 0, accDowngraded ? 1 : 0);
+	}
+	if (orig_acd_kcm_lock_add != NULL) {
+		orig_acd_kcm_lock_add(self, _cmd, item, service, username, accessGroup,
+		    effAcc, syncable, effTouch, error);
+	}
+}
+
+static void (*orig_acd_kc_add)(id, SEL, id, id, id, id, NSDictionary *, NSError *__autoreleasing *);
+static void
+hook_acd_kc_add(id self, SEL _cmd, id service, id username, id accessGroup,
+    id passwordData, NSDictionary *options, NSError *__autoreleasing *error)
+{
+	BOOL optChanged = NO;
+	NSDictionary *effOpts = rw_acd_sanitize_kc_options(options, NO, &optChanged);
+	if (optChanged && __atomic_fetch_add(&g_acd_kc_strip_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("nezha_store27[accountsd]: ACDKeychain addItem sanitized options\n");
+	}
+	NSError *localErr = nil;
+	NSError *__autoreleasing *errPtr = error != NULL ? error : &localErr;
+	if (orig_acd_kc_add != NULL) {
+		orig_acd_kc_add(self, _cmd, service, username, accessGroup, passwordData, effOpts, errPtr);
+		if (rw_acd_is_auth_kc_error(*errPtr)) {
+			long origCode = (long)(*errPtr).code;
+			*errPtr = nil;
+			BOOL forcedChanged = NO;
+			NSDictionary *forcedOpts = rw_acd_sanitize_kc_options(options, YES, &forcedChanged);
+			orig_acd_kc_add(self, _cmd, service, username, accessGroup, passwordData, forcedOpts, errPtr);
+			if (__atomic_fetch_add(&g_acd_kc_retry_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+				rw_log("nezha_store27[accountsd]: ACDKeychain addItem %ld retry(cku) -> err=%ld\n",
+				    origCode, *errPtr != nil ? (long)(*errPtr).code : 0L);
+			}
+		}
+	}
+}
+
+static void (*orig_acd_kc_update)(id, SEL, id, id, id, NSDictionary *, NSDictionary *, NSError *__autoreleasing *);
+static void
+hook_acd_kc_update(id self, SEL _cmd, id service, id username, id accessGroup,
+    NSDictionary *newValues, NSDictionary *options, NSError *__autoreleasing *error)
+{
+	BOOL vChanged = NO, oChanged = NO;
+	NSDictionary *effVals = rw_acd_sanitize_kc_options(newValues, NO, &vChanged);
+	NSDictionary *effOpts = rw_acd_sanitize_kc_options(options, NO, &oChanged);
+	if ((vChanged || oChanged) && __atomic_fetch_add(&g_acd_kc_strip_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("nezha_store27[accountsd]: ACDKeychain updateItem sanitized (val=%d opt=%d)\n",
+		    vChanged ? 1 : 0, oChanged ? 1 : 0);
+	}
+	NSError *localErr = nil;
+	NSError *__autoreleasing *errPtr = error != NULL ? error : &localErr;
+	if (orig_acd_kc_update != NULL) {
+		orig_acd_kc_update(self, _cmd, service, username, accessGroup, effVals, effOpts, errPtr);
+		if (rw_acd_is_auth_kc_error(*errPtr)) {
+			long origCode = (long)(*errPtr).code;
+			*errPtr = nil;
+			NSDictionary *forcedVals = rw_acd_sanitize_kc_options(newValues, YES, NULL);
+			NSDictionary *forcedOpts = rw_acd_sanitize_kc_options(options, YES, NULL);
+			orig_acd_kc_update(self, _cmd, service, username, accessGroup, forcedVals, forcedOpts, errPtr);
+			if (__atomic_fetch_add(&g_acd_kc_retry_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+				rw_log("nezha_store27[accountsd]: ACDKeychain updateItem %ld retry(cku) -> err=%ld\n",
+				    origCode, *errPtr != nil ? (long)(*errPtr).code : 0L);
+			}
+		}
+	}
+}
+
 static void
 install_store_hooks(void)
 {
@@ -4526,6 +4791,7 @@ install_store_hooks(void)
 		return;
 	}
 	static bool done_acd = false;
+	static bool done_acd_kc = false;
 	static bool done_acd_ams = false;
 	static bool done_ams = false;
 	static bool done_rp = false;
@@ -4543,11 +4809,35 @@ install_store_hooks(void)
 			}
 		}
 	}
+	if (g_is_accountsd && !done_acd_kc &&
+	    (objc_getClass("ACDKeychain") != Nil || objc_getClass("ACDKeychainManager") != Nil)) {
+		int kcnt = 0;
+		kcnt += rw_hook_method("ACDKeychainManager",
+		    "_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:",
+		    true, (IMP)hook_acd_kcm_set_item, (IMP *)&orig_acd_kcm_set_item) ? 1 : 0;
+		kcnt += rw_hook_method("ACDKeychainManager",
+		    "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:",
+		    true, (IMP)hook_acd_kcm_lock_add, (IMP *)&orig_acd_kcm_lock_add) ? 1 : 0;
+		kcnt += rw_hook_method("ACDKeychain",
+		    "addItemWithServiceName:username:accessGroup:passwordData:options:error:",
+		    true, (IMP)hook_acd_kc_add, (IMP *)&orig_acd_kc_add) ? 1 : 0;
+		kcnt += rw_hook_method("ACDKeychain",
+		    "updateItemForServiceName:username:accessGroup:newValues:options:error:",
+		    true, (IMP)hook_acd_kc_update, (IMP *)&orig_acd_kc_update) ? 1 : 0;
+		if (kcnt > 0) {
+			done_acd_kc = true;
+			rw_record_boot_hooks(RW_GRP_KC, kcnt);
+			rw_log("nezha_store27[accountsd]: hooked ACDKeychain/ACDKeychainManager (%d)\n", kcnt);
+		}
+	}
 	if (g_is_accountsd && !done_acd_ams && objc_getClass("AMSURLSession") != Nil) {
 		int cnt = 0;
 		cnt += rw_hook_method("AMSURLSession",
 		    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
 		    false, (IMP)hook_sess_create, (IMP *)&orig_sess_create) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLSession",
+		    "_prepareRequest:logUUID:",
+		    false, (IMP)hook_sess_prepare_req, (IMP *)&orig_sess_prepare_req) ? 1 : 0;
 		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true,
 		    (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false,
@@ -4557,9 +4847,7 @@ install_store_hooks(void)
 		if (cnt > 0) {
 			done_acd_ams = true;
 			rw_record_boot_hooks(RW_GRP_ACD_AMS, cnt);
-			if (g_store_verbose) {
-				rw_log("redwood_store[accountsd]: auth_native/AMS hooks installed (%d)\n", cnt);
-			}
+			rw_log("nezha_store27[accountsd]: auth_native/AMS hooks installed (%d)\n", cnt);
 		}
 	}
 	if (!done_rp &&
@@ -6579,6 +6867,85 @@ hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(
 	}
 }
 
+/* Non-PII diagnostic for Preferences AALoginAccountResponse >= 400 & AALoginAccountRequest header keys */
+typedef id (*rw_aa_login_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id) __attribute__((ns_returns_retained));
+static rw_aa_login_resp_init_fn_t orig_aa_login_resp_init;
+static volatile uint32_t g_aa_login_diag_cnt = 0u;
+
+__attribute__((ns_returns_retained))
+static id
+hook_aa_login_resp_init(__attribute__((ns_consumed)) id self, SEL _cmd, id httpResp, id data)
+{
+	id obj = orig_aa_login_resp_init != NULL ? orig_aa_login_resp_init(self, _cmd, httpResp, data) : nil;
+	if (g_is_preferences && __atomic_fetch_add(&g_aa_login_diag_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		long code = -1;
+		const char *path = "?";
+		if ([httpResp isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSHTTPURLResponse *hr = (NSHTTPURLResponse *)httpResp;
+			code = (long)hr.statusCode;
+			if (hr.URL.path != nil) path = hr.URL.path.UTF8String;
+		}
+		size_t dlen = [data isKindOfClass:[NSData class]] ? (size_t)[(NSData *)data length] : 0u;
+		char bodyDiag[256] = "";
+		if ([data isKindOfClass:[NSData class]] && dlen > 0 && dlen <= 32768) {
+			id parsed = [NSPropertyListSerialization propertyListWithData:(NSData *)data options:0 format:NULL error:nil];
+			if (parsed == nil) {
+				parsed = [NSJSONSerialization JSONObjectWithData:(NSData *)data options:0 error:nil];
+			}
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *d = (NSDictionary *)parsed;
+				id st = d[@"status"];
+				id sm = d[@"status-message"] ?: d[@"message"] ?: d[@"error"] ?: d[@"title"];
+				NSMutableString *ks = [NSMutableString string];
+				for (id k in d) {
+					if (ks.length > 0) [ks appendString:@","];
+					if (ks.length > 100) break;
+					[ks appendFormat:@"%@", k];
+				}
+				snprintf(bodyDiag, sizeof(bodyDiag), "st=%s msg=%.80s keys=[%.100s]",
+				    st != nil ? [[st description] UTF8String] : "-",
+				    [sm isKindOfClass:[NSString class]] ? [(NSString *)sm UTF8String] : "-",
+				    ks.UTF8String);
+			} else if (code >= 400) {
+				NSString *txt = [[NSString alloc] initWithData:(NSData *)data encoding:NSUTF8StringEncoding];
+				if (txt != nil) {
+					snprintf(bodyDiag, sizeof(bodyDiag), "raw=%.120s", txt.UTF8String);
+				}
+			}
+		}
+		rw_log("nezha_store27[Preferences]: AALoginAccountResponse path=%s http=%ld len=%zu %s\n",
+		    path, code, dlen, bodyDiag);
+	}
+	return obj;
+}
+
+static id (*orig_aa_login_req_urlreq)(id, SEL);
+static volatile uint32_t g_aa_req_diag_cnt = 0u;
+static id
+hook_aa_login_req_urlreq(id self, SEL _cmd)
+{
+	id req = orig_aa_login_req_urlreq != NULL ? orig_aa_login_req_urlreq(self, _cmd) : nil;
+	if (g_is_preferences && [req isKindOfClass:[NSURLRequest class]] &&
+	    __atomic_fetch_add(&g_aa_req_diag_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		NSURLRequest *r = (NSURLRequest *)req;
+		NSDictionary *hdrs = r.allHTTPHeaderFields;
+		NSMutableString *ks = [NSMutableString string];
+		for (id k in hdrs) {
+			if (ks.length > 0) [ks appendString:@","];
+			if (ks.length > 200) break;
+			[ks appendFormat:@"%@", k];
+		}
+		NSString *ci = hdrs[@"X-MMe-Client-Info"];
+		rw_log("nezha_store27[Preferences]: AALoginAccountRequest url=%s%s body=%lu hdr_keys=[%.200s] ci=%.90s\n",
+		    r.URL.host ? r.URL.host.UTF8String : "?",
+		    r.URL.path ? r.URL.path.UTF8String : "?",
+		    (unsigned long)r.HTTPBody.length,
+		    ks.UTF8String,
+		    [ci isKindOfClass:[NSString class]] ? ci.UTF8String : "-");
+	}
+	return req;
+}
+
 static volatile int g_passd_all_done = 0;
 static volatile int g_pref_all_done = 0;
 static volatile int g_akd_all_done = 0;
@@ -6626,6 +6993,18 @@ install_anisette_hooks(void)
 				if (g_store_verbose) {
 					rw_log("redwood_store[%s]: AAURLSessionContext opt-in Absinthe skip armed\n", g_proc);
 				}
+			}
+		}
+		static bool done_aa_login_diag = false;
+		if (g_is_preferences && !done_aa_login_diag && objc_getClass("AALoginAccountResponse") != Nil) {
+			int dcnt = 0;
+			dcnt += rw_hook_method("AALoginAccountResponse", "initWithHTTPResponse:data:", false,
+			    (IMP)hook_aa_login_resp_init, (IMP *)&orig_aa_login_resp_init) ? 1 : 0;
+			dcnt += rw_hook_method("AALoginAccountRequest", "urlRequest", false,
+			    (IMP)hook_aa_login_req_urlreq, (IMP *)&orig_aa_login_req_urlreq) ? 1 : 0;
+			if (dcnt > 0) {
+				done_aa_login_diag = true;
+				rw_log("nezha_store27[Preferences]: AALoginAccountResponse/Request diag armed (%d)\n", dcnt);
 			}
 		}
 	}
