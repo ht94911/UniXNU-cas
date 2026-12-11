@@ -36803,15 +36803,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link);
         if (linkSt != NM_AIR_OK) {
             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
-            nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s",
-                            (int)linkSt, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
+            nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s(cl=%u) fs=%s(cl=%u)",
+                            (int)linkSt, vsFn->_name.UTF8String ?: "", vsFn->_airCompiled.reflection.constlen_vec4s,
+                            fsFn->_name.UTF8String ?: "", fsReflPtr->constlen_vec4s);
             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
             if (error) {
                 *error = nm_make_error(
                     NM_V2_ERR_UNSUPPORTED,
-                    [NSString stringWithFormat:@"VS/FS AIR linkage failed (status=%d, vs=%@, fs=%@)",
-                                               (int)linkSt, vsFn->_name ?: @"", fsFn->_name ?: @""]);
+                    [NSString stringWithFormat:@"VS/FS AIR linkage failed (status=%d, vs=%@[cl=%u], fs=%@[cl=%u])",
+                                               (int)linkSt, vsFn->_name ?: @"", vsFn->_airCompiled.reflection.constlen_vec4s,
+                                               fsFn->_name ?: @"", fsReflPtr->constlen_vec4s]);
             }
             return nil;
         }

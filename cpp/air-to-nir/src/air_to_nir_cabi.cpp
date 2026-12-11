@@ -36,13 +36,13 @@ bool preamble_consts_disabled() {
 }
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v36-a840-gen8pre-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v37-a840-gen8pre256-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v36-a840-gen8pre-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v37-a840-gen8pre256-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v36-a840-gen8pre-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v37-a840-gen8pre256-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v36-a840-gen8pre-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v37-a840-gen8pre256-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -254,9 +254,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.highest_bank_bit = 16;
     }
     ctx->dev_info_gfx = ctx->dev_info;
-    // Adreno 750 & Gen8 (A810/A830/A840): CP_LOAD_STATE6(ST6_CONSTANTS) does not reliably reach every
-    // wave; enabling load_shader_consts_via_preamble=true lowers VS/FS immediates into the wave-0 preamble.
-    if ((chip_id == NM_AIR_CHIP_ADRENO_750 || chip_id == NM_AIR_CHIP_ADRENO_840) && !preamble_consts_disabled()) {
+    // Adreno 750 (a7xx_gen3): enable load_shader_consts_via_preamble=true for VS/FS immediates.
+    // Gen8 (A840): keep load_shader_consts_via_preamble=false (matching filipnavara Gen8) so Mesa does
+    // NOT activate ir3_nir_lower_driver_params_to_ubo; our Mesa patch ir3-gen8-immediates-via-preamble
+    // still lowers 100% of Gen8 immediates into the wave-0 preamble safely.
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 && !preamble_consts_disabled()) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};
@@ -322,6 +324,21 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->ir3_safe->has_predication = false;
         if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
         if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
+
+        // NativeMetal compiles standalone VS and FS variants independently (no GS/TCS/TES) and
+        // enforces combined VS+FS constlen <= 512 vec4s in nm_air_link_vs_fs(). Mesa defaults both
+        // max_const_geom and max_const_frag to 512 (relying on Turnip's safe_constlen recompile),
+        // which allows preamble hoisting (load_global/UBO) to push VS+FS > 512 and fail linkage
+        // with -13 on QuartzCore fixed_vert_lph_gen. Cap each stage to 256 vec4s (256+256=512).
+        auto cap_vs_fs_const = [](struct ir3_compiler *comp) {
+            if (!comp) return;
+            if (comp->max_const_geom > 256u) comp->max_const_geom = 256u;
+            if (comp->max_const_frag > 256u) comp->max_const_frag = 256u;
+        };
+        cap_vs_fs_const(ctx->ir3);
+        cap_vs_fs_const(ctx->ir3_safe);
+        cap_vs_fs_const(ctx->ir3_gfx);
+        cap_vs_fs_const(ctx->ir3_gfx_safe);
     }
     glsl_type_singleton_init_or_ref();
 #endif

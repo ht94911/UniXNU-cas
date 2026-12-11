@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(12) /* v12: A840 Gen8 preamble immediates + ir3_array_to_ssa + opt_preamble_global */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v12: A840 Gen8 preamble immediates + ir3_array_to_ssa + opt_preamble_global */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 
