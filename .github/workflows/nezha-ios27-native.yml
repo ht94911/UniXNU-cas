@@ -1,7 +1,7 @@
 name: nezha Unified Main001 (All Subsystems) native
 on:
   push:
-    branches: [codex/ios27-apns-framework-20261212]
+    branches: [codex/ios27-apns-framework-hosttools-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,11 +38,29 @@ jobs:
           python-version: '3.13'
       - name: Install host build tools
         run: |
-          set -euo pipefail
+          set -exuo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
-          brew install cmake ninja unifdef llvm openssl@3 > "$RUNNER_TEMP/ios27/setup-logs/brew.log" 2>&1
-          test -x "$(brew --prefix llvm)/bin/llvm-objdump"
-          printf 'UNIXNU_LLVM_OBJDUMP=%s/bin/llvm-objdump\n' "$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          for task_tool in cmake ninja unifdef; do
+            if ! command -v "$task_tool" >/dev/null 2>&1; then
+              brew install --force-bottle --no-upgrade "$task_tool" 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+            fi
+            command -v "$task_tool"
+          done
+          task_objdump="$(brew --prefix llvm)/bin/llvm-objdump"
+          if ! test -x "$task_objdump"; then
+            task_objdump="$(xcrun --find llvm-objdump 2>/dev/null || true)"
+          fi
+          if ! test -x "$task_objdump"; then
+            brew install --force-bottle --no-upgrade llvm 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+            task_objdump="$(brew --prefix llvm)/bin/llvm-objdump"
+          fi
+          test -x "$task_objdump"
+          "$task_objdump" --version
+          printf 'UNIXNU_LLVM_OBJDUMP=%s\n' "$task_objdump" >> "$GITHUB_ENV"
+          if ! test -x "$(brew --prefix openssl@3)/bin/openssl"; then
+            brew install --force-bottle --no-upgrade openssl@3 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+          fi
+          "$(brew --prefix openssl@3)/bin/openssl" version
       - name: Reconstruct and verify the exact integration source tree
         run: python3 task/ci/native.py prepare --framework unixnu --work "$RUNNER_TEMP/ios27/work"
       - name: Qualify compiler and run the standard native build
