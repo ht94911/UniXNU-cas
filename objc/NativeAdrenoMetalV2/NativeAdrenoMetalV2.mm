@@ -1438,19 +1438,21 @@ static void nm_v2_ios27_stream_err_if_enabled(const char *msg) {
     if (const char *colon = strstr(msg, ": ")) {
         msg = colon + 2;
     }
+    const char *prog = getprogname();
+    const bool isBackboardd = (prog && strcmp(prog, "backboardd") == 0);
     if (strstr(msg, "MTLBinaryArchive is unsupported") ||
         strstr(msg, "precompiled Apple pipeline library unsupported") ||
-        strstr(msg, "mtlFmt=540") || strstr(msg, "mtlFmt=543") ||
-        strstr(msg, "pixelFormat 540") || strstr(msg, "pixelFormat 543") ||
-        strstr(msg, "(imgBlk)") || strstr(msg, "(imageBlock)") ||
-        strstr(msg, "TARR_") ||
-        strstr(msg, "cubic filtering approximated")) {
+        strstr(msg, "cubic filtering approximated") ||
+        (!isBackboardd &&
+         (strstr(msg, "mtlFmt=540") || strstr(msg, "mtlFmt=543") ||
+          strstr(msg, "pixelFormat 540") || strstr(msg, "pixelFormat 543") ||
+          strstr(msg, "(imgBlk)") || strstr(msg, "(imageBlock)") ||
+          strstr(msg, "TARR_")))) {
         return;
     }
     static std::atomic<uint32_t> sStreamed{0};
     const uint32_t seq = sStreamed.fetch_add(1u, std::memory_order_relaxed);
     if (seq >= 32u) return;
-    const char *prog = getprogname();
     uint32_t ptag = 0xFu;
     if (prog) {
         if (strcmp(prog, "backboardd") == 0) ptag = 1u;
@@ -31149,12 +31151,16 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsBCTextureCompression { return YES; }
 - (BOOL)isBCTextureCompressionSupported { return YES; }
+// Private Apple SPI (not in public <Metal/MTLDevice.h>): keep NO by default (matching u044,
+// breezeczz w/ HW ASTC, filipnavara iOS 27, and upstream) so QuartzCore/RenderBox do not probe
+// Apple-private compressed/lossy RT formats (e.g. mtlFmt=550). Hardware ASTC/ETC2/EAC & SW PVRTC1
+// textures remain 100% enabled via supportsFamily:Apple2 + nm_v2_map_mtl_pixel_format.
 - (BOOL)supportsASTCTextureCompression {
-    static const BOOL sDisableAstc = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_ASTC");
+    static const BOOL sEnableAstcSpi = []() {
+        const char *e = getenv("NATIVE_METAL_ENABLE_ASTC_SPI");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    return !sDisableAstc;
+    return sEnableAstcSpi;
 }
 - (BOOL)isASTCPixelFormatsSupported { return [self supportsASTCTextureCompression]; }
 - (BOOL)supportsMeshShaders { return NO; }
@@ -31216,7 +31222,16 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsYCBCRFormats12 { return NO; }
 - (BOOL)supportsYCBCRPackedFormats12 { return NO; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
-- (BOOL)supportsBinaryArchives { return YES; }
+- (BOOL)supportsBinaryArchives {
+    static const BOOL sEnabled = []() {
+        const char *e = getenv("NATIVE_METAL_BACKBOARDD_BINARY_ARCHIVES");
+        if (e && e[0] != '\0' && e[0] != '0') return YES;
+        const char *pn = getprogname();
+        if (pn && strcmp(pn, "backboardd") == 0) return NO;
+        return YES;
+    }();
+    return sEnabled;
+}
 - (BOOL)supportsPipelineLibraries { return NO; }
 - (BOOL)supportsLargeFramebufferConfigs { return YES; }
 - (BOOL)isLargeMRTSupported { return YES; }
@@ -36230,6 +36245,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
         if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+            nm_v2_oslog_err("newRenderPSO -> nil (vs linked compile failed vs=%s err=%s)",
+                            vsFn->_name.UTF8String ?: "",
+                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
             nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
                             vsFn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -36256,6 +36274,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
                                                NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
+                nm_v2_oslog_err("newRenderPSO -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
+                                fsFn->_name.UTF8String ?: "", pipelineSamples,
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -36803,6 +36824,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link);
         if (linkSt != NM_AIR_OK) {
             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
+            nm_v2_oslog_err("newRenderPSO -> nil (link=%d vs=%s[%u] fs=%s[%u])",
+                            (int)linkSt, vsFn->_name.UTF8String ?: "", vsFn->_airCompiled.reflection.constlen_vec4s,
+                            fsFn->_name.UTF8String ?: "", fsReflPtr->constlen_vec4s);
             nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s(cl=%u) fs=%s(cl=%u)",
                             (int)linkSt, vsFn->_name.UTF8String ?: "", vsFn->_airCompiled.reflection.constlen_vec4s,
                             fsFn->_name.UTF8String ?: "", fsReflPtr->constlen_vec4s);
@@ -37313,6 +37337,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
+    if (![self supportsBinaryArchives]) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+        }
+        return nil;
+    }
     NMV2BinaryArchive *a = [[NMV2BinaryArchive alloc] init];
     a->_device = (id<MTLDevice>)self;
     NSURL *url = descriptor.url;
