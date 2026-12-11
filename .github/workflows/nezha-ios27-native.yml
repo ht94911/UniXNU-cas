@@ -1,7 +1,7 @@
 name: nezha iPhone27 Store27 Stage1 Userland
 on:
   push:
-    branches: [codex/ios27-apns-20261211]
+    branches: [codex/ios27-apns-log-20261212]
   workflow_dispatch:
 permissions:
   contents: read

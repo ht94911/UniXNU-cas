@@ -1,6 +1,7 @@
 /* Native APNs compatibility is isolated from the verified account/Store library. */
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <os/log.h>
 #include <TargetConditionals.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -34,7 +35,14 @@ static bool rw_cache_is_fresh(int64_t at, int64_t now, int64_t ttl) {
     return at > 0 && now >= at && ttl > 0 && now - at < ttl;
 }
 static void rw_log(const char *format, ...) {
-    va_list args; va_start(args, format); vfprintf(stderr, format, args); va_end(args);
+    char line[1024];
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (length <= 0) return;
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[nezha_apns27] %{public}s", line);
+    fputs(line, stderr);
 }
 static void rw_record_boot_hooks(int group, int count) { (void)group; g_apns_hooks += count; }
 static bool rw_hook_method(const char *name, const char *selector, bool is_class, IMP replacement, IMP *original) {
