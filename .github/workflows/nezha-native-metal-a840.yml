@@ -22,7 +22,7 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 180
     steps:
       - name: Checkout native-metal-a840 public sources
@@ -37,8 +37,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/logs"
-          brew install llvm ninja bison flex openssl@3 > "$RUNNER_TEMP/logs/brew.log" 2>&1
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          brew install llvm@22 ninja bison flex openssl@3 > "$RUNNER_TEMP/logs/brew.log" 2>&1
+          echo "$(brew --prefix llvm@22)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
           python3 -m venv "$RUNNER_TEMP/meson-venv"
@@ -63,6 +63,9 @@ jobs:
           test "$(git -C "$RUNNER_TEMP/mesa" rev-parse 'HEAD^{tree}')" = "$MESA_TREE"
           git -C "$RUNNER_TEMP/mesa" apply "$GITHUB_WORKSPACE/device/ci/patches/mesa/ir3-darwin-build-id.patch"
           git -C "$RUNNER_TEMP/mesa" apply "$GITHUB_WORKSPACE/device/ci/patches/mesa/freedreno-tools-nir.patch"
+          git -C "$RUNNER_TEMP/mesa" apply "$GITHUB_WORKSPACE/device/ci/patches/mesa/ir3-gen8-immediates-via-preamble.patch"
+          git -C "$RUNNER_TEMP/mesa" apply "$GITHUB_WORKSPACE/device/ci/patches/mesa/ir3-a840-opt-preamble-global.patch"
+          git -C "$RUNNER_TEMP/mesa" apply "$GITHUB_WORKSPACE/device/ci/patches/mesa/ir3-a840-array-to-ssa-phi.patch"
       - name: Restore prebuilt Mesa ir3 cache (ios27)
         id: restore_mesa
         uses: actions/cache/restore@v4
@@ -74,7 +77,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/mesa-cache"
-          export PATH="$RUNNER_TEMP/meson-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix llvm)/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$RUNNER_TEMP/meson-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix llvm@22)/bin:$HOME/.cargo/bin:$PATH"
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | head -n1)"
+          fi
           python3 -B device/tools/build_ios27_bundle_macos.py             --repo device             --mesa "$RUNNER_TEMP/mesa"             --meson "$RUNNER_TEMP/meson-venv/bin/meson"             --work "$RUNNER_TEMP/work"             --out "$RUNNER_TEMP/out"             --mesa-cache "$RUNNER_TEMP/mesa-cache"             --jobs 3
       - name: Check Mesa cache ready
         id: check_caches

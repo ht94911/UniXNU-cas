@@ -7991,12 +7991,14 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
             assert(wfi1 == wmw + 1);
-            assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
-            assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
-            assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            assert(ccu_ic > ccu_cc && ccu_id > ccu_cd && uche_inv >= 0);
+            // FastSync coalesces cleans + invalidates behind a single WMW+WFI (Mesa tu6_emit_flushes);
+            // non-FastSync falls back to 2 WFIs.
+            assert((ccu_ic < wmw && ccu_id < wmw && uche_inv < wmw && wfi2 < 0) ||
+                   (ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0));
         }
 
-        // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> WMW -> WFI#1 -> inv -> WFI#2.
+        // 2. Full barrier (flush + invalidate + clean_ccu): FastSync 1-WFI or legacy 2-WFI.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
@@ -8010,7 +8012,8 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
             const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            assert((uche_inv >= 0 && uche_inv < wmw && wfi2 < 0) ||
+                   (uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0));
         }
 
         // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).

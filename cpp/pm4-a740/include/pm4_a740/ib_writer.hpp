@@ -281,6 +281,9 @@ public:
     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
     // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).
     NmEmitStatus emit_a740_fb_fetch_barrier();
+    // Clean & invalidate CCU Color before a SYSMEM A2D color clear when NM_DIRTY_CCU_COLOR is set
+    // so prior 3D CCU lines can never evict and clobber the freshly cleared surface (0 extra events when clean).
+    NmEmitStatus emit_a740_sysmem_pre_color_clear_sync();
 
     // OPT-NM1: Emit on-chip GMEM RB -> TPL1/UCHE framebuffer-fetch barrier inside a GMEM tile
     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI

@@ -126,6 +126,8 @@ def run(cmd: list[str | Path], *, cwd: Path | None = None,
 
 def find_llvm_tool(tool_name: str) -> str:
     candidates = [
+        f"/opt/homebrew/opt/llvm@22/bin/{tool_name}",
+        f"/usr/local/opt/llvm@22/bin/{tool_name}",
         f"/opt/homebrew/opt/llvm/bin/{tool_name}",
         f"/usr/local/opt/llvm/bin/{tool_name}",
         shutil.which(tool_name) or "",

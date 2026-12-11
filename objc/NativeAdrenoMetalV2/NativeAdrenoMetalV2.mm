@@ -9060,6 +9060,8 @@ static void nm_v2_register_spi_protocols(void);
     std::atomic<uint8_t> _cachedA740DescState;
     uint32_t _tier2TexSlot;
     pid_t _responsiblePid;
+    BOOL _isPvrtcEmulated;
+    MTLPixelFormat _pvrtcRequestedFormat;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
@@ -9898,6 +9900,10 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
 @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
 @public
     __weak id<MTLDevice> _device;
+    // Names of the functions recorded through add*Functions or loaded from a serialized NMBA file. Compiled code
+    // lives in the AIR disk cache (filled when functions are added), so the archive itself only records names.
+    NSMutableOrderedSet<NSString *> *_entries;
+    NSLock *_lock;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -12353,6 +12359,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         pinTransferred = YES;
         tex->_res = shadowInfo;
         tex->_desc = [desc copy];
+        tex->_hwSampleCount = 1u;
         tex->_bytesPerRow = shadowBpr;
         tex->_bytesPerImage = (NSUInteger)shadowSliceStride;
         tex->_layerSizeBytes = (multiLayer && shadowSliceStride <= UINT32_MAX) ? (uint32_t)shadowSliceStride : 0u;
@@ -12394,6 +12401,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     pinTransferred = YES;
     tex->_res = viewInfo;
     tex->_desc = [desc copy];
+    tex->_hwSampleCount = 1u;
     tex->_bytesPerRow = bpr;
     tex->_bytesPerImage = (NSUInteger)sliceStride;
     tex->_layerSizeBytes = (multiLayer && sliceStride <= UINT32_MAX) ? (uint32_t)sliceStride : 0u;
@@ -12662,7 +12670,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         nm_v2_unmap_tex_swizzle(_swizzle[3], MTLTextureSwizzleAlpha));
 }
 - (MTLTextureType)textureType { return _desc.textureType; }
-- (MTLPixelFormat)pixelFormat { return _desc.pixelFormat; }
+- (MTLPixelFormat)pixelFormat { return _isPvrtcEmulated ? _pvrtcRequestedFormat : _desc.pixelFormat; }
 - (NSUInteger)width { return _desc.width; }
 - (NSUInteger)height { return _desc.height; }
 - (NSUInteger)depth { return _desc.depth; }
@@ -13281,16 +13289,237 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     const uint64_t levelRows = ((uint64_t)lh + (uint64_t)bh - 1ULL) / (uint64_t)bh;
     return (uint64_t)pitch * levelRows;
 }
+// ============================================================================
+// PVRTC1 (2bpp / 4bpp) Software Decode Fallback (Adreno 750 has no HW PVRTC)
+// ============================================================================
+static inline BOOL nm_v2_is_pvrtc_mtl_format(MTLPixelFormat fmt) {
+    const uint64_t f = (uint64_t)fmt;
+    return (f >= 160ULL && f <= 167ULL);
+}
+static inline BOOL nm_v2_pvrtc_is_2bpp(MTLPixelFormat fmt) {
+    const uint64_t f = (uint64_t)fmt;
+    return (f == 160ULL || f == 161ULL || f == 164ULL || f == 165ULL);
+}
+static inline BOOL nm_v2_pvrtc_is_srgb(MTLPixelFormat fmt) {
+    const uint64_t f = (uint64_t)fmt;
+    return (f == 161ULL || f == 163ULL || f == 165ULL || f == 167ULL);
+}
+static inline BOOL nm_v2_pvrtc_has_alpha(MTLPixelFormat fmt) {
+    const uint64_t f = (uint64_t)fmt;
+    return (f >= 164ULL && f <= 167ULL);
+}
+static inline uint32_t nm_v2_pvrtc_twiddle(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    const uint32_t minDim = (w < h) ? w : h;
+    const uint32_t maxVal = (w < h) ? y : x;
+    uint32_t idx = 0u, bit = 1u, shift = 0u;
+    while (bit < minDim) {
+        if (y & bit) idx |= (1u << shift);
+        if (x & bit) idx |= (1u << (shift + 1u));
+        bit <<= 1u;
+        shift += 2u;
+    }
+    idx |= (maxVal & ~(minDim - 1u)) << (shift >> 1u);
+    return idx;
+}
+static inline void nm_v2_pvrtc_unpack_color_a(uint32_t colorData, int out[4]) {
+    if (colorData & 0x8000u) {
+        const int r = (int)((colorData >> 10u) & 0x1Fu);
+        const int g = (int)((colorData >> 5u) & 0x1Fu);
+        const int b = (int)((colorData >> 1u) & 0x0Fu);
+        out[0] = (r << 3) | (r >> 2);
+        out[1] = (g << 3) | (g >> 2);
+        out[2] = (b << 4) | b;
+        out[3] = 255;
+    } else {
+        const int a = (int)((colorData >> 12u) & 0x07u);
+        const int r = (int)((colorData >> 8u) & 0x0Fu);
+        const int g = (int)((colorData >> 4u) & 0x0Fu);
+        const int b = (int)((colorData >> 1u) & 0x07u);
+        out[0] = (r << 4) | r;
+        out[1] = (g << 4) | g;
+        out[2] = (b << 5) | (b << 2) | (b >> 1);
+        out[3] = (a << 5) | (a << 2) | (a >> 1);
+    }
+}
+static inline void nm_v2_pvrtc_unpack_color_b(uint32_t colorData, int out[4]) {
+    if (colorData & 0x80000000u) {
+        const int r = (int)((colorData >> 26u) & 0x1Fu);
+        const int g = (int)((colorData >> 21u) & 0x1Fu);
+        const int b = (int)((colorData >> 16u) & 0x1Fu);
+        out[0] = (r << 3) | (r >> 2);
+        out[1] = (g << 3) | (g >> 2);
+        out[2] = (b << 3) | (b >> 2);
+        out[3] = 255;
+    } else {
+        const int a = (int)((colorData >> 28u) & 0x07u);
+        const int r = (int)((colorData >> 24u) & 0x0Fu);
+        const int g = (int)((colorData >> 20u) & 0x0Fu);
+        const int b = (int)((colorData >> 16u) & 0x0Fu);
+        out[0] = (r << 4) | r;
+        out[1] = (g << 4) | g;
+        out[2] = (b << 4) | b;
+        out[3] = (a << 5) | (a << 2) | (a >> 1);
+    }
+}
+static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32_t height,
+                                      BOOL is2bpp, BOOL hasAlpha, uint8_t *dstRgba) {
+    const uint32_t bw = is2bpp ? 8u : 4u;
+    const uint32_t bh = 4u;
+    uint32_t blkW = (width + bw - 1u) / bw;
+    uint32_t blkH = (height + bh - 1u) / bh;
+    if (blkW < 2u) blkW = 2u;
+    if (blkH < 2u) blkH = 2u;
+    // Round up to power of 2 for Morton twiddle (PVRTC1 requires PoT block counts >= 2).
+    uint32_t p2W = 2u; while (p2W < blkW && p2W < 4096u) p2W <<= 1u;
+    uint32_t p2H = 2u; while (p2H < blkH && p2H < 4096u) p2H <<= 1u;
+    blkW = p2W; blkH = p2H;
+
+    auto loadWord = [src, blkW, blkH](uint32_t bx, uint32_t by, uint32_t &modOut, uint32_t &colOut) {
+        const uint32_t idx = nm_v2_pvrtc_twiddle(bx & (blkW - 1u), by & (blkH - 1u), blkW, blkH);
+        uint64_t word = 0ULL;
+        memcpy(&word, src + (size_t)idx * 8u, 8u);
+        modOut = (uint32_t)(word & 0xFFFFFFFFULL);
+        colOut = (uint32_t)(word >> 32u);
+    };
+
+    const uint32_t halfW = bw >> 1u;
+    const uint32_t halfH = bh >> 1u;
+    const int area = (int)(bw * bh);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint32_t yOff = y + bh - halfH;
+        const uint32_t by0 = ((yOff / bh) + blkH - 1u) & (blkH - 1u);
+        const uint32_t by1 = (by0 + 1u) & (blkH - 1u);
+        const int fy = (int)(yOff % bh);
+        const int iy = (int)bh - fy;
+        const uint32_t curBy = (y / bh) & (blkH - 1u);
+        const uint32_t localY = y % bh;
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t xOff = x + bw - halfW;
+            const uint32_t bx0 = ((xOff / bw) + blkW - 1u) & (blkW - 1u);
+            const uint32_t bx1 = (bx0 + 1u) & (blkW - 1u);
+            const int fx = (int)(xOff % bw);
+            const int ix = (int)bw - fx;
+
+            uint32_t m00, c00, m10, c10, m01, c01, m11, c11;
+            loadWord(bx0, by0, m00, c00);
+            loadWord(bx1, by0, m10, c10);
+            loadWord(bx0, by1, m01, c01);
+            loadWord(bx1, by1, m11, c11);
+            int a00[4], a10[4], a01[4], a11[4];
+            int b00[4], b10[4], b01[4], b11[4];
+            nm_v2_pvrtc_unpack_color_a(c00, a00); nm_v2_pvrtc_unpack_color_b(c00, b00);
+            nm_v2_pvrtc_unpack_color_a(c10, a10); nm_v2_pvrtc_unpack_color_b(c10, b10);
+            nm_v2_pvrtc_unpack_color_a(c01, a01); nm_v2_pvrtc_unpack_color_b(c01, b01);
+            nm_v2_pvrtc_unpack_color_a(c11, a11); nm_v2_pvrtc_unpack_color_b(c11, b11);
+
+            const int w00 = ix * iy, w10 = fx * iy, w01 = ix * fy, w11 = fx * fy;
+            int colA[4], colB[4];
+            for (int c = 0; c < 4; ++c) {
+                colA[c] = (a00[c] * w00 + a10[c] * w10 + a01[c] * w01 + a11[c] * w11) / area;
+                colB[c] = (b00[c] * w00 + b10[c] * w10 + b01[c] * w01 + b11[c] * w11) / area;
+            }
+
+            const uint32_t curBx = (x / bw) & (blkW - 1u);
+            const uint32_t localX = x % bw;
+            uint32_t modWord = 0u, curCol = 0u;
+            loadWord(curBx, curBy, modWord, curCol);
+            const BOOL punchthroughMode = (curCol & 1u) != 0u;
+            int modWeight = 0;
+            BOOL forceZeroAlpha = NO;
+            if (!is2bpp) {
+                const uint32_t m = (modWord >> (2u * (localY * 4u + localX))) & 3u;
+                if (!punchthroughMode) {
+                    static const int kW[4] = {0, 3, 5, 8};
+                    modWeight = kW[m];
+                } else {
+                    static const int kWp[4] = {0, 4, 4, 8};
+                    modWeight = kWp[m];
+                    if (m == 2u) forceZeroAlpha = YES;
+                }
+            } else {
+                if (!punchthroughMode) {
+                    const uint32_t bit = (modWord >> (localY * 8u + localX)) & 1u;
+                    modWeight = bit ? 8 : 0;
+                } else {
+                    // 2bpp interpolated checkerboard: even parity pixels hold explicit 2-bit codes.
+                    static const int kW2[4] = {0, 3, 5, 8};
+                    if (((localX ^ localY) & 1u) == 0u) {
+                        const uint32_t idx2 = localY * 4u + (localX >> 1u);
+                        modWeight = kW2[(modWord >> (idx2 * 2u)) & 3u];
+                    } else {
+                        auto sampleEven = [&](int sx, int sy) -> int {
+                            const uint32_t ux = (uint32_t)(sx + (int)(blkW * bw)) % (blkW * bw);
+                            const uint32_t uy = (uint32_t)(sy + (int)(blkH * bh)) % (blkH * bh);
+                            uint32_t sm, sc;
+                            loadWord(ux / bw, uy / bh, sm, sc);
+                            if ((sc & 1u) == 0u) return ((sm >> ((uy % bh) * 8u + (ux % bw))) & 1u) ? 8 : 0;
+                            const uint32_t i2 = (uy % bh) * 4u + ((ux % bw) >> 1u);
+                            return kW2[(sm >> (i2 * 2u)) & 3u];
+                        };
+                        modWeight = (sampleEven((int)x - 1, (int)y) + sampleEven((int)x + 1, (int)y) +
+                                     sampleEven((int)x, (int)y - 1) + sampleEven((int)x, (int)y + 1) + 2) >> 2;
+                    }
+                }
+            }
+
+            uint8_t *px = dstRgba + ((size_t)y * width + x) * 4u;
+            for (int c = 0; c < 3; ++c) {
+                const int v = (colA[c] * (8 - modWeight) + colB[c] * modWeight + 4) >> 3;
+                px[c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+            if (!hasAlpha) {
+                px[3] = 255u;
+            } else if (forceZeroAlpha) {
+                px[3] = 0u;
+            } else {
+                const int a = (colA[3] * (8 - modWeight) + colB[3] * modWeight + 4) >> 3;
+                px[3] = (uint8_t)(a < 0 ? 0 : (a > 255 ? 255 : a));
+            }
+        }
+    }
+}
+
 - (void)replaceRegion:(MTLRegion)region
           mipmapLevel:(NSUInteger)level
                 slice:(NSUInteger)slice
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+    if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
-    if (_layout == NM_LAYOUT_TILED_6_3) {
+    if (_isPvrtcEmulated) {
+        if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
+            region.size.depth == 0) {
+            return;
+        }
+        uint64_t baseOff = 0;
+        NSUInteger dstPitch = 0, lw = 0, lh = 0;
+        if (![self _resolveMipLevel:level slice:slice outOffset:&baseOff outPitch:&dstPitch
+                           outWidth:&lw outHeight:&lh]) {
+            return;
+        }
+        const BOOL is2bpp = nm_v2_pvrtc_is_2bpp(_pvrtcRequestedFormat);
+        const BOOL hasAlpha = nm_v2_pvrtc_has_alpha(_pvrtcRequestedFormat);
+        std::vector<uint8_t> decoded((size_t)lw * (size_t)lh * 4u);
+        nm_v2_decode_pvrtc1_rgba8((const uint8_t *)pixelBytes, (uint32_t)lw, (uint32_t)lh,
+                                  is2bpp, hasAlpha, decoded.data());
+        const size_t rowBytes = (size_t)lw * 4u;
+        uint8_t *dstBase = (uint8_t *)_res.cpu_ptr + baseOff;
+        if (baseOff <= _res.size_bytes && (uint64_t)dstPitch * (uint64_t)lh <= _res.size_bytes - baseOff &&
+            rowBytes <= dstPitch) {
+            for (NSUInteger y = 0; y < lh; ++y) {
+                memcpy(dstBase + y * dstPitch, decoded.data() + y * rowBytes, rowBytes);
+            }
+            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+            if (dev && _res.token_id != 0) {
+                nm_v2_resource_mark_cpu_written(dev, _res.token_id, _res.token_generation,
+                                                _res.token_kind, _res.token_flags);
+            }
+        }
+        return;
+    }
+    if (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4) {
         BOOL purged = NO;
         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
         if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
@@ -13724,10 +13953,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
          (uint64_t)pixelFormat == 252ULL /* MTLPixelFormatDepth32Float */ &&
          parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
          _layout == NM_LAYOUT_TILED_6_3);
+    const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const uint16_t viewFmt = isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
-                          : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat));
+                          : (isPvrtcView
+                             ? (uint16_t)(nm_v2_pvrtc_is_srgb(pixelFormat) ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
+                             : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat)));
     if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
         nm_v2_oslog_err("newTextureView:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt,
@@ -19119,33 +19351,178 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 - (id<MTLDevice>)device { return _device; }
 @end
 
+// MTLBinaryArchive. Pipelines always compile from the app's own functions (archives are never needed to build a
+// pipeline, and MTLPipelineOptionFailOnBinaryArchiveMiss cannot miss), so the archive is a record of functions:
+// adding pipeline functions compiles them now (warming the AIR disk cache and returning real compile errors),
+// serializeToURL writes an "NMBA" file of the recorded names, and loading accepts NMBA files plus Apple archives
+// (Mach-O GPU_EXECUTE / FAT / MTLB), whose AGX code is useless here but whose functions the app also has.
+static NSError *nm_v2_archive_error(NSInteger code, NSString *msg) {
+    return [NSError errorWithDomain:MTLBinaryArchiveDomain code:code
+                           userInfo:@{NSLocalizedDescriptionKey: msg ?: @"MTLBinaryArchive error"}];
+}
+static const uint32_t kNmV2ArchiveMagic = 0x41424d4eu; // "NMBA" little-endian
+static const uint32_t kNmV2ArchiveVersion = 1u;
+
 @implementation NMV2BinaryArchive
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    _entries = [[NSMutableOrderedSet alloc] init];
+    _lock = [[NSLock alloc] init];
+    return self;
+}
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)options { return 0; }
+- (void)nmV2Record:(NSString *)kind function:(id<MTLFunction>)fn {
+    if (!fn.name) return;
+    [_lock lock];
+    [_entries addObject:[NSString stringWithFormat:@"%@:%@", kind, fn.name]];
+    [_lock unlock];
+}
+- (BOOL)nmV2LoadFromURL:(NSURL *)url error:(NSError **)error {
+    NSError *readErr = nil;
+    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readErr];
+    if (!data) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorInvalidFile,
+            [NSString stringWithFormat:@"cannot read binary archive %@: %@", url.path, readErr.localizedDescription]);
+        return NO;
+    }
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    const NSUInteger n = data.length;
+    const uint32_t le = n >= 4 ? ((uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24)) : 0u;
+    if (le == kNmV2ArchiveMagic && n >= 8) {
+        const uint32_t ver = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+        if (ver != kNmV2ArchiveVersion) {
+            if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorInvalidFile, @"unsupported NMBA archive version");
+            return NO;
+        }
+        NSString *body = [[NSString alloc] initWithBytes:b + 8 length:n - 8 encoding:NSUTF8StringEncoding];
+        for (NSString *line in [body componentsSeparatedByString:@"\n"]) {
+            if (line.length) [_entries addObject:line];
+        }
+        return YES;
+    }
+    // Apple archives: thin Mach-O (MH_MAGIC_64), FAT (big-endian 0xcafebabe) or a bare MTLB.
+    if (le == 0xfeedfacfu || le == 0xbebafecau || le == 0x424c544du) return YES;
+    if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorInvalidFile, @"not a binary archive");
+    return NO;
+}
 - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                             error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    id<MTLDevice> dev = _device;
+    if (!descriptor || !descriptor.computeFunction || !dev) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"descriptor has no compute function");
+        return NO;
+    }
+    NSError *e = nil;
+    id pso = [dev newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&e];
+    if (!pso) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+                                                e.localizedDescription ?: @"compute pipeline compile failed");
+        return NO;
+    }
+    [self nmV2Record:@"cs" function:descriptor.computeFunction];
+    return YES;
 }
 - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                            error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    id<MTLDevice> dev = _device;
+    if (!descriptor || !descriptor.vertexFunction || !dev) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"descriptor has no vertex function");
+        return NO;
+    }
+    NSError *e = nil;
+    id pso = [dev newRenderPipelineStateWithDescriptor:descriptor error:&e];
+    if (!pso) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+                                                e.localizedDescription ?: @"render pipeline compile failed");
+        return NO;
+    }
+    [self nmV2Record:@"vs" function:descriptor.vertexFunction];
+    if (descriptor.fragmentFunction) [self nmV2Record:@"fs" function:descriptor.fragmentFunction];
+    return YES;
+}
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
+                                               error:(NSError **)error {
+    id<MTLDevice> dev = _device;
+    if (!descriptor || !descriptor.tileFunction || !dev) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"descriptor has no tile function");
+        return NO;
+    }
+    NSError *e = nil;
+    if (![(id)dev respondsToSelector:@selector(newRenderPipelineStateWithTileDescriptor:options:reflection:error:)]) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"tile pipelines are unsupported");
+        return NO;
+    }
+    id pso = [dev newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&e];
+    if (!pso) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+                                                e.localizedDescription ?: @"tile pipeline compile failed");
+        return NO;
+    }
+    [self nmV2Record:@"tile" function:descriptor.tileFunction];
+    return YES;
+}
+- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                                               error:(NSError **)error {
+    id<MTLDevice> dev = _device;
+    if (!descriptor || !dev) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"empty mesh descriptor");
+        return NO;
+    }
+    NSError *e = nil;
+    if (![(id)dev respondsToSelector:@selector(newRenderPipelineStateWithMeshDescriptor:options:reflection:error:)]) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"mesh pipelines are unsupported");
+        return NO;
+    }
+    id pso = [dev newRenderPipelineStateWithMeshDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&e];
+    if (!pso) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+                                                e.localizedDescription ?: @"mesh pipeline compile failed");
+        return NO;
+    }
+    if (descriptor.objectFunction) [self nmV2Record:@"os" function:descriptor.objectFunction];
+    if (descriptor.meshFunction) [self nmV2Record:@"ms" function:descriptor.meshFunction];
+    if (descriptor.fragmentFunction) [self nmV2Record:@"fs" function:descriptor.fragmentFunction];
+    return YES;
 }
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                           library:(id<MTLLibrary>)library
                             error:(NSError **)error {
-    (void)descriptor; (void)library;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    if (!descriptor || !library) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorUnexpectedElement, @"missing function descriptor or library");
+        return NO;
+    }
+    NSError *e = nil;
+    id<MTLFunction> fn = [library newFunctionWithDescriptor:descriptor error:&e];
+    if (!fn) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorCompilationFailure,
+                                                e.localizedDescription ?: @"function lookup failed");
+        return NO;
+    }
+    [self nmV2Record:@"fn" function:fn];
+    return YES;
 }
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
-    (void)url;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
+    if (!url || !url.isFileURL) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorInvalidFile, @"serializeToURL needs a file URL");
+        return NO;
+    }
+    [_lock lock];
+    NSString *body = [_entries.array componentsJoinedByString:@"\n"];
+    [_lock unlock];
+    NSMutableData *d = [NSMutableData dataWithCapacity:8 + body.length];
+    const uint32_t hdr[2] = {kNmV2ArchiveMagic, kNmV2ArchiveVersion};
+    [d appendBytes:hdr length:sizeof(hdr)];
+    [d appendData:[body dataUsingEncoding:NSUTF8StringEncoding]];
+    NSError *we = nil;
+    if (![d writeToURL:url options:NSDataWritingAtomic error:&we]) {
+        if (error) *error = nm_v2_archive_error(MTLBinaryArchiveErrorInvalidFile,
+            [NSString stringWithFormat:@"cannot write binary archive: %@", we.localizedDescription]);
+        return NO;
+    }
+    return YES;
 }
 @end
 
@@ -21544,7 +21921,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                             const uint64_t waitSegFence = segFence;
                             NMV2BackendBox *sigBox = st->_backendBox;
-                            dispatch_async(st->_completionQueue, ^{
+                            [st _dispatchCompletion:^{
                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
                                 if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
                                     for (NMV2PendingEventOp *sig in asyncSigs) {
@@ -21553,7 +21930,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                         }
                                     }
                                 }
-                            });
+                            }];
                         } else {
                             for (NMV2PendingEventOp *sig in seg->_signals) {
                                 if (sig->_event) {
@@ -24720,6 +25097,63 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         return;
     }
     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    if (d->_isPvrtcEmulated) {
+        uint64_t mipOff = 0;
+        NSUInteger texPitch = 0, lw = 0, lh = 0;
+        if (![d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&mipOff outPitch:&texPitch
+                        outWidth:&lw outHeight:&lh] || !s->_res.cpu_ptr || !d->_res.cpu_ptr) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC decode target invalid");
+            }
+            return;
+        }
+        const BOOL is2bpp = nm_v2_pvrtc_is_2bpp(d->_pvrtcRequestedFormat);
+        const BOOL hasAlpha = nm_v2_pvrtc_has_alpha(d->_pvrtcRequestedFormat);
+        const uint32_t bw = is2bpp ? 8u : 4u;
+        uint32_t blkW = (uint32_t)((lw + bw - 1u) / bw); if (blkW < 2u) blkW = 2u;
+        uint32_t blkH = (uint32_t)((lh + 3u) / 4u); if (blkH < 2u) blkH = 2u;
+        uint32_t p2W = 2u; while (p2W < blkW && p2W < 4096u) p2W <<= 1u;
+        uint32_t p2H = 2u; while (p2H < blkH && p2H < 4096u) p2H <<= 1u;
+        const uint64_t srcBytesNeeded = (uint64_t)p2W * (uint64_t)p2H * 8ULL;
+        if ((uint64_t)sourceOffset > s->_res.size_bytes || srcBytesNeeded > s->_res.size_bytes - (uint64_t)sourceOffset) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: PVRTC source out of bounds");
+            }
+            return;
+        }
+        [_cmdBuf->_retainedObjects addObject:s];
+        [_cmdBuf->_retainedObjects addObject:d];
+        [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
+                                       iosurfaceId:0u
+                                      srcPhysRange:nullptr
+                                      dstPhysRange:nullptr
+                                   readShadowRoots:nil
+                                  writeShadowRoots:nil
+                                             block:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+            (void)selfLeaseId;
+            if (!st || !st->_dev || !s->_res.cpu_ptr || !d->_res.cpu_ptr) {
+                if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"deferred PVRTC decode unavailable");
+                return NO;
+            }
+            (void)nm_v2_resource_prepare_cpu_read(st->_dev, s->_res.token_id, s->_res.token_generation,
+                                                  s->_res.token_kind, s->_res.token_flags);
+            std::vector<uint8_t> decoded((size_t)lw * (size_t)lh * 4u);
+            nm_v2_decode_pvrtc1_rgba8((const uint8_t *)s->_res.cpu_ptr + sourceOffset, (uint32_t)lw, (uint32_t)lh,
+                                      is2bpp, hasAlpha, decoded.data());
+            const size_t rowBytes = (size_t)lw * 4u;
+            uint8_t *dstBase = (uint8_t *)d->_res.cpu_ptr + mipOff;
+            if (mipOff <= d->_res.size_bytes && (uint64_t)texPitch * (uint64_t)lh <= d->_res.size_bytes - mipOff &&
+                rowBytes <= texPitch) {
+                for (NSUInteger y = 0; y < lh; ++y) {
+                    memcpy(dstBase + y * texPitch, decoded.data() + y * rowBytes, rowBytes);
+                }
+                nm_v2_resource_mark_cpu_written(st->_dev, d->_res.token_id, d->_res.token_generation,
+                                                d->_res.token_kind, d->_res.token_flags);
+            }
+            return YES;
+        }];
+        return;
+    }
     if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
@@ -30715,8 +31149,14 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsBCTextureCompression { return YES; }
 - (BOOL)isBCTextureCompressionSupported { return YES; }
-- (BOOL)supportsASTCTextureCompression { return NO; }
-- (BOOL)isASTCPixelFormatsSupported { return NO; }
+- (BOOL)supportsASTCTextureCompression {
+    static const BOOL sDisableAstc = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_ASTC");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    return !sDisableAstc;
+}
+- (BOOL)isASTCPixelFormatsSupported { return [self supportsASTCTextureCompression]; }
 - (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
@@ -30776,7 +31216,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsYCBCRFormats12 { return NO; }
 - (BOOL)supportsYCBCRPackedFormats12 { return NO; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
-- (BOOL)supportsBinaryArchives { return NO; }
+- (BOOL)supportsBinaryArchives { return YES; }
 - (BOOL)supportsPipelineLibraries { return NO; }
 - (BOOL)supportsLargeFramebufferConfigs { return YES; }
 - (BOOL)isLargeMRTSupported { return YES; }
@@ -31567,6 +32007,21 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         sDisableUbwc = (env != nullptr && env[0] == '1');
     });
 
+    if (nm_v2_is_pvrtc_mtl_format(desc.pixelFormat) && sampleCount == 1) {
+        MTLTextureDescriptor *backedDesc = [desc copy];
+        backedDesc.pixelFormat = nm_v2_pvrtc_is_srgb(desc.pixelFormat)
+            ? MTLPixelFormatRGBA8Unorm_sRGB
+            : MTLPixelFormatRGBA8Unorm;
+        backedDesc.storageMode = MTLStorageModeShared;
+        backedDesc.usage = MTLTextureUsageShaderRead;
+        NMV2Texture *tex = (NMV2Texture *)[self newTextureWithDescriptor:backedDesc];
+        if (tex) {
+            tex->_isPvrtcEmulated = YES;
+            tex->_pvrtcRequestedFormat = desc.pixelFormat;
+        }
+        return tex;
+    }
+
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
@@ -31871,6 +32326,38 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         return nil;
     }
 
+    // Adreno has no linear MSAA color layout: GMEM load/store blits interpret a TILE6_LINEAR
+    // MSAA buffer with the wrong sample geometry (2x2 sample quads read as pixels). Turnip always
+    // tiles MSAA color (tu_image.cc:669 default TILE6_3), so match it here.
+    if (sampleCount > 1 && !isDepthStencil && mips == 1 && layers == 1 && is2dOrMsaa &&
+        desc.width >= 16 && desc.height >= 16 && nm_v2_block_width(fmt) == 1u && nm_v2_block_height(fmt) == 1u) {
+        NmA740Tiled63Layout tiled{};
+        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                           (uint32_t)sampleCount, 1u, &tiled) == NM_EMIT_OK) {
+            NmV2ResourceInfo info{};
+            if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                                 fmt, NM_LAYOUT_TILED_6_3,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height,
+                                                 tiled.pixel_pitch, 0, &info) == NM_V2_OK) {
+                nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+                NMV2Texture *tex = [[NMV2Texture alloc] init];
+                tex->_device = (id<MTLDevice>)self;
+                tex->_backendBox = st->_backendBox;
+                tex->_res = info;
+                tex->_desc = [desc copy];
+                tex->_hwSampleCount = (uint32_t)sampleCount;
+                tex->_bytesPerRow = tiled.pixel_pitch;
+                tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
+                tex->_layerSizeBytes = tiled.layer_size;
+                tex->_bufferOffset = 0;
+                tex->_nmPixelFormat = fmt;
+                tex->_layout = NM_LAYOUT_TILED_6_3;
+                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                return tex;
+            }
+        }
+    }
+
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
     const uint32_t alignedW = isBc ? (uint32_t)desc.width : (((uint32_t)desc.width + 15u) & ~15u);
     const uint32_t bh = nm_v2_block_height(fmt);
@@ -31962,6 +32449,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_smallSliceOffset = sliceOff;
                 tex->_smallSliceAllocSize = allocBytes;
                 tex->_desc = [desc copy];
+                tex->_hwSampleCount = (uint32_t)sampleCount;
                 tex->_bytesPerRow = bpr;
                 tex->_bytesPerImage = (NSUInteger)sliceStride;
                 tex->_layerSizeBytes = 0u;
@@ -32650,6 +33138,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_plane1PhysRange = p1PhysRange;
     tex->_plane1Res = plane1Info;
     tex->_desc = [desc copy];
+    tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
     tex->_iosurfacePlane = plane;
@@ -32824,6 +33313,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_ownsShadowRootRef = YES;
     tex->_physRange = slicePhysRange;
     tex->_desc = [desc copy];
+    tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
     tex->_iosurfacePlane = plane;
@@ -33171,6 +33661,49 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
                 if (found && bestSz < len) {
                     return [NSData dataWithBytes:(bytes + bestOff) length:bestSz];
                 }
+            }
+        }
+    }
+    // Thin Mach-O GPU_EXECUTE metallib (binary archives such as MercuryPoster's Celosia.metallib): the AIR
+    // libraries sit back to back in __TEXT,__metallib; the largest MTLB there is the full library.
+    if (len >= 32u) {
+        const uint32_t magicLe = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+                                 ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+        if (magicLe == 0xfeedfacfu) {
+            auto rd32 = [&](size_t o) -> uint32_t {
+                return (uint32_t)bytes[o] | ((uint32_t)bytes[o + 1] << 8) | ((uint32_t)bytes[o + 2] << 16) |
+                       ((uint32_t)bytes[o + 3] << 24);
+            };
+            auto rd64 = [&](size_t o) -> uint64_t { return (uint64_t)rd32(o) | ((uint64_t)rd32(o + 4) << 32); };
+            const uint32_t ncmds = rd32(16), sizeofcmds = rd32(20);
+            size_t off = 32u;
+            size_t secOff = 0u, secSz = 0u;
+            for (uint32_t c = 0; c < ncmds && off + 8u <= len && off + 8u <= 32u + (size_t)sizeofcmds; ++c) {
+                const uint32_t cmd = rd32(off), cmdsize = rd32(off + 4);
+                if (cmdsize < 8u || off + cmdsize > len) break;
+                if (cmd == 0x19u /* LC_SEGMENT_64 */ && cmdsize >= 72u) {
+                    const uint32_t nsects = rd32(off + 64);
+                    for (uint32_t k = 0; k < nsects; ++k) {
+                        const size_t so = off + 72u + (size_t)k * 80u;
+                        if (so + 80u > off + cmdsize) break;
+                        if (strncmp((const char *)bytes + so, "__metallib", 16) == 0) {
+                            secSz = (size_t)rd64(so + 40);
+                            secOff = (size_t)rd32(so + 48);
+                        }
+                    }
+                }
+                off += cmdsize;
+            }
+            if (secSz >= 24u && secOff <= len && secSz <= len - secOff) {
+                size_t bestOff = 0u, bestSz = 0u;
+                for (size_t p = secOff; p + 24u <= secOff + secSz;) {
+                    if (rd32(p) != 0x424c544du) break; // "MTLB"
+                    const uint64_t sz = rd64(p + 16);
+                    if (sz < 24u || sz > secOff + secSz - p) break;
+                    if (sz > bestSz) { bestSz = (size_t)sz; bestOff = p; }
+                    p += ((size_t)sz + 15u) & ~(size_t)15u; // slices are 16-byte aligned
+                }
+                if (bestSz) return [NSData dataWithBytes:(bytes + bestOff) length:bestSz];
             }
         }
     }
@@ -36778,12 +37311,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
-    (void)descriptor;
-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
-    if (error) {
-        *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    }
-    return nil;
+    NMV2BinaryArchive *a = [[NMV2BinaryArchive alloc] init];
+    a->_device = (id<MTLDevice>)self;
+    NSURL *url = descriptor.url;
+    if (url && ![a nmV2LoadFromURL:url error:error]) return nil;
+    return a;
 }
 
 // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /

@@ -843,21 +843,36 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableShaderUcheFastSync = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const uint32_t kSpUcheStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool sp_buffer_stages =
-        src_stages == NM_STAGE_COMPUTE &&
+        (sDisableShaderUcheFastSync
+             ? (src_stages == NM_STAGE_COMPUTE)
+             : (src_stages != 0u && ((src_stages & ~kSpUcheStages) == 0u))) &&
         dst_stages != 0u &&
-        ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
+        ((dst_stages & ~kSpUcheStages) == 0u);
     const bool dirty_ccu_or_blit =
         (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
+    static const bool sDisableHazardSpFastSync = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    // Hazard-tracked SP->SP barriers ((resource_hints & 32u) == 0) already prove via HazardTracker
+    // that the target resource was written by SP (NOT CCU/Blit), so an unrelated dirty RT in CCU
+    // must not deadlock Fast Path A into a full CACHE_CLEAN+CACHE_INVALIDATE7 wipe (0c9f0bf).
+    const bool hazard_sp_proved = !sDisableHazardSpFastSync && ((resource_hints & 32u) == 0u);
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
         ((resource_hints & 2u) == 0u) &&
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||
-           (((resource_hints & 8u) != 0u) && !dirty_non_buf))) ||
-         (!sDisableCsTexUche && !dirty_ccu_or_blit && ((resource_hints & (1u | 8u)) != 0u)));
+           (((resource_hints & 8u) != 0u) && (!dirty_non_buf || hazard_sp_proved)))) ||
+         (!sDisableCsTexUche && (!dirty_ccu_or_blit || hazard_sp_proved) && ((resource_hints & (1u | 8u)) != 0u)));
     if (cs_to_cs_buf) {
         g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
@@ -1076,6 +1091,47 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         barrier_wfi_done_ = true;
         return NM_EMIT_OK;
     }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
+    if ((dirty_domains_ & NM_DIRTY_CCU_COLOR) == 0u) {
+        if (!barrier_wfi_done_) {
+            struct ScopedBarrierEmit {
+                bool &flag;
+                explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+                ~ScopedBarrierEmit() { flag = false; }
+            } scoped_guard(in_barrier_emit_);
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_wfi_done_ = true;
+        }
+        return NM_EMIT_OK;
+    }
+    struct ScopedBarrierEmit {
+        bool &flag;
+        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrierEmit() { flag = false; }
+    } scoped_guard(in_barrier_emit_);
+    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
+        const auto ev0 = CP_EVENT_WRITE7_0(
+            .event = ev,
+            .write_src = EV_WRITE_USER_32B,
+            .write_dst = EV_DST_RAM,
+        );
+        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+    };
+    NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev(CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
+    barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }
 

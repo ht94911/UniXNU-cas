@@ -907,11 +907,19 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
 
     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
+    static const bool sDisableSysmemClearClip = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     bool emitted_clear = false;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) {
             continue;
+        }
+        if (!emitted_clear) {
+            NmEmitStatus pre_st = writer.emit_a740_sysmem_pre_color_clear_sync();
+            if (pre_st != NM_EMIT_OK) return pre_st;
         }
         emitted_clear = true;
         enum a3xx_color_swap sw{};
@@ -978,16 +986,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
         if (st != NM_EMIT_OK) return st;
 
+        const uint32_t c_w = (!sDisableSysmemClearClip && pl.render_width > 0u && pl.render_width < att.width)
+            ? pl.render_width : att.width;
+        const uint32_t c_h = (!sDisableSysmemClearClip && pl.render_height > 0u && pl.render_height < att.height)
+            ? pl.render_height : att.height;
         const auto tl = NM_REG(writer, GRAS_A2D_DEST_TL,  .x = 0, .y = 0);
-        const auto br = NM_REG(writer, GRAS_A2D_DEST_BR,  .x = att.width - 1, .y = att.height - 1);
+        const auto br = NM_REG(writer, GRAS_A2D_DEST_BR,  .x = c_w - 1, .y = c_h - 1);
         const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
         st = writer.emit_pkt4(tl.reg, rect, 2);
         if (st != NM_EMIT_OK) return st;
 
         const auto sx0 = NM_REG(writer, GRAS_A2D_SRC_XMIN,  .gras_a2d_src_xmin = 0);
-        const auto sx1 = NM_REG(writer, GRAS_A2D_SRC_XMAX,  .gras_a2d_src_xmax = static_cast<int32_t>(att.width - 1));
+        const auto sx1 = NM_REG(writer, GRAS_A2D_SRC_XMAX,  .gras_a2d_src_xmax = static_cast<int32_t>(c_w - 1));
         const auto sy0 = NM_REG(writer, GRAS_A2D_SRC_YMIN,  .gras_a2d_src_ymin = 0);
-        const auto sy1 = NM_REG(writer, GRAS_A2D_SRC_YMAX,  .gras_a2d_src_ymax = static_cast<int32_t>(att.height - 1));
+        const auto sy1 = NM_REG(writer, GRAS_A2D_SRC_YMAX,  .gras_a2d_src_ymax = static_cast<int32_t>(c_h - 1));
         const uint32_t src_win[4] = {
             static_cast<uint32_t>(sx0.value),
             static_cast<uint32_t>(sx1.value),
@@ -998,7 +1010,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
 
         const auto sc_tl = NM_REG(writer, GRAS_A2D_SCISSOR_TL,  .x = 0, .y = 0);
-        const auto sc_br = NM_REG(writer, GRAS_A2D_SCISSOR_BR,  .x = att.width - 1, .y = att.height - 1);
+        const auto sc_br = NM_REG(writer, GRAS_A2D_SCISSOR_BR,  .x = c_w - 1, .y = c_h - 1);
         const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
         if (st != NM_EMIT_OK) return st;
@@ -1014,8 +1026,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
         const auto dtile = TILE6_3;
         const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
-        const uint32_t d_w = ds.width ? ds.width : pl.render_width;
-        const uint32_t d_h = ds.height ? ds.height : pl.render_height;
+        const uint32_t raw_d_w = ds.width ? ds.width : pl.render_width;
+        const uint32_t raw_d_h = ds.height ? ds.height : pl.render_height;
+        const uint32_t d_w = (!sDisableSysmemClearClip && pl.render_width > 0u && pl.render_width < raw_d_w)
+            ? pl.render_width : raw_d_w;
+        const uint32_t d_h = (!sDisableSysmemClearClip && pl.render_height > 0u && pl.render_height < raw_d_h)
+            ? pl.render_height : raw_d_h;
         emitted_clear = true;
         emitted_ds_clear = true;
 
@@ -1089,8 +1105,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
     if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
         // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
-        const uint32_t d_w = ds_stencil_w ? ds_stencil_w : pl.render_width;
-        const uint32_t d_h = ds_stencil_h ? ds_stencil_h : pl.render_height;
+        const uint32_t raw_s_w = ds_stencil_w ? ds_stencil_w : pl.render_width;
+        const uint32_t raw_s_h = ds_stencil_h ? ds_stencil_h : pl.render_height;
+        const uint32_t d_w = (!sDisableSysmemClearClip && pl.render_width > 0u && pl.render_width < raw_s_w)
+            ? pl.render_width : raw_s_w;
+        const uint32_t d_h = (!sDisableSysmemClearClip && pl.render_height > 0u && pl.render_height < raw_s_h)
+            ? pl.render_height : raw_s_h;
         emitted_clear = true;
         emitted_ds_clear = true;
 
@@ -3290,8 +3310,11 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t saved_clear_depth_bits) {
     lrz_out = NmSysmemLrzState{};
     if (writer.is_a8xx()) {
-        // Optional fast-Z LRZ requires 3-slice GRAS_LRZ_BUFFER_SLICE_PITCH on A840; keep exact Z test.
-        return NM_EMIT_OK;
+        // Gen8 (A840): SYSMEM LRZ defaults OFF (exact Z test); enable only with NATIVE_METAL_A840_LRZ=1.
+        const char *e = getenv("NATIVE_METAL_A840_LRZ");
+        if (!e || e[0] == '\0' || e[0] == '0') {
+            return NM_EMIT_OK;
+        }
     }
     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
         return NM_EMIT_OK;
@@ -3342,34 +3365,50 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     const uint64_t lrz_va = lrz_scratch_va;
     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;
     const auto lrz_base = NM_REG_T(writer, __GRAS_LRZ_BUFFER_BASE, {.qword = lrz_va});
-    const auto lrz_pitch_reg = NM_REG(writer, GRAS_LRZ_BUFFER_PITCH, 
+    const auto lrz_pitch_reg = NM_REG(writer, GRAS_LRZ_BUFFER_PITCH,
         .pitch = lrz_pitch * 2u,
         .array_pitch = static_cast<uint32_t>(lrz_layer_size),
     );
-    const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});
     const auto lrz_dinfo = NM_REG(writer, GRAS_LRZ_DEPTH_BUFFER_INFO,  .depth_format = dfmt);
     const auto lrz_cb = NM_REG(writer, GRAS_LRZ_CB_CNTL,  .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
+    NmEmitStatus st = NM_EMIT_OK;
+    if (writer.is_a8xx()) {
+        // Gen8 (A840): never emit A6XX-only 0x8106 (FAST_CLEAR_BUFFER_BASE) or 0x810a (VIEW_INFO);
+        // program A8XX slice pitch and keep fc_enable=false until per-slice A8XX FC is silicon-verified.
+        const auto a8_slice = GRAS_LRZ_BUFFER_SLICE_PITCH(A8XX, .gras_lrz_buffer_slice_pitch = static_cast<uint32_t>(lrz_layer_size));
+        const std::pair<uint32_t, uint32_t> lrz_buf_a8[] = {
+            {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
+            {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},
+            {lrz_pitch_reg.reg, static_cast<uint32_t>(lrz_pitch_reg.value)},
+            {a8_slice.reg, static_cast<uint32_t>(a8_slice.value)},
+            {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
+            {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
+        };
+        st = writer.emit_context_reg_bunch(lrz_buf_a8, sizeof(lrz_buf_a8) / sizeof(lrz_buf_a8[0]));
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});
+        const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
+            {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
+            {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},
+            {lrz_pitch_reg.reg, static_cast<uint32_t>(lrz_pitch_reg.value)},
+            {lrz_fc_base.reg, static_cast<uint32_t>(lrz_fc_base.value & 0xFFFFFFFFu)},
+            {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
+            {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
+            {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
+        };
+        st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
+        if (st != NM_EMIT_OK) return st;
 
-    const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
-        {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
-        {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},
-        {lrz_pitch_reg.reg, static_cast<uint32_t>(lrz_pitch_reg.value)},
-        {lrz_fc_base.reg, static_cast<uint32_t>(lrz_fc_base.value & 0xFFFFFFFFu)},
-        {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
-        {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
-        {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
-    };
-    NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
-    if (st != NM_EMIT_OK) return st;
-
-    st = writer.emit_reg32(A6XX_GRAS_LRZ_VIEW_INFO(
-        .base_layer = 0u, .layer_count = 1u, .base_mip_level = 0u));
-    if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(A6XX_GRAS_LRZ_VIEW_INFO(
+            .base_layer = 0u, .layer_count = 1u, .base_mip_level = 0u));
+        if (st != NM_EMIT_OK) return st;
+    }
 
     if (!is_reuse) {
         st = writer.emit_reg32(NM_REG(writer, GRAS_LRZ_CNTL,  .enable = true));
         if (st != NM_EMIT_OK) return st;
-        st = writer.emit_reg32(NM_REG(writer, GRAS_LRZ_CNTL2,  .disable_on_wrong_dir = true, .fc_enable = true));
+        st = writer.emit_reg32(NM_REG(writer, GRAS_LRZ_CNTL2,  .disable_on_wrong_dir = true, .fc_enable = !writer.is_a8xx()));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32(NM_REG(writer, GRAS_LRZ_DEPTH_CLEAR,  .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));
         if (st != NM_EMIT_OK) return st;

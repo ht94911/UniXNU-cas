@@ -304,20 +304,151 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
     return false;
 }
 
+// Greatest-fixed-point pass that collapses closed SSA cycles of `phi`, `csel`, `mov`, `vec`,
+// and `pack`/`unpack` instructions whose only external inputs are `nir_undef`.
+// Mesa's `nir_opt_remove_phis` only inspects one phi at a time and `nir_opt_undef` refuses to
+// replace `nir_undef` when any user is a `phi`. In shaders with structured-CFG state machines
+// (e.g., VideoToolbox's `VTMTSComputeFunction` 3-plane `v0a8` path), mutually-recursive loop
+// phis seeded solely by `nir_undef` survive all the way into `ir3` as uninitialized hardware
+// registers reading stale Adreno SP register-file state from prior dispatches.
+// Collapsing provably pure-undef cycles to `nir_undef` lets `nir_opt_undef` + `nir_opt_algebraic`
+// fold dead FP comparisons (matching LLVM's `InstSimplify` / `SCCP`) and eliminates the dead CF.
+bool is_undef_forwarding_alu(nir_op op) {
+    if (nir_op_is_selection(op) || nir_op_is_vec_or_mov(op)) return true;
+    switch (op) {
+        case nir_op_pack_32_2x16:
+        case nir_op_pack_32_2x16_split:
+        case nir_op_pack_32_4x8:
+        case nir_op_pack_32_4x8_split:
+        case nir_op_pack_64_2x32:
+        case nir_op_pack_64_2x32_split:
+        case nir_op_pack_64_4x16:
+        case nir_op_unpack_32_2x16:
+        case nir_op_unpack_32_2x16_split_x:
+        case nir_op_unpack_32_2x16_split_y:
+        case nir_op_unpack_32_4x8:
+        case nir_op_unpack_64_2x32:
+        case nir_op_unpack_64_2x32_split_x:
+        case nir_op_unpack_64_2x32_split_y:
+        case nir_op_unpack_64_4x16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool opt_undef_phi_cycles(nir_shader *nir) {
+    bool any_progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_index_ssa_defs(impl);
+        const uint32_t num_defs = impl->ssa_alloc;
+        if (num_defs == 0u) continue;
+
+        std::vector<uint8_t> is_undef(num_defs, 0u);
+        std::vector<nir_instr *> candidates;
+        candidates.reserve(64u);
+
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type == nir_instr_type_undef) {
+                    nir_undef_instr *u = nir_instr_as_undef(instr);
+                    if (u->def.index < num_defs) is_undef[u->def.index] = 1u;
+                } else if (instr->type == nir_instr_type_phi) {
+                    nir_phi_instr *phi = nir_instr_as_phi(instr);
+                    if (phi->def.index < num_defs && !exec_list_is_empty(&phi->srcs)) {
+                        is_undef[phi->def.index] = 1u;
+                        candidates.push_back(instr);
+                    }
+                } else if (instr->type == nir_instr_type_alu) {
+                    nir_alu_instr *alu = nir_instr_as_alu(instr);
+                    if (alu->def.index < num_defs && is_undef_forwarding_alu(alu->op)) {
+                        is_undef[alu->def.index] = 1u;
+                        candidates.push_back(instr);
+                    }
+                }
+            }
+        }
+
+        if (candidates.empty()) continue;
+
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (nir_instr *instr : candidates) {
+                if (instr->type == nir_instr_type_phi) {
+                    nir_phi_instr *phi = nir_instr_as_phi(instr);
+                    if (!is_undef[phi->def.index]) continue;
+                    nir_foreach_phi_src (src, phi) {
+                        if (!src->src.ssa || src->src.ssa->index >= num_defs ||
+                            !is_undef[src->src.ssa->index]) {
+                            is_undef[phi->def.index] = 0u;
+                            changed = true;
+                            break;
+                        }
+                    }
+                } else {
+                    nir_alu_instr *alu = nir_instr_as_alu(instr);
+                    if (!is_undef[alu->def.index]) continue;
+                    const unsigned n = nir_op_infos[alu->op].num_inputs;
+                    const unsigned start = nir_op_is_selection(alu->op) ? 1u : 0u;
+                    for (unsigned i = start; i < n; ++i) {
+                        nir_def *s = alu->src[i].src.ssa;
+                        if (!s || s->index >= num_defs || !is_undef[s->index]) {
+                            is_undef[alu->def.index] = 0u;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        bool impl_progress = false;
+        nir_builder b = nir_builder_at(nir_before_impl(impl));
+        for (nir_instr *instr : candidates) {
+            nir_def *def = (instr->type == nir_instr_type_phi)
+                               ? &nir_instr_as_phi(instr)->def
+                               : &nir_instr_as_alu(instr)->def;
+            if (!is_undef[def->index]) continue;
+            b.cursor = nir_before_impl(impl);
+            nir_def *u = nir_undef(&b, def->num_components, def->bit_size);
+            nir_def_rewrite_uses(def, u);
+            nir_instr_remove(instr);
+            impl_progress = true;
+        }
+        if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            any_progress = true;
+        }
+    }
+    return any_progress;
+}
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
-    nir_opt_find_array_copies(nir);
-    nir_opt_copy_prop_vars(nir);
-    nir_opt_dead_write_vars(nir);
-    nir_split_var_copies(nir);
-    nir_lower_var_copies(nir);
-    nir_opt_copy_prop_vars(nir);
-    nir_opt_combine_stores(nir, nir_var_all);
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+        // Lift large constant-global lookup tables into nir->constant_data in O(N) before
+        // quadratic nir_opt_copy_prop_vars (matching Mesa ir3_nir.c:1521).
+        if (nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 32)) {
+            nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+        }
+    }
+    if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+        nir_opt_find_array_copies(nir);
+        nir_opt_copy_prop_vars(nir);
+        nir_opt_dead_write_vars(nir);
+        nir_split_var_copies(nir);
+        nir_lower_var_copies(nir);
+        nir_opt_copy_prop_vars(nir);
+        nir_lower_vars_to_ssa(nir);
+        nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    }
+    nir_opt_combine_stores(nir, nir_var_all);
 
     nir_lower_system_values(nir);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
@@ -368,13 +499,17 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
             progress = true;
             nir_opt_constant_folding(nir);
             nir_opt_deref(nir);
-            nir_opt_copy_prop_vars(nir);
-            nir_opt_dead_write_vars(nir);
-            nir_split_var_copies(nir);
-            nir_lower_var_copies(nir);
-            nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
             nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+                nir_opt_copy_prop_vars(nir);
+                nir_opt_dead_write_vars(nir);
+                nir_split_var_copies(nir);
+                nir_lower_var_copies(nir);
+                nir_opt_combine_stores(nir, nir_var_function_temp);
+                nir_lower_vars_to_ssa(nir);
+                nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            }
             const uint64_t pre_limit = ir3_spill_matrix_limit_for_stage(
                 nir->info.stage == MESA_SHADER_COMPUTE, false);
             if (exceeds_ir3_spill_matrix_budget(nir, pre_limit, "post-unroll", budget_err)) {
@@ -382,6 +517,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
             }
         }
         progress |= nir_opt_remove_phis(nir);
+        progress |= opt_undef_phi_cycles(nir);
         progress |= nir_opt_undef(nir);
         if (!progress) break;
     }
@@ -411,6 +547,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
                 progress |= nir_opt_dead_cf(nir);
                 progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
                 progress |= nir_opt_remove_phis(nir);
+                progress |= opt_undef_phi_cycles(nir);
                 progress |= nir_opt_undef(nir);
                 if (!progress) break;
             }
