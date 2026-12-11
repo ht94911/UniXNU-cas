@@ -1905,7 +1905,7 @@
     "source/software-aes/README.md": "fb6af9b196316b4a39aa504e3ff92ebbaa7b6a0bb005c35f27bc360490dd52a4",
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
     "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "40f7c81c1448e5860580ee2b20d0eb980d10df235a48fc002466515a09606150"
+    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "72cd30af1422bc19466e0276ae6d684aa0608aff4d9972043e09c5dbde6532d2"
   },
   "framework": {
     "ci_gitlink_override": {
@@ -2005,7 +2005,7 @@
   },
   "phone_operations": false,
   "private_inputs_uploaded": false,
-  "purpose": "Build unified nezha iOS 27 main001 kernel (baseband075+audio102+ALS, haptics019, power107, gnss052, appsync042+128G UFS, camera155, BT024, WiFi023, Adreno840)",
+  "purpose": "APNs: preserve original015 kernel source and all original jobs; overlay only native ApplePushService framework apsd",
   "ramblock": {
     "history": "one source-only tree matching the AppSync volatile backing change ae63d3437563e3c623f3ee56c73b58df60d94eb5",
     "repository": "https://github.com/UniXNU/RamBlock.git",

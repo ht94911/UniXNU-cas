@@ -1,7 +1,7 @@
 name: nezha Unified Main001 (All Subsystems) native
 on:
   push:
-    branches: [codex/ios27-store27-kernel-20261210]
+    branches: [codex/ios27-apns-framework-20261212]
   workflow_dispatch:
 permissions:
   contents: read

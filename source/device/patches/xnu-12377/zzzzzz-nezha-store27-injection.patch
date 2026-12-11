@@ -45,7 +45,7 @@
  
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
-@@ -8952,4 +8952,16 @@
+@@ -8952,4 +8952,27 @@
  	}
 +	/* Stage 1 Store daemon (/usr/libexec/nezha-stored) & dylib (/usr/lib/libNezhaStore27.dylib) when nezha-store=1. */
 +	unsigned store_addon_mode = 0;
@@ -58,6 +58,17 @@
 +		native_gpu_addon_mount(p, scratch, 0x600, sl_src, sizeof(sl_src), sl_pt, sizeof(sl_pt),
 +		    "/usr/lib/libSystem.B.dylib", "/usr/lib/libNezhaStore27.dylib", &sl_stage, &sl_status);
 +		printf("NEZHA STORE27: bin=%d/%d lib=%d/%d\n", sb_stage, sb_status, sl_stage, sl_status);
++		/* Preserve the native apsd executable path and its original launch job. */
++		static const char ap_src[] = "/private/var/ngpu/apns-framework";
++		static const char ap_pt[] = "/System/Library/PrivateFrameworks/ApplePushService.framework";
++		static volatile int ap_stage, ap_status;
++		native_gpu_addon_mount(p, scratch, 0x600, ap_src, sizeof(ap_src),
++		    ap_pt, sizeof(ap_pt),
++		    "/System/Library/PrivateFrameworks/ApplePushService.framework/Info.plist",
++		    "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
++		    &ap_stage, &ap_status);
++		printf("NEZHA APNS27: framework=%d/%d\n", ap_stage, ap_status);
++
 +	}
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
