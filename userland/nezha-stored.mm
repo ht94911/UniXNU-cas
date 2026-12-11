@@ -683,16 +683,17 @@ rw_fpdec_is_req_filename(const char *name)
 {
 	static const size_t k_pfx = sizeof(RW_FPDEC_REQ_PREFIX) - 1u;
 	if (name == NULL) return false;
-	size_t n = strlen(name);
-	if (n <= k_pfx || n > 96u) return false;
-	if (strncmp(name, RW_FPDEC_REQ_PREFIX, k_pfx) != 0) return false;
-	for (size_t i = k_pfx; i < n; i++) {
-		unsigned char c = (unsigned char)name[i];
-		bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-		          (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '.';
-		if (!ok) return false;
+	size_t length = strlen(name);
+	if (length <= k_pfx || length > 96u || strncmp(name, RW_FPDEC_REQ_PREFIX, k_pfx) != 0) {
+		return false;
 	}
-	return true;
+	const char *part = name + k_pfx;
+	if (*part < '0' || *part > '9') return false;
+	while (*part >= '0' && *part <= '9') part++;
+	if (*part++ != '_') return false;
+	if (*part < '0' || *part > '9') return false;
+	while (*part >= '0' && *part <= '9') part++;
+	return *part == '\0';
 }
 
 static inline __attribute__((unused)) bool

@@ -10883,26 +10883,134 @@ hook_mi_validate_sinf(id self, SEL _cmd, NSError *__autoreleasing *error)
 
 static BOOL (*orig_mi_finalize_installation)(id, SEL, NSError *__autoreleasing *);
 static volatile uint32_t g_installd_fin_seq = 0u;
+static volatile uint32_t g_installd_placeholder_log_cnt = 0u;
 
-/* NEZHA_INSTALL_PREPARE_V2: the completed bundle is prepared before the
- * successful installation reply is returned to SpringBoard. */
+/* NEZHA_INSTALL_PREPARE_V3: native placeholders have no executable.
+ * Real app installations require a complete bundle and a successful receipt. */
+static BOOL
+nezha_installd_is_placeholder(id self)
+{
+	SEL placeholder_sel = sel_registerName("isPlaceholderInstall");
+	if ([self respondsToSelector:placeholder_sel] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(self, placeholder_sel)) {
+		return YES;
+	}
+	SEL bundle_sel = sel_registerName("bundle");
+	id bundle = [self respondsToSelector:bundle_sel] ?
+	    ((id (*)(id, SEL))objc_msgSend)(self, bundle_sel) : nil;
+	placeholder_sel = sel_registerName("isPlaceholder");
+	return [bundle respondsToSelector:placeholder_sel] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(bundle, placeholder_sel);
+}
+
+static BOOL
+nezha_installd_bundle_has_program(NSString *path)
+{
+	if (![path isKindOfClass:[NSString class]] || ![path hasSuffix:@".app"]) {
+		return NO;
+	}
+	BOOL is_directory = NO;
+	if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&is_directory] ||
+	    !is_directory) {
+		return NO;
+	}
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+	    [path stringByAppendingPathComponent:@"Info.plist"]];
+	id executable = info[@"CFBundleExecutable"];
+	if (![executable isKindOfClass:[NSString class]] || [(NSString *)executable length] == 0 ||
+	    ![[(NSString *)executable lastPathComponent] isEqual:executable]) {
+		return NO;
+	}
+	NSString *program = [path stringByAppendingPathComponent:(NSString *)executable];
+	int fd = open(program.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return NO;
+	}
+	struct stat st;
+	uint32_t magic = 0u;
+	ssize_t count = -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(magic)) {
+		do {
+			count = read(fd, &magic, sizeof(magic));
+		} while (count < 0 && errno == EINTR);
+	}
+	close(fd);
+	return count == (ssize_t)sizeof(magic) &&
+	    (magic == 0xfeedfaceu || magic == 0xfeedfacfu ||
+	     magic == 0xcefaedfeu || magic == 0xcffaedfeu ||
+	     magic == 0xcafebabeu || magic == 0xbebafecau ||
+	     magic == 0xcafebabfu || magic == 0xbfbafecau);
+}
+
+static NSString *
+nezha_installd_ready_path_for_bundle(id bundle)
+{
+	SEL url_sel = sel_registerName("bundleURL");
+	id url = [bundle respondsToSelector:url_sel] ?
+	    ((id (*)(id, SEL))objc_msgSend)(bundle, url_sel) : nil;
+	if (![url isKindOfClass:[NSURL class]]) {
+		return nil;
+	}
+	NSString *path = [(NSURL *)url path];
+	BOOL allowed_root =
+	    [path hasPrefix:@"/private/var/containers/Bundle/Application/"] ||
+	    [path hasPrefix:@"/var/containers/Bundle/Application/"];
+	return allowed_root && nezha_installd_bundle_has_program(path) ? path : nil;
+}
+
+static NSString *
+nezha_installd_extract_bundle_path(id self, const char **path_type)
+{
+	if (path_type) *path_type = "none";
+	SEL sels[] = { sel_registerName("bundle"), sel_registerName("bundleContainer") };
+	for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+		if (![self respondsToSelector:sels[i]]) continue;
+		id object = ((id (*)(id, SEL))objc_msgSend)(self, sels[i]);
+		NSString *path = nezha_installd_ready_path_for_bundle(object);
+		if (path == nil && [object respondsToSelector:sel_registerName("bundle")]) {
+			id bundle = ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("bundle"));
+			path = nezha_installd_ready_path_for_bundle(bundle);
+		}
+		if (path != nil) {
+			if (path_type) *path_type = i == 0u ? "bundle" : "bundle_container";
+			return path;
+		}
+	}
+	return nil;
+}
+
 static bool
 nezha_installd_dropbox_decrypt_sync(const char *bundle_path)
 {
 	uint32_t seq = __atomic_fetch_add(&g_installd_fin_seq, 1u, __ATOMIC_RELAXED);
-	char req_path[256], done_path[256];
+	char req_path[256], pending_path[256], done_path[256];
 	snprintf(req_path, sizeof(req_path), "/private/var/containers/Bundle/Application/.rw_fpdec_req_%d_%u",
+	    (int)getpid(), seq);
+	snprintf(pending_path, sizeof(pending_path), "/private/var/containers/Bundle/Application/.rw_fpdec_pending_%d_%u",
 	    (int)getpid(), seq);
 	snprintf(done_path, sizeof(done_path), "/private/var/containers/Bundle/Application/.rw_fpdec_done_%d_%u",
 	    (int)getpid(), seq);
 	(void)unlink(done_path);
-	int fd = open(req_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-	if (fd < 0) return false;
+	int fd = open(pending_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		rw_log("nezha_store27[installd]: prepare publish stage=open errno=%d\n", errno);
+		return false;
+	}
 	size_t path_len = strlen(bundle_path);
-	ssize_t written = write(fd, bundle_path, path_len);
-	close(fd);
-	if (written != (ssize_t)path_len) {
-		(void)unlink(req_path);
+	size_t written = 0u;
+	while (written < path_len) {
+		ssize_t count = write(fd, bundle_path + written, path_len - written);
+		if (count < 0 && errno == EINTR) continue;
+		if (count <= 0) break;
+		written += (size_t)count;
+	}
+	bool complete = written == path_len;
+	if (close(fd) != 0) complete = false;
+	if (!complete || rename(pending_path, req_path) != 0) {
+		int saved_errno = errno;
+		(void)unlink(pending_path);
+		rw_log("nezha_store27[installd]: prepare publish stage=rename complete=%d errno=%d\n",
+		    complete ? 1 : 0, saved_errno);
 		return false;
 	}
 	bool ready = false;
@@ -10917,14 +11025,27 @@ nezha_installd_dropbox_decrypt_sync(const char *bundle_path)
 				id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 				if ([parsed isKindOfClass:[NSDictionary class]]) {
 					NSDictionary *reply = (NSDictionary *)parsed;
-					ready = [reply[@"status"] isEqual:@"ready"] &&
-					    [reply[@"inspected"] unsignedLongLongValue] > 0ULL &&
-					    [reply[@"errors"] unsignedLongLongValue] == 0ULL &&
-					    [reply[@"unmatched"] unsignedLongLongValue] == 0ULL &&
-					    [reply[@"rc"] intValue] == 0;
+					BOOL complete_reply =
+					    [reply[@"inspected"] isKindOfClass:[NSNumber class]] &&
+					    [reply[@"errors"] isKindOfClass:[NSNumber class]] &&
+					    [reply[@"unmatched"] isKindOfClass:[NSNumber class]] &&
+					    [reply[@"rc"] isKindOfClass:[NSNumber class]];
+					if (complete_reply &&
+					    ([reply[@"status"] isEqual:@"ready"] || [reply[@"status"] isEqual:@"error"])) {
+						ready = [reply[@"status"] isEqual:@"ready"] &&
+						    [reply[@"inspected"] unsignedLongLongValue] > 0ULL &&
+						    [reply[@"errors"] unsignedLongLongValue] == 0ULL &&
+						    [reply[@"unmatched"] unsignedLongLongValue] == 0ULL &&
+						    [reply[@"rc"] intValue] == 0;
+						rw_log("nezha_store27[installd]: prepare receipt rc=%d inspected=%llu unmatched=%llu errors=%llu ready=%d\n",
+						    [reply[@"rc"] intValue],
+						    [reply[@"inspected"] unsignedLongLongValue],
+						    [reply[@"unmatched"] unsignedLongLongValue],
+						    [reply[@"errors"] unsignedLongLongValue], ready ? 1 : 0);
+						break;
+					}
 				}
 			}
-			break;
 		}
 		usleep(100000);
 	}
@@ -10933,55 +11054,38 @@ nezha_installd_dropbox_decrypt_sync(const char *bundle_path)
 	return ready;
 }
 
-static NSString *
-nezha_installd_extract_bundle_path(id self)
-{
-	SEL sels[] = { @selector(bundleContainer), @selector(existingBundleContainer), @selector(bundle) };
-	for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
-		if (![self respondsToSelector:sels[i]]) continue;
-		id obj = ((id (*)(id, SEL))objc_msgSend)(self, sels[i]);
-		if (obj == nil) continue;
-		id url = nil;
-		if ([obj respondsToSelector:@selector(bundleURL)]) {
-			url = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(bundleURL));
-		} else if ([obj respondsToSelector:@selector(bundle)]) {
-			id inner = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(bundle));
-			if ([inner respondsToSelector:@selector(bundleURL)]) {
-				url = ((id (*)(id, SEL))objc_msgSend)(inner, @selector(bundleURL));
-			}
-		}
-		if ([url isKindOfClass:[NSURL class]]) {
-			NSString *p = [(NSURL *)url path];
-			if ([p isKindOfClass:[NSString class]] && [p containsString:@"/containers/Bundle/Application/"] && [p hasSuffix:@".app"]) {
-				return p;
-			}
-		}
-	}
-	return nil;
-}
-
 static BOOL
 hook_mi_finalize_installation(id self, SEL _cmd, NSError *__autoreleasing *error)
 {
-	NSString *before_path = nezha_installd_extract_bundle_path(self);
+	BOOL placeholder = nezha_installd_is_placeholder(self);
+	const char *before_type = "none";
+	NSString *before_path = placeholder ? nil : nezha_installd_extract_bundle_path(self, &before_type);
 	BOOL installed = orig_mi_finalize_installation ?
 	    orig_mi_finalize_installation(self, _cmd, error) : YES;
 	if (!installed) return NO;
+	if (placeholder || nezha_installd_is_placeholder(self)) {
+		if (__atomic_fetch_add(&g_installd_placeholder_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			rw_log("nezha_store27[installd]: prepare skipped type=placeholder native_result=1\n");
+		}
+		return installed;
+	}
 	if (access("/private/var/containers/Bundle/Application/.rw_fpdec_armed", F_OK) == 0) {
-		NSString *bpath = nezha_installd_extract_bundle_path(self);
-		if (bpath == nil) bpath = before_path;
-		if (bpath != nil && bpath.length > 0) {
-			rw_log("nezha_store27[installd]: prepare completed bundle before install reply path=%.160s\n",
-			    bpath.UTF8String);
-			if (!nezha_installd_dropbox_decrypt_sync(bpath.UTF8String)) {
-				if (error) {
-					*error = [NSError errorWithDomain:NSCocoaErrorDomain
-					    code:NSFileReadUnknownError userInfo:@{
-					        NSLocalizedDescriptionKey: @"应用准备未完成，请重试下载"
-					    }];
-				}
-				return NO;
+		const char *path_type = "none";
+		NSString *path = nezha_installd_extract_bundle_path(self, &path_type);
+		if (path == nil && nezha_installd_bundle_has_program(before_path)) {
+			path = before_path;
+			path_type = before_type;
+		}
+		rw_log("nezha_store27[installd]: prepare completed bundle type=customer path_type=%s program=%d\n",
+		    path_type, path != nil ? 1 : 0);
+		if (path == nil || !nezha_installd_dropbox_decrypt_sync(path.fileSystemRepresentation)) {
+			if (error) {
+				*error = [NSError errorWithDomain:NSCocoaErrorDomain
+				    code:NSFileReadUnknownError userInfo:@{
+				        NSLocalizedDescriptionKey: @"应用准备未完成，请重试下载"
+				    }];
 			}
+			return NO;
 		}
 	}
 	return installed;
