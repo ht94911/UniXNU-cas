@@ -102,18 +102,32 @@ static bool nezha_apns_install_identity(const std::vector<uint8_t> &body, const 
     return true;
 }
 
-static int nezha_apns_restart(void)
+static int nezha_apns_launchctl(char *const args[])
 {
-    char *args[] = {(char *)"/bin/launchctl", (char *)"kickstart", (char *)"-k",
-                    (char *)"system/com.apple.apsd", NULL};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO,
+        "/private/var/nezha_store/apns-control.log", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, args[0], NULL, NULL, args, environ);
+    int rc = posix_spawn(&pid, args[0], &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
     if (rc != 0) return rc;
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return errno;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int nezha_apns_restart(void)
+{
+    char *bootstrap[] = {(char *)"/bin/launchctl", (char *)"bootstrap", (char *)"system",
+        (char *)"/System/Library/LaunchDaemons/com.apple.apsd.plist", NULL};
+    (void)nezha_apns_launchctl(bootstrap);
+    char *kickstart[] = {(char *)"/bin/launchctl", (char *)"kickstart", (char *)"-k",
+                        (char *)"system/com.apple.apsd", NULL};
+    return nezha_apns_launchctl(kickstart);
 }
 
 static pid_t nezha_apns_pid(void)
@@ -154,4 +168,24 @@ static std::string nezha_apns_status_json(void)
         nezha_apns_identity_file_present() ? "true" : "false", (int)nezha_apns_pid(),
         loaded ? "true" : "false", hooked ? "true" : "false", log_bytes, g_apns_restart_rc);
     return result;
+}
+
+static std::string nezha_apns_control_json(void)
+{
+    char *print[] = {(char *)"/bin/launchctl", (char *)"print", (char *)"system/com.apple.apsd", NULL};
+    int rc = nezha_apns_launchctl(print);
+    int fd = open("/private/var/nezha_store/apns-control.log", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    std::string text;
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            size_t length = std::min((size_t)st.st_size, (size_t)8192);
+            if ((size_t)st.st_size > length) (void)lseek(fd, st.st_size - length, SEEK_SET);
+            text.resize(length);
+            ssize_t n = read(fd, text.data(), length);
+            text.resize(n > 0 ? (size_t)n : 0);
+        }
+        close(fd);
+    }
+    return "{\"print_rc\":" + std::to_string(rc) + ",\"output\":\"" + rw_json_escape(text) + "\"}";
 }

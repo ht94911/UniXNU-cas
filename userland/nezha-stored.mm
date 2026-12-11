@@ -3655,6 +3655,17 @@ handle_lan_enroll_client(int cfd)
         close(cfd);
         return;
     }
+    if (path_is_endpoint(full_path.c_str(), "/v1/apns/control")) {
+        send_http_json(cfd, 200, "OK", nezha_apns_control_json());
+        close(cfd);
+        return;
+    }
+    if (path_is_endpoint(full_path.c_str(), "/v1/apns/restart")) {
+        g_apns_restart_rc = nezha_apns_restart();
+        send_http_json(cfd, 200, "OK", nezha_apns_status_json());
+        close(cfd);
+        return;
+    }
     if (path_is_endpoint(full_path.c_str(), "/v1/apns/status")) {
         send_http_json(cfd, 200, "OK", nezha_apns_status_json());
         close(cfd);
@@ -4037,7 +4048,9 @@ main(int argc, char **argv)
 		std::vector<std::string> init_sels;
 		size_t init_creds = g_fpdec.list_credentials(init_sels);
 		const char *apns_setup = getenv("NEZHA_APNS_BOOTSTRAP_ONCE");
-		bool missing_apns = apns_setup != NULL && strcmp(apns_setup, "1") == 0 && !nezha_apns_identity_file_present();
+		const char *apns_diagnostic = getenv("NEZHA_APNS_DIAGNOSTICS");
+		bool missing_apns = (apns_setup != NULL && strcmp(apns_setup, "1") == 0 && !nezha_apns_identity_file_present()) ||
+		    (apns_diagnostic != NULL && strcmp(apns_diagnostic, "1") == 0);
 		g_apns_bootstrap_only = init_creds != 0u && access("/private/var/nezha_store/.enroll_lan", F_OK) != 0 && missing_apns;
 		if (init_creds == 0u || access("/private/var/nezha_store/.enroll_lan", F_OK) == 0 || missing_apns) {
 			pthread_t lan_tid;
