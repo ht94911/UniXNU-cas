@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 Stage1 Userland
+name: nezha iPhone27 Store27 signing identity
 on:
   push:
-    branches: [codex/ios27-apns-log-20261212]
+    branches: [codex/ios27-store-identity-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,26 +35,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
           which cmake make openssl
           cmake --version
-      - name: Verify native install completion and successful preparation receipts
+      - name: Verify signing identity on native Mach-O fixtures and build arm64e signer
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/work/logs"
-          python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
-      - name: Verify native account readers and exact single retry
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
-          python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
-      - name: Verify native APNs identity import, signing and scoped provider hooks
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
-          python3 task/ci/test_apns_identity.py --work "$RUNNER_TEMP/ios27/work/apns-identity-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/apns-identity-test.log"
-      - name: Build nezha-stored and libNezhaStore27.dylib (arm64e iOS 27.0)
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
-          bash task/ci/build_store27_mac.sh "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/store27-build.log"
+          python3 task/ci/build_signer_identity.py --work "$RUNNER_TEMP/ios27/work" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/signer-identity-build.log"
       - name: Seal outputs and diagnostics using the existing owner envelope
         if: always()
         run: |

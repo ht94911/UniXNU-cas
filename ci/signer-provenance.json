@@ -1,0 +1,25 @@
+{
+  "implementation_source": "UniXNU AppSync in-process streaming signer",
+  "source_repository": "/home/hua/nezha-work/ios27/appsync27-codex/ci-appsync-stream-signer",
+  "source_revision": "581944cc9ca73e02accde42cc88b3293e96ab808",
+  "original_files": {
+    "ldid-library.cpp": "a9277e563a6bb4a32d19b1886f04cdb2722cfdcfc35b6c1af4ae5ef124cd7ee7",
+    "ldid-adhoc.patch": "4ac7a1263f76ef55d09493a5c31235a1f745538f462714cda9768e8e560da003",
+    "signer.py": "818152bc7c5e2a22d749d4537211acfd1daab5b3966bcbbeaff2cdca336c9725",
+    "signer-sources.json": "4d5747e2dc9ff9b7f2f5b1ddd895d3dd271d5024871f830c35cbfcc5a65e31e7"
+  },
+  "upstream_behavior_references": [
+    "GIT-LINCC/nx789j-hakios-ios26@3f19b62",
+    "GIT-LINCC/nx789j-hakios-ios26@3f59b4a"
+  ],
+  "change": "Retain original CodeDirectory identifier and TeamID for App Store temporary-file signing and nested bundles",
+  "retained": [
+    "same exported C ABI",
+    "ad-hoc signature flag",
+    "original entitlements",
+    "mmap and streaming",
+    "ExtensionKit resource seals",
+    "unsigned local app application-identifier"
+  ],
+  "private_inputs_in_repository": false
+}

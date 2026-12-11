@@ -1,0 +1,68 @@
+--- a/ldid.cpp
++++ b/ldid.cpp
+@@ -2469,6 +2469,8 @@
+     put(buffer, zeros, 3 - (Size_ + 3) % 4);
+ }
+ 
++#include "identity-retention.hpp"
++
+ Hash Sign(const void *idata, size_t isize, std::streambuf &output, const std::string &identifier, const std::string &entitlements, bool merge, const std::string &requirements, const ldid::Signer &signer, const Slots &slots, uint32_t flags, uint8_t platform, const Progress &progress, const std::string &applicationIdentifier) {
+     Hash hash;
+ 
+@@ -2476,7 +2478,7 @@
+     // Apply this inside the shared signer so nested bundles get it too.
+     if (!signer) flags |= kSecCodeSignatureAdhoc;
+ 
+-    std::string team;
++    std::string base_team;
+     std::string common;
+ 
+     if (signer) {
+@@ -2485,12 +2487,12 @@
+             fprintf(stderr, "ldid: Your certificate might not be valid: %s\n", ERR_error_string(ERR_get_error(), NULL));
+             exit(1);
+         }
+-        get(team, name, NID_organizationalUnitName);
++        get(base_team, name, NID_organizationalUnitName);
+         get(common, name, NID_commonName);
+     }
+ 
+     if (flag_t != NULL) {
+-        team = flag_t;
++        base_team = flag_t;
+     }
+ 
+     std::stringbuf backing;
+@@ -2610,6 +2612,9 @@
+             alloc += baton.derformat_.size();
+         }
+ 
++        const std::string team = merge && !signer
++            ? PreservedSigningTeam(mach_header, baton.entitlements_, base_team) : base_team;
++
+         size_t directory(0);
+ 
+         directory += sizeof(struct BlobIndex);
+@@ -2631,6 +2636,8 @@
+ 
+         return alloc;
+     }), fun([&](const MachHeader &mach_header, const Baton &baton, std::streambuf &output, size_t limit, size_t left, size_t right, const std::string &overlap, const char *top, const Progress &progress) -> size_t {
++        const std::string team = merge && !signer
++            ? PreservedSigningTeam(mach_header, baton.entitlements_, base_team) : base_team;
+         Blobs blobs;
+ 
+         if (true) {
+@@ -3928,6 +3935,13 @@
+                 ldid::Unsign(input.data(), input.size(), output, dummy_);
+             else {
+                 std::string identifier(flag_I ?: split.base.c_str());
++                if (flag_M && flag_I == NULL && !flag_s) {
++                    FatHeader original(input.data(), input.size());
++                    for (const auto &header : original.GetMachHeaders()) {
++                        auto retained(ldid::PreservedSigningIdentifier(header));
++                        if (!retained.empty()) { identifier = retained; break; }
++                    }
++                }
+                 if (flag_s) {
+                     FatHeader fat_header(input.data(), input.size());
+                     _foreach (mach_header, fat_header.GetMachHeaders()) {
