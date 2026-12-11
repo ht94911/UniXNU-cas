@@ -47,7 +47,8 @@ jobs:
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none > "$RUNNER_TEMP/logs/rustup-install.log" 2>&1
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src > "$RUNNER_TEMP/logs/rustup.log" 2>&1
+          RUSTUP_BIN="$(command -v rustup || echo "$HOME/.cargo/bin/rustup")"
+          "$RUSTUP_BIN" toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src > "$RUNNER_TEMP/logs/rustup.log" 2>&1
       - name: Fetch and verify pinned Mesa 85fda3b36405 (non-Vulkan ir3+fdl only)
         run: |
           set -euo pipefail
