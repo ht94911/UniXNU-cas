@@ -24,7 +24,6 @@
  */
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -103,7 +102,6 @@ static bool g_is_itunescloudd = false;
 static bool g_is_fp_guard_only = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
-static bool g_is_apsd = false;
 static bool g_is_installd = false;
 static bool g_needs_kc_compat = false;
 static bool g_needs_fp_ipc_guard = false;
@@ -11121,8 +11119,6 @@ nezha_installd_add_image_cb(const struct mach_header *mh, intptr_t slide)
 	}
 }
 
-#include "store27_apns_identity.inc"
-
 static void
 rw_ensure_proc_flags(void)
 {
@@ -11150,7 +11146,6 @@ rw_ensure_proc_flags(void)
 		g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc) || g_is_installd;
 		g_is_akd = (strcmp(g_proc, "akd") == 0);
 		g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
-		g_is_apsd = rw_proc_is_apsd_only(g_proc);
 		g_wants_vfx = false;
 		g_is_store_proc = g_is_appstore || g_is_accountsd ||
 		    strcmp(g_proc, "appstored") == 0 ||
@@ -11159,7 +11154,7 @@ rw_ensure_proc_flags(void)
 		    strcmp(g_proc, "storekitd") == 0 ||
 		    strcmp(g_proc, "jetpackassetd") == 0 ||
 		    strcmp(g_proc, "itunesstored") == 0;
-		g_needs_kc_compat = g_is_apsd || g_is_akd || g_is_accountsd || g_is_appleaccountd ||
+		g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
 		    g_is_preferences || g_is_appstore ||
 		    strcmp(g_proc, "itunesstored") == 0 ||
 		    strcmp(g_proc, "appstored") == 0 ||
@@ -11188,13 +11183,6 @@ redwood_store26_init(void)
 
 	if (g_is_appstored) {
 		rw_store_log_reset_on_boot();
-	}
-	if (g_is_apsd) {
-		install_akd_kc_hooks();
-		install_apsd_hooks();
-		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
-		rw_log("nezha_store27[apsd]: loaded (apsd_standalone=1 hooks=%s)\n", hooks_buf);
-		return;
 	}
 	if (g_is_installd) {
 		install_fp_ipc_hooks();

@@ -131,6 +131,7 @@ SETUP_HARNESS = r'''
 #include <sys/stat.h>
 #include <unistd.h>
 #include <assert.h>
+#include <dlfcn.h>
 extern char **environ;
 static std::string rw_json_escape(const std::string &v) { return v; }
 #include "store27_apns_setup.h"

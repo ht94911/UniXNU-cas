@@ -122,6 +122,15 @@ codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
   "$OUT/libNezhaStore27.dylib"
 codesign --verify --strict "$OUT/libNezhaStore27.dylib"
 
+# Native APNs is isolated from the verified Store27 interpose library.
+"$CC" "${COMMON_FLAGS[@]}" -dynamiclib -fobjc-arc -Wl,-not_for_dyld_shared_cache \
+  -install_name /usr/lib/libNezhaAPNS27.dylib -I"$ROOT/userland" \
+  "$ROOT/userland/libNezhaAPNS27.m" -framework Foundation -framework Security \
+  -o "$OUT/libNezhaAPNS27.dylib"
+codesign --force --sign - --pagesize 4096 --digest-algorithm sha256 \
+  --identifier org.unixnu.nezha.apns27 "$OUT/libNezhaAPNS27.dylib"
+codesign --verify --strict "$OUT/libNezhaAPNS27.dylib"
+
 # 7. Compile Stage 2 one-time arm64e enrollment relay helper (libinproc_fpd.dylib + e2e_arm64e_wait)
 "$CC" "${COMMON_FLAGS[@]}" -dynamiclib -Os -Wall -Wextra \
   -install_name /usr/libexec/libinproc_fpd.dylib \
