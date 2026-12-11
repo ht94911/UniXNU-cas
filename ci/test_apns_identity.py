@@ -172,11 +172,12 @@ def main():
     (work / 'identity.inc').write_text(text)
     (work / 'identity.m').write_text(HARNESS)
     cc = subprocess.check_output(['xcrun', '--find', 'clang'], text=True).strip()
-    run([cc, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    run([cc, '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
          work / 'identity.m', '-framework', 'Foundation', '-framework', 'Security', '-o', work / 'identity-test'])
     run([work / 'identity-test', fixture])
     (work / 'setup.mm').write_text(SETUP_HARNESS)
-    run([cc, '-x', 'objective-c++', '-std=c++17', '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
+    run([cc, '-isysroot', sdk, '-x', 'objective-c++', '-std=c++17', '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-function', '-Wno-unused-variable', '-I', ROOT / 'userland', work / 'setup.mm',
          '-framework', 'Foundation', '-framework', 'Security', '-lc++', '-o', work / 'setup-test'])
     run([work / 'setup-test', fixture, work / 'installed.p12'])
