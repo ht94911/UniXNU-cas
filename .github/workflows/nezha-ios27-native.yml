@@ -1,7 +1,7 @@
 name: nezha iPhone27 Store27 Stage1 Userland
 on:
   push:
-    branches: [codex/ios27-store27-userland-20261210]
+    branches: [codex/ios27-apns-20261211]
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,6 +45,11 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/work/logs"
           python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
+      - name: Verify native APNs identity import, signing and scoped provider hooks
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
+          python3 task/ci/test_apns_identity.py --work "$RUNNER_TEMP/ios27/work/apns-identity-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/apns-identity-test.log"
       - name: Build nezha-stored and libNezhaStore27.dylib (arm64e iOS 27.0)
         run: |
           set -euo pipefail

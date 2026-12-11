@@ -3490,6 +3490,8 @@ nezha_read_file_str(const char *path, size_t max_bytes)
 static pid_t g_enroll_pid = -1;
 static bool g_enroll_diversity_only = false;
 
+#include "store27_apns_setup.h"
+
 static void
 handle_lan_enroll_client(int cfd)
 {
@@ -3625,6 +3627,49 @@ handle_lan_enroll_client(int cfd)
 		}
 	}
 
+
+    if (path_is_endpoint(full_path.c_str(), "/v1/apns/identity")) {
+        std::vector<uint8_t> identity = body;
+        std::string passphrase;
+        if (!body.empty() && body[0] == '{') {
+            NSData *json = [NSData dataWithBytes:body.data() length:body.size()];
+            id value = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+            if ([value isKindOfClass:[NSDictionary class]] &&
+                [value[@"p12"] isKindOfClass:[NSString class]] &&
+                [value[@"passphrase"] isKindOfClass:[NSString class]]) {
+                NSData *decoded = [[NSData alloc] initWithBase64EncodedString:value[@"p12"] options:0];
+                const char *text = [value[@"passphrase"] UTF8String];
+                if (decoded != nil && text != NULL) {
+                    identity.assign((const uint8_t *)decoded.bytes, (const uint8_t *)decoded.bytes + decoded.length);
+                    passphrase = text;
+                }
+            } else identity.clear();
+        }
+        if (method != "POST" || body.size() != content_len || !nezha_apns_install_identity(identity, passphrase)) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_or_unwritable_apns_identity\"}");
+        } else {
+            g_apns_restart_rc = nezha_apns_restart();
+            std::string result = nezha_apns_status_json();
+            send_http_json(cfd, 200, "OK", result);
+        }
+        close(cfd);
+        return;
+    }
+    if (path_is_endpoint(full_path.c_str(), "/v1/apns/status")) {
+        send_http_json(cfd, 200, "OK", nezha_apns_status_json());
+        close(cfd);
+        return;
+    }
+    if (path_is_endpoint(full_path.c_str(), "/v1/apns/finish")) {
+        if (method != "POST" || !nezha_apns_identity_file_present()) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"apns_identity_missing\"}");
+        } else {
+            g_apns_bootstrap_finished.store(true);
+            send_http_json(cfd, 200, "OK", "{\"bootstrap_finished\":true}");
+        }
+        close(cfd);
+        return;
+    }
 
     if (path_is_endpoint(full_path.c_str(), "/v1/account/nac/configure")) {
         if (method != "POST" || body.empty() || body.size() > 1024u || body.size() != content_len) {
@@ -3910,7 +3955,7 @@ nezha_lan_enroll_thread(void *arg)
 		return NULL;
 	}
 	fprintf(stderr, "[nezha_stored] RFC1918 FairPlay enroll/import bridge listening on :6970\n");
-	while (!g_stop) {
+	while (!g_stop && !(g_apns_bootstrap_only && g_apns_bootstrap_finished.load())) {
 		struct pollfd pfd = { lfd, POLLIN, 0 };
 		int pr = poll(&pfd, 1, 1000);
 		if (pr <= 0) continue;
@@ -3991,7 +4036,10 @@ main(int argc, char **argv)
 	{
 		std::vector<std::string> init_sels;
 		size_t init_creds = g_fpdec.list_credentials(init_sels);
-		if (init_creds == 0u || access("/private/var/nezha_store/.enroll_lan", F_OK) == 0) {
+		const char *apns_setup = getenv("NEZHA_APNS_BOOTSTRAP_ONCE");
+		bool missing_apns = apns_setup != NULL && strcmp(apns_setup, "1") == 0 && !nezha_apns_identity_file_present();
+		g_apns_bootstrap_only = init_creds != 0u && access("/private/var/nezha_store/.enroll_lan", F_OK) != 0 && missing_apns;
+		if (init_creds == 0u || access("/private/var/nezha_store/.enroll_lan", F_OK) == 0 || missing_apns) {
 			pthread_t lan_tid;
 			if (pthread_create(&lan_tid, NULL, nezha_lan_enroll_thread, NULL) == 0) {
 				pthread_detach(lan_tid);
