@@ -19,7 +19,7 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 345
     steps:
       - name: Check out the dedicated build inputs
@@ -47,14 +47,29 @@ jobs:
             fi
             command -v "$task_tool"
           done
-          task_llvm_bin="$(brew --prefix llvm)/bin"
+          task_real_brew="$(command -v brew)"
+          task_llvm_root="$(brew --prefix llvm@20)"
+          task_llvm_bin="$task_llvm_root/bin"
           if ! test -x "$task_llvm_bin/llvm-objdump" || ! test -x "$task_llvm_bin/llvm-objcopy" || ! test -x "$task_llvm_bin/llvm-nm" || ! test -x "$task_llvm_bin/llvm-ar"; then
-            brew install --force-bottle llvm 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+            brew install --force-bottle llvm@20 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
           fi
           for task_llvm_tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
             test -x "$task_llvm_bin/$task_llvm_tool"
             "$task_llvm_bin/$task_llvm_tool" --version
           done
+          # Legacy builders ask brew for the unversioned LLVM prefix.
+          # Resolve that single query to the documented preinstalled LLVM 20.
+          mkdir -p "$RUNNER_TEMP/ios27/host-tools"
+          cat > "$RUNNER_TEMP/ios27/host-tools/brew" <<EOF
+          #!/bin/bash
+          if [[ "\$#" -eq 2 && "\$1" == "--prefix" && "\$2" == "llvm" ]]; then
+            printf '%s\n' "$task_llvm_root"
+          else
+            exec "$task_real_brew" "\$@"
+          fi
+          EOF
+          chmod 755 "$RUNNER_TEMP/ios27/host-tools/brew"
+          printf '%s\n' "$RUNNER_TEMP/ios27/host-tools" >> "$GITHUB_PATH"
           printf 'UNIXNU_LLVM_OBJDUMP=%s/llvm-objdump\n' "$task_llvm_bin" >> "$GITHUB_ENV"
           if ! test -x "$(brew --prefix openssl@3)/bin/openssl"; then
             brew install --force-bottle openssl@3 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
