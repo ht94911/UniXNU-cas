@@ -60,6 +60,9 @@ jobs:
           # Legacy builders ask brew for the unversioned LLVM prefix.
           # Resolve that single query to the documented preinstalled LLVM 20.
           mkdir -p "$RUNNER_TEMP/ios27/host-tools"
+          for task_llvm_tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
+            ln -s "$task_llvm_bin/$task_llvm_tool" "$RUNNER_TEMP/ios27/host-tools/$task_llvm_tool"
+          done
           cat > "$RUNNER_TEMP/ios27/host-tools/brew" <<EOF
           #!/bin/bash
           if [[ "\$#" -eq 2 && "\$1" == "--prefix" && "\$2" == "llvm" ]]; then
