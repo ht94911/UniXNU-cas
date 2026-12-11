@@ -47,17 +47,15 @@ jobs:
             fi
             command -v "$task_tool"
           done
-          task_objdump="$(brew --prefix llvm)/bin/llvm-objdump"
-          if ! test -x "$task_objdump"; then
-            task_objdump="$(xcrun --find llvm-objdump 2>/dev/null || true)"
-          fi
-          if ! test -x "$task_objdump"; then
+          task_llvm_bin="$(brew --prefix llvm)/bin"
+          if ! test -x "$task_llvm_bin/llvm-objdump" || ! test -x "$task_llvm_bin/llvm-objcopy" || ! test -x "$task_llvm_bin/llvm-nm" || ! test -x "$task_llvm_bin/llvm-ar"; then
             brew install --force-bottle llvm 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
-            task_objdump="$(brew --prefix llvm)/bin/llvm-objdump"
           fi
-          test -x "$task_objdump"
-          "$task_objdump" --version
-          printf 'UNIXNU_LLVM_OBJDUMP=%s\n' "$task_objdump" >> "$GITHUB_ENV"
+          for task_llvm_tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
+            test -x "$task_llvm_bin/$task_llvm_tool"
+            "$task_llvm_bin/$task_llvm_tool" --version
+          done
+          printf 'UNIXNU_LLVM_OBJDUMP=%s/llvm-objdump\n' "$task_llvm_bin" >> "$GITHUB_ENV"
           if ! test -x "$(brew --prefix openssl@3)/bin/openssl"; then
             brew install --force-bottle openssl@3 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
           fi
