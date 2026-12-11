@@ -1,7 +1,7 @@
 name: nezha iPhone27 Store27 signing identity
 on:
   push:
-    branches: [codex/ios27-store-identity-20261212]
+    branches: [codex/ios27-store-identity2-20261212]
   workflow_dispatch:
 permissions:
   contents: read

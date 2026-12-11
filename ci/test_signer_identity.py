@@ -13,7 +13,11 @@ import sys
 
 
 def run(*args):
-    return subprocess.run(list(map(str, args)), check=True, capture_output=True, text=True)
+    result = subprocess.run(list(map(str, args)), capture_output=True, text=True)
+    if result.returncode:
+        print(result.stdout, result.stderr, file=sys.stderr, flush=True)
+        result.check_returncode()
+    return result
 
 
 def fixture(path, subtype=2):
@@ -44,7 +48,7 @@ def fixture(path, subtype=2):
     path.chmod(0o755)
 
 
-def inspect(path):
+def inspect(path, native_verify=True):
     blob = path.read_bytes()
     if struct.unpack_from('>I', blob)[0] == 0xcafebabe:
         count = struct.unpack_from('>I', blob, 4)[0]
@@ -95,7 +99,7 @@ def inspect(path):
             cds.append(dict(identifier=identifier, team=team, flags=flags, code_pages=count))
         assert cds
         results.append(dict(code_directories=cds, entitlements=entitlements))
-    if sys.platform == 'darwin':
+    if sys.platform == 'darwin' and native_verify:
         run('codesign', '--verify', '--strict', path)
     return results
 
@@ -122,7 +126,10 @@ def main():
         ent.write_bytes(plistlib.dumps(entitlements))
         run(args.tool, '-Hsha256', '-I' + identifier, *(('-t' + team,) if team else ()), '-S' + str(ent), target)
         ent.unlink()
-        inspect(target)
+        # During fixture construction an enclosing .app is not resource-sealed
+        # yet. Verify hashes now, then native codesign after the actual signer
+        # has sealed the complete bundle in expect() below.
+        inspect(target, native_verify=False)
         return target
 
     def sign_ok(target):
