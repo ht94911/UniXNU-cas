@@ -1,0 +1,7 @@
+{
+  "implementation_source": "Original Store27 e5b05ed, retained byte-identically as the Store dylib in APNs005 and identity006",
+  "upstream_reference": "GIT-LINCC/nx789j-hakios-ios26@4e53ad2 contains the same hook",
+  "baseline_function_sha256": "26f7b80f8c48d89fb7c686cbd4d1c577a218b76c80585b772dc203981023afea",
+  "correction": "Forward the media lookup to the saved original implementation once, preserving its arguments, promise identity and error behavior; remove account-to-promise runtime class mutation",
+  "private_inputs_in_repository": false
+}

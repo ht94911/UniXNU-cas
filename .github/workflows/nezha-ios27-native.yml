@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 signing identity
+name: nezha iPhone27 Store27 native account lookup
 on:
   push:
-    branches: [codex/ios27-store-identity2-20261212]
+    branches: [codex/ios27-store-auth007-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,11 +35,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
           which cmake make openssl
           cmake --version
-      - name: Verify signing identity on native Mach-O fixtures and build arm64e signer
+      - name: Reproduce the old account recursion and verify native lookup forwarding
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/work/logs"
-          python3 task/ci/build_signer_identity.py --work "$RUNNER_TEMP/ios27/work" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/signer-identity-build.log"
+          python3 task/ci/test_account_lookup.py --work "$RUNNER_TEMP/ios27/work/account-lookup-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-lookup-test.log"
+      - name: Verify account reading and install completion behavior
+        run: |
+          set -euo pipefail
+          python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
+          python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
+      - name: Build and verify the arm64e Store compatibility library
+        run: |
+          set -euo pipefail
+          python3 task/ci/build_account_lookup.py --output "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-lookup-build.log"
       - name: Seal outputs and diagnostics using the existing owner envelope
         if: always()
         run: |
