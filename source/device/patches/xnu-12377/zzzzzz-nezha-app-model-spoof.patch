@@ -1,0 +1,117 @@
+--- a/bsd/kern/kern_mib.c	2026-12-12 06:25:15.601444772 +0800
++++ b/bsd/kern/kern_mib.c	2026-12-12 06:25:15.601444772 +0800
+@@ -73,6 +73,7 @@
+ #include <sys/systm.h>
+ #include <sys/sysctl.h>
+ #include <sys/proc_internal.h>
++#include <sys/codesign.h>
+ #include <sys/unistd.h>
+ 
+ #if defined(SMP)
+@@ -303,6 +304,33 @@
+  * Supporting some variables requires us to do "real" work.  We
+  * gather some of that here.
+  */
++static char nezha_app_machine[64];
++static char nezha_app_model[64];
++static char nezha_app_target[64];
++static uint32_t nezha_app_spoof_logs;
++
++static bool
++nezha_should_spoof_hw_identity(struct proc *p)
++{
++	if (p == NULL || nezha_app_machine[0] == '\0') {
++		return false;
++	}
++	if (csproc_get_platform_binary(p) != 0) {
++		return false;
++	}
++	const char *comm = proc_best_name(p);
++	if (comm != NULL && (strncmp(comm, "unixnu-", 7) == 0 || strncmp(comm, "Nezha", 5) == 0)) {
++		return false;
++	}
++	if (os_atomic_inc_orig(&nezha_app_spoof_logs, relaxed) < 16) {
++		printf("nezha-app-model: spoof pid=%d (%s) -> machine=%s model=%s target=%s\n",
++		    proc_getpid(p), comm ? comm : "?", nezha_app_machine,
++		    nezha_app_model[0] ? nezha_app_model : "-",
++		    nezha_app_target[0] ? nezha_app_target : "-");
++	}
++	return true;
++}
++
+ static int
+ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+     int arg2, struct sysctl_req *req)
+@@ -525,14 +553,18 @@
+ 	}
+ 	case HW_TARGET:
+ 		bzero(dummy, sizeof(dummy));
+-		if (!PEGetTargetName(dummy, 64)) {
++		if (nezha_app_target[0] != '\0' && nezha_should_spoof_hw_identity(req->p)) {
++			strlcpy(dummy, nezha_app_target, sizeof(dummy));
++		} else if (!PEGetTargetName(dummy, 64)) {
+ 			return EINVAL;
+ 		}
+ 		dummy[64] = 0;
+ 		return SYSCTL_OUT(req, dummy, strlen(dummy) + 1);
+ 	case HW_PRODUCT:
+ 		bzero(dummy, sizeof(dummy));
+-		if (!PEGetProductName(dummy, 64)) {
++		if (nezha_should_spoof_hw_identity(req->p)) {
++			strlcpy(dummy, nezha_app_machine, sizeof(dummy));
++		} else if (!PEGetProductName(dummy, 64)) {
+ 			return EINVAL;
+ 		}
+ 		dummy[64] = 0;
+@@ -577,14 +609,18 @@
+ #else
+ 	case HW_MACHINE:
+ 		bzero(dummy, sizeof(dummy));
+-		if (!PEGetMachineName(dummy, 64)) {
++		if (nezha_should_spoof_hw_identity(req->p)) {
++			strlcpy(dummy, nezha_app_machine, sizeof(dummy));
++		} else if (!PEGetMachineName(dummy, 64)) {
+ 			return EINVAL;
+ 		}
+ 		dummy[64] = 0;
+ 		return SYSCTL_OUT(req, dummy, strlen(dummy) + 1);
+ 	case HW_MODEL:
+ 		bzero(dummy, sizeof(dummy));
+-		if (!PEGetModelName(dummy, 64)) {
++		if (nezha_app_model[0] != '\0' && nezha_should_spoof_hw_identity(req->p)) {
++			strlcpy(dummy, nezha_app_model, sizeof(dummy));
++		} else if (!PEGetModelName(dummy, 64)) {
+ 			return EINVAL;
+ 		}
+ 		dummy[64] = 0;
+@@ -750,6 +786,30 @@
+ 		}
+ 	}
+ 
++	/* Optional third-party app hardware identity override from /chosen.
++	 * Apple platform binaries keep the native donor identity unchanged. */
++	if (kSuccess == SecureDTGetProperty(chosen, "nezha-app-machine", (void const **) &value, &size) && size > 0) {
++		size_t n = size < sizeof(nezha_app_machine) ? size : (sizeof(nezha_app_machine) - 1);
++		memcpy(nezha_app_machine, value, n);
++		nezha_app_machine[n] = '\0';
++	}
++	if (kSuccess == SecureDTGetProperty(chosen, "nezha-app-model", (void const **) &value, &size) && size > 0) {
++		size_t n = size < sizeof(nezha_app_model) ? size : (sizeof(nezha_app_model) - 1);
++		memcpy(nezha_app_model, value, n);
++		nezha_app_model[n] = '\0';
++	}
++	if (kSuccess == SecureDTGetProperty(chosen, "nezha-app-target", (void const **) &value, &size) && size > 0) {
++		size_t n = size < sizeof(nezha_app_target) ? size : (sizeof(nezha_app_target) - 1);
++		memcpy(nezha_app_target, value, n);
++		nezha_app_target[n] = '\0';
++	}
++	if (nezha_app_machine[0] != '\0') {
++		printf("nezha-app-model: loaded third-party override machine=%s model=%s target=%s\n",
++		    nezha_app_machine,
++		    nezha_app_model[0] ? nezha_app_model : "-",
++		    nezha_app_target[0] ? nezha_app_target : "-");
++	}
++
+ 	eng_sample_dev_fused = !ml_device_is_prod_fused();
+ }
+ STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, sysctl_load_devicetree_entries);
