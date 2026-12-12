@@ -5457,6 +5457,8 @@ rw_build_ak_attestation_data(NSDictionary *hdrs)
  */
 static char g_baa_anisette_headers_key;
 static uint32_t g_baa_anisette_headers_log_count;
+static uint32_t g_baa_xpc_lu_log_count;
+static NSString *(*g_baa_xpc_local_user_resolver)(NSString *mid) = NULL;
 static void (*orig_baa_add_anisette_headers)(id, SEL, id);
 
 static void
@@ -5494,18 +5496,37 @@ hook_baa_add_anisette_headers(id self, SEL _cmd, id headers)
 		return;
 	}
 	orig_baa_add_anisette_headers(self, _cmd, headers);
-	NSDictionary *paired = objc_getAssociatedObject(self, &g_baa_anisette_headers_key);
-	if (paired == nil || ![headers isKindOfClass:[NSMutableDictionary class]]) {
+	if (![headers isKindOfClass:[NSMutableDictionary class]]) {
 		return;
 	}
-	BOOL matches = [paired[@"X-Apple-I-MD-M"] isEqual:headers[@"X-Apple-I-MD-M"]] &&
-	    [paired[@"X-Apple-I-MD"] isEqual:headers[@"X-Apple-I-MD"]];
-	if (matches) {
-		headers[@"X-Apple-I-MD-LU"] = paired[@"X-Apple-I-MD-LU"];
+	NSDictionary *paired = objc_getAssociatedObject(self, &g_baa_anisette_headers_key);
+	if (paired != nil) {
+		BOOL matches = [paired[@"X-Apple-I-MD-M"] isEqual:headers[@"X-Apple-I-MD-M"]] &&
+		    [paired[@"X-Apple-I-MD"] isEqual:headers[@"X-Apple-I-MD"]];
+		if (matches) {
+			headers[@"X-Apple-I-MD-LU"] = paired[@"X-Apple-I-MD-LU"];
+		}
+		if (__atomic_fetch_add(&g_baa_anisette_headers_log_count, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("nezha_store27: BAA relay header pair=%d local_user_present=%d supplied=%d\n",
+			    matches ? 1 : 0, headers[@"X-Apple-I-MD-LU"] != nil ? 1 : 0, matches ? 1 : 0);
+		}
+		return;
 	}
-	if (__atomic_fetch_add(&g_baa_anisette_headers_log_count, 1, __ATOMIC_RELAXED) < 4) {
-		rw_log("nezha_store27: BAA relay header pair=%d local_user_present=%d supplied=%d\n",
-		    matches ? 1 : 0, headers[@"X-Apple-I-MD-LU"] != nil ? 1 : 0, matches ? 1 : 0);
+	NSString *(*resolver)(NSString *) = __atomic_load_n(&g_baa_xpc_local_user_resolver, __ATOMIC_ACQUIRE);
+	if (resolver != NULL && headers[@"X-Apple-I-MD-LU"] == nil) {
+		id midObj = headers[@"X-Apple-I-MD-M"];
+		id otpObj = headers[@"X-Apple-I-MD"];
+		if ([midObj isKindOfClass:[NSString class]] && [(NSString *)midObj length] > 0 &&
+		    [otpObj isKindOfClass:[NSString class]] && [(NSString *)otpObj length] > 0) {
+			NSString *lu = resolver((NSString *)midObj);
+			if ([lu isKindOfClass:[NSString class]] && lu.length > 0) {
+				headers[@"X-Apple-I-MD-LU"] = lu;
+				if (__atomic_fetch_add(&g_baa_xpc_lu_log_count, 1, __ATOMIC_RELAXED) < 8) {
+					rw_log("nezha_store27: BAA xpc local-user restored mid_len=%lu lu_len=%lu\n",
+					    (unsigned long)[(NSString *)midObj length], (unsigned long)lu.length);
+				}
+			}
+		}
 	}
 }
 /* END NEZHA_BAA_ANISETTE_HEADERS */
@@ -7619,6 +7640,44 @@ rw_gsa_runtime_resolve_device_id(void)
 	return dev;
 }
 
+static NSString *
+rw_baa_cached_local_user_for_mid(NSString *mid)
+{
+	if (![mid isKindOfClass:[NSString class]] || mid.length == 0u) {
+		return nil;
+	}
+	NSString *lu = nil;
+	pthread_mutex_lock(&g_srp_local_identity_mu);
+	if (!g_srp_local_identity_changed) {
+		for (NSDictionary *sample in [g_srp_local_identity_samples reverseObjectEnumerator]) {
+			id smid = sample[@"X-Apple-I-MD-M"];
+			id slu = sample[@"X-Apple-I-MD-LU"];
+			if ([smid isKindOfClass:[NSString class]] && [(NSString *)smid isEqualToString:mid] &&
+			    [slu isKindOfClass:[NSString class]] && [(NSString *)slu length] > 0u) {
+				lu = [(NSString *)slu copy];
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_srp_local_identity_mu);
+	return lu;
+}
+
+static NSString *
+rw_baa_runtime_resolve_local_user_for_mid(NSString *mid)
+{
+	NSString *lu = rw_baa_cached_local_user_for_mid(mid);
+	if (lu != nil) {
+		return lu;
+	}
+	NSString *urlStr = rw_anisette_configured_url();
+	if (urlStr != nil && rw_anisette_is_loopback_url(urlStr.UTF8String) && t_in_anisette_fetch == 0) {
+		(void)rw_fetch_anisette_headers();
+		lu = rw_baa_cached_local_user_for_mid(mid);
+	}
+	return lu;
+}
+
 static NSData *(*orig_ak_public_aps_token)(id, SEL);
 static _Thread_local int t_in_ak_aps_probe = 0;
 static uint32_t g_ak_aps_skip_log_cnt = 0;
@@ -8431,11 +8490,31 @@ hook_aa_login_req_urlreq(id self, SEL _cmd)
 		}
 		NSString *ci = hdrs[@"X-MMe-Client-Info"];
 		NSString *auth = hdrs[@"Authorization"];
-		char authScheme[24] = "-";
+		char authScheme[80] = "-";
 		if ([auth isKindOfClass:[NSString class]] && auth.length > 0) {
 			NSRange sp = [auth rangeOfString:@" "];
 			NSString *pref = (sp.location != NSNotFound) ? [auth substringToIndex:sp.location] : @"raw";
-			snprintf(authScheme, sizeof(authScheme), "%.20s(%lu)", pref.UTF8String ?: "?", (unsigned long)auth.length);
+			char basicInfo[48] = "";
+			if (sp.location != NSNotFound && [pref isEqualToString:@"Basic"] && sp.location + 1u < auth.length) {
+				NSString *b64 = [auth substringFromIndex:sp.location + 1u];
+				NSData *dec = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+				if (dec != nil && dec.length > 0u) {
+					const unsigned char *bytes = (const unsigned char *)dec.bytes;
+					size_t total = (size_t)dec.length;
+					const unsigned char *colon = (const unsigned char *)memchr(bytes, ':', total);
+					if (colon != NULL) {
+						size_t ulen = (size_t)(colon - bytes);
+						size_t plen = total - ulen - 1u;
+						const unsigned char *pbytes = colon + 1;
+						const char *pkind = "other";
+						if (plen >= 5u && memcmp(pbytes, "AQAAA", 5u) == 0) pkind = "aqaaa";
+						else if (plen >= 4u && memcmp(pbytes, "PET-", 4u) == 0) pkind = "pet";
+						else if (plen < 64u) pkind = "short";
+						snprintf(basicInfo, sizeof(basicInfo), "/u=%zu,p=%zu:%s", ulen, plen, pkind);
+					}
+				}
+			}
+			snprintf(authScheme, sizeof(authScheme), "%.16s(%lu)%s", pref.UTF8String ?: "?", (unsigned long)auth.length, basicInfo);
 		}
 		NSMutableString *bkeys = [NSMutableString string];
 		if (r.HTTPBody.length > 0 && r.HTTPBody.length <= 16384) {
@@ -8464,6 +8543,70 @@ hook_aa_login_req_urlreq(id self, SEL _cmd)
 	return req;
 }
 
+typedef void (*rw_aa_get_hdrs_fn_t)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+static rw_aa_get_hdrs_fn_t orig_aa_session_ctx_get_headers = NULL;
+static volatile uint32_t g_aa_wire_diag_cnt = 0u;
+
+static NSUInteger
+rw_diag_hdr_len(NSDictionary *dict, NSString *name)
+{
+	if (![dict isKindOfClass:[NSDictionary class]] || name == nil) return 0u;
+	id v = rw_srp_header_value(dict, name);
+	return [v isKindOfClass:[NSString class]] ? [(NSString *)v length] : 0u;
+}
+
+static void
+hook_aa_session_ctx_get_headers(id self, SEL _cmd, id session, id task, id response,
+    void (^completion)(BOOL, NSDictionary *))
+{
+	if (orig_aa_session_ctx_get_headers == NULL) {
+		return;
+	}
+	NSURLRequest *req = [task respondsToSelector:@selector(currentRequest)] ?
+	    ((NSURLRequest *(*)(id, SEL))objc_msgSend)(task, @selector(currentRequest)) : nil;
+	NSURL *url = [req isKindOfClass:[NSURLRequest class]] ? req.URL : nil;
+	if (!g_is_preferences || completion == nil || url == nil || !rw_gsa_is_icloud_setup_host(url) ||
+	    __atomic_load_n(&g_aa_wire_diag_cnt, __ATOMIC_RELAXED) >= 12u) {
+		orig_aa_session_ctx_get_headers(self, _cmd, session, task, response, completion);
+		return;
+	}
+	void (^origCb)(BOOL, NSDictionary *) = [completion copy];
+	NSDictionary *reqHdrs = [req.allHTTPHeaderFields copy];
+	NSString *pathCopy = [url.path copy] ?: @"?";
+	orig_aa_session_ctx_get_headers(self, _cmd, session, task, response, ^(BOOL cont, NSDictionary *addHdrs) {
+		if (__atomic_fetch_add(&g_aa_wire_diag_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+			NSMutableString *aks = [NSMutableString string];
+			if ([addHdrs isKindOfClass:[NSDictionary class]]) {
+				for (id k in addHdrs) {
+					if (aks.length > 0) [aks appendString:@","];
+					if (aks.length > 220) break;
+					[aks appendFormat:@"%@", k];
+				}
+			}
+			id ciObj = rw_srp_header_value(addHdrs, @"X-MMe-Client-Info") ?: rw_srp_header_value(reqHdrs, @"X-MMe-Client-Info");
+			id uaObj = rw_srp_header_value(addHdrs, @"User-Agent") ?: rw_srp_header_value(reqHdrs, @"User-Agent");
+			id riObj = rw_srp_header_value(addHdrs, @"X-Apple-I-MD-RINFO");
+			rw_log("nezha_store27[Preferences]: AAWire path=%s cont=%d dev=%lu udid=%lu auth=%lu mdm=%lu md=%lu mid=%lu otp=%lu lu=%lu rinfo=%s nas=%lu ci=%.90s ua=%.48s add_keys=[%.220s]\n",
+			    pathCopy.UTF8String,
+			    cont ? 1 : 0,
+			    (unsigned long)(rw_diag_hdr_len(addHdrs, @"X-Mme-Device-Id") ?: rw_diag_hdr_len(reqHdrs, @"X-Mme-Device-Id")),
+			    (unsigned long)rw_diag_hdr_len(reqHdrs, @"Device-UDID"),
+			    (unsigned long)rw_diag_hdr_len(reqHdrs, @"Authorization"),
+			    (unsigned long)rw_diag_hdr_len(reqHdrs, @"X-Apple-MD-M"),
+			    (unsigned long)rw_diag_hdr_len(reqHdrs, @"X-Apple-MD"),
+			    (unsigned long)rw_diag_hdr_len(addHdrs, @"X-Apple-I-MD-M"),
+			    (unsigned long)rw_diag_hdr_len(addHdrs, @"X-Apple-I-MD"),
+			    (unsigned long)rw_diag_hdr_len(addHdrs, @"X-Apple-I-MD-LU"),
+			    [riObj isKindOfClass:[NSString class]] ? [(NSString *)riObj UTF8String] : "-",
+			    (unsigned long)rw_diag_hdr_len(addHdrs, @"X-MMe-Nas-Qualify"),
+			    [ciObj isKindOfClass:[NSString class]] ? [(NSString *)ciObj UTF8String] : "-",
+			    [uaObj isKindOfClass:[NSString class]] ? [(NSString *)uaObj UTF8String] : "-",
+			    aks.UTF8String);
+		}
+		origCb(cont, addHdrs);
+	});
+}
+
 static volatile int g_passd_all_done = 0;
 static volatile int g_pref_all_done = 0;
 static volatile int g_akd_all_done = 0;
@@ -8485,6 +8628,7 @@ install_anisette_hooks(void)
 	static bool done_req_gsa_hdrs = false;
 	static bool done_baa_headers = false;
 	__atomic_store_n(&g_gsa_device_id_resolver, rw_gsa_runtime_resolve_device_id, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_baa_xpc_local_user_resolver, rw_baa_runtime_resolve_local_user_for_mid, __ATOMIC_RELEASE);
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_pair = false;
@@ -8581,6 +8725,10 @@ install_anisette_hooks(void)
 			    (IMP)hook_aa_login_resp_init, (IMP *)&orig_aa_login_resp_init) ? 1 : 0;
 			dcnt += rw_hook_method("AALoginAccountRequest", "urlRequest", false,
 			    (IMP)hook_aa_login_req_urlreq, (IMP *)&orig_aa_login_req_urlreq) ? 1 : 0;
+			if (objc_getClass("AAURLSessionContext") != Nil) {
+				dcnt += rw_hook_method("AAURLSessionContext", "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false,
+				    (IMP)hook_aa_session_ctx_get_headers, (IMP *)&orig_aa_session_ctx_get_headers) ? 1 : 0;
+			}
 			if (dcnt > 0) {
 				done_aa_login_diag = true;
 				rw_log("nezha_store27[Preferences]: AALoginAccountResponse/Request diag armed (%d)\n", dcnt);

@@ -50,6 +50,13 @@ static void check(BOOL value, const char *reason)
         exit(1);
     }
 }
+static NSString *xpc_test_resolver(NSString *mid)
+{
+    return [mid isEqualToString:@"LOCAL_MID_MATCH_80"]
+        ? @"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        : nil;
+}
+
 static void passed(const char *name)
 {
     tests++;
@@ -305,6 +312,35 @@ int main(void)
         check(caught && native_calls == before + 1 && untouched.count == 0,
             "original exception was changed or caused a partial adapter write");
         passed("original-exception-passthrough");
+
+        /* Cross-XPC NSSecureCoding deserialized AKBAAAttestationData (no associated object): */
+        __atomic_store_n(&g_baa_xpc_local_user_resolver, xpc_test_resolver, __ATOMIC_RELEASE);
+
+        FixtureBAA *xpcBaa = [FixtureBAA new];
+        xpcBaa.machineID = @"LOCAL_MID_MATCH_80";
+        xpcBaa.oneTimePassword = @"LOCAL_OTP_40";
+        xpcBaa.routingInfo = 50660608ULL;
+        NSMutableDictionary *xpcOut = [NSMutableDictionary dictionary];
+        [xpcBaa _addAnisetteHeaders:xpcOut];
+        check([xpcOut[LU] isEqualToString:@"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"],
+            "cross-XPC matching MID must restore X-Apple-I-MD-LU");
+        passed("xpc-local-user-restored-on-matching-mid");
+
+        FixtureBAA *foreignBaa = [FixtureBAA new];
+        foreignBaa.machineID = @"FOREIGN_MID_OTHER";
+        foreignBaa.oneTimePassword = @"FOREIGN_OTP";
+        foreignBaa.routingInfo = 50660608ULL;
+        NSMutableDictionary *foreignOut = [NSMutableDictionary dictionary];
+        [foreignBaa _addAnisetteHeaders:foreignOut];
+        check(foreignOut[LU] == nil, "cross-XPC foreign MID must not receive local X-Apple-I-MD-LU");
+        passed("xpc-local-user-skipped-on-foreign-mid");
+
+        NSMutableDictionary *preOut = [NSMutableDictionary dictionaryWithObject:@"EXISTING_LU" forKey:LU];
+        [xpcBaa _addAnisetteHeaders:preOut];
+        check([preOut[LU] isEqualToString:@"EXISTING_LU"], "cross-XPC fallback must preserve existing X-Apple-I-MD-LU");
+        passed("xpc-local-user-preserves-existing-lu");
+
+        __atomic_store_n(&g_baa_xpc_local_user_resolver, NULL, __ATOMIC_RELEASE);
 
         printf("{\"baa_anisette_header_tests\":%u,\"negative_control_reproduced\":%s,"
             "\"status\":\"passed\",\"assertions\":%u}\n",
