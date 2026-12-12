@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth015 GSA and AppleAccount iCloud pairing
+name: nezha iPhone27 Store27 auth016 cross-XPC BAA MD-LU and AA wire diag
 on:
   push:
-    branches: [codex/ios27-store-auth015-icloud-pair-20261213]
+    branches: [codex/ios27-store-auth016-baa-xpc-lu-b-20261213]
   workflow_dispatch:
 permissions:
   contents: read
