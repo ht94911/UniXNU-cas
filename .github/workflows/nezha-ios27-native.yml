@@ -1,7 +1,7 @@
 name: nezha Unified Main001 (All Subsystems) native
 on:
   push:
-    branches: [codex/ios27-store27-kernel-20261210]
+    branches: [codex/ios27-a840-phase2-kernel-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,7 @@ defaults:
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_INSTALL_UPGRADE: 1
   HOMEBREW_NO_ENV_HINTS: 1
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 jobs:
@@ -38,11 +39,45 @@ jobs:
           python-version: '3.13'
       - name: Install host build tools
         run: |
-          set -euo pipefail
+          set -exuo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
-          brew install cmake ninja unifdef llvm openssl@3 > "$RUNNER_TEMP/ios27/setup-logs/brew.log" 2>&1
-          test -x "$(brew --prefix llvm)/bin/llvm-objdump"
-          printf 'UNIXNU_LLVM_OBJDUMP=%s/bin/llvm-objdump\n' "$(brew --prefix llvm)" >> "$GITHUB_ENV"
+          for task_tool in cmake ninja unifdef; do
+            if ! command -v "$task_tool" >/dev/null 2>&1; then
+              brew install --force-bottle "$task_tool" 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+            fi
+            command -v "$task_tool"
+          done
+          task_real_brew="$(command -v brew)"
+          task_llvm_root="$(brew --prefix llvm@20)"
+          task_llvm_bin="$task_llvm_root/bin"
+          if ! test -x "$task_llvm_bin/llvm-objdump" || ! test -x "$task_llvm_bin/llvm-objcopy" || ! test -x "$task_llvm_bin/llvm-nm" || ! test -x "$task_llvm_bin/llvm-ar"; then
+            brew install --force-bottle llvm@20 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+          fi
+          for task_llvm_tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
+            test -x "$task_llvm_bin/$task_llvm_tool"
+            "$task_llvm_bin/$task_llvm_tool" --version
+          done
+          # Legacy builders ask brew for the unversioned LLVM prefix.
+          # Resolve that single query to the documented preinstalled LLVM 20.
+          mkdir -p "$RUNNER_TEMP/ios27/host-tools"
+          for task_llvm_tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
+            ln -s "$task_llvm_bin/$task_llvm_tool" "$RUNNER_TEMP/ios27/host-tools/$task_llvm_tool"
+          done
+          cat > "$RUNNER_TEMP/ios27/host-tools/brew" <<EOF
+          #!/bin/bash
+          if [[ "\$#" -eq 2 && "\$1" == "--prefix" && "\$2" == "llvm" ]]; then
+            printf '%s\n' "$task_llvm_root"
+          else
+            exec "$task_real_brew" "\$@"
+          fi
+          EOF
+          chmod 755 "$RUNNER_TEMP/ios27/host-tools/brew"
+          printf '%s\n' "$RUNNER_TEMP/ios27/host-tools" >> "$GITHUB_PATH"
+          printf 'UNIXNU_LLVM_OBJDUMP=%s/llvm-objdump\n' "$task_llvm_bin" >> "$GITHUB_ENV"
+          if ! test -x "$(brew --prefix openssl@3)/bin/openssl"; then
+            brew install --force-bottle openssl@3 2>&1 | tee -a "$RUNNER_TEMP/ios27/setup-logs/brew.log"
+          fi
+          "$(brew --prefix openssl@3)/bin/openssl" version
       - name: Reconstruct and verify the exact integration source tree
         run: python3 task/ci/native.py prepare --framework unixnu --work "$RUNNER_TEMP/ios27/work"
       - name: Qualify compiler and run the standard native build

@@ -57,6 +57,7 @@ volatile uint32_t native_adreno840_coherence_attempts,native_adreno840_coherence
 char native_gpu_coherence_row[120];
 }
 extern "C" volatile uint32_t native_adreno_io_coherent;
+extern "C" volatile uint32_t native_adreno_owned_coherent;
 // A display may use its CPU path before any Metal renderer is discoverable.
 // Once publication starts this is monotonic: a GPU failure never converts an
 // unknown fence into a CPU-complete frame.
@@ -305,6 +306,13 @@ IOReturn bringUp()
     if((status=submit.attach(vm,&ring)))return checkpoint(11,status,"dispatcher attach");
     if((status=checkpoint(12,knownPixels(vm,context->inputBits(),report.output_bits),"CP pixel/readback/retirement")))return status;
     if((status=checkpoint(12,coherenceProbe(vm,report.output_bits),"A840 cache-coherence proof; retain maintenance unless proved")))return status;
+    {
+        unsigned owned_coh=1;
+        PE_parse_boot_argn("gpu-owned-coherent",&owned_coh,sizeof owned_coh);
+        native_adreno_owned_coherent=(native_adreno_io_coherent && owned_coh)?1u:0u;
+        IOLog("NEZHA A840: owned-coherent=%u (io_coherent=%u arg=%u)\n",
+              native_adreno_owned_coherent,native_adreno_io_coherent,owned_coh);
+    }
     NativeAdrenoTimeIo time{nullptr,read32};
     if((status=timer.useChip(&NativeAdrenoChipA8xx)) || (status=timer.attach(&time,NativeAdrenoTimeCp)))return status;
     info.chip_id=platform.chip_id;info.gmem_bytes=18u<<20;info.gmem_base=64u<<20;

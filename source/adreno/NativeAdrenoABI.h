@@ -56,7 +56,8 @@ enum {
     NativeAdrenoParamsSubmitManifest = 8,  /* Method 19 (NativeAdrenoAbiSubmitManifest) accepted for OBS-3 / OPT-A1 */
     NativeAdrenoParamsSubmitManifestSeed = 16, /* Method 19 carries 24 B cpu_tag entries (P0-B1) + Method 20 GetSurfaceGen (3D-4) */
     NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
-    NativeAdrenoParamsSubmitManifestFlex = 64  /* Method 21 (NativeAdrenoAbiSubmitManifestFlexHdr + packed IBs/accesses, up to 160 accesses) */
+    NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21 (NativeAdrenoAbiSubmitManifestFlexHdr + packed IBs/accesses, up to 160 accesses) */
+    NativeAdrenoParamsImportRwCoherent = 128   /* Adreno740 PR #37: non-compositor VM_WIMG_DEFAULT RW imports may use WB-IS */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */

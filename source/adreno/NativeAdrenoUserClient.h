@@ -78,6 +78,7 @@ class NativeAdrenoUserClient final {
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t next_handle_=1;
     bool open_=false;
+    bool render_server_=false;
     NativeAdrenoSystemPages *offered_pages_=nullptr,*freed_pages_=nullptr;
     Entry *find(uint64_t);
     Entry *free();
@@ -102,6 +103,7 @@ public:
     IOReturn setScope(uint64_t queue_base,uint64_t window_start,uint64_t window_bytes);
     /* The board log's per-client row this client counts in (0..3; 4 the shared row). */
     void setStatsSlot(uint32_t slot) {stats_slot_=slot<4?slot:4;}
+    void setRenderServer(bool server) {render_server_=server;}
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */
@@ -125,6 +127,7 @@ public:
     void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
     /* What prepareSystem needs before the lock: whether this client's BOs are write-combined, and its largest BO. */
     static bool ownedCoherent();
+    static bool importRwCoherentEnabled();
     static bool systemWriteCombined();
     static bool statusPageEnabled();
     static void setStatusPageEnabled(bool enabled);
