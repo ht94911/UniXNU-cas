@@ -55,6 +55,10 @@ exports:
     report['baa_negative_control_reproduced'] = True
     report['baa_header_scope'] = 'Relay-created BAA objects only; preserve matching MID/OTP with their original local-user header'
     report['native_akdevice_identity_unchanged'] = True
+    metadata = json.loads((output.parent / 'srp-request-metadata-test/result.json').read_text())
+    assert metadata['status'] == 'passed' and metadata['srp_metadata_tests'] > 0
+    report['srp_metadata_tests'] = metadata['srp_metadata_tests']
+    report['srp_metadata_scope'] = 'Field types, lengths, agreement and final versus retained status codes; original authentication calls preserved'
     report['apns_service_changed'] = False
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)

@@ -6879,6 +6879,120 @@ hook_ak_add_anisette_hdrs(id self, SEL _cmd)
  * if non-nil, pass through 100% to orig (zero regression if APNs works); if nil, return nil
  * immediately (identical return value to post-30s timeout without touching AKTimeout).
  */
+/* BEGIN NEZHA_SRP_REQUEST_METADATA
+ * Record the shape of the existing SRP request and the two error-status
+ * sources. Header contents and authentication credentials are not emitted.
+ */
+static int
+rw_srp_field_kind(id value)
+{
+	if (value == nil) return 0;
+	if ([value isKindOfClass:[NSString class]]) return 1;
+	if ([value isKindOfClass:[NSNumber class]]) return 2;
+	if ([value isKindOfClass:[NSData class]]) return 3;
+	return 4;
+}
+
+static int
+rw_srp_dictionary_kind(id value)
+{
+	return value == nil ? 0 : ([value isKindOfClass:[NSDictionary class]] ? 1 : 2);
+}
+
+static id
+rw_srp_header_value(NSDictionary *headers, NSString *key)
+{
+	id exact = headers[key];
+	if (exact != nil) return exact;
+	for (id candidate in headers) {
+		if ([candidate isKindOfClass:[NSString class]] &&
+		    [(NSString *)candidate caseInsensitiveCompare:key] == NSOrderedSame) {
+			return headers[candidate];
+		}
+	}
+	return nil;
+}
+
+static NSArray *
+rw_srp_field_shape(id value)
+{
+	NSUInteger length = 0;
+	if ([value isKindOfClass:[NSString class]]) length = [(NSString *)value length];
+	else if ([value isKindOfClass:[NSData class]]) length = [(NSData *)value length];
+	return @[@(rw_srp_field_kind(value)), @(length)];
+}
+
+static long long
+rw_srp_integer_value(id value)
+{
+	return [value respondsToSelector:@selector(longLongValue)] ? [value longLongValue] : 0;
+}
+
+static NSDictionary *
+rw_srp_request_metadata(id parameters)
+{
+	id cpdValue = [parameters isKindOfClass:[NSDictionary class]] ? parameters[@"cpd"] : nil;
+	id headerValue = [parameters isKindOfClass:[NSDictionary class]] ? parameters[@"kAppleIDAuthSupportAdditionalHeaders"] : nil;
+	NSDictionary *cpd = [cpdValue isKindOfClass:[NSDictionary class]] ? cpdValue : nil;
+	NSDictionary *headers = [headerValue isKindOfClass:[NSDictionary class]] ? headerValue : nil;
+	NSMutableDictionary *c = [NSMutableDictionary dictionary];
+	NSMutableDictionary *h = [NSMutableDictionary dictionary];
+	NSMutableDictionary *equal = [NSMutableDictionary dictionary];
+	NSArray *keys = @[@"X-Apple-I-MD-M", @"X-Apple-I-MD", @"X-Apple-I-MD-LU",
+	    @"X-Apple-I-MD-RINFO", @"X-Mme-Device-Id", @"X-MMe-Client-Info", @"X-Apple-I-Client-Time"];
+	NSArray *tags = @[@"mid", @"otp", @"lu", @"rinfo", @"device", @"info", @"time"];
+	for (NSUInteger i = 0; i < keys.count; i++) {
+		id cv = rw_srp_header_value(cpd, keys[i]);
+		id hv = rw_srp_header_value(headers, keys[i]);
+		c[tags[i]] = rw_srp_field_shape(cv);
+		h[tags[i]] = rw_srp_field_shape(hv);
+		equal[tags[i]] = @(cv != nil && hv != nil && [cv isEqual:hv]);
+	}
+	return @{@"params_kind": @(rw_srp_dictionary_kind(parameters)),
+	    @"cpd_kind": @(rw_srp_dictionary_kind(cpdValue)), @"headers_kind": @(rw_srp_dictionary_kind(headerValue)),
+	    @"cpd_count": @(cpd.count), @"headers_count": @(headers.count),
+	    @"cpd": c, @"headers": h, @"eq": equal,
+	    @"cpd_routing": @(rw_srp_integer_value(rw_srp_header_value(cpd, @"X-Apple-I-MD-RINFO"))),
+	    @"header_routing": @(rw_srp_integer_value(rw_srp_header_value(headers, @"X-Apple-I-MD-RINFO")))};
+}
+
+static NSDictionary *
+rw_srp_error_metadata(id response, id error)
+{
+	BOOL isError = [error isKindOfClass:[NSError class]];
+	id status = isError ? [(NSError *)error userInfo][@"Status"] : nil;
+	id code = [status isKindOfClass:[NSDictionary class]] ? status[@"ec"] : nil;
+	SEL selector = sel_registerName("errorCode");
+	BOOL hasStored = [response respondsToSelector:selector];
+	NSInteger stored = hasStored ? ((NSInteger (*)(id, SEL))objc_msgSend)(response, selector) : 0;
+	return @{@"error_is_nserror": @(isError), @"local_code": @(isError ? [(NSError *)error code] : 0),
+	    @"local_domain_aias": @(isError && [[(NSError *)error domain] isEqualToString:@"com.apple.AppleIDAuthSupport"]),
+	    @"last_status_kind": @(rw_srp_dictionary_kind(status)), @"last_ec_kind": @(rw_srp_field_kind(code)),
+	    @"last_ec": @(rw_srp_integer_value(code)), @"stored_ec_available": @(hasStored), @"stored_ec": @(stored)};
+}
+
+static void
+rw_srp_log_metadata(const char *kind, NSDictionary *metadata)
+{
+	NSData *json = [NSJSONSerialization dataWithJSONObject:metadata options:0 error:nil];
+	NSString *text = json != nil ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil;
+	if (text != nil) rw_log("nezha_store27[akd]: SRP %s metadata %s\n", kind, text.UTF8String);
+}
+
+static void (*orig_ak_srp_failed_response)(id, SEL, id, id, id, id);
+static uint32_t g_ak_srp_error_metadata_log_count;
+static void
+hook_ak_srp_failed_response(id self, SEL _cmd, id response, id error, id context, id completion)
+{
+	if (__atomic_fetch_add(&g_ak_srp_error_metadata_log_count, 1, __ATOMIC_RELAXED) < 8) {
+		rw_srp_log_metadata("response", rw_srp_error_metadata(response, error));
+	}
+	if (orig_ak_srp_failed_response != NULL) {
+		orig_ak_srp_failed_response(self, _cmd, response, error, context, completion);
+	}
+}
+/* END NEZHA_SRP_REQUEST_METADATA */
+
 /* BEGIN NEZHA_SRP_PARAMETERS_APNS_COMPAT
  * The native 24A446 helper is void + completion(params, error), not a promise.
  * A standalone APNs identity can be used by apsd independently of the IDMS
@@ -6918,9 +7032,10 @@ hook_ak_srp_parameters(id self, SEL _cmd, id completion)
 	void (^next)(id, id) = (void (^)(id, id))completion;
 	id wrapped = [^(id parameters, id error) {
 		id output = error == nil ? rw_srp_parameters_without_push_token(parameters) : parameters;
-		if (__atomic_fetch_add(&g_ak_srp_parameters_log_count, 1, __ATOMIC_RELAXED) < 4) {
+		if (__atomic_fetch_add(&g_ak_srp_parameters_log_count, 1, __ATOMIC_RELAXED) < 8) {
 			rw_log("nezha_store27[akd]: SRP optional push token removed=%d error=%d\n",
 			    output != parameters ? 1 : 0, error != nil ? 1 : 0);
+			rw_srp_log_metadata("request", rw_srp_request_metadata(output));
 		}
 		next(output, error);
 	} copy];
@@ -7788,10 +7903,19 @@ install_anisette_hooks(void)
 	static bool done_req_ani = false;
 	static bool done_akd_aps = false;
 	static bool done_akd_srp_parameters = false;
+	static bool done_akd_srp_error_metadata = false;
 	static bool done_baa_headers = false;
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+
+	if (g_is_akd && !done_akd_srp_error_metadata && objc_getClass("AKSRPService") != Nil) {
+		if (rw_hook_method("AKSRPService", "_parseFailedServerResponse:withError:context:completion:",
+		        false, (IMP)hook_ak_srp_failed_response, (IMP *)&orig_ak_srp_failed_response)) {
+			done_akd_srp_error_metadata = true;
+			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+		}
+	}
 
 	if (!done_baa_headers && objc_getClass("AKBAAAttestationData") != Nil) {
 		if (rw_hook_method("AKBAAAttestationData", "_addAnisetteHeaders:",
@@ -7999,7 +8123,7 @@ install_anisette_hooks(void)
 	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
-	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani) {
+	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani) {
 		__atomic_store_n(&g_akd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }

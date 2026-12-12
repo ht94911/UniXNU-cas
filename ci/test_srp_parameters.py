@@ -308,6 +308,9 @@ def main():
     start = source.index(BEGIN)
     end = source.index(END, start) + len(END)
     production = source[start:end]
+    metadata_begin = source.index("/* BEGIN NEZHA_SRP_REQUEST_METADATA")
+    metadata_end = source.index("/* END NEZHA_SRP_REQUEST_METADATA */", metadata_begin)
+    production = source[metadata_begin:metadata_end] + production
     work.mkdir(parents=True, exist_ok=True)
     target = work / "srp-parameters-test.m"
     binary = work / "srp-parameters-test"
