@@ -313,12 +313,120 @@ static void test_t7_t8_a840_gmem_1tile_and_lrz_default_off() {
     printf("[PASS] T7+T8 A840 1-tile TILED_6_3 stays in 16MiB GMEM (+1 gmem, +0 sysmem) & SYSMEM LRZ defaults OFF\n");
 }
 
+static bool ib_contains_event_write7(const std::vector<uint32_t> &words, uint32_t event_id) {
+    size_t i = 0;
+    while (i < words.size()) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = (hdr >> 28) & 0xFu;
+        if (type == 7u) {
+            const uint32_t opcode = (hdr >> 16) & 0x7Fu;
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (opcode == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < words.size()) {
+                if ((words[i + 1u] & 0xFFu) == event_id) return true;
+            }
+            i += 1u + cnt;
+        } else if (type == 4u) {
+            const uint32_t cnt = hdr & 0x7Fu;
+            i += 1u + cnt;
+        } else {
+            ++i;
+        }
+    }
+    return false;
+}
+
+static void test_t11_1_a840_ubwc6_and_indirect_clean_only() {
+    nm_a740_set_descriptor_chip_id(NM_ADRENO840_CHIP_ID);
+    // 1. All 10 verified 4/8/16-bpp UBWC 6.0 color formats must pack clean A8XX_TEX_MEMOBJ UBWC descriptors.
+    const uint16_t safe_fmts[] = {
+        NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM_SRGB,
+        NM_FMT_RGBA8_UNORM, NM_FMT_RGBA8_UNORM_SRGB,
+        NM_FMT_RGB10A2_UNORM, NM_FMT_BGR10A2_UNORM,
+        NM_FMT_RG11B10_FLOAT, NM_FMT_RGBA16_FLOAT,
+        NM_FMT_RGBA16_UNORM, NM_FMT_RGBA32_FLOAT,
+    };
+    for (uint16_t fmt : safe_fmts) {
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(1200, 2608, fmt, 1, 1, 1, &ubwc) == NM_EMIT_OK);
+        assert(ubwc.pixel_offset >= 4096u && (ubwc.pixel_offset & 4095u) == 0u);
+        NmA740TextureDescParams p{};
+        p.gpu_va = 0x40000000ULL;
+        p.width = 1200;
+        p.height = 2608;
+        p.depth_or_layers = 1;
+        p.mip_levels = 1;
+        p.sample_count = 1;
+        p.stride_bytes = ubwc.pixel_pitch;
+        p.array_pitch_bytes = ubwc.pixel_layer_size;
+        p.pixel_format = fmt;
+        p.tex_type = NM_A740_TEX_2D;
+        p.layout = NM_LAYOUT_UBWC_4;
+        uint32_t dw[16]{};
+        assert(nm_a740_pack_texture_descriptor(&p, dw) == NM_EMIT_OK);
+        assert((dw[4] & A8XX_TEX_MEMOBJ_4_FLAG) != 0u);
+        assert(dw[8] != 0u);
+    }
+
+    // 2. A840 UBWC 6.0 GMEM & SYSMEM render pass emission + nm_pm4_a740_get_ubwc_pass_emitted() telemetry.
+    NmA740Ubwc4Layout ubwc_rt{};
+    assert(nm_a740_compute_ubwc4_layout(512, 512, NM_FMT_BGRA8_UNORM, 1, 1, 1, &ubwc_rt) == NM_EMIT_OK);
+    NmRenderPassBeginPayload rp{};
+    rp.render_width = 512;
+    rp.render_height = 512;
+    rp.sample_count = 1;
+    rp.color_count = 1;
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.colors[0].va = 0x50000000ULL;
+    rp.colors[0].width = 512;
+    rp.colors[0].height = 512;
+    rp.colors[0].stride_bytes = ubwc_rt.pixel_pitch;
+    rp.colors[0].size_bytes = ubwc_rt.total_bo_bytes;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+    IbLimits lim{};
+    lim.chip_id = NM_ADRENO840_CHIP_ID;
+    lim.max_dwords_per_ib = 65536;
+    lim.max_segments = 16;
+    lim.max_bo_refs_per_ib = 256;
+    lim.max_relocs_per_ib = 1024;
+    lim.enable_gmem_ib2 = true;
+    lim.emit_ib1_preamble = false;
+
+    const uint64_t ubwc_before = nm_pm4_a740_get_ubwc_pass_emitted();
+    auto buf_gmem = build_single_rp_batch(rp);
+    SegmentedBatch out_gmem{};
+    assert(emit_command_batch(buf_gmem.data(), buf_gmem.size(), 1u, lim, out_gmem) == NM_EMIT_OK);
+    assert(nm_pm4_a740_get_ubwc_pass_emitted() == ubwc_before + 1u);
+
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    auto buf_sys = build_single_rp_batch(rp);
+    SegmentedBatch out_sys{};
+    assert(emit_command_batch(buf_sys.data(), buf_sys.size(), 1u, lim, out_sys) == NM_EMIT_OK);
+    assert(nm_pm4_a740_get_ubwc_pass_emitted() == ubwc_before + 2u);
+
+    // 3. INDIRECT_READ (resource_hints = 16u) barrier emits CACHE_CLEAN (0x31) WITHOUT CACHE_INVALIDATE7 (0x32).
+    IbWriter w(lim);
+    assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+    w.mark_dirty(IbWriter::NM_DIRTY_UCHE_WRITE);
+    assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 16u) == NM_EMIT_OK);
+    SegmentedBatch bar_out{};
+    assert(w.finish(bar_out) == NM_EMIT_OK);
+    assert(ib_contains_event_write7(bar_out.words, CACHE_CLEAN));
+    assert(!ib_contains_event_write7(bar_out.words, CACHE_INVALIDATE7));
+
+    printf("[PASS] T11.1 A840 UBWC 6.0 (10 formats + GMEM/SYSMEM u= counter) & INDIRECT_READ clean-only barrier\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_t2_a840_compressed_descriptors();
     test_t5_t7_a840_fast_sync_and_ccu_guards();
     test_t8_a840_lrz_regs_and_no_a6xx_regs();
     test_t7_t8_a840_gmem_1tile_and_lrz_default_off();
+    test_t11_1_a840_ubwc6_and_indirect_clean_only();
     printf("ALL A840 ASAN/UBSAN VERIFICATION TESTS PASSED!\n");
     return 0;
 }

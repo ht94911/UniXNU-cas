@@ -183,6 +183,7 @@ typedef struct NmPm4PassEmitStats {
 
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
+uint64_t nm_pm4_a740_get_ubwc_pass_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
 
 typedef struct NmPm4FastSyncStats {

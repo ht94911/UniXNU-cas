@@ -847,6 +847,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableIndirectCleanOnly = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     const uint32_t kSpUcheStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool sp_buffer_stages =
         (sDisableShaderUcheFastSync
@@ -868,7 +872,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
-        ((resource_hints & 2u) == 0u) &&
+        ((resource_hints & (2u | 16u)) == 0u) &&
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||
            (((resource_hints & 8u) != 0u) && (!dirty_non_buf || hazard_sp_proved)))) ||
@@ -923,10 +927,17 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                                  (!fast_sync || ((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
                                   (resource_hints & 1u) != 0u);
     const bool did_clean = want_ccu_clean || want_uche_clean;
+    // Mesa tu_cmd_buffer.cc:6097,6225: CP_EXEC_CS_INDIRECT reads indirect_buffer directly
+    // from DDR (TU_ACCESS_SYSMEM_READ), needing CACHE_CLEAN (0x31) + WFI only without wiping
+    // L2 UCHE via CACHE_INVALIDATE7 (keeps A840 2 MiB L2 UCHE hot across indirect dispatches).
+    const bool indirect_read_only =
+        fast_sync && !sDisableIndirectCleanOnly && ((resource_hints & 16u) != 0u);
     // If we are performing a fresh clean now, we must also re-invalidate after it lands in RAM.
     const bool want_ccu_inv =
+        !indirect_read_only &&
         (eff_clean_ccu && invalidate_reads) && (did_clean || !barrier_ccu_invalidated_);
     const bool want_uche_inv =
+        !indirect_read_only &&
         (invalidate_reads || ((is_a750() || is_a8xx()) && want_uche_clean)) &&
         (did_clean || !barrier_uche_invalidated_);
     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {

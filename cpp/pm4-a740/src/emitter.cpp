@@ -58,6 +58,18 @@ std::atomic<uint64_t> g_pm4_gmem_emitted{0};
 std::atomic<uint64_t> g_pm4_sysmem_emitted{0};
 std::atomic<uint64_t> g_pm4_a740_high_tile_demoted{0};
 std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
+std::atomic<uint64_t> g_pm4_ubwc_pass_emitted{0};
+
+static inline bool rp_has_ubwc_color_attachment(const NmRenderPassBeginPayload &rp) {
+    const uint32_t count = rp.color_count < 8u ? rp.color_count : 8u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (rp.colors[i].pixel_format != NM_FMT_NONE &&
+            rp.colors[i].layout == NM_LAYOUT_UBWC_4) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
     uint64_t cur = slot.load(std::memory_order_relaxed);
@@ -801,7 +813,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return false;
                 case NM_CMD_BARRIER: {
                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
-                    if ((rh & 2u) != 0u) return false;
+                    if ((rh & (2u | 16u)) != 0u) return false;
                     continue;
                 }
                 case NM_CMD_SIGNAL_FENCE:
@@ -908,6 +920,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     uint64_t batch_sysmem_emitted = 0ULL;
     uint64_t batch_a740_high_tile_demoted = 0ULL;
     uint64_t batch_msaa_gmem_emitted = 0ULL;
+    uint64_t batch_ubwc_pass_emitted = 0ULL;
     auto invalidate_lrz_va = [&](uint64_t va) {
         if (!limits.lrz_tracker || va == 0ULL) return;
         for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
@@ -4121,6 +4134,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (rp.sample_count > 1u) {
                                 batch_msaa_gmem_emitted += 1ULL;
                             }
+                            if (rp_has_ubwc_color_attachment(rp)) {
+                                batch_ubwc_pass_emitted += 1ULL;
+                            }
                             cur_pass_oq = PassOqState{};
                             cur_pass_state = PassInnerState{};
                             ci = cur_end_ci;
@@ -4336,6 +4352,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         cur_pass_state.oq_slots = &cur_pass_oq.slots;
                     }
                     batch_sysmem_emitted += 1ULL;
+                    if (rp_has_ubwc_color_attachment(rp)) {
+                        batch_ubwc_pass_emitted += 1ULL;
+                    }
                     // Adreno 750/A7XX Sysmem Hardware LRZ (intra-pass CLEAR + cross-pass LOAD persistence
                     // across Depth Pre-Pass -> G-Buffer Pass, with instant A/B kill-switches).
                     static const bool sDisableLrz = []() {
@@ -6635,7 +6654,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 if (!sDisableCsUcheLookahead &&
                     !writer.in_pass() &&
-                    (res_hints & 2u) == 0u &&
+                    (res_hints & (2u | 16u)) == 0u &&
                     writer.is_pure_uche_dirty() &&
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();
@@ -6790,6 +6809,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         }
         if (batch_msaa_gmem_emitted > 0ULL) {
             g_pm4_msaa_gmem_emitted.fetch_add(batch_msaa_gmem_emitted, std::memory_order_relaxed);
+        }
+        if (batch_ubwc_pass_emitted > 0ULL) {
+            g_pm4_ubwc_pass_emitted.fetch_add(batch_ubwc_pass_emitted, std::memory_order_relaxed);
         }
     }
     return st;
@@ -7292,11 +7314,16 @@ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {
     return nm::pm4::g_pm4_msaa_gmem_emitted.load(std::memory_order_relaxed);
 }
 
+uint64_t nm_pm4_a740_get_ubwc_pass_emitted(void) {
+    return nm::pm4::g_pm4_ubwc_pass_emitted.load(std::memory_order_relaxed);
+}
+
 void nm_pm4_a740_reset_pass_emit_stats(void) {
     nm::pm4::g_pm4_gmem_emitted.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_sysmem_emitted.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_a740_high_tile_demoted.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
+    nm::pm4::g_pm4_ubwc_pass_emitted.store(0ULL, std::memory_order_relaxed);
 }
 
 int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,

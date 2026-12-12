@@ -7360,12 +7360,14 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
             if (n == 64u || n == 256u || n == 1024u || n == 2048u || n == 4096u) {
                 NmPm4FastSyncStats fs{};
                 nm_pm4_a740_get_fast_sync_stats(&fs);
-                char pbuf[96] = {};
+                const uint64_t ubwcPasses = nm_pm4_a740_get_ubwc_pass_emitted();
+                char pbuf[128] = {};
                 snprintf(pbuf, sizeof(pbuf),
-                         "PSTAT n=%u g=%llu s=%llu fg=%llu fs=%llu b=%llu/%llu",
+                         "PSTAT n=%u g=%llu s=%llu u=%llu fg=%llu fs=%llu b=%llu/%llu",
                          n,
                          (unsigned long long)ps.gmem_emitted,
                          (unsigned long long)ps.sysmem_emitted,
+                         (unsigned long long)ubwcPasses,
                          (unsigned long long)fb.gmem_kept,
                          (unsigned long long)fb.sysmem_demoted,
                          (unsigned long long)fs.cs_buf_only,
@@ -14678,12 +14680,51 @@ static inline BOOL nm_v2_diag_sky_enabled() {
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
+static inline BOOL nm_v2_device_is_a8xx(id device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return NO;
+    return (st->_devInfo.chip_id == NM_ADRENO840_CHIP_ID ||
+            ((st->_devInfo.chip_id >> 24) & 0xFFu) == 0x44u);
+}
+
+static inline BOOL nm_v2_a840_ubwc6_enabled(void) {
+    static const BOOL sEnableA840Ubwc6 = []() {
+        const char *e = getenv("NATIVE_METAL_A840_UBWC6");
+        if (e && e[0] == '0') return NO;
+        return YES;
+    }();
+    return sEnableA840Ubwc6;
+}
+
+static inline BOOL nm_v2_a840_ubwc6_safe_color_format(uint16_t fmt) {
+    // Adreno 840 (Gen8.2 / UBWC 6.0, HBB=16, macrotile_mode=1):
+    // 4/8/16-bpp color formats share bit-exact UBWC macrotile/flag geometry with UBWC 4.0
+    // (16x4 / 8x4 / 4x4 blocks, 256B pitch align, 16-row height align, 64B flag pitch align).
+    // 2-bpp formats (RG8/R16F/D16) differ in UBWC 5.0/6.0 and are strictly excluded.
+    switch (fmt) {
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RGBA16_FLOAT:
+        case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA32_FLOAT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
 static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
                                                         uint16_t fmt,
                                                         NSUInteger sampleCount,
                                                         NSUInteger mips,
                                                         BOOL is3D,
-                                                        NSUInteger slices) {
+                                                        NSUInteger slices,
+                                                        BOOL isA8xx) {
     static const BOOL sDisableHeapTiled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -14723,10 +14764,17 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     // v134/v134b/v135: Enable Adreno 750 UBWC 4.0 lossless bandwidth compression for MTLHeap
     // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
     // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1).
+    // On Adreno 840 (Gen8.2 / UBWC 6.0): strictly restrict Heap UBWC to verified 4/8/16-bpp
+    // color RTs without ShaderWrite (prevents incompatible 2-bpp UBWC 4.0 layout on RG8/R16F
+    // and keeps compute storage writes in TILE6_3).
     const BOOL wantUbwc =
         !sDisableHeapUbwc &&
-        ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
-         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc));
+        (isA8xx
+             ? (nm_v2_a840_ubwc6_enabled() &&
+                isRt && !isStorage &&
+                nm_v2_a840_ubwc6_safe_color_format(fmt))
+             : ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
+                (!isRt && isStorage && !sDisableHeapCsOnlyUbwc)));
     if (wantUbwc) {
         NmA740Ubwc4Layout ubwc{};
         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
@@ -14767,7 +14815,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
 
     const uint16_t heapColorLayout = isDepthStencil
         ? NM_LAYOUT_LINEAR
-        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices,
+                                           nm_v2_device_is_a8xx(_device));
 
     if (is3D && mips > 1) {
         if (isDepthStencil || sampleCount > 1 ||
@@ -32086,14 +32135,23 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
-    // Adreno 8XX (SM8850 A840) uses UBWC 5.0 (different 2bpp block dims & macrotile config);
-    // keep UBWC 4.0 gated off on A8XX until full UBWC 5.0 layout/flag math is wired (depth uses TILED_6_3).
+    // Adreno 840 (Gen8.2 / UBWC 6.0, HBB=16, macrotile_mode=1, kernel hw_init configured):
+    // Private/Memoryless 1x single-mip color RTs (no ShaderWrite, no Depth/Stencil) in verified
+    // 4/8/16-bpp formats share bit-exact UBWC macrotile/flag math with UBWC 4.0 (2-bpp excluded;
+    // kill-switch: NATIVE_METAL_A840_UBWC6=0 or NATIVE_METAL_DISABLE_UBWC=1).
     const BOOL isA8xx = (st->_devInfo.chip_id == NM_ADRENO840_CHIP_ID ||
                          ((st->_devInfo.chip_id >> 24) & 0xFFu) == 0x44u);
+    const BOOL ubwcA840Ok = !isA8xx ||
+        (nm_v2_a840_ubwc6_enabled() &&
+         !isDepthStencil &&
+         sampleCount == 1 &&
+         (desc.usage & MTLTextureUsageRenderTarget) != 0 &&
+         (desc.usage & MTLTextureUsageShaderWrite) == 0 &&
+         nm_v2_a840_ubwc6_safe_color_format(fmt));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         !sDisableUbwc &&
-        !isA8xx &&
+        ubwcA840Ok &&
         is2dOrMsaa &&
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -33448,7 +33506,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
         return MTLSizeAndAlign{ 0, 4096u };
     }
-    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(
+        desc, fmt, sampleCount, mips, is3D, slices, nm_v2_device_is_a8xx(self));
     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
         NmA740Ubwc4Layout ubwc{};
         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
