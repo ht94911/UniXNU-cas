@@ -597,6 +597,49 @@ text, n_sync_copy = re.subn(
 )
 print(f'NativeLegacyDisplay.cpp sync copyPixelsFast replacements: {n_sync_copy}')
 (staged/'NativeLegacyDisplay.cpp').write_text(text)
+# T11.4: Default sheng-fb-gpu=1 on A840 (opt-out sheng-fb-gpu=0 without overflowing 1021/1023B unixnu.toml args),
+# export native_gop_handoff_abandon() for clean 0x4148 client teardown, and log throttled NEZHA GOP GPU stats.
+ngp_text = (upstream/'NativeGOPPresenter.cpp').read_text()
+ngp_gpu_anchor = '{unsigned v=0;PE_parse_boot_argn("sheng-fb-gpu",&v,sizeof v);gpuMode=(v==1);}'
+require(ngp_gpu_anchor in ngp_text, 'NativeGOPPresenter.cpp sheng-fb-gpu anchor')
+ngp_text = ngp_text.replace(
+    ngp_gpu_anchor,
+    '{unsigned v=1;PE_parse_boot_argn("sheng-fb-gpu",&v,sizeof v);gpuMode=(v==1);}',
+    1,
+)
+ngp_ready_anchor = 'online=true;native_gop_ready=1;if(gpuMode)gHandoff=this;registerService();return true;'
+require(ngp_ready_anchor in ngp_text, 'NativeGOPPresenter.cpp ready anchor')
+ngp_text = ngp_text.replace(
+    ngp_ready_anchor,
+    'online=true;native_gop_ready=1;if(gpuMode){gHandoff=this;'
+    'IOLog("NEZHA GOP GPU: ready %llux%llu stride=%llu bytes=%llu\\n",'
+    '(unsigned long long)mode.width,(unsigned long long)mode.height,'
+    '(unsigned long long)mode.stride,(unsigned long long)mode.bytes);}'
+    'registerService();return true;',
+    1,
+)
+ngp_comp_anchor = '    else native_gop_gpu_completions=native_gop_gpu_completions+1;'
+require(ngp_comp_anchor in ngp_text, 'NativeGOPPresenter.cpp completion anchor')
+ngp_text = ngp_text.replace(
+    ngp_comp_anchor,
+    '    else {const uint64_t ok=native_gop_gpu_completions+1;native_gop_gpu_completions=ok;'
+    'if(ok==1||ok==10||ok==50||(ok%200u)==0u)'
+    'IOLog("NEZHA GOP GPU: ok=%llu fail=%llu aband=%llu offers=%llu\\n",'
+    '(unsigned long long)ok,(unsigned long long)native_gop_gpu_failures,'
+    '(unsigned long long)native_gop_gpu_abandoned,(unsigned long long)native_gop_gpu_offers);}',
+    1,
+)
+ngp_abandon_decl = '    void abandonSwap();'
+require(ngp_abandon_decl in ngp_text, 'NativeGOPPresenter.cpp abandonSwap decl')
+ngp_text = ngp_text.replace(ngp_abandon_decl, 'public:\n    void abandonSwap();\nprivate:', 1)
+ngp_mem_anchor = 'extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void) {return NativeGOPPresenter::handoffMemory();}'
+require(ngp_mem_anchor in ngp_text, 'NativeGOPPresenter.cpp handoffMemory anchor')
+ngp_text = ngp_text.replace(
+    ngp_mem_anchor,
+    ngp_mem_anchor + '\nextern "C" void native_gop_handoff_abandon(void) {if(NativeGOPPresenter *p=gHandoff)p->abandonSwap();}',
+    1,
+)
+(staged/'NativeGOPPresenter.cpp').write_text(ngp_text)
 (staged/'source055.json').write_text(json.dumps(dict(upstream=str(upstream),original_source_sha256=sha(upstream/'NativeLegacyDisplay.cpp'),absent_optional_providers=absent),indent=2))
 link=ROOT/'drivers/GopFramebuffer';require(link.is_symlink(),'Format2 generated GOP module symlink');link.unlink();link.symlink_to(staged,target_is_directory=True)
 

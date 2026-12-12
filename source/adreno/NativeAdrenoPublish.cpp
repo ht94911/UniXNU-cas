@@ -124,6 +124,7 @@ enum : UInt32 {
 /* Open type 0x4148 is a connection that serves only the hand-off: it does not mount a GPU core, so it does not need (or take) a
  * GPU connection slot (the Vulkan driver holds one for as long as the Metal device lives). Same class, so the same sandbox admission. */
 extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
+extern "C" void native_gop_handoff_abandon(void) __attribute__((weak_import));
 /* Export (int-147): method NativeAdrenoExportMethod hands one in-order piece of a blob to the board's UFS log (kits/sheng/BootLog.c), which writes
  * the newest complete blob to its export area. The render server sends its pipeline caches this way, so a later image can be built with them.
  * Input: {generation, total, offset, bytes} then the bytes. No GPU state is touched; any connection of the render server may send it. */
@@ -860,6 +861,7 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
 }
 IOReturn AGXDeviceUserClient::clientClose()
 {
+    if(handoffOnly_ && native_gop_handoff_abandon)native_gop_handoff_abandon();
     if(glSurfaceOnly_)releaseGlSurfaceState();
     dropViews(0);
     IOLockLock(g.lock);
@@ -892,6 +894,7 @@ IOReturn AGXDeviceUserClient::clientClose()
 }
 void AGXDeviceUserClient::free()
 {
+    if(handoffOnly_ && native_gop_handoff_abandon)native_gop_handoff_abandon();
     if(glSurfaceOnly_)releaseGlSurfaceState();
     dropViews(0);
     if(views_) {IODelete(views_,View,view_capacity_);views_=nullptr;view_capacity_=0;}
