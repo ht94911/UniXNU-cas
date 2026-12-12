@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Verify ARC-safe AIASRequest and NSMutableURLRequest GSA client-info/device pairing."""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+
+HEADERS = r"""
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool g_is_akd = false;
+static char g_proc[64] = "akd";
+static NSMutableArray *fixture_logs;
+
+static void rw_log(const char *format, ...) {
+    char buffer[8192];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (n < 0 || n >= (int)sizeof(buffer)) exit(2);
+    if (fixture_logs == nil) fixture_logs = [NSMutableArray array];
+    [fixture_logs addObject:[[NSString alloc] initWithBytes:buffer length:(NSUInteger)n encoding:NSUTF8StringEncoding]];
+}
+"""
+
+FIXTURE = r"""
+static unsigned cases = 0, assertions = 0;
+static int mock_aias_allocs = 0, mock_aias_deallocs = 0;
+static NSString *const ADI_UUID = @"B0302114-1234-4567-89AB-CDEF01234567";
+static NSString *const ADI_UUID_ALT = @"11111111-2222-4333-8444-555555555555";
+static NSString *const IOS_UDID = @"00008140-001A2B3C4D5E6F78";
+static NSString *const IOS_CI = @"<iPhone14,4> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+static NSString *const MAC_CI = @RW_ANI_GSA_CLIENT_INFO;
+
+static void check(BOOL cond, const char *reason) {
+    ++assertions;
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", reason);
+        exit(1);
+    }
+}
+static void passed(const char *name) {
+    ++cases;
+    printf("CASE %u PASS %s\n", cases, name);
+}
+static void reset_state(void) {
+    pthread_mutex_lock(&g_srp_local_identity_mu);
+    g_srp_local_identity_samples = nil;
+    g_srp_local_identity_uuid = nil;
+    g_srp_local_identity_changed = NO;
+    pthread_mutex_unlock(&g_srp_local_identity_mu);
+    __atomic_store_n(&g_gsa_device_id_resolver, NULL, __ATOMIC_RELEASE);
+    g_aias_init_log_count = 0;
+    g_gsa_req_hdr_log_count = 0;
+    g_srp_local_identity_log_count = 0;
+    fixture_logs = [NSMutableArray array];
+    g_is_akd = false;
+    strlcpy(g_proc, "akd", sizeof(g_proc));
+}
+static void seed_local_adi(NSString *uuid) {
+    rw_srp_note_local_anisette_identity(@{
+        @"X-Mme-Device-Id": uuid,
+        @"X-Apple-I-MD-M": @"synthetic-mid-80",
+        @"X-Apple-I-MD": @"synthetic-otp-40",
+        @"X-Apple-I-MD-LU": @"synthetic-lu-64",
+        @"X-Apple-I-MD-RINFO": @"50660608",
+    });
+}
+
+@interface MockAIASRequest : NSObject
+@property (nonatomic, strong) NSMutableURLRequest *URLRequest;
+@property (nonatomic, strong) id capturedData;
+@property (nonatomic, copy) NSString *capturedClientInfo;
+@property (nonatomic, strong) NSDictionary *capturedAdditionalHeaders;
+@property (nonatomic, assign) BOOL rejectedDuplicateHeader;
+- (instancetype)initWithURL:(id)url data:(id)data clientInfo:(id)clientInfo
+          proxiedClientInfo:(id)proxiedClientInfo companionClientInfo:(id)companionClientInfo
+               appleITeamId:(id)appleITeamId appleIClientId:(id)appleIClientId
+          additionalHeaders:(id)additionalHeaders;
+@end
+
+@implementation MockAIASRequest
++ (instancetype)alloc {
+    ++mock_aias_allocs;
+    return [super alloc];
+}
+- (void)dealloc {
+    ++mock_aias_deallocs;
+}
+- (instancetype)initWithURL:(id)url data:(id)data clientInfo:(id)clientInfo
+          proxiedClientInfo:(id)proxiedClientInfo companionClientInfo:(id)companionClientInfo
+               appleITeamId:(id)appleITeamId appleIClientId:(id)appleIClientId
+          additionalHeaders:(id)additionalHeaders {
+    (void)proxiedClientInfo; (void)companionClientInfo; (void)appleITeamId; (void)appleIClientId;
+    self = [super init];
+    if (self) {
+        self.capturedData = data;
+        self.capturedClientInfo = clientInfo;
+        self.capturedAdditionalHeaders = additionalHeaders;
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        NSString *ci = clientInfo != nil ? clientInfo : IOS_CI;
+        [req setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+        if ([additionalHeaders isKindOfClass:[NSDictionary class]]) {
+            for (NSString *k in (NSDictionary *)additionalHeaders) {
+                if ([req valueForHTTPHeaderField:k] != nil) {
+                    self.rejectedDuplicateHeader = YES;
+                } else {
+                    [req setValue:additionalHeaders[k] forHTTPHeaderField:k];
+                }
+            }
+        }
+        self.URLRequest = req;
+    }
+    return self;
+}
+@end
+
+@interface NSMutableURLRequest (FixtureAuthKit)
+- (void)ak_addClientInfoHeader;
+- (void)ak_addDeviceUDIDHeader;
+@end
+
+@implementation NSMutableURLRequest (FixtureAuthKit)
+- (void)ak_addClientInfoHeader {
+    [self setValue:IOS_CI forHTTPHeaderField:@"X-MMe-Client-Info"];
+}
+- (void)ak_addDeviceUDIDHeader {
+    [self setValue:IOS_UDID forHTTPHeaderField:@"X-Mme-Device-Id"];
+}
+@end
+
+int main(void) {
+    @autoreleasepool {
+        SEL aiasSel = @selector(initWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:);
+        Method mAias = class_getInstanceMethod([MockAIASRequest class], aiasSel);
+        check(mAias != NULL, "MockAIASRequest init method present");
+        orig_aias_init = (rw_aias_init_fn_t)method_setImplementation(mAias, (IMP)hook_aias_init);
+
+        Method mCi = class_getInstanceMethod([NSMutableURLRequest class], @selector(ak_addClientInfoHeader));
+        Method mUdid = class_getInstanceMethod([NSMutableURLRequest class], @selector(ak_addDeviceUDIDHeader));
+        check(mCi != NULL && mUdid != NULL, "NSMutableURLRequest mock methods present");
+        orig_ak_add_client_info_hdr = (void (*)(id, SEL))method_setImplementation(mCi, (IMP)hook_ak_add_client_info_hdr);
+        orig_ak_add_device_udid_hdr = (void (*)(id, SEL))method_setImplementation(mUdid, (IMP)hook_ak_add_device_udid_hdr);
+
+        reset_state();
+        NSURL *uGsa = [NSURL URLWithString:@"https://gsa.apple.com/grandslam/GsService2"];
+        NSURL *uGsas = [NSURL URLWithString:@"https://gsas.apple.com/grandslam/GsService2"];
+        NSURL *uIdmsa = [NSURL URLWithString:@"https://idmsa.apple.com/appleauth/auth/verify/trusteddevice"];
+        NSURL *uSubGsa = [NSURL URLWithString:@"https://p42.gsa.apple.com/grandslam/GsService2"];
+        NSURL *uLoop = [NSURL URLWithString:@"http://127.0.0.1:6969/"];
+        NSURL *uBuy = [NSURL URLWithString:@"https://p25-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct"];
+        NSURL *uAuthItunes = [NSURL URLWithString:@"https://auth.itunes.apple.com/auth/v1/native/fast"];
+        NSURL *uSetupIcloud = [NSURL URLWithString:@"https://setup.icloud.com/setup/iosbuddy/loginDelegates"];
+        check(rw_gsa_should_pair_identity(uGsa, NO), "gsa.apple.com pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uGsas, NO), "gsas.apple.com pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uIdmsa, NO), "idmsa.apple.com pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uSubGsa, NO), "sub.gsa.apple.com pairs for non-akd");
+        check(!rw_gsa_should_pair_identity(uBuy, NO), "buy.itunes.apple.com untouched for non-akd");
+        check(!rw_gsa_should_pair_identity(uAuthItunes, NO), "auth.itunes.apple.com untouched for non-akd");
+        check(!rw_gsa_should_pair_identity(uSetupIcloud, NO), "setup.icloud.com untouched for non-akd");
+        check(!rw_gsa_should_pair_identity(uLoop, YES), "loopback never paired even for akd");
+        check(rw_gsa_should_pair_identity(nil, YES), "akd pairs even before URL set");
+        passed("host_and_process_gating");
+
+        reset_state();
+        g_is_akd = true;
+        seed_local_adi(ADI_UUID);
+        NSDictionary *origCpd = @{
+            @"X-Mme-Device-Id": IOS_UDID,
+            @"X-Apple-I-MD-M": @"mid-1",
+            @"X-Apple-I-MD": @"otp-1",
+            @"X-Apple-I-MD-RINFO": @"50660608",
+        };
+        NSDictionary *origData = @{@"o": @"init", @"u": @"user@example.invalid", @"cpd": origCpd};
+        NSDictionary *origHdrs = @{
+            @"X-Mme-Device-Id": IOS_UDID,
+            @"X-Apple-I-MD-M": @"mid-1",
+            @"X-Apple-I-MD": @"otp-1",
+            @"X-Apple-I-MD-RINFO": @"50660608",
+            @"X-MMe-Client-Info": IOS_CI,
+        };
+        @autoreleasepool {
+            MockAIASRequest *r = [[MockAIASRequest alloc] initWithURL:uGsa data:origData clientInfo:IOS_CI
+                proxiedClientInfo:nil companionClientInfo:nil appleITeamId:nil appleIClientId:nil additionalHeaders:origHdrs];
+            check(r != nil, "AIASRequest created");
+            check(!r.rejectedDuplicateHeader, "X-MMe-Client-Info stripped from additionalHeaders");
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "final HTTP X-MMe-Client-Info is Mac26");
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "final HTTP X-Mme-Device-Id is ADI UUID");
+            check([r.capturedData[@"cpd"][@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "cpd X-Mme-Device-Id rewritten");
+            check(r.capturedData[@"cpd"][@"X-MMe-Client-Info"] == nil, "cpd X-MMe-Client-Info not added when absent");
+            check([origCpd[@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "caller origCpd immutable");
+            check([origHdrs[@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "caller origHdrs immutable");
+            check(fixture_logs.count >= 2, "diagnostic log emitted");
+            check([fixture_logs.lastObject containsString:@"paired=1"], "log records paired=1");
+            check(![fixture_logs.lastObject containsString:ADI_UUID], "log does not leak raw ADI UUID");
+        }
+        check(mock_aias_allocs == 1 && mock_aias_deallocs == 1, "ARC init/dealloc refcount exact (1/1)");
+        passed("aias_srp_round1_pair_and_arc_refcount");
+
+        reset_state();
+        g_is_akd = true;
+        seed_local_adi(ADI_UUID);
+        NSDictionary *dataWithCi = @{
+            @"o": @"complete",
+            @"cpd": @{@"X-Mme-Device-Id": IOS_UDID, @"X-MMe-Client-Info": IOS_CI},
+        };
+        NSDictionary *hdrNoDev = @{@"X-Apple-I-MD-M": @"mid-2", @"X-Apple-I-MD": @"otp-2"};
+        @autoreleasepool {
+            MockAIASRequest *r = [[MockAIASRequest alloc] initWithURL:uGsa data:dataWithCi clientInfo:nil
+                proxiedClientInfo:nil companionClientInfo:nil appleITeamId:nil appleIClientId:nil additionalHeaders:hdrNoDev];
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "nil clientInfo overridden to Mac26");
+            check([r.capturedData[@"cpd"][@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "existing cpd X-MMe-Client-Info synced to Mac26");
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "missing header device added when MID present");
+        }
+        check(mock_aias_allocs == 2 && mock_aias_deallocs == 2, "ARC refcount exact (2/2)");
+        passed("aias_nil_clientinfo_and_cpd_ci_sync");
+
+        reset_state();
+        g_is_akd = true;
+        @autoreleasepool {
+            MockAIASRequest *r = [[MockAIASRequest alloc] initWithURL:uGsa data:origData clientInfo:IOS_CI
+                proxiedClientInfo:nil companionClientInfo:nil appleITeamId:nil appleIClientId:nil
+                additionalHeaders:@{@"X-Mme-Device-Id": IOS_UDID}];
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "absent ADI keeps native clientInfo");
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "absent ADI keeps native deviceId");
+        }
+        seed_local_adi(ADI_UUID);
+        seed_local_adi(ADI_UUID_ALT);
+        @autoreleasepool {
+            MockAIASRequest *r = [[MockAIASRequest alloc] initWithURL:uGsa data:origData clientInfo:IOS_CI
+                proxiedClientInfo:nil companionClientInfo:nil appleITeamId:nil appleIClientId:nil
+                additionalHeaders:@{@"X-Mme-Device-Id": IOS_UDID}];
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "changed ADI disables rewrite");
+            check([[r.URLRequest valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "changed ADI keeps native deviceId");
+        }
+        check(mock_aias_allocs == 4 && mock_aias_deallocs == 4, "ARC refcount exact (4/4)");
+        passed("absent_or_unstable_adi_safe_noop");
+
+        reset_state();
+        g_is_akd = false;
+        strlcpy(g_proc, "AppStore", sizeof(g_proc));
+        seed_local_adi(ADI_UUID);
+        NSMutableURLRequest *reqA = [NSMutableURLRequest requestWithURL:uIdmsa];
+        [reqA ak_addClientInfoHeader];
+        [reqA ak_addDeviceUDIDHeader];
+        rw_gsa_apply_paired_headers_to_request(reqA, g_is_akd);
+        check([[reqA valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "order A idmsa clientInfo paired");
+        check([[reqA valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "order A idmsa deviceId paired");
+
+        NSMutableURLRequest *reqB = [NSMutableURLRequest requestWithURL:uGsa];
+        rw_gsa_apply_paired_headers_to_request(reqB, g_is_akd);
+        [reqB ak_addClientInfoHeader];
+        [reqB ak_addDeviceUDIDHeader];
+        check([[reqB valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "order B gsa clientInfo stays paired");
+        check([[reqB valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "order B gsa deviceId stays paired");
+        passed("nsmutableurlrequest_both_call_orders_on_gsa_idmsa");
+
+        NSMutableURLRequest *reqSetup = [NSMutableURLRequest requestWithURL:uSetupIcloud];
+        [reqSetup ak_addClientInfoHeader];
+        [reqSetup ak_addDeviceUDIDHeader];
+        rw_gsa_apply_paired_headers_to_request(reqSetup, NO);
+        check([[reqSetup valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "setup.icloud.com keeps iOS clientInfo");
+        check([[reqSetup valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "setup.icloud.com keeps iOS UDID");
+
+        NSMutableURLRequest *reqBuy = [NSMutableURLRequest requestWithURL:uBuy];
+        [reqBuy ak_addClientInfoHeader];
+        [reqBuy ak_addDeviceUDIDHeader];
+        rw_gsa_apply_paired_headers_to_request(reqBuy, NO);
+        check([[reqBuy valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "buy.itunes.apple.com keeps iOS clientInfo");
+        check([[reqBuy valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "buy.itunes.apple.com keeps iOS UDID");
+        passed("non_gsa_hosts_stay_native_ios");
+
+        reset_state();
+        g_is_akd = true;
+        seed_local_adi(ADI_UUID);
+        NSMutableURLRequest *reqAkdNoUrl = [[NSMutableURLRequest alloc] init];
+        [reqAkdNoUrl ak_addClientInfoHeader];
+        [reqAkdNoUrl ak_addDeviceUDIDHeader];
+        check([[reqAkdNoUrl valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "akd nil-URL clientInfo paired");
+        check([[reqAkdNoUrl valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "akd nil-URL deviceId paired");
+
+        NSMutableURLRequest *reqLoop = [NSMutableURLRequest requestWithURL:uLoop];
+        [reqLoop ak_addClientInfoHeader];
+        [reqLoop ak_addDeviceUDIDHeader];
+        check([[reqLoop valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "akd loopback never paired");
+        check([[reqLoop valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "akd loopback deviceId never paired");
+        passed("akd_nil_url_and_loopback_exclusion");
+
+        printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
+    }
+    return 0;
+}
+"""
+
+
+def extract(source: str, marker: str) -> str:
+    begin = f"/* BEGIN {marker}"
+    end = f"/* END {marker} */"
+    s = source.index(begin)
+    e = source.index(end, s) + len(end)
+    return source[s:e]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, required=True)
+    work = parser.parse_args().work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    lib_path = ROOT / "userland/libNezhaStore27.m"
+    source = lib_path.read_text(encoding="utf-8")
+    parts = [
+        HEADERS,
+        extract(source, "NEZHA_SRP_REQUEST_METADATA"),
+        extract(source, "NEZHA_SRP_LOCAL_ADI_IDENTITY"),
+        extract(source, "NEZHA_GSA_CLIENT_INFO_PAIR"),
+        FIXTURE,
+    ]
+    harness_m = work / "test_gsa_client_info_pair.m"
+    harness_bin = work / "test_gsa_client_info_pair"
+    harness_m.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+    sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+    clang = subprocess.check_output(["xcrun", "--sdk", "macosx", "--find", "clang"], text=True).strip()
+    subprocess.run(
+        [clang, "-isysroot", sdk, "-O2", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra",
+         "-Wno-unused-function", "-framework", "Foundation", str(harness_m), "-o", str(harness_bin)],
+        check=True,
+        timeout=90,
+    )
+    proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
+    print(proc.stdout, end="", flush=True)
+    cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 7
+    result = dict(
+        status="passed",
+        gsa_client_info_pair_tests=cases_n,
+        source_sha256=hashlib.sha256(lib_path.read_bytes()).hexdigest(),
+        output=proc.stdout.splitlines(),
+    )
+    (work / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

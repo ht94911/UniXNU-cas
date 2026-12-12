@@ -66,6 +66,10 @@ exports:
     report['srp_device_field_scope'] = 'Copied successful SRP parameters only; match local MID/OTP/LU/routing in both dictionaries before using the same persisted ADI UUID'
     report['persistent_adi_state_changed'] = False
     report['apns_service_changed'] = False
+    gsa_pair = json.loads((output.parent / 'gsa-client-info-pair-test/result.json').read_text())
+    assert gsa_pair['status'] == 'passed' and gsa_pair['gsa_client_info_pair_tests'] >= 7
+    report['gsa_client_info_pair_tests'] = gsa_pair['gsa_client_info_pair_tests']
+    report['gsa_client_info_pair_scope'] = 'AIASRequest and AuthKit NSMutableURLRequest headers scoped strictly to akd and gsa/gsas/idmsa.apple.com'
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)
 

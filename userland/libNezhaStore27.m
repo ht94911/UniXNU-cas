@@ -400,6 +400,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
 	    strcmp(base, "AppleAccount") == 0 ||
+	    strcmp(base, "AppleIDAuthSupport") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0;
 }
@@ -5360,7 +5361,7 @@ rw_fetch_anisette_headers(void)
 		return nil;
 	}
 
-	if (g_is_akd && rw_anisette_is_loopback_url(urlStr.UTF8String)) {
+	if (rw_anisette_is_loopback_url(urlStr.UTF8String)) {
 		rw_srp_note_local_anisette_identity(dict);
 	}
 	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:10];
@@ -6853,6 +6854,8 @@ static BOOL hook_kb_import_legacy(id self, SEL _cmd, id data, NSError *__autorel
 	return rw_kb_import_common(orig_kb_import_legacy, self, _cmd, data, error);
 }
 
+static void rw_gsa_apply_paired_headers_to_request(NSMutableURLRequest *mreq, BOOL isAkd);
+
 /* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
 static void (*orig_ak_add_anisette_hdrs)(id, SEL);
 static void
@@ -6868,6 +6871,7 @@ hook_ak_add_anisette_hdrs(id self, SEL _cmd)
 					[mreq setValue:(NSString *)v forHTTPHeaderField:k];
 				}
 			}
+			rw_gsa_apply_paired_headers_to_request(mreq, g_is_akd);
 			return;
 		}
 	}
@@ -7170,6 +7174,339 @@ hook_ak_srp_parameters(id self, SEL _cmd, id completion)
 	orig_ak_srp_parameters(self, _cmd, wrapped);
 }
 /* END NEZHA_SRP_PARAMETERS_APNS_COMPAT */
+
+/* BEGIN NEZHA_GSA_CLIENT_INFO_PAIR
+ * Pair GSA/IDMSA outbound X-MMe-Client-Info and X-Mme-Device-Id with the local
+ * Mac-provisioned ADI profile (matching nezha-stored RW_ANI_PROV_CLIENT_INFO
+ * and persisted state.json device_id).
+ * Scoped strictly to akd or gsa.apple.com / gsas.apple.com / idmsa.apple.com;
+ * leaves appstored (buy.itunes.apple.com), accountsd (auth.itunes.apple.com),
+ * Preferences (setup.icloud.com), AKDevice, MobileGestalt and APNs untouched.
+ */
+#define RW_ANI_GSA_CLIENT_INFO "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+
+static NSString *(*g_gsa_device_id_resolver)(void) = NULL;
+static uint32_t g_aias_init_log_count = 0u;
+static uint32_t g_gsa_req_hdr_log_count = 0u;
+
+static BOOL
+rw_gsa_is_loopback_host(NSString *host)
+{
+	if (![host isKindOfClass:[NSString class]] || host.length == 0u) {
+		return NO;
+	}
+	NSString *lower = [host lowercaseString];
+	return [lower isEqualToString:@"127.0.0.1"] ||
+	    [lower isEqualToString:@"localhost"] ||
+	    [lower isEqualToString:@"::1"] ||
+	    [lower isEqualToString:@"[::1]"];
+}
+
+static BOOL
+rw_gsa_is_gsa_host(NSURL *url)
+{
+	if (![url isKindOfClass:[NSURL class]]) {
+		return NO;
+	}
+	NSString *host = url.host;
+	if (![host isKindOfClass:[NSString class]] || host.length == 0u) {
+		return NO;
+	}
+	NSString *lower = [host lowercaseString];
+	return [lower isEqualToString:@"gsa.apple.com"] ||
+	    [lower hasSuffix:@".gsa.apple.com"] ||
+	    [lower isEqualToString:@"gsas.apple.com"] ||
+	    [lower hasSuffix:@".gsas.apple.com"] ||
+	    [lower isEqualToString:@"idmsa.apple.com"] ||
+	    [lower hasSuffix:@".idmsa.apple.com"];
+}
+
+static BOOL
+rw_gsa_should_pair_identity(NSURL *url, BOOL isAkd)
+{
+	if (url != nil && rw_gsa_is_loopback_host(url.host)) {
+		return NO;
+	}
+	if (isAkd) {
+		return YES;
+	}
+	return rw_gsa_is_gsa_host(url);
+}
+
+static NSString *
+rw_gsa_cached_local_adi_device_id(void)
+{
+	NSString *dev = nil;
+	pthread_mutex_lock(&g_srp_local_identity_mu);
+	if (!g_srp_local_identity_changed && g_srp_local_identity_uuid != nil) {
+		dev = [g_srp_local_identity_uuid copy];
+	}
+	pthread_mutex_unlock(&g_srp_local_identity_mu);
+	return dev;
+}
+
+static NSString *
+rw_gsa_resolve_local_adi_device_id(void)
+{
+	NSString *(*resolver)(void) = __atomic_load_n(&g_gsa_device_id_resolver, __ATOMIC_ACQUIRE);
+	if (resolver != NULL) {
+		return resolver();
+	}
+	return rw_gsa_cached_local_adi_device_id();
+}
+
+static id
+rw_gsa_rewrite_aias_data(id data, NSString *deviceId, NSString *clientInfo,
+    BOOL *didRewriteCpdDevice, BOOL *didRewriteCpdInfo)
+{
+	if (didRewriteCpdDevice != NULL) *didRewriteCpdDevice = NO;
+	if (didRewriteCpdInfo != NULL) *didRewriteCpdInfo = NO;
+	if (![data isKindOfClass:[NSDictionary class]] || deviceId.length == 0u || clientInfo.length == 0u) {
+		return data;
+	}
+	id cpdObj = [(NSDictionary *)data objectForKey:@"cpd"];
+	if (![cpdObj isKindOfClass:[NSDictionary class]]) {
+		return data;
+	}
+	NSDictionary *cpd = (NSDictionary *)cpdObj;
+	NSMutableDictionary *cpdCopy = nil;
+	BOOL changedDev = NO;
+	BOOL changedInfo = NO;
+	for (id key in cpd) {
+		if (![key isKindOfClass:[NSString class]]) {
+			continue;
+		}
+		NSString *ks = (NSString *)key;
+		if ([ks caseInsensitiveCompare:@"X-Mme-Device-Id"] == NSOrderedSame) {
+			if (![cpd[key] isEqual:deviceId]) {
+				if (cpdCopy == nil) cpdCopy = [cpd mutableCopy];
+				cpdCopy[key] = deviceId;
+				changedDev = YES;
+			}
+		} else if ([ks caseInsensitiveCompare:@"X-MMe-Client-Info"] == NSOrderedSame) {
+			if (![cpd[key] isEqual:clientInfo]) {
+				if (cpdCopy == nil) cpdCopy = [cpd mutableCopy];
+				cpdCopy[key] = clientInfo;
+				changedInfo = YES;
+			}
+		}
+	}
+	if (cpdCopy == nil) {
+		return data;
+	}
+	if (didRewriteCpdDevice != NULL) *didRewriteCpdDevice = changedDev;
+	if (didRewriteCpdInfo != NULL) *didRewriteCpdInfo = changedInfo;
+	NSMutableDictionary *dataCopy = [(NSDictionary *)data mutableCopy];
+	dataCopy[@"cpd"] = cpdCopy;
+	return dataCopy;
+}
+
+static id
+rw_gsa_rewrite_aias_headers(id additionalHeaders, NSString *deviceId,
+    BOOL *didRewriteHeaderDevice, BOOL *didStripHeaderInfo)
+{
+	if (didRewriteHeaderDevice != NULL) *didRewriteHeaderDevice = NO;
+	if (didStripHeaderInfo != NULL) *didStripHeaderInfo = NO;
+	if (![additionalHeaders isKindOfClass:[NSDictionary class]] || deviceId.length == 0u) {
+		return additionalHeaders;
+	}
+	NSDictionary *hdrs = (NSDictionary *)additionalHeaders;
+	NSMutableDictionary *hdrCopy = nil;
+	BOOL sawDevice = NO;
+	BOOL hasMid = NO;
+	BOOL changedDev = NO;
+	BOOL strippedInfo = NO;
+	for (id key in hdrs) {
+		if (![key isKindOfClass:[NSString class]]) {
+			continue;
+		}
+		NSString *ks = (NSString *)key;
+		if ([ks caseInsensitiveCompare:@"X-Apple-I-MD-M"] == NSOrderedSame) {
+			hasMid = YES;
+		} else if ([ks caseInsensitiveCompare:@"X-Mme-Device-Id"] == NSOrderedSame) {
+			sawDevice = YES;
+			if (![hdrs[key] isEqual:deviceId]) {
+				if (hdrCopy == nil) hdrCopy = [hdrs mutableCopy];
+				hdrCopy[key] = deviceId;
+				changedDev = YES;
+			}
+		} else if ([ks caseInsensitiveCompare:@"X-MMe-Client-Info"] == NSOrderedSame) {
+			if (hdrCopy == nil) hdrCopy = [hdrs mutableCopy];
+			[hdrCopy removeObjectForKey:key];
+			strippedInfo = YES;
+		}
+	}
+	if (hasMid && !sawDevice) {
+		if (hdrCopy == nil) hdrCopy = [hdrs mutableCopy];
+		hdrCopy[@"X-Mme-Device-Id"] = deviceId;
+		changedDev = YES;
+	}
+	if (hdrCopy == nil) {
+		return additionalHeaders;
+	}
+	if (didRewriteHeaderDevice != NULL) *didRewriteHeaderDevice = changedDev;
+	if (didStripHeaderInfo != NULL) *didStripHeaderInfo = strippedInfo;
+	return hdrCopy;
+}
+
+typedef id (*rw_aias_init_fn_t)(__attribute__((ns_consumed)) id, SEL,
+    id, id, id, id, id, id, id, id) __attribute__((ns_returns_retained));
+static rw_aias_init_fn_t orig_aias_init = NULL;
+
+__attribute__((ns_returns_retained))
+static id
+hook_aias_init(__attribute__((ns_consumed)) id self, SEL _cmd, id url, id data, id clientInfo,
+    id proxiedClientInfo, id companionClientInfo,
+    id appleITeamId, id appleIClientId, id additionalHeaders)
+{
+	NSURL *nsurl = [url isKindOfClass:[NSURL class]] ? (NSURL *)url : nil;
+	id effData = data;
+	id effClientInfo = clientInfo;
+	id effHeaders = additionalHeaders;
+	BOOL paired = NO;
+	BOOL cpdDev = NO;
+	BOOL cpdInfo = NO;
+	BOOL hdrDev = NO;
+	BOOL hdrStripInfo = NO;
+	if (rw_gsa_should_pair_identity(nsurl, g_is_akd)) {
+		NSString *devId = rw_gsa_resolve_local_adi_device_id();
+		if (devId != nil) {
+			NSString *macCi = @RW_ANI_GSA_CLIENT_INFO;
+			effClientInfo = macCi;
+			effData = rw_gsa_rewrite_aias_data(data, devId, macCi, &cpdDev, &cpdInfo);
+			effHeaders = rw_gsa_rewrite_aias_headers(additionalHeaders, devId, &hdrDev, &hdrStripInfo);
+			paired = YES;
+		}
+	}
+	id res = orig_aias_init != NULL ?
+	    orig_aias_init(self, _cmd, url, effData, effClientInfo,
+	        proxiedClientInfo, companionClientInfo,
+	        appleITeamId, appleIClientId, effHeaders) : nil;
+	if (res != nil && __atomic_fetch_add(&g_aias_init_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
+		id op = [effData isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)effData)[@"o"] : nil;
+		SEL reqSel = sel_registerName("URLRequest");
+		id reqObj = [res respondsToSelector:reqSel] ? ((id (*)(id, SEL))objc_msgSend)(res, reqSel) : nil;
+		NSDictionary *fh = [reqObj isKindOfClass:[NSURLRequest class]] ? ((NSURLRequest *)reqObj).allHTTPHeaderFields : nil;
+		id fciObj = rw_srp_header_value(fh, @"X-MMe-Client-Info");
+		id fdevObj = rw_srp_header_value(fh, @"X-Mme-Device-Id");
+		id fmidObj = rw_srp_header_value(fh, @"X-Apple-I-MD-M");
+		id fotpObj = rw_srp_header_value(fh, @"X-Apple-I-MD");
+		id frinfoObj = rw_srp_header_value(fh, @"X-Apple-I-MD-RINFO");
+		NSString *fci = [fciObj isKindOfClass:[NSString class]] ? (NSString *)fciObj : @"-";
+		NSUInteger fdevLen = [fdevObj isKindOfClass:[NSString class]] ? [(NSString *)fdevObj length] : 0u;
+		NSUInteger fmidLen = [fmidObj isKindOfClass:[NSString class]] ? [(NSString *)fmidObj length] : 0u;
+		NSUInteger fotpLen = [fotpObj isKindOfClass:[NSString class]] ? [(NSString *)fotpObj length] : 0u;
+		NSString *frinfo = [frinfoObj isKindOfClass:[NSString class]] ? (NSString *)frinfoObj : @"-";
+		rw_log("nezha_store27[%s]: AIASRequest init host=%s op=%s paired=%d cpd_dev=%d cpd_ci=%d hdr_dev=%d hdr_strip_ci=%d final_dev_len=%lu mid_len=%lu otp_len=%lu rinfo=%s ci_prefix=%.36s\n",
+		    g_proc,
+		    nsurl.host ? nsurl.host.UTF8String : "-",
+		    [op isKindOfClass:[NSString class]] ? ((NSString *)op).UTF8String : "-",
+		    paired ? 1 : 0, cpdDev ? 1 : 0, cpdInfo ? 1 : 0, hdrDev ? 1 : 0, hdrStripInfo ? 1 : 0,
+		    (unsigned long)fdevLen, (unsigned long)fmidLen, (unsigned long)fotpLen,
+		    frinfo.UTF8String, fci.UTF8String);
+	}
+	return res;
+}
+
+static void
+rw_gsa_apply_paired_client_info_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
+{
+	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd)) {
+		return;
+	}
+	NSString *devId = rw_gsa_resolve_local_adi_device_id();
+	if (devId == nil) {
+		return;
+	}
+	[mreq setValue:@RW_ANI_GSA_CLIENT_INFO forHTTPHeaderField:@"X-MMe-Client-Info"];
+	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("nezha_store27[%s]: GSA req paired field=client_info host=%s path=%.48s\n",
+		    g_proc,
+		    mreq.URL.host ? mreq.URL.host.UTF8String : "-",
+		    mreq.URL.path ? mreq.URL.path.UTF8String : "-");
+	}
+}
+
+static void
+rw_gsa_apply_paired_device_id_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
+{
+	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd)) {
+		return;
+	}
+	NSString *devId = rw_gsa_resolve_local_adi_device_id();
+	if (devId == nil) {
+		return;
+	}
+	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
+	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("nezha_store27[%s]: GSA req paired field=device_id host=%s path=%.48s dev_len=%lu\n",
+		    g_proc,
+		    mreq.URL.host ? mreq.URL.host.UTF8String : "-",
+		    mreq.URL.path ? mreq.URL.path.UTF8String : "-",
+		    (unsigned long)devId.length);
+	}
+}
+
+static void
+rw_gsa_apply_paired_headers_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
+{
+	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd)) {
+		return;
+	}
+	NSString *devId = rw_gsa_resolve_local_adi_device_id();
+	if (devId == nil) {
+		return;
+	}
+	[mreq setValue:@RW_ANI_GSA_CLIENT_INFO forHTTPHeaderField:@"X-MMe-Client-Info"];
+	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
+	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("nezha_store27[%s]: GSA req paired field=anisette+ci+dev host=%s path=%.48s dev_len=%lu\n",
+		    g_proc,
+		    mreq.URL.host ? mreq.URL.host.UTF8String : "-",
+		    mreq.URL.path ? mreq.URL.path.UTF8String : "-",
+		    (unsigned long)devId.length);
+	}
+}
+
+static void (*orig_ak_add_client_info_hdr)(id, SEL) = NULL;
+static void
+hook_ak_add_client_info_hdr(id self, SEL _cmd)
+{
+	if (orig_ak_add_client_info_hdr != NULL) {
+		orig_ak_add_client_info_hdr(self, _cmd);
+	}
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_gsa_apply_paired_client_info_to_request((NSMutableURLRequest *)self, g_is_akd);
+	}
+}
+
+static void (*orig_ak_add_device_udid_hdr)(id, SEL) = NULL;
+static void
+hook_ak_add_device_udid_hdr(id self, SEL _cmd)
+{
+	if (orig_ak_add_device_udid_hdr != NULL) {
+		orig_ak_add_device_udid_hdr(self, _cmd);
+	}
+	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
+		rw_gsa_apply_paired_device_id_to_request((NSMutableURLRequest *)self, g_is_akd);
+	}
+}
+/* END NEZHA_GSA_CLIENT_INFO_PAIR */
+
+static NSString *
+rw_gsa_runtime_resolve_device_id(void)
+{
+	NSString *dev = rw_gsa_cached_local_adi_device_id();
+	if (dev != nil) {
+		return dev;
+	}
+	NSString *urlStr = rw_anisette_configured_url();
+	if (urlStr != nil && rw_anisette_is_loopback_url(urlStr.UTF8String) && t_in_anisette_fetch == 0) {
+		(void)rw_fetch_anisette_headers();
+		dev = rw_gsa_cached_local_adi_device_id();
+	}
+	return dev;
+}
 
 static NSData *(*orig_ak_public_aps_token)(id, SEL);
 static _Thread_local int t_in_ak_aps_probe = 0;
@@ -8032,10 +8369,23 @@ install_anisette_hooks(void)
 	static bool done_akd_aps = false;
 	static bool done_akd_srp_parameters = false;
 	static bool done_akd_srp_error_metadata = false;
+	static bool done_akd_aias = false;
+	static bool done_req_gsa_hdrs = false;
 	static bool done_baa_headers = false;
+	__atomic_store_n(&g_gsa_device_id_resolver, rw_gsa_runtime_resolve_device_id, __ATOMIC_RELEASE);
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+
+	if (!done_akd_aias && objc_getClass("AIASRequest") != Nil) {
+		if (rw_hook_method("AIASRequest",
+		        "initWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
+		        false, (IMP)hook_aias_init, (IMP *)&orig_aias_init)) {
+			done_akd_aias = true;
+			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			rw_log("nezha_store27[%s]: AIASRequest GSA client-info/device pairing armed\n", g_proc);
+		}
+	}
 
 	if (g_is_akd && !done_akd_srp_error_metadata && objc_getClass("AKSRPService") != Nil) {
 		if (rw_hook_method("AKSRPService", "_parseFailedServerResponse:withError:context:completion:",
@@ -8203,6 +8553,20 @@ install_anisette_hooks(void)
 			}
 		}
 	}
+	if (!done_req_gsa_hdrs && objc_getClass("AKAnisetteData") != Nil) {
+		int gcnt = 0;
+		gcnt += rw_hook_method("NSMutableURLRequest", "ak_addClientInfoHeader",
+		    false, (IMP)hook_ak_add_client_info_hdr, (IMP *)&orig_ak_add_client_info_hdr) ? 1 : 0;
+		gcnt += rw_hook_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader",
+		    false, (IMP)hook_ak_add_device_udid_hdr, (IMP *)&orig_ak_add_device_udid_hdr) ? 1 : 0;
+		if (gcnt > 0) {
+			done_req_gsa_hdrs = true;
+			rw_record_boot_hooks(RW_GRP_AK_REQ, gcnt);
+			if (g_is_akd || g_store_verbose) {
+				rw_log("nezha_store27[%s]: NSMutableURLRequest GSA client-info/udid pairing armed (%d)\n", g_proc, gcnt);
+			}
+		}
+	}
 	if (!done_ams_ani && !g_is_preferences && objc_getClass("AMSAnisette") != Nil) {
 		int cnt = 0;
 		/* Do NOT short-circuit +headersForRequest:account:type:bag: so stock AMS merges both V1 MD & V1.5 AMD */
@@ -8248,10 +8612,10 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
-	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani) {
+	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_akd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }
