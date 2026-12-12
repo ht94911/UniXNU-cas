@@ -219,10 +219,9 @@ static void *scanoutThreadMain(void *rawArg) {
         scanoutMapped = true;
 
         const uint64_t pageSz = (uint64_t)getpagesize();
-        uint64_t targetBytes = (mode.bytes + pageSz - 1ULL) & ~(pageSz - 1ULL);
-        if (targetBytes > (uint64_t)scanoutLen) {
-            targetBytes = (uint64_t)scanoutLen & ~(pageSz - 1ULL);
-        }
+        // IOConnectMapMemory64 returns exact mode.bytes (e.g. 1200*4*2608 = 12,518,400 = 3056.25 pages)
+        // backed by full VM pages in XNU's IOMemoryMap. Never round DOWN below mode.bytes!
+        const uint64_t targetBytes = (uint64_t)scanoutLen;
         id<MTLBuffer> targetBuf =
             [device newBufferWithBytesNoCopy:(void *)(uintptr_t)scanoutAddr
                                       length:(NSUInteger)targetBytes
