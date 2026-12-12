@@ -59,6 +59,12 @@ exports:
     assert metadata['status'] == 'passed' and metadata['srp_metadata_tests'] > 0
     report['srp_metadata_tests'] = metadata['srp_metadata_tests']
     report['srp_metadata_scope'] = 'Field types, lengths, agreement and final versus retained status codes; original authentication calls preserved'
+    paired = json.loads((output.parent / 'srp-local-adi-identity-test/result.json').read_text())
+    assert paired['status'] == 'passed' and paired['srp_local_adi_identity_tests'] >= 15
+    report['srp_local_adi_identity_tests'] = paired['srp_local_adi_identity_tests']
+    report['srp_local_adi_identity_assertions'] = paired['assertions']
+    report['srp_device_field_scope'] = 'Copied successful SRP parameters only; match local MID/OTP/LU/routing in both dictionaries before using the same persisted ADI UUID'
+    report['persistent_adi_state_changed'] = False
     report['apns_service_changed'] = False
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)

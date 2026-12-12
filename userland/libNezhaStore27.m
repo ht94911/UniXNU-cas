@@ -5313,6 +5313,8 @@ rw_anisette_configured_url(void)
 	return [NSString stringWithUTF8String:clean];
 }
 
+static void rw_srp_note_local_anisette_identity(id reply);
+
 static NSDictionary *
 rw_fetch_anisette_headers(void)
 {
@@ -5358,6 +5360,9 @@ rw_fetch_anisette_headers(void)
 		return nil;
 	}
 
+	if (g_is_akd && rw_anisette_is_loopback_url(urlStr.UTF8String)) {
+		rw_srp_note_local_anisette_identity(dict);
+	}
 	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:10];
 	static NSString *const kCopyKeys[] = {
 		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
@@ -6962,13 +6967,19 @@ rw_srp_error_metadata(id response, id error)
 	BOOL isError = [error isKindOfClass:[NSError class]];
 	id status = isError ? [(NSError *)error userInfo][@"Status"] : nil;
 	id code = [status isKindOfClass:[NSDictionary class]] ? status[@"ec"] : nil;
+	id httpStatus = [status isKindOfClass:[NSDictionary class]] ? status[@"hsc"] : nil;
+	SEL secondarySelector = sel_registerName("isSecondaryActionRequired");
+	BOOL hasSecondary = [response respondsToSelector:secondarySelector];
+	BOOL needsSecondary = hasSecondary ? ((BOOL (*)(id, SEL))objc_msgSend)(response, secondarySelector) : NO;
 	SEL selector = sel_registerName("errorCode");
 	BOOL hasStored = [response respondsToSelector:selector];
 	NSInteger stored = hasStored ? ((NSInteger (*)(id, SEL))objc_msgSend)(response, selector) : 0;
 	return @{@"error_is_nserror": @(isError), @"local_code": @(isError ? [(NSError *)error code] : 0),
 	    @"local_domain_aias": @(isError && [[(NSError *)error domain] isEqualToString:@"com.apple.AppleIDAuthSupport"]),
 	    @"last_status_kind": @(rw_srp_dictionary_kind(status)), @"last_ec_kind": @(rw_srp_field_kind(code)),
-	    @"last_ec": @(rw_srp_integer_value(code)), @"stored_ec_available": @(hasStored), @"stored_ec": @(stored)};
+	    @"last_ec": @(rw_srp_integer_value(code)), @"stored_ec_available": @(hasStored), @"stored_ec": @(stored),
+	    @"last_hsc_kind": @(rw_srp_field_kind(httpStatus)), @"last_hsc": @(rw_srp_integer_value(httpStatus)),
+	    @"secondary_available": @(hasSecondary), @"secondary_required": @(needsSecondary)};
 }
 
 static void
@@ -6992,6 +7003,120 @@ hook_ak_srp_failed_response(id self, SEL _cmd, id response, id error, id context
 	}
 }
 /* END NEZHA_SRP_REQUEST_METADATA */
+
+/* BEGIN NEZHA_SRP_LOCAL_ADI_IDENTITY
+ * Compare the native SRP device field with the UUID of the local GSA profile.
+ * Capture only a validated loopback reply and match its four Anisette fields
+ * to BOTH native parameter dictionaries before changing their copies.
+ * No AKDevice, MobileGestalt, provisioning state, account or APNs mutation.
+ */
+static pthread_mutex_t g_srp_local_identity_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray *g_srp_local_identity_samples;
+static NSString *g_srp_local_identity_uuid;
+static BOOL g_srp_local_identity_changed;
+static uint32_t g_srp_local_identity_log_count;
+
+static NSArray *
+rw_srp_local_identity_pair_keys(void)
+{
+    return @[@"X-Apple-I-MD-M", @"X-Apple-I-MD", @"X-Apple-I-MD-LU", @"X-Apple-I-MD-RINFO"];
+}
+
+static BOOL
+rw_srp_local_identity_valid_uuid(id value)
+{
+    if (![value isKindOfClass:[NSString class]] || [(NSString *)value length] != 36) return NO;
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:value];
+    return uuid != nil && [uuid.UUIDString caseInsensitiveCompare:value] == NSOrderedSame;
+}
+
+static void
+rw_srp_note_local_anisette_identity(id reply)
+{
+    if (![reply isKindOfClass:[NSDictionary class]]) return;
+    id device = rw_srp_header_value(reply, @"X-Mme-Device-Id");
+    if (!rw_srp_local_identity_valid_uuid(device)) return;
+    NSMutableDictionary *sample = [NSMutableDictionary dictionaryWithCapacity:5];
+    for (NSString *key in rw_srp_local_identity_pair_keys()) {
+        id value = rw_srp_header_value(reply, key);
+        if (![value isKindOfClass:[NSString class]] || [(NSString *)value length] == 0) return;
+        sample[key] = [value copy];
+    }
+    sample[@"X-Mme-Device-Id"] = [device copy];
+    BOOL stable;
+    NSUInteger count;
+    pthread_mutex_lock(&g_srp_local_identity_mu);
+    if (g_srp_local_identity_uuid == nil) g_srp_local_identity_uuid = [device copy];
+    else if (![g_srp_local_identity_uuid isEqual:device]) g_srp_local_identity_changed = YES;
+    stable = !g_srp_local_identity_changed;
+    if (stable) {
+        if (g_srp_local_identity_samples == nil) g_srp_local_identity_samples = [NSMutableArray arrayWithCapacity:8];
+        if (![g_srp_local_identity_samples.lastObject isEqual:sample]) {
+            [g_srp_local_identity_samples addObject:[sample copy]];
+            if (g_srp_local_identity_samples.count > 8) [g_srp_local_identity_samples removeObjectAtIndex:0];
+        }
+    } else g_srp_local_identity_samples = nil;
+    count = g_srp_local_identity_samples.count;
+    pthread_mutex_unlock(&g_srp_local_identity_mu);
+    if (__atomic_fetch_add(&g_srp_local_identity_log_count, 1, __ATOMIC_RELAXED) < 8) {
+        rw_log("nezha_store27[akd]: local ADI identity paired=1 stable=%d device_len=%lu cached=%lu\n",
+            stable ? 1 : 0, (unsigned long)[device length], (unsigned long)count);
+    }
+}
+
+static void
+rw_srp_replace_existing_device(NSMutableDictionary *dictionary, NSString *device)
+{
+    for (id key in dictionary.allKeys) {
+        if ([key isKindOfClass:[NSString class]] &&
+            [(NSString *)key caseInsensitiveCompare:@"X-Mme-Device-Id"] == NSOrderedSame) {
+            dictionary[key] = device;
+        }
+    }
+}
+
+static id
+rw_srp_parameters_with_local_adi_identity(id parameters)
+{
+    if (![parameters isKindOfClass:[NSDictionary class]]) return parameters;
+    id cpd = parameters[@"cpd"];
+    id headers = parameters[@"kAppleIDAuthSupportAdditionalHeaders"];
+    if (![cpd isKindOfClass:[NSDictionary class]] || ![headers isKindOfClass:[NSDictionary class]]) return parameters;
+    id cpdDevice = rw_srp_header_value(cpd, @"X-Mme-Device-Id");
+    id headerDevice = rw_srp_header_value(headers, @"X-Mme-Device-Id");
+    if (![cpdDevice isKindOfClass:[NSString class]] || [(NSString *)cpdDevice length] == 0 ||
+        ![headerDevice isKindOfClass:[NSString class]] || [(NSString *)headerDevice length] == 0) return parameters;
+    NSString *device = nil;
+    pthread_mutex_lock(&g_srp_local_identity_mu);
+    if (!g_srp_local_identity_changed) {
+        for (NSDictionary *sample in [g_srp_local_identity_samples reverseObjectEnumerator]) {
+            BOOL matched = YES;
+            for (NSString *key in rw_srp_local_identity_pair_keys()) {
+                id expected = sample[key];
+                if (![expected isEqual:rw_srp_header_value(cpd, key)] ||
+                    ![expected isEqual:rw_srp_header_value(headers, key)]) {
+                    matched = NO;
+                    break;
+                }
+            }
+            if (matched) {
+                device = sample[@"X-Mme-Device-Id"];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_srp_local_identity_mu);
+    if (device == nil || ([cpdDevice isEqual:device] && [headerDevice isEqual:device])) return parameters;
+    NSMutableDictionary *copy = [parameters mutableCopy];
+    NSMutableDictionary *clientCopy = [cpd mutableCopy];
+    NSMutableDictionary *headerCopy = [headers mutableCopy];
+    rw_srp_replace_existing_device(clientCopy, device);
+    rw_srp_replace_existing_device(headerCopy, device);
+    copy[@"cpd"] = clientCopy;
+    copy[@"kAppleIDAuthSupportAdditionalHeaders"] = headerCopy;
+    return copy;
+}
+/* END NEZHA_SRP_LOCAL_ADI_IDENTITY */
 
 /* BEGIN NEZHA_SRP_PARAMETERS_APNS_COMPAT
  * The native 24A446 helper is void + completion(params, error), not a promise.
@@ -7032,12 +7157,15 @@ hook_ak_srp_parameters(id self, SEL _cmd, id completion)
 	void (^next)(id, id) = (void (^)(id, id))completion;
 	id wrapped = [^(id parameters, id error) {
 		id output = error == nil ? rw_srp_parameters_without_push_token(parameters) : parameters;
+		id deviceOutput = error == nil ? rw_srp_parameters_with_local_adi_identity(output) : output;
 		if (__atomic_fetch_add(&g_ak_srp_parameters_log_count, 1, __ATOMIC_RELAXED) < 8) {
 			rw_log("nezha_store27[akd]: SRP optional push token removed=%d error=%d\n",
 			    output != parameters ? 1 : 0, error != nil ? 1 : 0);
-			rw_srp_log_metadata("request", rw_srp_request_metadata(output));
+			rw_log("nezha_store27[akd]: SRP local ADI device applied=%d error=%d\n",
+			    deviceOutput != output ? 1 : 0, error != nil ? 1 : 0);
+			rw_srp_log_metadata("request", rw_srp_request_metadata(deviceOutput));
 		}
-		next(output, error);
+		next(deviceOutput, error);
 	} copy];
 	orig_ak_srp_parameters(self, _cmd, wrapped);
 }

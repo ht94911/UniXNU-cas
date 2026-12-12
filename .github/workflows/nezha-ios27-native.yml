@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 SRP metadata verification
+name: nezha iPhone27 Store27 local ADI device-field comparison
 on:
   push:
-    branches: [codex/ios27-store-auth010-20261212]
+    branches: [codex/ios27-store-auth013-local-pair-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,6 +52,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 task/ci/test_srp_request_metadata.py --work "$RUNNER_TEMP/ios27/work/srp-request-metadata-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/srp-request-metadata-test.log"
+      - name: Verify paired local identity, immutable inputs and asynchronous SRP forwarding
+        run: |
+          set -euo pipefail
+          python3 task/ci/test_srp_local_adi_identity.py --work "$RUNNER_TEMP/ios27/work/srp-local-adi-identity-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/srp-local-adi-identity-test.log"
       - name: Verify account reading and install completion behavior
         run: |
           set -euo pipefail
