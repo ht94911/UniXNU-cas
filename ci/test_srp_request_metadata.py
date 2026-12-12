@@ -159,7 +159,8 @@ static NSDictionary *error_metadata(id response, id error)
     NSDictionary *before = [error isKindOfClass:[NSError class]] ? snapshot([error userInfo]) : nil;
     NSDictionary *metadata = rw_srp_error_metadata(response, error);
     NSSet *expected = [NSSet setWithArray:@[@"error_is_nserror", @"local_code", @"local_domain_aias",
-        @"last_status_kind", @"last_ec_kind", @"last_ec", @"stored_ec_available", @"stored_ec"]];
+        @"last_status_kind", @"last_ec_kind", @"last_ec", @"stored_ec_available", @"stored_ec",
+        @"last_hsc_kind", @"last_hsc", @"secondary_available", @"secondary_required"]];
     check([metadata isKindOfClass:[NSDictionary class]] &&
         [[NSSet setWithArray:metadata.allKeys] isEqual:expected], "error metadata schema");
     for (id value in metadata.allValues)
