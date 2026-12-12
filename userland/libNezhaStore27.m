@@ -5442,6 +5442,68 @@ rw_build_ak_attestation_data(NSDictionary *hdrs)
 	    : nil;
 }
 
+/* BEGIN NEZHA_BAA_ANISETTE_HEADERS
+ * 24A446 builds SRP client-provided data from AKBAAAttestationData. Its stock
+ * _addAnisetteHeaders: obtains MD-LU through AKDevice.localUserUUID, whose iOS
+ * implementation returns nil. Keep the relay's local-user header with the
+ * exact MID/OTP pair used to construct this object, without changing AKDevice
+ * or headers belonging to native, unmodified attestation objects.
+ */
+static char g_baa_anisette_headers_key;
+static uint32_t g_baa_anisette_headers_log_count;
+static void (*orig_baa_add_anisette_headers)(id, SEL, id);
+
+static void
+rw_baa_pair_anisette_headers(id object, NSDictionary *headers)
+{
+	if (object == nil) {
+		return;
+	}
+	objc_setAssociatedObject(object, &g_baa_anisette_headers_key, nil,
+	    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	if (![headers isKindOfClass:[NSDictionary class]]) {
+		return;
+	}
+	id mid = headers[@"X-Apple-I-MD-M"];
+	id otp = headers[@"X-Apple-I-MD"];
+	id localUser = headers[@"X-Apple-I-MD-LU"];
+	if (![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0 ||
+	    ![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
+	    ![localUser isKindOfClass:[NSString class]] || [(NSString *)localUser length] == 0) {
+		return;
+	}
+	NSDictionary *paired = @{
+		@"X-Apple-I-MD-M": [mid copy],
+		@"X-Apple-I-MD": [otp copy],
+		@"X-Apple-I-MD-LU": [localUser copy],
+	};
+	objc_setAssociatedObject(object, &g_baa_anisette_headers_key, paired,
+	    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void
+hook_baa_add_anisette_headers(id self, SEL _cmd, id headers)
+{
+	if (orig_baa_add_anisette_headers == NULL) {
+		return;
+	}
+	orig_baa_add_anisette_headers(self, _cmd, headers);
+	NSDictionary *paired = objc_getAssociatedObject(self, &g_baa_anisette_headers_key);
+	if (paired == nil || ![headers isKindOfClass:[NSMutableDictionary class]]) {
+		return;
+	}
+	BOOL matches = [paired[@"X-Apple-I-MD-M"] isEqual:headers[@"X-Apple-I-MD-M"]] &&
+	    [paired[@"X-Apple-I-MD"] isEqual:headers[@"X-Apple-I-MD"]];
+	if (matches) {
+		headers[@"X-Apple-I-MD-LU"] = paired[@"X-Apple-I-MD-LU"];
+	}
+	if (__atomic_fetch_add(&g_baa_anisette_headers_log_count, 1, __ATOMIC_RELAXED) < 4) {
+		rw_log("nezha_store27: BAA relay header pair=%d local_user_present=%d supplied=%d\n",
+		    matches ? 1 : 0, headers[@"X-Apple-I-MD-LU"] != nil ? 1 : 0, matches ? 1 : 0);
+	}
+}
+/* END NEZHA_BAA_ANISETTE_HEADERS */
+
 static id
 rw_build_ak_baa_attestation_data(NSDictionary *hdrs)
 {
@@ -5474,6 +5536,7 @@ rw_build_ak_baa_attestation_data(NSDictionary *hdrs)
 	if ([baa respondsToSelector:exclSel]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(baa, exclSel, YES);
 	}
+	rw_baa_pair_anisette_headers(baa, hdrs);
 	return baa;
 }
 
@@ -7725,9 +7788,18 @@ install_anisette_hooks(void)
 	static bool done_req_ani = false;
 	static bool done_akd_aps = false;
 	static bool done_akd_srp_parameters = false;
+	static bool done_baa_headers = false;
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+
+	if (!done_baa_headers && objc_getClass("AKBAAAttestationData") != Nil) {
+		if (rw_hook_method("AKBAAAttestationData", "_addAnisetteHeaders:",
+		        false, (IMP)hook_baa_add_anisette_headers, (IMP *)&orig_baa_add_anisette_headers)) {
+			done_baa_headers = true;
+			rw_record_boot_hooks(RW_GRP_AK_NAT, 1);
+		}
+	}
 
 	if (g_is_akd && !done_akd_srp_parameters &&
 	    objc_getClass("AKSRPAuthenticationContextHelper") != Nil) {
@@ -7927,7 +7999,7 @@ install_anisette_hooks(void)
 	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
-	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_nat && done_svc && done_apc && done_req_ani) {
+	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani) {
 		__atomic_store_n(&g_akd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }

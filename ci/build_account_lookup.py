@@ -48,6 +48,13 @@ exports:
     assert srp['status'] == 'passed' and srp['srp_parameters_tests'] > 0
     report['srp_parameters_tests'] = srp['srp_parameters_tests']
     report['srp_parameter_scope'] = 'Successful AKSRPAuthenticationContextHelper completion only; omit copied cpd.ptkn'
+    baa = json.loads((output.parent / 'baa-anisette-headers-test/result.json').read_text())
+    assert baa['status'] == 'passed' and baa['baa_anisette_header_tests'] > 0
+    assert baa['negative_control_reproduced'] is True
+    report['baa_anisette_header_tests'] = baa['baa_anisette_header_tests']
+    report['baa_negative_control_reproduced'] = True
+    report['baa_header_scope'] = 'Relay-created BAA objects only; preserve matching MID/OTP with their original local-user header'
+    report['native_akdevice_identity_unchanged'] = True
     report['apns_service_changed'] = False
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)
