@@ -1,7 +1,7 @@
 name: nezha iPhone27 Store27 local ADI device-field comparison
 on:
   push:
-    branches: [codex/ios27-store-auth013-local-pair-b-20261213]
+    branches: [codex/ios27-store-auth013-local-source-c-20261213]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,43 +35,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ios27/setup-logs"
           which cmake make openssl
           cmake --version
-      - name: Reproduce the old account recursion and verify native lookup forwarding
+      - name: Verify the existing profile identity and actual local JSON consumer
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ios27/work/logs"
+          python3 task/ci/test_adi_identity_source.py --work "$RUNNER_TEMP/ios27/work/adi-identity-source-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/adi-identity-source-test.log"
+      - name: Build and qualify only the changed local GSA daemon
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ios27/work/logs"
-          python3 task/ci/test_account_lookup.py --work "$RUNNER_TEMP/ios27/work/account-lookup-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-lookup-test.log"
-      - name: Verify SRP completion ABI, copied parameters and preserved native errors
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 task/ci/test_srp_parameters.py --work "$RUNNER_TEMP/ios27/work/srp-parameters-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/srp-parameters-test.log"
-      - name: Reproduce missing local-user metadata and verify paired attestation headers
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 task/ci/test_baa_anisette_headers.py --work "$RUNNER_TEMP/ios27/work/baa-anisette-headers-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/baa-anisette-headers-test.log"
-      - name: Verify request metadata and native response callback forwarding
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 task/ci/test_srp_request_metadata.py --work "$RUNNER_TEMP/ios27/work/srp-request-metadata-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/srp-request-metadata-test.log"
-      - name: Verify paired local identity, immutable inputs and asynchronous SRP forwarding
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 task/ci/test_srp_local_adi_identity.py --work "$RUNNER_TEMP/ios27/work/srp-local-adi-identity-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/srp-local-adi-identity-test.log"
-      - name: Verify account reading and install completion behavior
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
-          python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
-      - name: Build and verify the arm64e Store compatibility library
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 task/ci/build_account_lookup.py --output "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-lookup-build.log"
+          bash task/ci/build_native_anisette_daemon.sh "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/adi-identity-daemon-build.log"
+          python3 task/ci/qualify_adi_identity_daemon.py --output "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/adi-identity-daemon-qualified.log"
       - name: Seal outputs and diagnostics using the existing owner envelope
         if: always()
         run: |

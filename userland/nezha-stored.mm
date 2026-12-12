@@ -1663,6 +1663,8 @@ struct AnisetteState {
 				std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
 				std::string now = iso_utc_now();
 				NSDictionary *d = @{
+					/* Existing local profile identity; the akd consumer validates and pairs it. */
+					@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
 					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
