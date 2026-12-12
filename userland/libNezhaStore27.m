@@ -6816,6 +6816,55 @@ hook_ak_add_anisette_hdrs(id self, SEL _cmd)
  * if non-nil, pass through 100% to orig (zero regression if APNs works); if nil, return nil
  * immediately (identical return value to post-30s timeout without touching AKTimeout).
  */
+/* BEGIN NEZHA_SRP_PARAMETERS_APNS_COMPAT
+ * The native 24A446 helper is void + completion(params, error), not a promise.
+ * A standalone APNs identity can be used by apsd independently of the IDMS
+ * device identity. This candidate omits only its optional SRP cpd.ptkn field
+ * for the device comparison, preserving the native header and error paths.
+ */
+static id
+rw_srp_parameters_without_push_token(id parameters)
+{
+	if (![parameters isKindOfClass:[NSDictionary class]]) {
+		return parameters;
+	}
+	id clientData = [(NSDictionary *)parameters objectForKey:@"cpd"];
+	if (![clientData isKindOfClass:[NSDictionary class]] ||
+	    [(NSDictionary *)clientData objectForKey:@"ptkn"] == nil) {
+		return parameters;
+	}
+	NSMutableDictionary *copy = [(NSDictionary *)parameters mutableCopy];
+	NSMutableDictionary *clientCopy = [(NSDictionary *)clientData mutableCopy];
+	[clientCopy removeObjectForKey:@"ptkn"];
+	copy[@"cpd"] = clientCopy;
+	return copy;
+}
+
+static void (*orig_ak_srp_parameters)(id, SEL, id);
+static uint32_t g_ak_srp_parameters_log_count;
+static void
+hook_ak_srp_parameters(id self, SEL _cmd, id completion)
+{
+	if (orig_ak_srp_parameters == NULL) {
+		return;
+	}
+	if (completion == nil) {
+		orig_ak_srp_parameters(self, _cmd, nil);
+		return;
+	}
+	void (^next)(id, id) = (void (^)(id, id))completion;
+	id wrapped = [^(id parameters, id error) {
+		id output = error == nil ? rw_srp_parameters_without_push_token(parameters) : parameters;
+		if (__atomic_fetch_add(&g_ak_srp_parameters_log_count, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("nezha_store27[akd]: SRP optional push token removed=%d error=%d\n",
+			    output != parameters ? 1 : 0, error != nil ? 1 : 0);
+		}
+		next(output, error);
+	} copy];
+	orig_ak_srp_parameters(self, _cmd, wrapped);
+}
+/* END NEZHA_SRP_PARAMETERS_APNS_COMPAT */
+
 static NSData *(*orig_ak_public_aps_token)(id, SEL);
 static _Thread_local int t_in_ak_aps_probe = 0;
 static uint32_t g_ak_aps_skip_log_cnt = 0;
@@ -7675,9 +7724,19 @@ install_anisette_hooks(void)
 	static bool done_ams_kb = false;
 	static bool done_req_ani = false;
 	static bool done_akd_aps = false;
+	static bool done_akd_srp_parameters = false;
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
 	static bool done_aa_nac = false;
+
+	if (g_is_akd && !done_akd_srp_parameters &&
+	    objc_getClass("AKSRPAuthenticationContextHelper") != Nil) {
+		if (rw_hook_method("AKSRPAuthenticationContextHelper", "_authenticationParameters:",
+		        false, (IMP)hook_ak_srp_parameters, (IMP *)&orig_ak_srp_parameters)) {
+			done_akd_srp_parameters = true;
+			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+		}
+	}
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
@@ -7868,7 +7927,7 @@ install_anisette_hooks(void)
 	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
-	if (g_is_akd && done_akd_aps && done_nat && done_svc && done_apc && done_req_ani) {
+	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_nat && done_svc && done_apc && done_req_ani) {
 		__atomic_store_n(&g_akd_all_done, 1, __ATOMIC_RELEASE);
 	}
 }

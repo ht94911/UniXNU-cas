@@ -43,6 +43,12 @@ exports:
         library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
         original_015_link_flags_retained=True, native_codesign_verified=True,
         source_sha256=hashlib.sha256((ROOT / 'userland/libNezhaStore27.m').read_bytes()).hexdigest())
+    srp_record = output.parent / 'srp-parameters-test/result.json'
+    srp = json.loads(srp_record.read_text())
+    assert srp['status'] == 'passed' and srp['srp_parameters_tests'] > 0
+    report['srp_parameters_tests'] = srp['srp_parameters_tests']
+    report['srp_parameter_scope'] = 'Successful AKSRPAuthenticationContextHelper completion only; omit copied cpd.ptkn'
+    report['apns_service_changed'] = False
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)
 
