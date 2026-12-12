@@ -37715,6 +37715,10 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+#if defined(__APPLE__) && !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
+#include "NMV2GopScanoutClient.h"
+#endif
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -37777,6 +37781,9 @@ static Class nm_v2_metal_device_class(void) {
     if (isBackboard) {
         nm_v2_ios27_mark(port, 0x6802u);
         nm_v2_ios27_mark(port, 0x6803u);
+#if !defined(NM_V2_HOST_TEST)
+        nmv2_gop::startClientOnce((id<MTLDevice>)deviceObj, port);
+#endif
     }
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;

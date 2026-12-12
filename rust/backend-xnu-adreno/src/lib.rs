@@ -832,6 +832,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
     }
 
+    pub fn import_rw_coherent(&self) -> bool {
+        (self.params.flags & params_flags::IMPORT_RW_COHERENT) != 0
+    }
+
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
@@ -2878,7 +2882,8 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let want_rw_coherent_import = is_imported
             && req.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
             && !want_gpu_ro
-            && self.owned_is_coherent();
+            && self.owned_is_coherent()
+            && self.import_rw_coherent();
         let writeback = u32::from((!is_imported && self.owned_is_coherent()) || want_rw_coherent_import);
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
@@ -4469,5 +4474,11 @@ mod tests {
         assert_eq!(backend.pm4_ring_size_bytes(), PM4_RING_INITIAL_BYTES_CLIENT);
         let _ = f3;
     }
-}
 
+    #[test]
+    fn import_rw_coherent_flag_bit_matches_kernel_abi() {
+        assert_eq!(params_flags::IMPORT_RW_COHERENT, 128);
+        assert_eq!(params_flags::OWNED_COHERENT | params_flags::IMPORT_RW_COHERENT, 130);
+    }
+
+}
