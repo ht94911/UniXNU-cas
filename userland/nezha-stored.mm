@@ -36,6 +36,7 @@
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,37 @@ extern char **environ;
 #include <unordered_map>
 #include <vector>
 #include "store27_nac_config.h"
+
+/* Auth012: keep the privileged configuration read in the existing root service. */
+static uint64_t g_nac_req_seq;
+static void rw_log(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+}
+static void rw_read_cached_nac_conf(rw_nac_signer_conf_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    int fd = open(RW_NAC_SIGNER_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && rw_nac_conf_validate_stat((uint32_t)st.st_mode,
+        (uint32_t)st.st_uid, (int64_t)st.st_size)) {
+        char raw[RW_NAC_SIGNER_CONF_MAX_BYTES + 1];
+        ssize_t count;
+        do { count = read(fd, raw, RW_NAC_SIGNER_CONF_MAX_BYTES); } while (count < 0 && errno == EINTR);
+        if (count > 0) {
+            raw[count] = '\0';
+            (void)rw_nac_signer_parse_conf(raw, (size_t)count, out);
+        }
+    }
+    close(fd);
+}
+#include "store27_native_anisette.h"
+
 
 #define RW_ANI_DEFAULT_PORT      6969u
 #define RW_ANI_DEFAULT_STATE_DIR "/private/var/nezha_store/adi"
@@ -3363,6 +3395,23 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
+
+        if (path_is_endpoint(path, "/v1/account/native-anisette")) {
+            if (strcmp(method, "GET") != 0) {
+                send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+            } else {
+                NSDictionary *headers = rw_fetch_native_reference_headers();
+                NSData *json = headers != nil ? [NSJSONSerialization dataWithJSONObject:
+                    @{@"source":@"native-macos-aos", @"headers":headers} options:0 error:nil] : nil;
+                if (json.length > 0) {
+                    send_http_json(cfd, 200, "OK", std::string((const char *)json.bytes, json.length));
+                } else {
+                    send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"native_reference_unavailable\"}");
+                }
+            }
+            close(cfd);
+            return;
+        }
 		bool reprov = (strcmp(path, "/reprovision") == 0 || strstr(path, "reprovision=1") != NULL);
 		if (path_is_endpoint(path, "/store")) {
 			std::string body = g_state.build_store_headers_json(reprov);

@@ -17,7 +17,7 @@ args = parser.parse_args()
 args.work.mkdir(parents=True, exist_ok=True)
 root = Path(__file__).resolve().parents[1]
 server_source = root / "tools/macos_anisette_reference.m"
-client_source = root / "userland/libNezhaStore27.m"
+client_source = root / "userland/store27_native_anisette.h"
 production_bytes = client_source.read_bytes()
 source = production_bytes.decode("utf-8")
 start = source.index("/* BEGIN NEZHA_NATIVE_ANISETTE_REFERENCE */")

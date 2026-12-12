@@ -63,6 +63,15 @@ exports:
     assert reference['status'] == 'passed' and reference['native_anisette_reference_tests'] > 0
     report['native_anisette_reference_tests'] = reference['native_anisette_reference_tests']
     report['native_anisette_reference_scope'] = 'akd obtains only MID/OTP/LU/routing from the separately authenticated native reference; phone device identity unchanged'
+    loopback = json.loads((output.parent / 'native-anisette-loopback-test/result.json').read_text())
+    assert loopback['status'] == 'passed' and loopback['original_akd_config_read_removed']
+    assert loopback['daemon_job_runs_as_root']
+    assert loopback['native_anisette_loopback_assertions'] > 0
+    report['native_anisette_loopback_assertions'] = loopback['native_anisette_loopback_assertions']
+    report['native_anisette_configuration_owner'] = 'root loopback daemon; akd does not read the configuration'
+    daemon = output / 'nezha-stored'
+    assert daemon.is_file()
+    report['native_reference_daemon_sha256'] = hashlib.sha256(daemon.read_bytes()).hexdigest()
     report['apns_service_changed'] = False
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)

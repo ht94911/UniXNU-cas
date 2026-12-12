@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 native Anisette reference
+name: nezha iPhone27 Store27 native Anisette loopback
 on:
   push:
-    branches: [codex/ios27-store-auth011-20261212]
+    branches: [codex/ios27-store-auth012-loopback-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -61,6 +61,14 @@ jobs:
           set -euo pipefail
           python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
           python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
+      - name: Verify the unprivileged loopback client and root configuration owner
+        run: |
+          set -euo pipefail
+          python3 task/ci/test_native_anisette_loopback.py --work "$RUNNER_TEMP/ios27/work/native-anisette-loopback-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/native-anisette-loopback-test.log"
+      - name: Build the root loopback daemon with its original local ADI implementation
+        run: |
+          set -euo pipefail
+          bash task/ci/build_native_anisette_daemon.sh "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/native-anisette-daemon-build.log"
       - name: Build and verify the arm64e Store compatibility library
         run: |
           set -euo pipefail
