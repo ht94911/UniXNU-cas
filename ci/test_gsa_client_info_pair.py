@@ -170,7 +170,7 @@ int main(void) {
         check(rw_gsa_should_pair_identity(uSubGsa, NO), "sub.gsa.apple.com pairs for non-akd");
         check(!rw_gsa_should_pair_identity(uBuy, NO), "buy.itunes.apple.com untouched for non-akd");
         check(!rw_gsa_should_pair_identity(uAuthItunes, NO), "auth.itunes.apple.com untouched for non-akd");
-        check(!rw_gsa_should_pair_identity(uSetupIcloud, NO), "setup.icloud.com untouched for non-akd");
+        check(rw_gsa_should_pair_identity(uSetupIcloud, NO), "setup.icloud.com pairs for non-akd");
         check(!rw_gsa_should_pair_identity(uLoop, YES), "loopback never paired even for akd");
         check(rw_gsa_should_pair_identity(nil, YES), "akd pairs even before URL set");
         passed("host_and_process_gating");
@@ -272,8 +272,15 @@ int main(void) {
         [reqSetup ak_addClientInfoHeader];
         [reqSetup ak_addDeviceUDIDHeader];
         rw_gsa_apply_paired_headers_to_request(reqSetup, NO);
-        check([[reqSetup valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "setup.icloud.com keeps iOS clientInfo");
-        check([[reqSetup valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "setup.icloud.com keeps iOS UDID");
+        check([[reqSetup valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:MAC_CI], "setup.icloud.com pairs clientInfo");
+        check([[reqSetup valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "setup.icloud.com pairs deviceId");
+
+        NSMutableURLRequest *reqAuthItunes = [NSMutableURLRequest requestWithURL:uAuthItunes];
+        [reqAuthItunes ak_addClientInfoHeader];
+        [reqAuthItunes ak_addDeviceUDIDHeader];
+        rw_gsa_apply_paired_headers_to_request(reqAuthItunes, NO);
+        check([[reqAuthItunes valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "auth.itunes.apple.com keeps iOS clientInfo");
+        check([[reqAuthItunes valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "auth.itunes.apple.com keeps iOS UDID");
 
         NSMutableURLRequest *reqBuy = [NSMutableURLRequest requestWithURL:uBuy];
         [reqBuy ak_addClientInfoHeader];
@@ -298,6 +305,50 @@ int main(void) {
         check([[reqLoop valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:IOS_CI], "akd loopback never paired");
         check([[reqLoop valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "akd loopback deviceId never paired");
         passed("akd_nil_url_and_loopback_exclusion");
+
+        /* Case 8: rw_gsa_pair_client_info_preserving_app preserves AppleAccount 3rd bracket */
+        NSString *aaIosCi = @"<iPhone14,4> <iPhone OS;27.0.1;24A446> <com.apple.AppleAccount/1.0 (com.apple.Preferences/1.0)>";
+        NSString *aaMacCi = @"<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AppleAccount/1.0 (com.apple.Preferences/1.0)>";
+        check([rw_gsa_pair_client_info_preserving_app(aaIosCi) isEqualToString:aaMacCi], "preserves AppleAccount 3rd bracket");
+        check([rw_gsa_pair_client_info_preserving_app(aaMacCi) isEqualToString:aaMacCi], "idempotent on Mac AppleAccount CI");
+        check([rw_gsa_pair_client_info_preserving_app(IOS_CI) isEqualToString:MAC_CI], "preserves AuthKit 3rd bracket");
+        check([rw_gsa_pair_client_info_preserving_app(nil) isEqualToString:MAC_CI], "nil falls back to MAC_CI");
+        passed("client_info_app_bracket_preservation");
+
+        /* Case 9: AppleAccount setup.icloud.com login request pairs CI + X-Mme-Device-Id + Device-UDID */
+        reset_state();
+        g_is_akd = false;
+        strlcpy(g_proc, "Preferences", sizeof(g_proc));
+        seed_local_adi(ADI_UUID);
+        NSURL *uLogin = [NSURL URLWithString:@"https://setup.icloud.com/setup/signin/v2/login"];
+        NSMutableURLRequest *aaLogin = [NSMutableURLRequest requestWithURL:uLogin];
+        [aaLogin setValue:aaIosCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+        [aaLogin setValue:IOS_UDID forHTTPHeaderField:@"X-Mme-Device-Id"];
+        [aaLogin setValue:IOS_UDID forHTTPHeaderField:@"Device-UDID"];
+        rw_gsa_apply_paired_aa_request(aaLogin);
+        check([[aaLogin valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:aaMacCi], "AA login CI paired preserving app");
+        check([[aaLogin valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "AA login X-Mme-Device-Id paired");
+        check([[aaLogin valueForHTTPHeaderField:@"Device-UDID"] isEqualToString:ADI_UUID], "AA login Device-UDID paired");
+        /* Ensure subsequent AKAppleIDSession ak_addAnisetteHeaders preserves AppleAccount 3rd bracket */
+        rw_gsa_apply_paired_headers_to_request(aaLogin, NO);
+        check([[aaLogin valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:aaMacCi], "AKAppleIDSession preserves AppleAccount 3rd bracket");
+        passed("appleaccount_setup_icloud_login_pairing");
+
+        /* Case 10: AppleAccount getPhoto (no Device-UDID) pairs CI + X-Mme-Device-Id without adding Device-UDID; non-iCloud untouched */
+        NSURL *uPhoto = [NSURL URLWithString:@"https://p42-setup.icloud.com/setup/account/getPhoto"];
+        NSMutableURLRequest *aaPhoto = [NSMutableURLRequest requestWithURL:uPhoto];
+        [aaPhoto setValue:aaIosCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+        rw_gsa_apply_paired_aa_request(aaPhoto);
+        check([[aaPhoto valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:aaMacCi], "p42-setup CI paired");
+        check([[aaPhoto valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "p42-setup X-Mme-Device-Id added");
+        check([aaPhoto valueForHTTPHeaderField:@"Device-UDID"] == nil, "Device-UDID not added when absent");
+        NSMutableURLRequest *aaBuy = [NSMutableURLRequest requestWithURL:uBuy];
+        [aaBuy setValue:aaIosCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+        [aaBuy setValue:IOS_UDID forHTTPHeaderField:@"X-Mme-Device-Id"];
+        rw_gsa_apply_paired_aa_request(aaBuy);
+        check([[aaBuy valueForHTTPHeaderField:@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "AA helper ignores buy.itunes.apple.com");
+        check([[aaBuy valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "AA helper ignores buy deviceId");
+        passed("appleaccount_photo_and_non_icloud_exclusion");
 
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
@@ -342,7 +393,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 7
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 10
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

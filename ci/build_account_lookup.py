@@ -67,7 +67,7 @@ exports:
     report['persistent_adi_state_changed'] = False
     report['apns_service_changed'] = False
     gsa_pair = json.loads((output.parent / 'gsa-client-info-pair-test/result.json').read_text())
-    assert gsa_pair['status'] == 'passed' and gsa_pair['gsa_client_info_pair_tests'] >= 7
+    assert gsa_pair['status'] == 'passed' and gsa_pair['gsa_client_info_pair_tests'] >= 10
     report['gsa_client_info_pair_tests'] = gsa_pair['gsa_client_info_pair_tests']
     report['gsa_client_info_pair_scope'] = 'AIASRequest and AuthKit NSMutableURLRequest headers scoped strictly to akd and gsa/gsas/idmsa.apple.com'
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')

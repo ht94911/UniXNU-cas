@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth014 GSA client-info and device pairing
+name: nezha iPhone27 Store27 auth015 GSA and AppleAccount iCloud pairing
 on:
   push:
-    branches: [codex/ios27-store-auth014-gsa-clientinfo-20261213]
+    branches: [codex/ios27-store-auth015-icloud-pair-20261213]
   workflow_dispatch:
 permissions:
   contents: read

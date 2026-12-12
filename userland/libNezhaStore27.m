@@ -7183,6 +7183,7 @@ hook_ak_srp_parameters(id self, SEL _cmd, id completion)
  * leaves appstored (buy.itunes.apple.com), accountsd (auth.itunes.apple.com),
  * Preferences (setup.icloud.com), AKDevice, MobileGestalt and APNs untouched.
  */
+#define RW_ANI_GSA_CLIENT_INFO_PREFIX "<MacBookPro13,3> <Mac OS X;26.6;25F84>"
 #define RW_ANI_GSA_CLIENT_INFO "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 
 static NSString *(*g_gsa_device_id_resolver)(void) = NULL;
@@ -7217,8 +7218,48 @@ rw_gsa_is_gsa_host(NSURL *url)
 	    [lower hasSuffix:@".gsa.apple.com"] ||
 	    [lower isEqualToString:@"gsas.apple.com"] ||
 	    [lower hasSuffix:@".gsas.apple.com"] ||
+	    [lower isEqualToString:@"gsa-gpk.apple.com"] ||
+	    [lower hasSuffix:@".gsa-gpk.apple.com"] ||
 	    [lower isEqualToString:@"idmsa.apple.com"] ||
-	    [lower hasSuffix:@".idmsa.apple.com"];
+	    [lower hasSuffix:@".idmsa.apple.com"] ||
+	    [lower isEqualToString:@"setup.icloud.com"] ||
+	    [lower hasSuffix:@".setup.icloud.com"];
+}
+
+static BOOL
+rw_gsa_is_icloud_setup_host(NSURL *url)
+{
+	if (![url isKindOfClass:[NSURL class]]) {
+		return NO;
+	}
+	NSString *host = url.host;
+	if (![host isKindOfClass:[NSString class]] || host.length == 0u || rw_gsa_is_loopback_host(host)) {
+		return NO;
+	}
+	NSString *lower = [host lowercaseString];
+	return [lower isEqualToString:@"icloud.com"] ||
+	    [lower hasSuffix:@".icloud.com"];
+}
+
+static NSString *
+rw_gsa_pair_client_info_preserving_app(NSString *existingCi)
+{
+	if ([existingCi isKindOfClass:[NSString class]] && existingCi.length > 0u) {
+		NSRange r1 = [existingCi rangeOfString:@">"];
+		if (r1.location != NSNotFound && NSMaxRange(r1) < existingCi.length) {
+			NSRange tail1 = NSMakeRange(NSMaxRange(r1), existingCi.length - NSMaxRange(r1));
+			NSRange r2 = [existingCi rangeOfString:@">" options:0 range:tail1];
+			if (r2.location != NSNotFound && NSMaxRange(r2) < existingCi.length) {
+				NSRange tail2 = NSMakeRange(NSMaxRange(r2), existingCi.length - NSMaxRange(r2));
+				NSRange r3 = [existingCi rangeOfString:@"<" options:0 range:tail2];
+				if (r3.location != NSNotFound) {
+					NSString *suffix = [existingCi substringFromIndex:r3.location];
+					return [NSString stringWithFormat:@"%@ %@", @RW_ANI_GSA_CLIENT_INFO_PREFIX, suffix];
+				}
+			}
+		}
+	}
+	return @RW_ANI_GSA_CLIENT_INFO;
 }
 
 static BOOL
@@ -7418,7 +7459,8 @@ rw_gsa_apply_paired_client_info_to_request(NSMutableURLRequest *mreq, BOOL isAkd
 	if (devId == nil) {
 		return;
 	}
-	[mreq setValue:@RW_ANI_GSA_CLIENT_INFO forHTTPHeaderField:@"X-MMe-Client-Info"];
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
+	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
 	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
 		rw_log("nezha_store27[%s]: GSA req paired field=client_info host=%s path=%.48s\n",
 		    g_proc,
@@ -7457,7 +7499,8 @@ rw_gsa_apply_paired_headers_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
 	if (devId == nil) {
 		return;
 	}
-	[mreq setValue:@RW_ANI_GSA_CLIENT_INFO forHTTPHeaderField:@"X-MMe-Client-Info"];
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
+	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
 		rw_log("nezha_store27[%s]: GSA req paired field=anisette+ci+dev host=%s path=%.48s dev_len=%lu\n",
@@ -7490,6 +7533,74 @@ hook_ak_add_device_udid_hdr(id self, SEL _cmd)
 	if ([self isKindOfClass:[NSMutableURLRequest class]]) {
 		rw_gsa_apply_paired_device_id_to_request((NSMutableURLRequest *)self, g_is_akd);
 	}
+}
+static uint32_t g_aa_pair_log_count = 0u;
+
+static void
+rw_gsa_apply_paired_aa_request(id req)
+{
+	if (req == nil || ![req isKindOfClass:[NSMutableURLRequest class]]) {
+		return;
+	}
+	NSMutableURLRequest *mreq = (NSMutableURLRequest *)req;
+	NSURL *url = mreq.URL;
+	if (url != nil && rw_gsa_is_loopback_host(url.host)) {
+		return;
+	}
+	if (url != nil && !rw_gsa_is_icloud_setup_host(url) && !rw_gsa_is_gsa_host(url)) {
+		return;
+	}
+	NSString *devId = rw_gsa_resolve_local_adi_device_id();
+	if (devId == nil) {
+		return;
+	}
+	NSString *origCi = [mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"];
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
+	BOOL rewroteUdid = NO;
+	if ([mreq valueForHTTPHeaderField:@"Device-UDID"] != nil) {
+		[mreq setValue:devId forHTTPHeaderField:@"Device-UDID"];
+		rewroteUdid = YES;
+	}
+	if (__atomic_fetch_add(&g_aa_pair_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("nezha_store27[%s]: AA req paired host=%s path=%.48s dev_len=%lu udid_rw=%d ci=%.60s\n",
+		    g_proc,
+		    url.host ? url.host.UTF8String : "-",
+		    url.path ? url.path.UTF8String : "-",
+		    (unsigned long)devId.length,
+		    rewroteUdid ? 1 : 0,
+		    pairedCi.UTF8String);
+	}
+}
+
+static id (*orig_aa_req_urlreq)(id, SEL) = NULL;
+static id
+hook_aa_req_urlreq(id self, SEL _cmd)
+{
+	id req = orig_aa_req_urlreq != NULL ? orig_aa_req_urlreq(self, _cmd) : nil;
+	rw_gsa_apply_paired_aa_request(req);
+	return req;
+}
+
+static void (*orig_aa_add_client_info_hdrs)(id, SEL) = NULL;
+static void
+hook_aa_add_client_info_hdrs(id self, SEL _cmd)
+{
+	if (orig_aa_add_client_info_hdrs != NULL) {
+		orig_aa_add_client_info_hdrs(self, _cmd);
+	}
+	rw_gsa_apply_paired_aa_request(self);
+}
+
+static void (*orig_aa_add_device_id_hdr)(id, SEL) = NULL;
+static void
+hook_aa_add_device_id_hdr(id self, SEL _cmd)
+{
+	if (orig_aa_add_device_id_hdr != NULL) {
+		orig_aa_add_device_id_hdr(self, _cmd);
+	}
+	rw_gsa_apply_paired_aa_request(self);
 }
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
@@ -8261,7 +8372,7 @@ hook_aa_login_resp_init(__attribute__((ns_consumed)) id self, SEL _cmd, id httpR
 			if ([parsed isKindOfClass:[NSDictionary class]]) {
 				NSDictionary *d = (NSDictionary *)parsed;
 				id st = d[@"status"];
-				id sm = d[@"status-message"] ?: d[@"message"] ?: d[@"error"] ?: d[@"title"];
+				id sm = d[@"status-message"] ?: d[@"message"] ?: d[@"localizedError"] ?: d[@"error"] ?: d[@"title"];
 				NSMutableString *ks = [NSMutableString string];
 				for (id k in d) {
 					if (ks.length > 0) [ks appendString:@","];
@@ -8307,6 +8418,7 @@ static id
 hook_aa_login_req_urlreq(id self, SEL _cmd)
 {
 	id req = orig_aa_login_req_urlreq != NULL ? orig_aa_login_req_urlreq(self, _cmd) : nil;
+	rw_gsa_apply_paired_aa_request(req);
 	if (g_is_preferences && [req isKindOfClass:[NSURLRequest class]] &&
 	    __atomic_fetch_add(&g_aa_req_diag_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
 		NSURLRequest *r = (NSURLRequest *)req;
@@ -8375,6 +8487,7 @@ install_anisette_hooks(void)
 	__atomic_store_n(&g_gsa_device_id_resolver, rw_gsa_runtime_resolve_device_id, __ATOMIC_RELEASE);
 	static bool done_aa_prov = false;
 	static bool done_aa_abs = false;
+	static bool done_aa_pair = false;
 	static bool done_aa_nac = false;
 
 	if (!done_akd_aias && objc_getClass("AIASRequest") != Nil) {
@@ -8441,6 +8554,24 @@ install_anisette_hooks(void)
 				if (g_store_verbose) {
 					rw_log("redwood_store[%s]: AAURLSessionContext opt-in Absinthe skip armed\n", g_proc);
 				}
+			}
+		}
+		if (!done_aa_pair && objc_getClass("AARequest") != Nil) {
+			int pcnt = 0;
+			pcnt += rw_hook_method("AARequest", "urlRequest", false,
+			    (IMP)hook_aa_req_urlreq, (IMP *)&orig_aa_req_urlreq) ? 1 : 0;
+			pcnt += rw_hook_method("NSMutableURLRequest", "aa_addClientInfoHeaders", false,
+			    (IMP)hook_aa_add_client_info_hdrs, (IMP *)&orig_aa_add_client_info_hdrs) ? 1 : 0;
+			pcnt += rw_hook_method("NSMutableURLRequest", "aa_addDeviceIDHeader", false,
+			    (IMP)hook_aa_add_device_id_hdr, (IMP *)&orig_aa_add_device_id_hdr) ? 1 : 0;
+			if (!g_is_preferences && objc_getClass("AALoginAccountRequest") != Nil) {
+				pcnt += rw_hook_method("AALoginAccountRequest", "urlRequest", false,
+				    (IMP)hook_aa_login_req_urlreq, (IMP *)&orig_aa_login_req_urlreq) ? 1 : 0;
+			}
+			if (pcnt > 0) {
+				done_aa_pair = true;
+				rw_record_boot_hooks(RW_GRP_AA, pcnt);
+				rw_log("nezha_store27[%s]: AppleAccount iCloud client-info/device pairing armed (%d)\n", g_proc, pcnt);
 			}
 		}
 		static bool done_aa_login_diag = false;
@@ -8612,7 +8743,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_apc && done_req_ani && done_req_gsa_hdrs) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {
