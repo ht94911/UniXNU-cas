@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 SRP metadata verification
+name: nezha iPhone27 Store27 native Anisette reference
 on:
   push:
-    branches: [codex/ios27-store-auth010-20261212]
+    branches: [codex/ios27-store-auth011-20261212]
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,6 +52,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 task/ci/test_srp_request_metadata.py --work "$RUNNER_TEMP/ios27/work/srp-request-metadata-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/srp-request-metadata-test.log"
+      - name: Verify the native reference channel using synthetic frames
+        run: |
+          set -euo pipefail
+          python3 task/ci/test_native_anisette_reference.py --work "$RUNNER_TEMP/ios27/work/native-anisette-reference-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/native-anisette-reference-test.log"
       - name: Verify account reading and install completion behavior
         run: |
           set -euo pipefail

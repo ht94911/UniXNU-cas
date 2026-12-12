@@ -59,6 +59,10 @@ exports:
     assert metadata['status'] == 'passed' and metadata['srp_metadata_tests'] > 0
     report['srp_metadata_tests'] = metadata['srp_metadata_tests']
     report['srp_metadata_scope'] = 'Field types, lengths, agreement and final versus retained status codes; original authentication calls preserved'
+    reference = json.loads((output.parent / 'native-anisette-reference-test/result.json').read_text())
+    assert reference['status'] == 'passed' and reference['native_anisette_reference_tests'] > 0
+    report['native_anisette_reference_tests'] = reference['native_anisette_reference_tests']
+    report['native_anisette_reference_scope'] = 'akd obtains only MID/OTP/LU/routing from the separately authenticated native reference; phone device identity unchanged'
     report['apns_service_changed'] = False
     (output / 'account-lookup-qualified.json').write_text(json.dumps(report, indent=2) + '\n')
     print('IOS27_ACCOUNT_LOOKUP_QUALIFIED', report['library_sha256'], flush=True)
