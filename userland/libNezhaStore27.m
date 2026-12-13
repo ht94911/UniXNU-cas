@@ -7302,7 +7302,7 @@ rw_gsa_is_icloud_setup_host(NSURL *url)
 		return NO;
 	}
 	NSString *lower = [host lowercaseString];
-	return [lower isEqualToString:@"icloud.com"] ||
+	if ([lower isEqualToString:@"icloud.com"] ||
 	    [lower hasSuffix:@".icloud.com"] ||
 	    [lower isEqualToString:@"icloud.com.cn"] ||
 	    [lower hasSuffix:@".icloud.com.cn"] ||
@@ -7311,7 +7311,17 @@ rw_gsa_is_icloud_setup_host(NSURL *url)
 	    [lower isEqualToString:@"me.com"] ||
 	    [lower hasSuffix:@".me.com"] ||
 	    [lower isEqualToString:@"apple-cloudkit.com"] ||
-	    [lower hasSuffix:@".apple-cloudkit.com"];
+	    [lower hasSuffix:@".apple-cloudkit.com"]) {
+		return YES;
+	}
+	if (([lower isEqualToString:@"apple.com"] || [lower hasSuffix:@".apple.com"]) &&
+	    ![lower isEqualToString:@"itunes.apple.com"] &&
+	    ![lower hasSuffix:@".itunes.apple.com"] &&
+	    ![lower isEqualToString:@"apps.apple.com"] &&
+	    ![lower hasSuffix:@".apps.apple.com"]) {
+		return YES;
+	}
+	return NO;
 }
 
 static NSString *
@@ -7344,18 +7354,7 @@ rw_gsa_should_pair_identity(NSURL *url, BOOL isAkd)
 	if (isAkd) {
 		return YES;
 	}
-	if (rw_gsa_is_gsa_host(url) || rw_gsa_is_icloud_setup_host(url)) {
-		return YES;
-	}
-	if (g_is_icloud_daemon && [url isKindOfClass:[NSURL class]] && [url.host isKindOfClass:[NSString class]]) {
-		NSString *lower = [url.host lowercaseString];
-		if (([lower isEqualToString:@"apple.com"] || [lower hasSuffix:@".apple.com"]) &&
-		    ![lower isEqualToString:@"itunes.apple.com"] &&
-		    ![lower hasSuffix:@".itunes.apple.com"]) {
-			return YES;
-		}
-	}
-	return NO;
+	return rw_gsa_is_gsa_host(url) || rw_gsa_is_icloud_setup_host(url);
 }
 
 static NSString *
