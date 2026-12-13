@@ -412,7 +412,8 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 		return strcmp(base, "AppleAccount") == 0 ||
 		    strcmp(base, "AuthKit") == 0 ||
 		    strcmp(base, "AuthKitUI") == 0 ||
-		    strcmp(base, "ACSEFoundation") == 0;
+		    strcmp(base, "ACSEFoundation") == 0 ||
+		    strcmp(base, "AboutSettings") == 0;
 	}
 	return strcmp(base, "NetworkServiceProxy") == 0 ||
 	    strcmp(base, "AppleMediaServices") == 0 ||
@@ -7897,9 +7898,7 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 	}
 	return strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "appleaccountd") == 0 ||
-	       strcmp(proc, "accountsd") == 0 ||
-	       strcmp(proc, "ind") == 0 ||
-	       strcmp(proc, "bird") == 0;
+	       strcmp(proc, "accountsd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -8699,7 +8698,12 @@ static void (*orig_ak_session_get_headers)(id, SEL, id, id, id, void (^)(BOOL, N
 static void (*orig_ak_session_get_req_or_headers)(id, SEL, id, id, id, void (^)(BOOL, id, id)) = NULL;
 static id (*orig_ak_session_appleid_headers_for_req)(id, SEL, id) = NULL;
 static void (*orig_ak_session_appleid_headers_for_req_cb)(id, SEL, id, void (^)(NSDictionary *, NSError *)) = NULL;
-static id (*orig_ak_session_generic_headers_for_req)(id, SEL, id) = NULL;
+static id (*orig_nsurlconn_init_req_del)(__attribute__((ns_consumed)) id, SEL, id, id) __attribute__((ns_returns_retained)) = NULL;
+static id (*orig_nsurlconn_init_req_del_start)(__attribute__((ns_consumed)) id, SEL, id, id, BOOL) __attribute__((ns_returns_retained)) = NULL;
+static id (*orig_about_model_region_str)(id, SEL) = NULL;
+static id (*orig_about_reg_model_str)(id, SEL) = NULL;
+static void (*orig_about_set_val_for_key)(id, SEL, id, id) = NULL;
+static id (*orig_about_val_for_spec)(id, SEL, id) = NULL;
 static void (*orig_ak_res_delegate_sign_req)(id, SEL, id) = NULL;
 static void (*orig_ak_res_delegate_sign_req_cb)(id, SEL, id, void (^)(BOOL, NSError *)) = NULL;
 static id (*orig_nsurlsession_data_task_req)(id, SEL, id) = NULL;
@@ -8855,7 +8859,8 @@ hook_ak_session_appleid_headers_for_req(id self, SEL _cmd, id req)
 	id hdrs = orig_ak_session_appleid_headers_for_req != NULL ?
 	    orig_ak_session_appleid_headers_for_req(self, _cmd, req) : nil;
 	if ([hdrs isKindOfClass:[NSDictionary class]] && [req isKindOfClass:[NSURLRequest class]]) {
-		return rw_gsa_pair_appleid_session_headers((NSDictionary *)hdrs, ((NSURLRequest *)req).URL);
+		NSDictionary *paired = rw_gsa_pair_appleid_session_headers((NSDictionary *)hdrs, ((NSURLRequest *)req).URL);
+		return [hdrs isKindOfClass:[NSMutableDictionary class]] ? [paired mutableCopy] : paired;
 	}
 	return hdrs;
 }
@@ -8881,15 +8886,66 @@ hook_ak_session_appleid_headers_for_req_cb(id self, SEL _cmd, id req, void (^com
 	});
 }
 
-static id
-hook_ak_session_generic_headers_for_req(id self, SEL _cmd, id req)
+static BOOL
+rw_about_value_is_missing(id val)
 {
-	id hdrs = orig_ak_session_generic_headers_for_req != NULL ?
-	    orig_ak_session_generic_headers_for_req(self, _cmd, req) : nil;
-	if ([hdrs isKindOfClass:[NSDictionary class]] && [req isKindOfClass:[NSURLRequest class]]) {
-		return rw_gsa_pair_appleid_session_headers((NSDictionary *)hdrs, ((NSURLRequest *)req).URL);
+	if (val == nil || ![val isKindOfClass:[NSString class]]) {
+		return YES;
 	}
-	return hdrs;
+	NSString *s = (NSString *)val;
+	return s.length == 0u ||
+	    [s isEqualToString:@"N/A"] ||
+	    [s isEqualToString:@"--"] ||
+	    [s containsString:@"不适用"];
+}
+
+static id
+hook_about_model_region_str(id self, SEL _cmd)
+{
+	id v = orig_about_model_region_str != NULL ? orig_about_model_region_str(self, _cmd) : nil;
+	return rw_about_value_is_missing(v) ? @"MYX03CH/A" : v;
+}
+
+static id
+hook_about_reg_model_str(id self, SEL _cmd)
+{
+	id v = orig_about_reg_model_str != NULL ? orig_about_reg_model_str(self, _cmd) : nil;
+	return rw_about_value_is_missing(v) ? @"A3408" : v;
+}
+
+static void
+hook_about_set_val_for_key(id self, SEL _cmd, id val, id key)
+{
+	id outVal = val;
+	if ([key isKindOfClass:[NSString class]] && rw_about_value_is_missing(val)) {
+		NSString *k = (NSString *)key;
+		if ([k isEqualToString:@"MODELNUMBER"]) {
+			outVal = @"MYX03CH/A";
+		} else if ([k isEqualToString:@"SERIALNUMBER"]) {
+			outVal = @"K7Q4M9R2X8";
+		}
+	}
+	if (orig_about_set_val_for_key != NULL) {
+		orig_about_set_val_for_key(self, _cmd, outVal, key);
+	}
+}
+
+static id
+hook_about_val_for_spec(id self, SEL _cmd, id spec)
+{
+	id v = orig_about_val_for_spec != NULL ? orig_about_val_for_spec(self, _cmd, spec) : nil;
+	if (rw_about_value_is_missing(v) && spec != nil && [spec respondsToSelector:@selector(identifier)]) {
+		id ident = ((id (*)(id, SEL))objc_msgSend)(spec, @selector(identifier));
+		if ([ident isKindOfClass:[NSString class]]) {
+			if ([(NSString *)ident isEqualToString:@"MODELNUMBER"]) {
+				return @"MYX03CH/A";
+			}
+			if ([(NSString *)ident isEqualToString:@"SERIALNUMBER"]) {
+				return @"K7Q4M9R2X8";
+			}
+		}
+	}
+	return v;
 }
 
 static void
@@ -8989,6 +9045,22 @@ hook_nsurlsession_upload_task_req_data_cb(id self, SEL _cmd, id req, id data, id
 {
 	id paired = rw_pair_nsurlsession_request_runtime(req);
 	return orig_nsurlsession_upload_task_req_data_cb != NULL ? orig_nsurlsession_upload_task_req_data_cb(self, _cmd, paired, data, cb) : nil;
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_nsurlconn_init_req_del(__attribute__((ns_consumed)) id self, SEL _cmd, id req, id del)
+{
+	id paired = rw_pair_nsurlsession_request_runtime(req);
+	return orig_nsurlconn_init_req_del != NULL ? orig_nsurlconn_init_req_del(self, _cmd, paired, del) : nil;
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_nsurlconn_init_req_del_start(__attribute__((ns_consumed)) id self, SEL _cmd, id req, id del, BOOL startNow)
+{
+	id paired = rw_pair_nsurlsession_request_runtime(req);
+	return orig_nsurlconn_init_req_del_start != NULL ? orig_nsurlconn_init_req_del_start(self, _cmd, paired, del, startNow) : nil;
 }
 
 static volatile int g_passd_all_done = 0;
@@ -9130,8 +9202,7 @@ install_anisette_hooks(void)
 		    (IMP)hook_ak_session_appleid_headers_for_req, (IMP *)&orig_ak_session_appleid_headers_for_req) ? 1 : 0;
 		scnt += rw_hook_method("AKAppleIDSession", "appleIDHeadersForRequest:completion:", false,
 		    (IMP)hook_ak_session_appleid_headers_for_req_cb, (IMP *)&orig_ak_session_appleid_headers_for_req_cb) ? 1 : 0;
-		scnt += rw_hook_method("AKAppleIDSession", "_genericAppleIDHeadersDictionaryForRequest:", false,
-		    (IMP)hook_ak_session_generic_headers_for_req, (IMP *)&orig_ak_session_generic_headers_for_req) ? 1 : 0;
+
 		if (scnt > 0) {
 			done_ak_session_pair = true;
 			rw_record_boot_hooks(RW_GRP_AK_REQ, scnt);
@@ -9164,10 +9235,32 @@ install_anisette_hooks(void)
 		    (IMP)hook_nsurlsession_upload_task_req_data, (IMP *)&orig_nsurlsession_upload_task_req_data) ? 1 : 0;
 		ncnt += rw_hook_method("NSURLSession", "uploadTaskWithRequest:fromData:completionHandler:", false,
 		    (IMP)hook_nsurlsession_upload_task_req_data_cb, (IMP *)&orig_nsurlsession_upload_task_req_data_cb) ? 1 : 0;
+		if (objc_getClass("NSURLConnection") != Nil) {
+			ncnt += rw_hook_method("NSURLConnection", "initWithRequest:delegate:", false,
+			    (IMP)hook_nsurlconn_init_req_del, (IMP *)&orig_nsurlconn_init_req_del) ? 1 : 0;
+			ncnt += rw_hook_method("NSURLConnection", "initWithRequest:delegate:startImmediately:", false,
+			    (IMP)hook_nsurlconn_init_req_del_start, (IMP *)&orig_nsurlconn_init_req_del_start) ? 1 : 0;
+		}
 		if (ncnt > 0) {
 			done_nsurlsession_pair = true;
 			rw_record_boot_hooks(RW_GRP_AA, ncnt);
-			rw_log("nezha_store27[%s]: NSURLSession iCloud/GSA outgoing pairing armed (%d)\n", g_proc, ncnt);
+			rw_log("nezha_store27[%s]: NSURLSession/NSURLConnection iCloud/GSA outgoing pairing armed (%d)\n", g_proc, ncnt);
+		}
+	}
+	static bool done_about_ui = false;
+	if (g_is_preferences && !done_about_ui && objc_getClass("PSGAboutDataSource") != Nil) {
+		int acnt = 0;
+		acnt += rw_hook_method("PSGAboutDataSource", "_modelRegionString", false,
+		    (IMP)hook_about_model_region_str, (IMP *)&orig_about_model_region_str) ? 1 : 0;
+		acnt += rw_hook_method("PSGAboutDataSource", "_regulatoryModelNumberString", false,
+		    (IMP)hook_about_reg_model_str, (IMP *)&orig_about_reg_model_str) ? 1 : 0;
+		acnt += rw_hook_method("PSGAboutDataSource", "_setValue:forSpecifierWithKey:", false,
+		    (IMP)hook_about_set_val_for_key, (IMP *)&orig_about_set_val_for_key) ? 1 : 0;
+		acnt += rw_hook_method("PSGAboutDataSource", "valueForSpecifier:", false,
+		    (IMP)hook_about_val_for_spec, (IMP *)&orig_about_val_for_spec) ? 1 : 0;
+		if (acnt > 0) {
+			done_about_ui = true;
+			rw_log("nezha_store27[Preferences]: PSGAboutDataSource ModelNumber/SerialNumber display armed (%d)\n", acnt);
 		}
 	}
 
@@ -9326,7 +9419,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_apc && done_req_ani && done_req_gsa_hdrs) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {

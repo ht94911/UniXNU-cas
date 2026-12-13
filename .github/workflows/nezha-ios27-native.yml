@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth018 iCloud/ACSE/AKAppleIDSession/accountsd-NAC Mac CI pairing
+name: nezha iPhone27 Store27 auth019 fix-akd-crash+NSURLConnection+AboutUI Mac CI pairing
 on:
   push:
-    branches: [codex/ios27-store-auth018-icloud-full-ci-20261213]
+    branches: [codex/ios27-store-auth019-fix-crash-ci-20261213]
   workflow_dispatch:
 permissions:
   contents: read
