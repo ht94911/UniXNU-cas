@@ -180,7 +180,10 @@ rw_proc_is_icloud_daemon(const char *proc)
 	return strcmp(proc, "cloudd") == 0 ||
 	    strcmp(proc, "ind") == 0 ||
 	    strcmp(proc, "cdpd") == 0 ||
-	    strcmp(proc, "bird") == 0;
+	    strcmp(proc, "bird") == 0 ||
+	    strcmp(proc, "dataaccessd") == 0 ||
+	    strcmp(proc, "familycircled") == 0 ||
+	    strcmp(proc, "cloudphotod") == 0;
 }
 
 static inline bool
@@ -9142,7 +9145,49 @@ hook_nsxml_init_data(__attribute__((ns_consumed)) id self, SEL _cmd, id dataObj)
 		rw_log("nezha_store27[Preferences]: NSXMLParser big-doc len=%lu lines=%lu head=%.80s tail=%.80s\n",
 		    dlen, lines, head, tail);
 	}
-	return orig_nsxml_init_data != NULL ? orig_nsxml_init_data(self, _cmd, dataObj) : nil;
+	id effectiveData = dataObj;
+	if (g_is_preferences && [dataObj isKindOfClass:[NSData class]] && ((NSData *)dataObj).length >= 16384UL) {
+		const uint8_t *b = (const uint8_t *)((NSData *)dataObj).bytes;
+		size_t dlen = (size_t)((NSData *)dataObj).length;
+		size_t off = 0u;
+		while (off < dlen && (b[off] == ' ' || b[off] == '\t' || b[off] == '\r' || b[off] == '\n')) {
+			off++;
+		}
+		BOOL isHtml = NO;
+		if (off + 9u <= dlen && strncasecmp((const char *)(b + off), "<!DOCTYPE", 9u) == 0) {
+			isHtml = YES;
+		} else if (off + 5u <= dlen && strncasecmp((const char *)(b + off), "<html", 5u) == 0) {
+			isHtml = YES;
+		}
+		if (isHtml) {
+			static const char kPrefix[] =
+			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+			    "<xmlui action=\"push\"><page><navigationBar/><html><![CDATA[";
+			static const char kSuffix[] = "]]></html></page></xmlui>";
+			static const char kEscCdata[] = "]]]]><![CDATA[>";
+			NSMutableData *wrapped = [NSMutableData dataWithCapacity:dlen + sizeof(kPrefix) + sizeof(kSuffix) + 64u];
+			[wrapped appendBytes:kPrefix length:sizeof(kPrefix) - 1u];
+			size_t seg = 0u;
+			for (size_t i = 0u; i + 2u < dlen; i++) {
+				if (b[i] == ']' && b[i + 1u] == ']' && b[i + 2u] == '>') {
+					if (i > seg) {
+						[wrapped appendBytes:(b + seg) length:(i - seg)];
+					}
+					[wrapped appendBytes:kEscCdata length:sizeof(kEscCdata) - 1u];
+					i += 2u;
+					seg = i + 1u;
+				}
+			}
+			if (seg < dlen) {
+				[wrapped appendBytes:(b + seg) length:(dlen - seg)];
+			}
+			[wrapped appendBytes:kSuffix length:sizeof(kSuffix) - 1u];
+			effectiveData = wrapped;
+			rw_log("nezha_store27[Preferences]: NSXMLParser wrapped HTML5 -> xmlui/RUIWebView orig_len=%lu wrapped_len=%lu\n",
+			    (unsigned long)dlen, (unsigned long)wrapped.length);
+		}
+	}
+	return orig_nsxml_init_data != NULL ? orig_nsxml_init_data(self, _cmd, effectiveData) : nil;
 }
 
 /* MobileBackup (com.apple.backupd) crash-loop guard:
@@ -9299,6 +9344,24 @@ hook_mb_conn_send_sync(id self, SEL _cmd, id msg, NSError *__autoreleasing *errO
 		if ([nm isKindOfClass:[NSString class]]) {
 			mname = [(NSString *)nm UTF8String] ?: "(unknown)";
 		}
+	}
+	if (strcmp(mname, "kMBMessageRestoreState") == 0 || strcmp(mname, "kMBMessageBackupState") == 0) {
+		id idle = rw_mb_make_idle_state_info();
+		if (idle != nil) {
+			if (errOut != NULL) *errOut = nil;
+			if (__atomic_fetch_add(&g_mb_mgr_idle_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+				rw_log("nezha_store27[%s]: MBConnection msg=%s -> idle MBStateInfo(0) (0ms)\n", g_proc, mname);
+			}
+			return idle;
+		}
+	}
+	if (strcmp(mname, "kMBMessageIsBackupEnabled") == 0) {
+		if (errOut != NULL) *errOut = nil;
+		return @NO;
+	}
+	if (strcmp(mname, "kMBMessageDateOfLastBackup") == 0 || strcmp(mname, "kMBMessageDateOfNextBackup") == 0) {
+		if (errOut != NULL) *errOut = nil;
+		return nil;
 	}
 	if (errOut != NULL) {
 		*errOut = [NSError errorWithDomain:@"MBErrorDomain" code:20 userInfo:nil];
@@ -9686,8 +9749,8 @@ install_anisette_hooks(void)
 	}
 	static bool done_mb_mgr = false;
 	if (rw_proc_wants_aa_hooks(g_proc) && !done_mb_mgr &&
-	    (objc_getClass("MBManagerClient") != Nil || objc_getClass("MBManager") != Nil)) {
-		const char *mbMgrClasses[2] = { "MBManagerClient", "MBManager" };
+	    (objc_getClass("MBXPCClient") != Nil || objc_getClass("MBManagerClient") != Nil || objc_getClass("MBManager") != Nil)) {
+		const char *mbMgrClasses[3] = { "MBXPCClient", "MBManagerClient", "MBManager" };
 		struct {
 			const char *sel;
 			unsigned int nargs;
@@ -9704,7 +9767,7 @@ install_anisette_hooks(void)
 			{ "fetchiCloudRestoreIsCompleteWithCompletion:", 3u, (IMP)hook_mb_mgr_fetch_restore_complete, (IMP *)&orig_mb_mgr_fetch_restore_complete },
 		};
 		int mgrArmed = 0;
-		for (size_t ci = 0u; ci < 2u; ci++) {
+		for (size_t ci = 0u; ci < 3u; ci++) {
 			Class cls = objc_getClass(mbMgrClasses[ci]);
 			if (cls == Nil) continue;
 			for (size_t si = 0u; si < sizeof(mbSpecs) / sizeof(mbSpecs[0]); si++) {
