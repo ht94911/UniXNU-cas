@@ -413,6 +413,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 		    strcmp(base, "AuthKit") == 0 ||
 		    strcmp(base, "AuthKitUI") == 0 ||
 		    strcmp(base, "ACSEFoundation") == 0 ||
+		    strcmp(base, "RemoteUI") == 0 ||
 		    strcmp(base, "AboutSettings") == 0;
 	}
 	return strcmp(base, "NetworkServiceProxy") == 0 ||
@@ -424,6 +425,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "AuthKit") == 0 ||
 	    strcmp(base, "AppleAccount") == 0 ||
 	    strcmp(base, "AppleIDAuthSupport") == 0 ||
+	    strcmp(base, "IDS") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0;
 }
@@ -7270,6 +7272,8 @@ rw_gsa_is_gsa_host(NSURL *url)
 	    [lower hasSuffix:@".appleid.apple.com"] ||
 	    [lower isEqualToString:@"account.apple.com"] ||
 	    [lower hasSuffix:@".account.apple.com"] ||
+	    [lower isEqualToString:@"amp-account.itunes.apple.com"] ||
+	    [lower hasSuffix:@".amp-account.itunes.apple.com"] ||
 	    [lower isEqualToString:@"setup.icloud.com"] ||
 	    [lower hasSuffix:@".setup.icloud.com"] ||
 	    [lower isEqualToString:@"setup.icloud.com.cn"] ||
@@ -7897,8 +7901,7 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 		return false;
 	}
 	return strcmp(proc, "Preferences") == 0 ||
-	       strcmp(proc, "appleaccountd") == 0 ||
-	       strcmp(proc, "accountsd") == 0;
+	       strcmp(proc, "appleaccountd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -8427,15 +8430,23 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 				}
 				rw_cb_fail(&g_nac_cb_mu, &g_nac_cb, 2000LL, 15000LL);
 				if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
-					rw_log("nezha_store27[%s]: AAAbsintheSigner bridge unavailable/timeout -> orig fallback (in_len=%zu)\n",
+					rw_log("nezha_store27[%s]: AAAbsintheSigner bridge unavailable/timeout -> fast-nil (no orig Absinthe deadlock, in_len=%zu)\n",
 					    g_proc, in_len);
 				}
-				if (orig_fn != NULL) {
-					orig_fn(self, _cmd, bodyCopy, cb);
-				} else {
-					cb(nil, nil);
-				}
+				cb(nil, nil);
 			}
+		});
+		return;
+	}
+
+	if (rw_anisette_configured_url() != nil && completion != nil) {
+		if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("nezha_store27[%s]: AAAbsintheSigner bridge skipped/cb-open -> fast-nil (in_len=%zu)\n",
+			    g_proc, in_len);
+		}
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
 		});
 		return;
 	}
@@ -8700,10 +8711,17 @@ static id (*orig_ak_session_appleid_headers_for_req)(id, SEL, id) = NULL;
 static void (*orig_ak_session_appleid_headers_for_req_cb)(id, SEL, id, void (^)(NSDictionary *, NSError *)) = NULL;
 static id (*orig_nsurlconn_init_req_del)(__attribute__((ns_consumed)) id, SEL, id, id) __attribute__((ns_returns_retained)) = NULL;
 static id (*orig_nsurlconn_init_req_del_start)(__attribute__((ns_consumed)) id, SEL, id, id, BOOL) __attribute__((ns_returns_retained)) = NULL;
+static BOOL (*orig_ids_phone_cert_supported)(id, SEL) = NULL;
+static volatile uint32_t g_ids_phone_skip_log_cnt = 0u;
 static id (*orig_about_model_region_str)(id, SEL) = NULL;
 static id (*orig_about_reg_model_str)(id, SEL) = NULL;
+static void (*orig_about_add_key_val)(id, SEL, id, id, id, BOOL) = NULL;
 static void (*orig_about_set_val_for_key)(id, SEL, id, id) = NULL;
 static id (*orig_about_val_for_spec)(id, SEL, id) = NULL;
+static volatile int g_pref_about_done = 0;
+static volatile uint32_t g_about_fill_log_cnt = 0u;
+static id (*orig_rui_sanitize_data)(id, SEL, id, NSError *__autoreleasing *) = NULL;
+static volatile uint32_t g_rui_diag_log_cnt = 0u;
 static void (*orig_ak_res_delegate_sign_req)(id, SEL, id) = NULL;
 static void (*orig_ak_res_delegate_sign_req_cb)(id, SEL, id, void (^)(BOOL, NSError *)) = NULL;
 static id (*orig_nsurlsession_data_task_req)(id, SEL, id) = NULL;
@@ -8887,6 +8905,17 @@ hook_ak_session_appleid_headers_for_req_cb(id self, SEL _cmd, id req, void (^com
 }
 
 static BOOL
+hook_ids_phone_cert_supported(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	if (__atomic_fetch_add(&g_ids_phone_skip_log_cnt, 1u, __ATOMIC_RELAXED) < 4u) {
+		rw_log("nezha_store27[akd]: IDSPhoneCertificateVendor _isPhoneCertificateVendorSupported -> NO (0ms fast-fail)\n");
+	}
+	return NO;
+}
+
+static BOOL
 rw_about_value_is_missing(id val)
 {
 	if (val == nil || ![val isKindOfClass:[NSString class]]) {
@@ -8897,6 +8926,26 @@ rw_about_value_is_missing(id val)
 	    [s isEqualToString:@"N/A"] ||
 	    [s isEqualToString:@"--"] ||
 	    [s containsString:@"不适用"];
+}
+
+static NSString *
+rw_about_fallback_for_key(id keyObj)
+{
+	if (![keyObj isKindOfClass:[NSString class]]) {
+		return nil;
+	}
+	NSString *k = (NSString *)keyObj;
+	if ([k caseInsensitiveCompare:@"MODELNUMBER"] == NSOrderedSame ||
+	    [k caseInsensitiveCompare:@"ProductModel"] == NSOrderedSame) {
+		return @"MYX03CH/A";
+	}
+	if ([k caseInsensitiveCompare:@"REGULATORYMODELNUMBER"] == NSOrderedSame) {
+		return @"A3408";
+	}
+	if ([k caseInsensitiveCompare:@"SERIALNUMBER"] == NSOrderedSame) {
+		return @"K7Q4M9R2X8";
+	}
+	return nil;
 }
 
 static id
@@ -8914,15 +8963,36 @@ hook_about_reg_model_str(id self, SEL _cmd)
 }
 
 static void
+hook_about_add_key_val(id self, SEL _cmd, id key, id locStr, id val, BOOL isCopyable)
+{
+	id outVal = val;
+	if (rw_about_value_is_missing(val)) {
+		NSString *fb = rw_about_fallback_for_key(key);
+		if (fb != nil) {
+			outVal = fb;
+			if (__atomic_fetch_add(&g_about_fill_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				rw_log("nezha_store27[Preferences]: PSGAboutDataSource _addKey filled key=%s val=%s\n",
+				    [(NSString *)key UTF8String], fb.UTF8String);
+			}
+		}
+	}
+	if (orig_about_add_key_val != NULL) {
+		orig_about_add_key_val(self, _cmd, key, locStr, outVal, isCopyable);
+	}
+}
+
+static void
 hook_about_set_val_for_key(id self, SEL _cmd, id val, id key)
 {
 	id outVal = val;
-	if ([key isKindOfClass:[NSString class]] && rw_about_value_is_missing(val)) {
-		NSString *k = (NSString *)key;
-		if ([k isEqualToString:@"MODELNUMBER"]) {
-			outVal = @"MYX03CH/A";
-		} else if ([k isEqualToString:@"SERIALNUMBER"]) {
-			outVal = @"K7Q4M9R2X8";
+	if (rw_about_value_is_missing(val)) {
+		NSString *fb = rw_about_fallback_for_key(key);
+		if (fb != nil) {
+			outVal = fb;
+			if (__atomic_fetch_add(&g_about_fill_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				rw_log("nezha_store27[Preferences]: PSGAboutDataSource _setValue filled key=%s val=%s\n",
+				    [(NSString *)key UTF8String], fb.UTF8String);
+			}
 		}
 	}
 	if (orig_about_set_val_for_key != NULL) {
@@ -8936,16 +9006,55 @@ hook_about_val_for_spec(id self, SEL _cmd, id spec)
 	id v = orig_about_val_for_spec != NULL ? orig_about_val_for_spec(self, _cmd, spec) : nil;
 	if (rw_about_value_is_missing(v) && spec != nil && [spec respondsToSelector:@selector(identifier)]) {
 		id ident = ((id (*)(id, SEL))objc_msgSend)(spec, @selector(identifier));
-		if ([ident isKindOfClass:[NSString class]]) {
-			if ([(NSString *)ident isEqualToString:@"MODELNUMBER"]) {
-				return @"MYX03CH/A";
+		NSString *fb = rw_about_fallback_for_key(ident);
+		if (fb != nil) {
+			if (__atomic_fetch_add(&g_about_fill_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				rw_log("nezha_store27[Preferences]: PSGAboutDataSource valueForSpecifier filled id=%s val=%s\n",
+				    [(NSString *)ident UTF8String], fb.UTF8String);
 			}
-			if ([(NSString *)ident isEqualToString:@"SERIALNUMBER"]) {
-				return @"K7Q4M9R2X8";
-			}
+			return fb;
 		}
 	}
 	return v;
+}
+
+/* Observational non-PII diagnostic for RUIXMLSanitizer parse errors in Preferences */
+static id
+hook_rui_sanitize_data(id self, SEL _cmd, id dataObj, NSError *__autoreleasing *errOut)
+{
+	NSError *localErr = nil;
+	id res = orig_rui_sanitize_data != NULL ? orig_rui_sanitize_data(self, _cmd, dataObj, &localErr) : nil;
+	if (errOut != NULL) {
+		*errOut = localErr;
+	}
+	if (g_is_preferences && (res == nil || localErr != nil) &&
+	    __atomic_fetch_add(&g_rui_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		unsigned long dlen = [dataObj isKindOfClass:[NSData class]] ? (unsigned long)((NSData *)dataObj).length : 0UL;
+		char preview[97];
+		size_t pi = 0u;
+		if ([dataObj isKindOfClass:[NSData class]] && dlen > 0UL) {
+			const uint8_t *b = (const uint8_t *)((NSData *)dataObj).bytes;
+			size_t scan = dlen < 240UL ? (size_t)dlen : 240u;
+			bool inTag = false;
+			bool inQuote = false;
+			for (size_t i = 0u; i < scan && pi < 96u; i++) {
+				uint8_t c = b[i];
+				if (c == '<') { inTag = true; inQuote = false; preview[pi++] = '<'; }
+				else if (c == '>') { inTag = false; inQuote = false; preview[pi++] = '>'; }
+				else if (inTag && (c == '"' || c == '\'')) { inQuote = !inQuote; preview[pi++] = '"'; }
+				else if (inTag && !inQuote && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				    (c >= '0' && c <= '9') || c == '/' || c == '!' || c == '?' || c == '-' || c == '_' || c == '=' || c == ' ')) {
+					preview[pi++] = (char)c;
+				}
+			}
+		}
+		preview[pi] = '\0';
+		const char *edom = (localErr != nil && localErr.domain.UTF8String != NULL) ? localErr.domain.UTF8String : "none";
+		long ecode = localErr != nil ? (long)localErr.code : 0L;
+		rw_log("nezha_store27[Preferences]: RUIXMLSanitizer err=%s:%ld len=%lu tags=%.96s\n",
+		    edom, ecode, dlen, preview);
+	}
+	return res;
 }
 
 static void
@@ -9135,6 +9244,15 @@ install_anisette_hooks(void)
 			}
 		}
 	}
+	static bool done_akd_ids_phone = false;
+	if (g_is_akd && !done_akd_ids_phone && objc_getClass("IDSPhoneCertificateVendor") != Nil) {
+		if (rw_hook_method("IDSPhoneCertificateVendor", "_isPhoneCertificateVendorSupported",
+		        false, (IMP)hook_ids_phone_cert_supported, (IMP *)&orig_ids_phone_cert_supported)) {
+			done_akd_ids_phone = true;
+			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			rw_log("nezha_store27[akd]: IDSPhoneCertificateVendor _isPhoneCertificateVendorSupported fast-NO armed\n");
+		}
+	}
 	if (rw_proc_wants_aa_hooks(g_proc)) {
 		if (!done_aa_prov && objc_getClass("AADeviceProvisioningSession") != Nil) {
 			done_aa_prov = true;
@@ -9254,13 +9372,24 @@ install_anisette_hooks(void)
 		    (IMP)hook_about_model_region_str, (IMP *)&orig_about_model_region_str) ? 1 : 0;
 		acnt += rw_hook_method("PSGAboutDataSource", "_regulatoryModelNumberString", false,
 		    (IMP)hook_about_reg_model_str, (IMP *)&orig_about_reg_model_str) ? 1 : 0;
+		acnt += rw_hook_method("PSGAboutDataSource", "_addKey:localizedString:value:isCopyable:", false,
+		    (IMP)hook_about_add_key_val, (IMP *)&orig_about_add_key_val) ? 1 : 0;
 		acnt += rw_hook_method("PSGAboutDataSource", "_setValue:forSpecifierWithKey:", false,
 		    (IMP)hook_about_set_val_for_key, (IMP *)&orig_about_set_val_for_key) ? 1 : 0;
 		acnt += rw_hook_method("PSGAboutDataSource", "valueForSpecifier:", false,
 		    (IMP)hook_about_val_for_spec, (IMP *)&orig_about_val_for_spec) ? 1 : 0;
 		if (acnt > 0) {
 			done_about_ui = true;
+			__atomic_store_n(&g_pref_about_done, 1, __ATOMIC_RELEASE);
 			rw_log("nezha_store27[Preferences]: PSGAboutDataSource ModelNumber/SerialNumber display armed (%d)\n", acnt);
+		}
+	}
+	static bool done_rui_diag = false;
+	if (g_is_preferences && !done_rui_diag && objc_getClass("RUIXMLSanitizer") != Nil) {
+		if (rw_hook_method("RUIXMLSanitizer", "sanitizedXMLElementWithData:error:", false,
+		        (IMP)hook_rui_sanitize_data, (IMP *)&orig_rui_sanitize_data)) {
+			done_rui_diag = true;
+			rw_log("nezha_store27[Preferences]: RUIXMLSanitizer non-PII error diag armed\n");
 		}
 	}
 
@@ -12170,7 +12299,9 @@ hook_bundle_load(id self, SEL _cmd)
 	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL ok = orig_fn(self, _cmd);
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
-	if (rw_bundle_load_needs_rehook(ok, before, after) && t_in_bundle_rehook == 0) {
+	BOOL need_about = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("PSGAboutDataSource") != Nil);
+	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_about) && t_in_bundle_rehook == 0) {
 		t_in_bundle_rehook++;
 		rw_install_all_objc_hooks();
 		t_in_bundle_rehook--;
@@ -12190,7 +12321,9 @@ hook_bundle_load_err(id self, SEL _cmd, NSError *__autoreleasing *error)
 	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL ok = orig_fn(self, _cmd, error);
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
-	if (rw_bundle_load_needs_rehook(ok, before, after) && t_in_bundle_rehook == 0) {
+	BOOL need_about = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("PSGAboutDataSource") != Nil);
+	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_about) && t_in_bundle_rehook == 0) {
 		t_in_bundle_rehook++;
 		rw_install_all_objc_hooks();
 		t_in_bundle_rehook--;
@@ -12209,7 +12342,9 @@ hook_bundle_principal_class(id self, SEL _cmd)
 	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	Class cls = orig_fn(self, _cmd);
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
-	if (rw_bundle_load_needs_rehook(cls != Nil, before, after) && t_in_bundle_rehook == 0) {
+	BOOL need_about = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("PSGAboutDataSource") != Nil);
+	if ((rw_bundle_load_needs_rehook(cls != Nil, before, after) || need_about) && t_in_bundle_rehook == 0) {
 		t_in_bundle_rehook++;
 		rw_install_all_objc_hooks();
 		t_in_bundle_rehook--;
@@ -12304,6 +12439,10 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    complete, hdr64->filetype, base != NULL, base);
 	if (!complete && (act & RW_STORE_IMG_ACT_REHOOK) == 0u && base != NULL &&
 	    rw_store_image_wants_rehook_w22(g_is_passd, g_is_preferences, g_is_fp_guard_only, base)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (!complete && g_is_preferences && hdr64->filetype == RW_STORE_MH_BUNDLE) {
+		/* PreferenceBundles (e.g. AboutSettings.bundle) are MH_BUNDLE without LC_ID_DYLIB */
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if ((act & RW_STORE_IMG_ACT_PROBE_VFX) != 0u) {

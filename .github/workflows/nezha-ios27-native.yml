@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth019 fix-akd-crash+NSURLConnection+AboutUI Mac CI pairing
+name: nezha iPhone27 Store27 auth020 fix-accountsd-deadlock+20s-IDS+AboutBundle+Payment401 Mac CI
 on:
   push:
-    branches: [codex/ios27-store-auth019-fix-crash-ci-20261213]
+    branches: [codex/ios27-store-auth020-fix-deadlock-20s-about-ci-20261214]
   workflow_dispatch:
 permissions:
   contents: read

@@ -408,10 +408,12 @@ int main(void) {
         NSURL *uCk = [NSURL URLWithString:@"https://gateway.icloud.com/ckdatabase/api/client/record/fetch"];
         NSURL *uCkCn = [NSURL URLWithString:@"https://gateway.icloud.com.cn/ckdatabase/api/client/record/fetch"];
         NSURL *uAcct = [NSURL URLWithString:@"https://account.apple.com/account/manage"];
+        NSURL *uPay = [NSURL URLWithString:@"https://amp-account.itunes.apple.com/account/v1/payment/summary"];
         check(rw_gsa_should_pair_identity(uAcse, NO), "p35-acsegateway.icloud.com pairs for non-akd");
         check(rw_gsa_should_pair_identity(uCk, NO), "gateway.icloud.com pairs for non-akd");
         check(rw_gsa_should_pair_identity(uCkCn, NO), "gateway.icloud.com.cn pairs for non-akd");
         check(rw_gsa_should_pair_identity(uAcct, NO), "account.apple.com pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uPay, NO), "amp-account.itunes.apple.com pairs for payment summary");
         NSMutableURLRequest *acseReq = [NSMutableURLRequest requestWithURL:uAcse];
         acseReq.HTTPMethod = @"POST";
         acseReq.HTTPBody = [@"{\"home\":1}" dataUsingEncoding:NSUTF8StringEncoding];
