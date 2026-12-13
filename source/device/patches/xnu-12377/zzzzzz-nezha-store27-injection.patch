@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7011,6 +7011,48 @@
+@@ -7011,6 +7011,51 @@
  		imgp->ip_argspace -= new_ptr_size;
  		imgp->ip_envc++;
  	}
@@ -28,6 +28,9 @@
 +		{ "ind", sizeof("ind") - 1 },
 +		{ "cdpd", sizeof("cdpd") - 1 },
 +		{ "bird", sizeof("bird") - 1 },
++		{ "dataaccessd", sizeof("dataaccessd") - 1 },
++		{ "familycircled", sizeof("familycircled") - 1 },
++		{ "cloudphotod", sizeof("cloudphotod") - 1 },
 +		};
 +		bool matched_store_target = false;
 +		for (size_t i = 0; i < sizeof(store_targets) / sizeof(store_targets[0]); i++) {
@@ -79,7 +82,7 @@
  	native_ls_store_drop(p, scratch);
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1579,6 +1579,101 @@
+@@ -1579,6 +1579,113 @@
  	        (!strcmp(identity, "com.apple.lsd") && !memcmp(hash, lsd_hash, sizeof(hash))) ||
  	        (!strcmp(identity, "com.apple.camera") && !memcmp(hash, camera_hash, sizeof(hash))));
  }
@@ -169,6 +172,18 @@
 +		{ "com.apple.bird", {
 +		    0x0a, 0xf7, 0x29, 0x61, 0xc5, 0x76, 0x1d, 0x21, 0x8b, 0x12,
 +		    0x31, 0x06, 0xcb, 0x42, 0x52, 0x05, 0x91, 0xe9, 0xe9, 0x39
++		} },
++		{ "com.apple.dataaccess.dataaccessd", {
++		    0xa1, 0x07, 0xaf, 0x1f, 0x6e, 0x18, 0xfe, 0x0b, 0x2e, 0x8d,
++		    0x36, 0x08, 0x02, 0x93, 0xcb, 0x6e, 0x2c, 0x05, 0xad, 0x0e
++		} },
++		{ "com.apple.familycircled", {
++		    0xf0, 0x3f, 0x36, 0x37, 0x5c, 0xed, 0xf3, 0x05, 0xd8, 0xd3,
++		    0x1b, 0x67, 0xfb, 0x46, 0x7f, 0xdf, 0x98, 0xc9, 0x7a, 0xa9
++		} },
++		{ "com.apple.cloudphotod", {
++		    0x92, 0x2c, 0x8b, 0xe4, 0x71, 0x20, 0x21, 0x18, 0xad, 0x23,
++		    0x6a, 0xd9, 0x6e, 0x2a, 0x34, 0xc6, 0x58, 0x0b, 0xbb, 0x7b
 +		} },
 +	};
 +	for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
