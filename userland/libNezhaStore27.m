@@ -414,6 +414,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 		    strcmp(base, "AuthKitUI") == 0 ||
 		    strcmp(base, "ACSEFoundation") == 0 ||
 		    strcmp(base, "RemoteUI") == 0 ||
+		    strcmp(base, "MobileBackup") == 0 ||
 		    strcmp(base, "AboutSettings") == 0;
 	}
 	return strcmp(base, "NetworkServiceProxy") == 0 ||
@@ -426,6 +427,7 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	    strcmp(base, "AppleAccount") == 0 ||
 	    strcmp(base, "AppleIDAuthSupport") == 0 ||
 	    strcmp(base, "IDS") == 0 ||
+	    strcmp(base, "MobileBackup") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0;
 }
@@ -7319,6 +7321,22 @@ rw_gsa_pair_client_info_preserving_app(NSString *existingCi)
 }
 
 static BOOL
+rw_gsa_is_ios_remoteui_manage_path(NSURL *url)
+{
+	if (![url isKindOfClass:[NSURL class]]) {
+		return NO;
+	}
+	NSString *host = url.host;
+	NSString *path = url.path;
+	if (![host isKindOfClass:[NSString class]] || ![path isKindOfClass:[NSString class]]) {
+		return NO;
+	}
+	NSString *lh = [host lowercaseString];
+	BOOL isGsa = [lh isEqualToString:@"gsa.apple.com"] || [lh hasSuffix:@".gsa.apple.com"];
+	return isGsa && [path hasPrefix:@"/appleid/settings/account/manage"];
+}
+
+static BOOL
 rw_gsa_should_pair_identity(NSURL *url, BOOL isAkd)
 {
 	if (url != nil && rw_gsa_is_loopback_host(url.host)) {
@@ -7508,7 +7526,8 @@ hook_aias_init(__attribute__((ns_consumed)) id self, SEL _cmd, id url, id data, 
 static void
 rw_gsa_apply_paired_client_info_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
 {
-	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd)) {
+	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd) ||
+	    (!isAkd && rw_gsa_is_ios_remoteui_manage_path(mreq.URL))) {
 		return;
 	}
 	NSString *devId = rw_gsa_resolve_local_adi_device_id();
@@ -7555,8 +7574,10 @@ rw_gsa_apply_paired_headers_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
 	if (devId == nil) {
 		return;
 	}
-	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
-	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	if (isAkd || !rw_gsa_is_ios_remoteui_manage_path(mreq.URL)) {
+		NSString *pairedCi = rw_gsa_pair_client_info_preserving_app([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
+		[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	}
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
 		rw_log("nezha_store27[%s]: GSA req paired field=anisette+ci+dev host=%s path=%.48s dev_len=%lu\n",
@@ -7611,8 +7632,11 @@ rw_gsa_apply_paired_aa_request(id req)
 		return;
 	}
 	NSString *origCi = [mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"];
-	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
-	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	NSString *pairedCi = origCi ?: @"";
+	if (!rw_gsa_is_ios_remoteui_manage_path(url)) {
+		pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+		[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	}
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	BOOL rewroteUdid = NO;
 	if ([mreq valueForHTTPHeaderField:@"Device-UDID"] != nil) {
@@ -7701,10 +7725,12 @@ rw_gsa_pair_appleid_session_headers(NSDictionary *addHdrs, NSURL *url)
 	}
 	NSMutableDictionary *m = [addHdrs isKindOfClass:[NSDictionary class]] ?
 	    [addHdrs mutableCopy] : [NSMutableDictionary dictionary];
-	id ciObj = rw_srp_header_value(m, @"X-MMe-Client-Info");
-	NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
-	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
-	rw_gsa_dict_set_header_ci(m, @"X-MMe-Client-Info", pairedCi);
+	if (!rw_gsa_is_ios_remoteui_manage_path(url)) {
+		id ciObj = rw_srp_header_value(m, @"X-MMe-Client-Info");
+		NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
+		NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+		rw_gsa_dict_set_header_ci(m, @"X-MMe-Client-Info", pairedCi);
+	}
 	rw_gsa_dict_set_header_ci(m, @"X-Mme-Device-Id", devId);
 	if (rw_srp_header_value(m, @"Device-UDID") != nil) {
 		rw_gsa_dict_set_header_ci(m, @"Device-UDID", devId);
@@ -7755,10 +7781,12 @@ rw_gsa_pair_outgoing_icloud_request(NSURLRequest *req)
 	if (mreq == nil) {
 		return req;
 	}
-	id ciObj = rw_srp_header_value(hdrs, @"X-MMe-Client-Info");
-	NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
-	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
-	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	if (!rw_gsa_is_ios_remoteui_manage_path(url)) {
+		id ciObj = rw_srp_header_value(hdrs, @"X-MMe-Client-Info");
+		NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
+		NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+		[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+	}
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	if (rw_srp_header_value(hdrs, @"Device-UDID") != nil) {
 		[mreq setValue:devId forHTTPHeaderField:@"Device-UDID"];
@@ -8410,6 +8438,18 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	bool diag = conf.diag_enabled || g_store_verbose;
 	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
 
+	if (!rw_proc_wants_nac_signer_hooks(g_proc) && rw_anisette_configured_url() != nil && completion != nil) {
+		if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("nezha_store27[%s]: AAAbsintheSigner non-NAC daemon -> 0ms fast-nil (no 770s deadlock, in_len=%zu)\n",
+			    g_proc, in_len);
+		}
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+
 	if (conf.bridge_enabled && completion != nil &&
 	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= RW_NAC_SIGNER_MAX_BODY_BYTES &&
 	    !rw_cb_is_open(&g_nac_cb_mu, &g_nac_cb)) {
@@ -8722,6 +8762,18 @@ static volatile int g_pref_about_done = 0;
 static volatile uint32_t g_about_fill_log_cnt = 0u;
 static id (*orig_rui_sanitize_data)(id, SEL, id, NSError *__autoreleasing *) = NULL;
 static volatile uint32_t g_rui_diag_log_cnt = 0u;
+typedef id (*rw_xml_init_data_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+static rw_xml_init_data_fn_t orig_nsxml_init_data = NULL;
+static volatile uint32_t g_nsxml_diag_log_cnt = 0u;
+static BOOL (*orig_mb_prebuddy_will_change)(id, SEL, id, int, id, id) = NULL;
+static void (*orig_mb_prebuddy_did_perform)(id, SEL, id, id) = NULL;
+static BOOL (*orig_mb_prebuddy_should_update)(id, SEL, id) = NULL;
+static void (*orig_mb_prebuddy_update_fu)(id, SEL) = NULL;
+static void (*orig_mb_prebuddy_mgr_cancel)(id, SEL) = NULL;
+static void (*orig_mb_prebuddy_mgr_update)(id, SEL) = NULL;
+static id (*orig_mb_conn_send_sync)(id, SEL, id, NSError *__autoreleasing *) = NULL;
+static volatile int g_acd_mb_done = 0;
+static volatile uint32_t g_mb_skip_log_cnt = 0u;
 static void (*orig_ak_res_delegate_sign_req)(id, SEL, id) = NULL;
 static void (*orig_ak_res_delegate_sign_req_cb)(id, SEL, id, void (^)(BOOL, NSError *)) = NULL;
 static id (*orig_nsurlsession_data_task_req)(id, SEL, id) = NULL;
@@ -9055,6 +9107,96 @@ hook_rui_sanitize_data(id self, SEL _cmd, id dataObj, NSError *__autoreleasing *
 		    edom, ecode, dlen, preview);
 	}
 	return res;
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_nsxml_init_data(__attribute__((ns_consumed)) id self, SEL _cmd, id dataObj)
+{
+	if (g_is_preferences && [dataObj isKindOfClass:[NSData class]] &&
+	    ((NSData *)dataObj).length >= 16384UL &&
+	    __atomic_fetch_add(&g_nsxml_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		unsigned long dlen = (unsigned long)((NSData *)dataObj).length;
+		const uint8_t *b = (const uint8_t *)((NSData *)dataObj).bytes;
+		char head[97];
+		size_t hi = 0u;
+		size_t scan = dlen < 320UL ? (size_t)dlen : 320u;
+		bool inTag = false;
+		bool inQuote = false;
+		for (size_t i = 0u; i < scan && hi < 96u; i++) {
+			uint8_t c = b[i];
+			if (c == '<') { inTag = true; inQuote = false; head[hi++] = '<'; }
+			else if (c == '>') { inTag = false; inQuote = false; head[hi++] = '>'; }
+			else if (inTag && (c == '"' || c == '\'')) { inQuote = !inQuote; head[hi++] = '"'; }
+			else if (inTag && !inQuote && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			    (c >= '0' && c <= '9') || c == '/' || c == '!' || c == '?' || c == '-' || c == '_' || c == '=' || c == ' ')) {
+				head[hi++] = (char)c;
+			}
+		}
+		head[hi] = '\0';
+		rw_log("nezha_store27[Preferences]: NSXMLParser big-doc len=%lu tags=%.96s\n", dlen, head);
+	}
+	return orig_nsxml_init_data != NULL ? orig_nsxml_init_data(self, _cmd, dataObj) : nil;
+}
+
+/* MobileBackup (com.apple.backupd) crash-loop guard:
+ * backupd aborts on launch with MBException 'Unable to connect to CryptoAcceleratorEncrypt'
+ * (no Apple SEP hardware on SM8850), causing launchd exponential backoff up to 356s and
+ * hanging Sign-Out & Sign-In synchronous XPC in accountsd/Preferences/ind. Fail fast in 0ms
+ * with the exact same MBErrorDomain Code=20 error that MBConnection returns after timing out.
+ */
+static BOOL
+hook_mb_prebuddy_will_change(id self, SEL _cmd, id acct, int changeType, id store, id oldAcct)
+{
+	(void)self; (void)_cmd; (void)acct; (void)changeType; (void)store; (void)oldAcct;
+	if (__atomic_fetch_add(&g_mb_skip_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("nezha_store27[%s]: MBPrebuddyAccountNotificationPlugin willChange -> NO (0ms fast-skip backupd)\n", g_proc);
+	}
+	return NO;
+}
+
+static void
+hook_mb_prebuddy_did_perform(id self, SEL _cmd, id acct, id dataclasses)
+{
+	(void)self; (void)_cmd; (void)acct; (void)dataclasses;
+}
+
+static BOOL
+hook_mb_prebuddy_should_update(id self, SEL _cmd, id dataclasses)
+{
+	(void)self; (void)_cmd; (void)dataclasses;
+	return NO;
+}
+
+static void
+hook_mb_prebuddy_update_fu(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+}
+
+static void
+hook_mb_prebuddy_mgr_cancel(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+}
+
+static void
+hook_mb_prebuddy_mgr_update(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+}
+
+static id
+hook_mb_conn_send_sync(id self, SEL _cmd, id msg, NSError *__autoreleasing *errOut)
+{
+	(void)self; (void)_cmd; (void)msg;
+	if (errOut != NULL) {
+		*errOut = [NSError errorWithDomain:@"MBErrorDomain" code:20 userInfo:nil];
+	}
+	if (__atomic_fetch_add(&g_mb_skip_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("nezha_store27[%s]: MBConnection sendMessageWithReplyAndSync -> MBErrorDomain:20 (0ms fast-fail backupd)\n", g_proc);
+	}
+	return nil;
 }
 
 static void
@@ -9392,14 +9534,66 @@ install_anisette_hooks(void)
 			rw_log("nezha_store27[Preferences]: RUIXMLSanitizer non-PII error diag armed\n");
 		}
 	}
+	static bool done_nsxml_diag = false;
+	if (g_is_preferences && !done_nsxml_diag && objc_getClass("NSXMLParser") != Nil) {
+		if (rw_hook_method("NSXMLParser", "initWithData:", false,
+		        (IMP)hook_nsxml_init_data, (IMP *)&orig_nsxml_init_data)) {
+			done_nsxml_diag = true;
+			rw_log("nezha_store27[Preferences]: NSXMLParser big-doc non-PII diag armed\n");
+		}
+	}
+	static bool done_mb_prebuddy = false;
+	if ((g_is_accountsd || g_is_preferences) && !done_mb_prebuddy &&
+	    objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil) {
+		int mcnt = 0;
+		mcnt += rw_hook_method("MBPrebuddyAccountNotificationPlugin", "account:willChangeWithType:inStore:oldAccount:", false,
+		    (IMP)hook_mb_prebuddy_will_change, (IMP *)&orig_mb_prebuddy_will_change) ? 1 : 0;
+		mcnt += rw_hook_method("MBPrebuddyAccountNotificationPlugin", "account:didPerformActionsForDataclasses:", false,
+		    (IMP)hook_mb_prebuddy_did_perform, (IMP *)&orig_mb_prebuddy_did_perform) ? 1 : 0;
+		mcnt += rw_hook_method("MBPrebuddyAccountNotificationPlugin", "_shouldUpdateFollowUpForDataclasses:", false,
+		    (IMP)hook_mb_prebuddy_should_update, (IMP *)&orig_mb_prebuddy_should_update) ? 1 : 0;
+		mcnt += rw_hook_method("MBPrebuddyAccountNotificationPlugin", "_updateFollowUp", false,
+		    (IMP)hook_mb_prebuddy_update_fu, (IMP *)&orig_mb_prebuddy_update_fu) ? 1 : 0;
+		if (mcnt > 0) {
+			done_mb_prebuddy = true;
+			__atomic_store_n(&g_acd_mb_done, 1, __ATOMIC_RELEASE);
+			rw_log("nezha_store27[%s]: MBPrebuddyAccountNotificationPlugin 0ms backupd guard armed (%d)\n", g_proc, mcnt);
+		}
+	}
+	static bool done_mb_prebuddy_mgr = false;
+	if ((g_is_accountsd || g_is_preferences) && !done_mb_prebuddy_mgr &&
+	    objc_getClass("MBPrebuddyManager") != Nil) {
+		int pmcnt = 0;
+		pmcnt += rw_hook_method("MBPrebuddyManager", "cancelPrebuddyOnAccountSignOut", false,
+		    (IMP)hook_mb_prebuddy_mgr_cancel, (IMP *)&orig_mb_prebuddy_mgr_cancel) ? 1 : 0;
+		pmcnt += rw_hook_method("MBPrebuddyManager", "updateFollowUp", false,
+		    (IMP)hook_mb_prebuddy_mgr_update, (IMP *)&orig_mb_prebuddy_mgr_update) ? 1 : 0;
+		if (pmcnt > 0) {
+			done_mb_prebuddy_mgr = true;
+			rw_log("nezha_store27[%s]: MBPrebuddyManager 0ms backupd guard armed (%d)\n", g_proc, pmcnt);
+		}
+	}
+	static bool done_mb_conn = false;
+	if (rw_proc_wants_aa_hooks(g_proc) && !done_mb_conn && objc_getClass("MBConnection") != Nil) {
+		Class mbCls = objc_getClass("MBConnection");
+		Method mbM = class_getInstanceMethod(mbCls, sel_registerName("sendMessageWithReplyAndSync:error:"));
+		if (mbM != NULL && method_getNumberOfArguments(mbM) == 4) {
+			if (rw_hook_method("MBConnection", "sendMessageWithReplyAndSync:error:", false,
+			        (IMP)hook_mb_conn_send_sync, (IMP *)&orig_mb_conn_send_sync)) {
+				done_mb_conn = true;
+				rw_log("nezha_store27[%s]: MBConnection sendMessageWithReplyAndSync 0ms fast-fail armed\n", g_proc);
+			}
+		}
+	}
 
-	if (rw_proc_wants_nac_signer_hooks(g_proc) && !done_aa_nac &&
+	if (rw_proc_wants_aa_hooks(g_proc) && !done_aa_nac &&
 	    objc_getClass("AAAbsintheSigner") != Nil) {
 		if (rw_hook_method("AAAbsintheSigner", "signatureForData:completion:", false,
 		        (IMP)hook_aa_absinthe_signer_sig, (IMP *)&orig_aa_absinthe_signer_sig)) {
 			done_aa_nac = true;
 			rw_record_boot_hooks(RW_GRP_AA, 1);
-			rw_log("nezha_store27[%s]: AAAbsintheSigner native bridge armed\n", g_proc);
+			rw_log("nezha_store27[%s]: AAAbsintheSigner %s armed\n", g_proc,
+			    rw_proc_wants_nac_signer_hooks(g_proc) ? "native bridge" : "0ms fast-nil guard");
 		}
 	}
 
@@ -12299,9 +12493,11 @@ hook_bundle_load(id self, SEL _cmd)
 	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL ok = orig_fn(self, _cmd);
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
-	BOOL need_about = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
-	    objc_getClass("PSGAboutDataSource") != Nil);
-	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_about) && t_in_bundle_rehook == 0) {
+	BOOL need_late = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("PSGAboutDataSource") != Nil) ||
+	    (g_is_accountsd && __atomic_load_n(&g_acd_mb_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil || objc_getClass("MBConnection") != Nil));
+	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_late) && t_in_bundle_rehook == 0) {
 		t_in_bundle_rehook++;
 		rw_install_all_objc_hooks();
 		t_in_bundle_rehook--;
@@ -12321,9 +12517,11 @@ hook_bundle_load_err(id self, SEL _cmd, NSError *__autoreleasing *error)
 	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL ok = orig_fn(self, _cmd, error);
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
-	BOOL need_about = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
-	    objc_getClass("PSGAboutDataSource") != Nil);
-	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_about) && t_in_bundle_rehook == 0) {
+	BOOL need_late = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("PSGAboutDataSource") != Nil) ||
+	    (g_is_accountsd && __atomic_load_n(&g_acd_mb_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil || objc_getClass("MBConnection") != Nil));
+	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_late) && t_in_bundle_rehook == 0) {
 		t_in_bundle_rehook++;
 		rw_install_all_objc_hooks();
 		t_in_bundle_rehook--;
@@ -12342,9 +12540,11 @@ hook_bundle_principal_class(id self, SEL _cmd)
 	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	Class cls = orig_fn(self, _cmd);
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
-	BOOL need_about = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
-	    objc_getClass("PSGAboutDataSource") != Nil);
-	if ((rw_bundle_load_needs_rehook(cls != Nil, before, after) || need_about) && t_in_bundle_rehook == 0) {
+	BOOL need_late = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
+	    objc_getClass("PSGAboutDataSource") != Nil) ||
+	    (g_is_accountsd && __atomic_load_n(&g_acd_mb_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil || objc_getClass("MBConnection") != Nil));
+	if ((rw_bundle_load_needs_rehook(cls != Nil, before, after) || need_late) && t_in_bundle_rehook == 0) {
 		t_in_bundle_rehook++;
 		rw_install_all_objc_hooks();
 		t_in_bundle_rehook--;
@@ -12441,8 +12641,8 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    rw_store_image_wants_rehook_w22(g_is_passd, g_is_preferences, g_is_fp_guard_only, base)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
-	if (!complete && g_is_preferences && hdr64->filetype == RW_STORE_MH_BUNDLE) {
-		/* PreferenceBundles (e.g. AboutSettings.bundle) are MH_BUNDLE without LC_ID_DYLIB */
+	if (!complete && (g_is_preferences || g_is_accountsd) && hdr64->filetype == RW_STORE_MH_BUNDLE) {
+		/* PreferenceBundles (AboutSettings) and Account Notification bundles (MBPrebuddy) are MH_BUNDLE without LC_ID_DYLIB */
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if ((act & RW_STORE_IMG_ACT_PROBE_VFX) != 0u) {
