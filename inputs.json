@@ -1655,7 +1655,7 @@
     "source/device/patches/xnu-12377/zzzzzz-nezha-input-chain-trace.patch": "4f19ecf52c9dddd68859b4abd74bb0a00fcf4688a73adf5dccf52a2e6c0c4fc9",
     "source/device/patches/xnu-12377/zzzzzz-nezha-kernel-class-lock-order.patch": "cd90c61d6838f4e6a7248da81b6180f14db03d00f2f7a64f4bbe4034c0aa8dcb",
     "source/device/patches/xnu-12377/zzzzzz-nezha-sigp-startup-order.patch": "18275910b909d187e459c68f5d937cc09bc01923180141dc155aa7f4ff14aaf9",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "72cd30af1422bc19466e0276ae6d684aa0608aff4d9972043e09c5dbde6532d2",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "de6c329b0740cb3416175a9e4d10653b4800ed85452db2415827d3425592ce8a",
     "source/device/patches/xnu-12377/zzzzzz-nezha-trim-dev-tests.patch": "fefac5cad2f4cec0e36716691ef72c96865177094e224d2c2d210f38ed1ce07d",
     "source/device/patches/xnu-12377/zzzzzz-nezha-unified-addons.patch": "92e1b0ea020ce3ae629308a9f341e3b739fc320ca5d10c91153a7ee15d6beb89",
     "source/device/patches/xnu-12377/zzzzzz-nezha-unified-device-access.patch": "5403b6cc60f1bfe91c0aa39e389d801fa7d61e746f3ad6496247cac80f4651c8",
