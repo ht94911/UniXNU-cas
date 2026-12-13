@@ -7321,22 +7321,6 @@ rw_gsa_pair_client_info_preserving_app(NSString *existingCi)
 }
 
 static BOOL
-rw_gsa_is_ios_remoteui_manage_path(NSURL *url)
-{
-	if (![url isKindOfClass:[NSURL class]]) {
-		return NO;
-	}
-	NSString *host = url.host;
-	NSString *path = url.path;
-	if (![host isKindOfClass:[NSString class]] || ![path isKindOfClass:[NSString class]]) {
-		return NO;
-	}
-	NSString *lh = [host lowercaseString];
-	BOOL isGsa = [lh isEqualToString:@"gsa.apple.com"] || [lh hasSuffix:@".gsa.apple.com"];
-	return isGsa && [path hasPrefix:@"/appleid/settings/account/manage"];
-}
-
-static BOOL
 rw_gsa_should_pair_identity(NSURL *url, BOOL isAkd)
 {
 	if (url != nil && rw_gsa_is_loopback_host(url.host)) {
@@ -7526,8 +7510,7 @@ hook_aias_init(__attribute__((ns_consumed)) id self, SEL _cmd, id url, id data, 
 static void
 rw_gsa_apply_paired_client_info_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
 {
-	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd) ||
-	    (!isAkd && rw_gsa_is_ios_remoteui_manage_path(mreq.URL))) {
+	if (mreq == nil || !rw_gsa_should_pair_identity(mreq.URL, isAkd)) {
 		return;
 	}
 	NSString *devId = rw_gsa_resolve_local_adi_device_id();
@@ -7574,10 +7557,8 @@ rw_gsa_apply_paired_headers_to_request(NSMutableURLRequest *mreq, BOOL isAkd)
 	if (devId == nil) {
 		return;
 	}
-	if (isAkd || !rw_gsa_is_ios_remoteui_manage_path(mreq.URL)) {
-		NSString *pairedCi = rw_gsa_pair_client_info_preserving_app([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
-		[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
-	}
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app([mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"]);
+	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	if (__atomic_fetch_add(&g_gsa_req_hdr_log_count, 1u, __ATOMIC_RELAXED) < 16u) {
 		rw_log("nezha_store27[%s]: GSA req paired field=anisette+ci+dev host=%s path=%.48s dev_len=%lu\n",
@@ -7632,11 +7613,8 @@ rw_gsa_apply_paired_aa_request(id req)
 		return;
 	}
 	NSString *origCi = [mreq valueForHTTPHeaderField:@"X-MMe-Client-Info"];
-	NSString *pairedCi = origCi ?: @"";
-	if (!rw_gsa_is_ios_remoteui_manage_path(url)) {
-		pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
-		[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
-	}
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	BOOL rewroteUdid = NO;
 	if ([mreq valueForHTTPHeaderField:@"Device-UDID"] != nil) {
@@ -7725,12 +7703,10 @@ rw_gsa_pair_appleid_session_headers(NSDictionary *addHdrs, NSURL *url)
 	}
 	NSMutableDictionary *m = [addHdrs isKindOfClass:[NSDictionary class]] ?
 	    [addHdrs mutableCopy] : [NSMutableDictionary dictionary];
-	if (!rw_gsa_is_ios_remoteui_manage_path(url)) {
-		id ciObj = rw_srp_header_value(m, @"X-MMe-Client-Info");
-		NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
-		NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
-		rw_gsa_dict_set_header_ci(m, @"X-MMe-Client-Info", pairedCi);
-	}
+	id ciObj = rw_srp_header_value(m, @"X-MMe-Client-Info");
+	NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+	rw_gsa_dict_set_header_ci(m, @"X-MMe-Client-Info", pairedCi);
 	rw_gsa_dict_set_header_ci(m, @"X-Mme-Device-Id", devId);
 	if (rw_srp_header_value(m, @"Device-UDID") != nil) {
 		rw_gsa_dict_set_header_ci(m, @"Device-UDID", devId);
@@ -7781,12 +7757,10 @@ rw_gsa_pair_outgoing_icloud_request(NSURLRequest *req)
 	if (mreq == nil) {
 		return req;
 	}
-	if (!rw_gsa_is_ios_remoteui_manage_path(url)) {
-		id ciObj = rw_srp_header_value(hdrs, @"X-MMe-Client-Info");
-		NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
-		NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
-		[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
-	}
+	id ciObj = rw_srp_header_value(hdrs, @"X-MMe-Client-Info");
+	NSString *origCi = [ciObj isKindOfClass:[NSString class]] ? (NSString *)ciObj : nil;
+	NSString *pairedCi = rw_gsa_pair_client_info_preserving_app(origCi);
+	[mreq setValue:pairedCi forHTTPHeaderField:@"X-MMe-Client-Info"];
 	[mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
 	if (rw_srp_header_value(hdrs, @"Device-UDID") != nil) {
 		[mreq setValue:devId forHTTPHeaderField:@"Device-UDID"];
@@ -8772,6 +8746,15 @@ static void (*orig_mb_prebuddy_update_fu)(id, SEL) = NULL;
 static void (*orig_mb_prebuddy_mgr_cancel)(id, SEL) = NULL;
 static void (*orig_mb_prebuddy_mgr_update)(id, SEL) = NULL;
 static id (*orig_mb_conn_send_sync)(id, SEL, id, NSError *__autoreleasing *) = NULL;
+static id (*orig_mb_mgr_restore_state)(id, SEL) = NULL;
+static id (*orig_mb_mgr_restore_state_err)(id, SEL, NSError *__autoreleasing *) = NULL;
+static id (*orig_mb_mgr_backup_state)(id, SEL) = NULL;
+static id (*orig_mb_mgr_backup_state_err)(id, SEL, NSError *__autoreleasing *) = NULL;
+static BOOL (*orig_mb_mgr_is_backup_enabled)(id, SEL) = NULL;
+static id (*orig_mb_mgr_date_last_backup)(id, SEL) = NULL;
+static id (*orig_mb_mgr_date_last_backup_err)(id, SEL, NSError *__autoreleasing *) = NULL;
+static void (*orig_mb_mgr_fetch_restore_complete)(id, SEL, void (^)(BOOL, NSError *)) = NULL;
+static uint32_t g_mb_mgr_idle_log_cnt = 0u;
 static volatile int g_acd_mb_done = 0;
 static volatile uint32_t g_mb_skip_log_cnt = 0u;
 static void (*orig_ak_res_delegate_sign_req)(id, SEL, id) = NULL;
@@ -9114,27 +9097,50 @@ static id
 hook_nsxml_init_data(__attribute__((ns_consumed)) id self, SEL _cmd, id dataObj)
 {
 	if (g_is_preferences && [dataObj isKindOfClass:[NSData class]] &&
-	    ((NSData *)dataObj).length >= 16384UL &&
-	    __atomic_fetch_add(&g_nsxml_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+	    ((NSData *)dataObj).length >= 8192UL &&
+	    __atomic_fetch_add(&g_nsxml_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
 		unsigned long dlen = (unsigned long)((NSData *)dataObj).length;
 		const uint8_t *b = (const uint8_t *)((NSData *)dataObj).bytes;
-		char head[97];
-		size_t hi = 0u;
-		size_t scan = dlen < 320UL ? (size_t)dlen : 320u;
-		bool inTag = false;
-		bool inQuote = false;
-		for (size_t i = 0u; i < scan && hi < 96u; i++) {
+		unsigned long lines = 1UL;
+		for (size_t i = 0u; i < (size_t)dlen; i++) {
+			if (b[i] == '\n') lines++;
+		}
+		char head[81], tail[81];
+		size_t hi = 0u, ti = 0u;
+		size_t hscan = dlen < 1024UL ? (size_t)dlen : 1024u;
+		bool inTag = false, inName = false;
+		for (size_t i = 0u; i < hscan && hi < 78u; i++) {
 			uint8_t c = b[i];
-			if (c == '<') { inTag = true; inQuote = false; head[hi++] = '<'; }
-			else if (c == '>') { inTag = false; inQuote = false; head[hi++] = '>'; }
-			else if (inTag && (c == '"' || c == '\'')) { inQuote = !inQuote; head[hi++] = '"'; }
-			else if (inTag && !inQuote && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			    (c >= '0' && c <= '9') || c == '/' || c == '!' || c == '?' || c == '-' || c == '_' || c == '=' || c == ' ')) {
-				head[hi++] = (char)c;
+			if (c == '<') { inTag = true; inName = true; head[hi++] = '<'; }
+			else if (c == '>') { if (inTag) { head[hi++] = '>'; } inTag = false; inName = false; }
+			else if (inTag && inName) {
+				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				    (c >= '0' && c <= '9') || c == '/' || c == '!' || c == '?' || c == '-' || c == '_') {
+					head[hi++] = (char)c;
+				} else {
+					inName = false;
+				}
 			}
 		}
 		head[hi] = '\0';
-		rw_log("nezha_store27[Preferences]: NSXMLParser big-doc len=%lu tags=%.96s\n", dlen, head);
+		size_t tstart = dlen > 1024UL ? (size_t)(dlen - 1024UL) : 0u;
+		inTag = false; inName = false;
+		for (size_t i = tstart; i < (size_t)dlen && ti < 78u; i++) {
+			uint8_t c = b[i];
+			if (c == '<') { inTag = true; inName = true; tail[ti++] = '<'; }
+			else if (c == '>') { if (inTag) { tail[ti++] = '>'; } inTag = false; inName = false; }
+			else if (inTag && inName) {
+				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				    (c >= '0' && c <= '9') || c == '/' || c == '!' || c == '?' || c == '-' || c == '_') {
+					tail[ti++] = (char)c;
+				} else {
+					inName = false;
+				}
+			}
+		}
+		tail[ti] = '\0';
+		rw_log("nezha_store27[Preferences]: NSXMLParser big-doc len=%lu lines=%lu head=%.80s tail=%.80s\n",
+		    dlen, lines, head, tail);
 	}
 	return orig_nsxml_init_data != NULL ? orig_nsxml_init_data(self, _cmd, dataObj) : nil;
 }
@@ -9187,14 +9193,119 @@ hook_mb_prebuddy_mgr_update(id self, SEL _cmd)
 }
 
 static id
+rw_mb_make_idle_state_info(void)
+{
+	Class stCls = objc_getClass("MBStateInfo");
+	SEL stSel = sel_registerName("initWithState:progress:estimatedTimeRemaining:error:errors:");
+	if (stCls == Nil) {
+		return nil;
+	}
+	Method m = class_getInstanceMethod(stCls, stSel);
+	if (m == NULL || method_getNumberOfArguments(m) != 7) {
+		return nil;
+	}
+	typedef id (*rw_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
+	typedef id (*rw_mb_state_init_fn_t)(__attribute__((ns_consumed)) id, SEL, int, float, NSUInteger, id, id) __attribute__((ns_returns_retained));
+	id allocObj = ((rw_alloc_fn_t)objc_msgSend)(stCls, sel_registerName("alloc"));
+	if (allocObj == nil) {
+		return nil;
+	}
+	return ((rw_mb_state_init_fn_t)objc_msgSend)(allocObj, stSel, 0, 0.0f, (NSUInteger)0, nil, nil);
+}
+
+static id
+hook_mb_mgr_restore_state(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	if (__atomic_fetch_add(&g_mb_mgr_idle_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("nezha_store27[%s]: MBManager restoreState -> idle(0) (0ms)\n", g_proc);
+	}
+	return rw_mb_make_idle_state_info();
+}
+
+static id
+hook_mb_mgr_restore_state_err(id self, SEL _cmd, NSError *__autoreleasing *errOut)
+{
+	(void)self; (void)_cmd;
+	if (errOut != NULL) {
+		*errOut = nil;
+	}
+	if (__atomic_fetch_add(&g_mb_mgr_idle_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("nezha_store27[%s]: MBManager restoreStateWithError -> idle(0) (0ms)\n", g_proc);
+	}
+	return rw_mb_make_idle_state_info();
+}
+
+static id
+hook_mb_mgr_backup_state(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return rw_mb_make_idle_state_info();
+}
+
+static id
+hook_mb_mgr_backup_state_err(id self, SEL _cmd, NSError *__autoreleasing *errOut)
+{
+	(void)self; (void)_cmd;
+	if (errOut != NULL) {
+		*errOut = nil;
+	}
+	return rw_mb_make_idle_state_info();
+}
+
+static BOOL
+hook_mb_mgr_is_backup_enabled(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return NO;
+}
+
+static id
+hook_mb_mgr_date_last_backup(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return nil;
+}
+
+static id
+hook_mb_mgr_date_last_backup_err(id self, SEL _cmd, NSError *__autoreleasing *errOut)
+{
+	(void)self; (void)_cmd;
+	if (errOut != NULL) {
+		*errOut = nil;
+	}
+	return nil;
+}
+
+static void
+hook_mb_mgr_fetch_restore_complete(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	(void)self; (void)_cmd;
+	if (__atomic_fetch_add(&g_mb_mgr_idle_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("nezha_store27[%s]: MBManager fetchiCloudRestoreIsComplete -> YES (0ms)\n", g_proc);
+	}
+	if (completion != NULL) {
+		completion(YES, nil);
+	}
+}
+
+static id
 hook_mb_conn_send_sync(id self, SEL _cmd, id msg, NSError *__autoreleasing *errOut)
 {
-	(void)self; (void)_cmd; (void)msg;
+	(void)self; (void)_cmd;
+	const char *mname = "(unknown)";
+	if ([msg respondsToSelector:sel_registerName("name")]) {
+		id nm = ((id (*)(id, SEL))objc_msgSend)(msg, sel_registerName("name"));
+		if ([nm isKindOfClass:[NSString class]]) {
+			mname = [(NSString *)nm UTF8String] ?: "(unknown)";
+		}
+	}
 	if (errOut != NULL) {
 		*errOut = [NSError errorWithDomain:@"MBErrorDomain" code:20 userInfo:nil];
 	}
-	if (__atomic_fetch_add(&g_mb_skip_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
-		rw_log("nezha_store27[%s]: MBConnection sendMessageWithReplyAndSync -> MBErrorDomain:20 (0ms fast-fail backupd)\n", g_proc);
+	if (__atomic_fetch_add(&g_mb_skip_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		rw_log("nezha_store27[%s]: MBConnection sendMessageWithReplyAndSync msg=%s -> MBErrorDomain:20 (0ms)\n",
+		    g_proc, mname);
 	}
 	return nil;
 }
@@ -9571,6 +9682,45 @@ install_anisette_hooks(void)
 		if (pmcnt > 0) {
 			done_mb_prebuddy_mgr = true;
 			rw_log("nezha_store27[%s]: MBPrebuddyManager 0ms backupd guard armed (%d)\n", g_proc, pmcnt);
+		}
+	}
+	static bool done_mb_mgr = false;
+	if (rw_proc_wants_aa_hooks(g_proc) && !done_mb_mgr &&
+	    (objc_getClass("MBManagerClient") != Nil || objc_getClass("MBManager") != Nil)) {
+		const char *mbMgrClasses[2] = { "MBManagerClient", "MBManager" };
+		struct {
+			const char *sel;
+			unsigned int nargs;
+			IMP hook;
+			IMP *orig;
+		} mbSpecs[] = {
+			{ "restoreState", 2u, (IMP)hook_mb_mgr_restore_state, (IMP *)&orig_mb_mgr_restore_state },
+			{ "restoreStateWithError:", 3u, (IMP)hook_mb_mgr_restore_state_err, (IMP *)&orig_mb_mgr_restore_state_err },
+			{ "backupState", 2u, (IMP)hook_mb_mgr_backup_state, (IMP *)&orig_mb_mgr_backup_state },
+			{ "backupStateWithError:", 3u, (IMP)hook_mb_mgr_backup_state_err, (IMP *)&orig_mb_mgr_backup_state_err },
+			{ "isBackupEnabled", 2u, (IMP)hook_mb_mgr_is_backup_enabled, (IMP *)&orig_mb_mgr_is_backup_enabled },
+			{ "dateOfLastBackup", 2u, (IMP)hook_mb_mgr_date_last_backup, (IMP *)&orig_mb_mgr_date_last_backup },
+			{ "dateOfLastBackupWithError:", 3u, (IMP)hook_mb_mgr_date_last_backup_err, (IMP *)&orig_mb_mgr_date_last_backup_err },
+			{ "fetchiCloudRestoreIsCompleteWithCompletion:", 3u, (IMP)hook_mb_mgr_fetch_restore_complete, (IMP *)&orig_mb_mgr_fetch_restore_complete },
+		};
+		int mgrArmed = 0;
+		for (size_t ci = 0u; ci < 2u; ci++) {
+			Class cls = objc_getClass(mbMgrClasses[ci]);
+			if (cls == Nil) continue;
+			for (size_t si = 0u; si < sizeof(mbSpecs) / sizeof(mbSpecs[0]); si++) {
+				Method m = class_getInstanceMethod(cls, sel_registerName(mbSpecs[si].sel));
+				if (m != NULL && method_getNumberOfArguments(m) == mbSpecs[si].nargs &&
+				    method_getImplementation(m) != mbSpecs[si].hook) {
+					if (rw_hook_method(mbMgrClasses[ci], mbSpecs[si].sel, false,
+					        mbSpecs[si].hook, mbSpecs[si].orig)) {
+						mgrArmed++;
+					}
+				}
+			}
+		}
+		if (mgrArmed > 0) {
+			done_mb_mgr = true;
+			rw_log("nezha_store27[%s]: MBManager idle-state guard armed (%d)\n", g_proc, mgrArmed);
 		}
 	}
 	static bool done_mb_conn = false;

@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth021 fix-backupd-356s+ind-770s+iOS-RemoteUI-manage Mac CI
+name: nezha iPhone27 Store27 auth022 fix-signout-MBStateInfo-idle+manage-Mac-XML-diag Mac CI
 on:
   push:
-    branches: [codex/ios27-store-auth021-fix-backupd-ind-manage-ci-20261214]
+    branches: [codex/ios27-store-auth022-fix-signout-mbstate-manage-diag-ci-20261214]
   workflow_dispatch:
 permissions:
   contents: read

@@ -452,9 +452,9 @@ int main(void) {
         NSDictionary *akOut1 = rw_gsa_pair_appleid_session_headers(origAdd, uManage);
         NSDictionary *akOut2 = rw_gsa_pair_appleid_session_headers(origAdd, uSec);
         NSDictionary *akOut3 = rw_gsa_pair_appleid_session_headers(origAdd, uCkCn);
-        check([akOut1[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "manage preserves iOS Client-Info for iOS RemoteUI XML");
+        check([akOut1[@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "manage paired to Mac");
         check([akOut1[@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "manage devId still paired to 36-char ADI");
-        check([akOut2[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "security preserves iOS Client-Info for iOS RemoteUI XML");
+        check([akOut2[@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "security paired to Mac");
         check([akOut2[@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "security devId paired to 36-char ADI");
         check([akOut3[@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "gateway.icloud.com.cn paired to Mac");
         passed("ak_session_pairs_manage_security_and_cn_cloudkit");
