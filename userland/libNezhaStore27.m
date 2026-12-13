@@ -183,7 +183,13 @@ rw_proc_is_icloud_daemon(const char *proc)
 	    strcmp(proc, "bird") == 0 ||
 	    strcmp(proc, "dataaccessd") == 0 ||
 	    strcmp(proc, "familycircled") == 0 ||
-	    strcmp(proc, "cloudphotod") == 0;
+	    strcmp(proc, "cloudphotod") == 0 ||
+	    strcmp(proc, "com.apple.sbd") == 0 ||
+	    strcmp(proc, "featureaccessd") == 0 ||
+	    strcmp(proc, "findmylocated") == 0 ||
+	    strcmp(proc, "fmflocatord") == 0 ||
+	    strcmp(proc, "maild") == 0 ||
+	    strcmp(proc, "sharingd") == 0;
 }
 
 static inline bool
@@ -7299,7 +7305,13 @@ rw_gsa_is_icloud_setup_host(NSURL *url)
 	return [lower isEqualToString:@"icloud.com"] ||
 	    [lower hasSuffix:@".icloud.com"] ||
 	    [lower isEqualToString:@"icloud.com.cn"] ||
-	    [lower hasSuffix:@".icloud.com.cn"];
+	    [lower hasSuffix:@".icloud.com.cn"] ||
+	    [lower isEqualToString:@"icloud-content.com"] ||
+	    [lower hasSuffix:@".icloud-content.com"] ||
+	    [lower isEqualToString:@"me.com"] ||
+	    [lower hasSuffix:@".me.com"] ||
+	    [lower isEqualToString:@"apple-cloudkit.com"] ||
+	    [lower hasSuffix:@".apple-cloudkit.com"];
 }
 
 static NSString *
@@ -7332,7 +7344,18 @@ rw_gsa_should_pair_identity(NSURL *url, BOOL isAkd)
 	if (isAkd) {
 		return YES;
 	}
-	return rw_gsa_is_gsa_host(url) || rw_gsa_is_icloud_setup_host(url);
+	if (rw_gsa_is_gsa_host(url) || rw_gsa_is_icloud_setup_host(url)) {
+		return YES;
+	}
+	if (g_is_icloud_daemon && [url isKindOfClass:[NSURL class]] && [url.host isKindOfClass:[NSString class]]) {
+		NSString *lower = [url.host lowercaseString];
+		if (([lower isEqualToString:@"apple.com"] || [lower hasSuffix:@".apple.com"]) &&
+		    ![lower isEqualToString:@"itunes.apple.com"] &&
+		    ![lower hasSuffix:@".itunes.apple.com"]) {
+			return YES;
+		}
+	}
+	return NO;
 }
 
 static NSString *
@@ -9488,6 +9511,165 @@ hook_nsurlconn_init_req_del_start(__attribute__((ns_consumed)) id self, SEL _cmd
 	return orig_nsurlconn_init_req_del_start != NULL ? orig_nsurlconn_init_req_del_start(self, _cmd, paired, del, startNow) : nil;
 }
 
+typedef void (*rw_aida_svc_fn_t)(id, SEL, id, id, void (^)(BOOL, NSError *));
+typedef void (*rw_aida_svcs_fn_t)(id, SEL, id, id, id);
+typedef void (*rw_aida_all_fn_t)(id, SEL, id, id);
+static rw_aida_svc_fn_t orig_aida_signin_service = NULL;
+static rw_aida_svc_fn_t orig_aida_signout_service = NULL;
+static rw_aida_svcs_fn_t orig_aida_signin_services = NULL;
+static rw_aida_svcs_fn_t orig_aida_signout_services = NULL;
+static rw_aida_all_fn_t orig_aida_signout_all = NULL;
+
+static void
+rw_aida_format_services(id servicesObj, char *buf, size_t bufsz)
+{
+	size_t pos = 0u;
+	if (bufsz == 0u) return;
+	buf[0] = '\0';
+	if ([servicesObj isKindOfClass:[NSArray class]]) {
+		for (id item in (NSArray *)servicesObj) {
+			const char *s = [item isKindOfClass:[NSString class]] ? [(NSString *)item UTF8String] : "?";
+			int n = snprintf(buf + pos, bufsz - pos, "%s%s", pos > 0u ? "," : "", s ? s : "?");
+			if (n <= 0 || (size_t)n >= bufsz - pos) break;
+			pos += (size_t)n;
+		}
+	} else if ([servicesObj isKindOfClass:[NSSet class]]) {
+		for (id item in (NSSet *)servicesObj) {
+			const char *s = [item isKindOfClass:[NSString class]] ? [(NSString *)item UTF8String] : "?";
+			int n = snprintf(buf + pos, bufsz - pos, "%s%s", pos > 0u ? "," : "", s ? s : "?");
+			if (n <= 0 || (size_t)n >= bufsz - pos) break;
+			pos += (size_t)n;
+		}
+	} else {
+		strlcpy(buf, "(none)", bufsz);
+	}
+}
+
+static void
+hook_aida_signin_service(id self, SEL _cmd, id service, id context, void (^completion)(BOOL, NSError *))
+{
+	NSString *svcCopy = [service isKindOfClass:[NSString class]] ? [(NSString *)service copy] : @"(non-string)";
+	int64_t t0 = rw_monotonic_ms();
+	rw_log("nezha_store27[Preferences]: AIDA signInService ENTER service=%s\n", svcCopy.UTF8String);
+	if (orig_aida_signin_service == NULL) {
+		if (completion != nil) completion(NO, nil);
+		return;
+	}
+	if (completion == nil) {
+		orig_aida_signin_service(self, _cmd, service, context, nil);
+		return;
+	}
+	BOOL isCloud = [svcCopy isEqualToString:@"com.apple.AppleID.Service.Cloud"];
+	BOOL isGameCenter = [svcCopy isEqualToString:@"com.apple.AppleID.Service.GameCenter"];
+	void (^origComp)(BOOL, NSError *) = [completion copy];
+	__block volatile int fired = 0;
+	void (^wrapped)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+		int64_t dt = rw_monotonic_ms() - t0;
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) != 0) {
+			rw_log("nezha_store27[Preferences]: AIDA signInService LATE-DONE service=%s ok=%d elapsed=%lldms (ignored)\n",
+			    svcCopy.UTF8String, (int)ok, (long long)dt);
+			return;
+		}
+		rw_log("nezha_store27[Preferences]: AIDA signInService DONE service=%s ok=%d err=%s/%ld elapsed=%lldms\n",
+		    svcCopy.UTF8String, (int)ok,
+		    (err != nil && err.domain != nil) ? err.domain.UTF8String : "none",
+		    err != nil ? (long)err.code : 0L,
+		    (long long)dt);
+		origComp(ok, err);
+	};
+	if (!isCloud) {
+		int64_t timeoutSec = isGameCenter ? 5LL : 10LL;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeoutSec * (int64_t)NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+				int64_t dt = rw_monotonic_ms() - t0;
+				rw_log("nezha_store27[Preferences]: AIDA signInService WATCHDOG FIRED service=%s elapsed=%lldms -> completing(NO, nil)\n",
+				    svcCopy.UTF8String, (long long)dt);
+				origComp(NO, nil);
+			}
+		});
+	}
+	orig_aida_signin_service(self, _cmd, service, context, wrapped);
+}
+
+static void
+hook_aida_signout_service(id self, SEL _cmd, id service, id context, void (^completion)(BOOL, NSError *))
+{
+	NSString *svcCopy = [service isKindOfClass:[NSString class]] ? [(NSString *)service copy] : @"(non-string)";
+	int64_t t0 = rw_monotonic_ms();
+	rw_log("nezha_store27[Preferences]: AIDA signOutService ENTER service=%s\n", svcCopy.UTF8String);
+	if (orig_aida_signout_service == NULL) {
+		if (completion != nil) completion(YES, nil);
+		return;
+	}
+	if (completion == nil) {
+		orig_aida_signout_service(self, _cmd, service, context, nil);
+		return;
+	}
+	BOOL isCloud = [svcCopy isEqualToString:@"com.apple.AppleID.Service.Cloud"];
+	BOOL isGameCenter = [svcCopy isEqualToString:@"com.apple.AppleID.Service.GameCenter"];
+	void (^origComp)(BOOL, NSError *) = [completion copy];
+	__block volatile int fired = 0;
+	void (^wrapped)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+		int64_t dt = rw_monotonic_ms() - t0;
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) != 0) {
+			rw_log("nezha_store27[Preferences]: AIDA signOutService LATE-DONE service=%s ok=%d elapsed=%lldms (ignored)\n",
+			    svcCopy.UTF8String, (int)ok, (long long)dt);
+			return;
+		}
+		rw_log("nezha_store27[Preferences]: AIDA signOutService DONE service=%s ok=%d err=%s/%ld elapsed=%lldms\n",
+		    svcCopy.UTF8String, (int)ok,
+		    (err != nil && err.domain != nil) ? err.domain.UTF8String : "none",
+		    err != nil ? (long)err.code : 0L,
+		    (long long)dt);
+		origComp(ok, err);
+	};
+	if (!isCloud) {
+		int64_t timeoutSec = isGameCenter ? 5LL : 8LL;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeoutSec * (int64_t)NSEC_PER_SEC),
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+				int64_t dt = rw_monotonic_ms() - t0;
+				rw_log("nezha_store27[Preferences]: AIDA signOutService WATCHDOG FIRED service=%s elapsed=%lldms -> completing(YES, nil)\n",
+				    svcCopy.UTF8String, (long long)dt);
+				origComp(YES, nil);
+			}
+		});
+	}
+	orig_aida_signout_service(self, _cmd, service, context, wrapped);
+}
+
+static void
+hook_aida_signin_services(id self, SEL _cmd, id services, id context, id completion)
+{
+	char sbuf[320];
+	rw_aida_format_services(services, sbuf, sizeof(sbuf));
+	rw_log("nezha_store27[Preferences]: AIDA signInToServices ENTER services=[%s]\n", sbuf);
+	if (orig_aida_signin_services != NULL) {
+		orig_aida_signin_services(self, _cmd, services, context, completion);
+	}
+}
+
+static void
+hook_aida_signout_services(id self, SEL _cmd, id services, id context, id completion)
+{
+	char sbuf[320];
+	rw_aida_format_services(services, sbuf, sizeof(sbuf));
+	rw_log("nezha_store27[Preferences]: AIDA signOutOfServices ENTER services=[%s]\n", sbuf);
+	if (orig_aida_signout_services != NULL) {
+		orig_aida_signout_services(self, _cmd, services, context, completion);
+	}
+}
+
+static void
+hook_aida_signout_all(id self, SEL _cmd, id context, id completion)
+{
+	rw_log("nezha_store27[Preferences]: AIDA signOutOfAllServices ENTER\n");
+	if (orig_aida_signout_all != NULL) {
+		orig_aida_signout_all(self, _cmd, context, completion);
+	}
+}
+
 static volatile int g_passd_all_done = 0;
 static volatile int g_pref_all_done = 0;
 static volatile int g_akd_all_done = 0;
@@ -9714,6 +9896,24 @@ install_anisette_hooks(void)
 		        (IMP)hook_nsxml_init_data, (IMP *)&orig_nsxml_init_data)) {
 			done_nsxml_diag = true;
 			rw_log("nezha_store27[Preferences]: NSXMLParser big-doc non-PII diag armed\n");
+		}
+	}
+	static bool done_aida_mgr = false;
+	if (g_is_preferences && !done_aida_mgr && objc_getClass("AIDAServiceOwnersManager") != Nil) {
+		int aidacnt = 0;
+		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:", false,
+		    (IMP)hook_aida_signin_service, (IMP *)&orig_aida_signin_service) ? 1 : 0;
+		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signOutService:withContext:completion:", false,
+		    (IMP)hook_aida_signout_service, (IMP *)&orig_aida_signout_service) ? 1 : 0;
+		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signInToServices:usingContext:completion:", false,
+		    (IMP)hook_aida_signin_services, (IMP *)&orig_aida_signin_services) ? 1 : 0;
+		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signOutOfServices:usingContext:completion:", false,
+		    (IMP)hook_aida_signout_services, (IMP *)&orig_aida_signout_services) ? 1 : 0;
+		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signOutOfAllServicesUsingContext:completion:", false,
+		    (IMP)hook_aida_signout_all, (IMP *)&orig_aida_signout_all) ? 1 : 0;
+		if (aidacnt > 0) {
+			done_aida_mgr = true;
+			rw_log("nezha_store27[Preferences]: AIDAServiceOwnersManager secondary-service watchdog+trace armed (%d)\n", aidacnt);
 		}
 	}
 	static bool done_mb_prebuddy = false;
@@ -9955,7 +10155,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_apc && done_req_ani && done_req_gsa_hdrs) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {

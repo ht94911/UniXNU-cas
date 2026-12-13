@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth023 MBXPCClient-signout+RUIWebView-HTML5+iCloud-sync Mac CI
+name: nezha iPhone27 Store27 auth024 AIDA-spinner-watchdog+sbd-PCS-sync Mac CI
 on:
   push:
-    branches: [codex/ios27-store-auth023-mbxpcclient-ruiwebview-sync-ci-20261214]
+    branches: [codex/ios27-store-auth024-spinner-sbd-ci-20261214]
   workflow_dispatch:
 permissions:
   contents: read
