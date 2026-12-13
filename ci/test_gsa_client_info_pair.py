@@ -401,6 +401,60 @@ int main(void) {
         check([untouchedNoAdi[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "missing ADI keeps addHdrs untouched");
         passed("aa_session_context_excludes_itunes_and_loopback_and_missing_adi");
 
+        /* Case 14: iCloudHome (ACSEFoundation), CloudKit gateway, CN iCloud, and account.apple.com outgoing pairing */
+        reset_state();
+        seed_local_adi(ADI_UUID);
+        NSURL *uAcse = [NSURL URLWithString:@"https://p35-acsegateway.icloud.com/v1/home"];
+        NSURL *uCk = [NSURL URLWithString:@"https://gateway.icloud.com/ckdatabase/api/client/record/fetch"];
+        NSURL *uCkCn = [NSURL URLWithString:@"https://gateway.icloud.com.cn/ckdatabase/api/client/record/fetch"];
+        NSURL *uAcct = [NSURL URLWithString:@"https://account.apple.com/account/manage"];
+        check(rw_gsa_should_pair_identity(uAcse, NO), "p35-acsegateway.icloud.com pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uCk, NO), "gateway.icloud.com pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uCkCn, NO), "gateway.icloud.com.cn pairs for non-akd");
+        check(rw_gsa_should_pair_identity(uAcct, NO), "account.apple.com pairs for non-akd");
+        NSMutableURLRequest *acseReq = [NSMutableURLRequest requestWithURL:uAcse];
+        acseReq.HTTPMethod = @"POST";
+        acseReq.HTTPBody = [@"{\"home\":1}" dataUsingEncoding:NSUTF8StringEncoding];
+        [acseReq setValue:@"<iPhone14,4> <iPhone OS;27.0.1;24A446> <com.apple.ACSEFoundation/1.0 (com.apple.Preferences/1)>" forHTTPHeaderField:@"X-MMe-Client-Info"];
+        [acseReq setValue:@"00008110-001122334455667E" forHTTPHeaderField:@"X-Mme-Device-Id"];
+        [acseReq setValue:@"gs-tok-xyz" forHTTPHeaderField:@"X-Apple-GS-Token"];
+        [acseReq setValue:@"MID" forHTTPHeaderField:@"X-Apple-I-MD-M"];
+        NSURLRequest *acsePaired = rw_gsa_pair_outgoing_icloud_request(acseReq);
+        check([acsePaired.HTTPMethod isEqualToString:@"POST"], "outgoing pair preserves HTTPMethod");
+        check(acsePaired.HTTPBody.length == acseReq.HTTPBody.length, "outgoing pair preserves HTTPBody");
+        check([[acsePaired valueForHTTPHeaderField:@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "ACSE outgoing X-MMe-Client-Info paired to Mac");
+        check([[acsePaired valueForHTTPHeaderField:@"X-MMe-Client-Info"] containsString:@"com.apple.ACSEFoundation/1.0"], "ACSE outgoing preserves app suffix");
+        check([[acsePaired valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "ACSE outgoing X-Mme-Device-Id paired to 36-char ADI UUID");
+        check([[acsePaired valueForHTTPHeaderField:@"X-Apple-GS-Token"] isEqualToString:@"gs-tok-xyz"], "ACSE outgoing preserves X-Apple-GS-Token");
+        passed("outgoing_icloud_request_pairs_acse_cloudkit_cn_account");
+
+        /* Case 15: Outgoing pairing ignores unauthenticated icloud requests, itunes.apple.com, loopback, and missing ADI */
+        NSURLRequest *plainIcloud = [NSURLRequest requestWithURL:uCk];
+        check(rw_gsa_pair_outgoing_icloud_request(plainIcloud) == plainIcloud, "unauthenticated icloud request stays untouched");
+        NSMutableURLRequest *buyReq = [NSMutableURLRequest requestWithURL:uBuy];
+        [buyReq setValue:aaIosCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+        [buyReq setValue:@"MID" forHTTPHeaderField:@"X-Apple-I-MD-M"];
+        check(rw_gsa_pair_outgoing_icloud_request(buyReq) == buyReq, "buy.itunes.apple.com outgoing request stays untouched");
+        NSMutableURLRequest *loopReq = [NSMutableURLRequest requestWithURL:uLoop];
+        [loopReq setValue:aaIosCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+        check(rw_gsa_pair_outgoing_icloud_request(loopReq) == loopReq, "loopback outgoing request stays untouched");
+        reset_state();
+        check(rw_gsa_pair_outgoing_icloud_request(acseReq) == acseReq, "missing ADI leaves outgoing request untouched");
+        passed("outgoing_icloud_request_negative_controls");
+
+        /* Case 16: AKAppleIDSession getAppleIDRequestOrHeaders pairing on Personal Info / Security & CloudKit CN */
+        reset_state();
+        seed_local_adi(ADI_UUID);
+        NSURL *uManage = [NSURL URLWithString:@"https://gsa.apple.com/appleid/settings/account/manage"];
+        NSURL *uSec = [NSURL URLWithString:@"https://gsa.apple.com/appleid/settings/account/manage/security"];
+        NSDictionary *akOut1 = rw_gsa_pair_appleid_session_headers(origAdd, uManage);
+        NSDictionary *akOut2 = rw_gsa_pair_appleid_session_headers(origAdd, uSec);
+        NSDictionary *akOut3 = rw_gsa_pair_appleid_session_headers(origAdd, uCkCn);
+        check([akOut1[@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "manage paired to Mac");
+        check([akOut2[@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "security devId paired to 36-char ADI");
+        check([akOut3[@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "gateway.icloud.com.cn paired to Mac");
+        passed("ak_session_pairs_manage_security_and_cn_cloudkit");
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -444,7 +498,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 13
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 16
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

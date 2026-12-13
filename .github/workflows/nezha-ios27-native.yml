@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth017 AAURLSessionContext and AKAppleIDSession Mac CI pairing
+name: nezha iPhone27 Store27 auth018 iCloud/ACSE/AKAppleIDSession/accountsd-NAC Mac CI pairing
 on:
   push:
-    branches: [codex/ios27-store-auth017-aa-session-ci-20261213]
+    branches: [codex/ios27-store-auth018-icloud-full-ci-20261213]
   workflow_dispatch:
 permissions:
   contents: read
