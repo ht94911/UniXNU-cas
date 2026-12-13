@@ -1624,7 +1624,7 @@
     "source/device/patches/xnu-12377/nezha-wifi-addon-truncate.patch": "c3b980c547fbc138ac7aedfd735d350cfef85d2a32ff78ec7bef894c4068ce63",
     "source/device/patches/xnu-12377/nezha-wifi-kernel-events.patch": "967cf792a5202711d0063463fe08bda58c554621b690b87f66904c18f81d057f",
     "source/device/patches/xnu-12377/nezha-wifi-mmio-recovery.patch": "89642756f4fe3179d44f076fbfd4786d21d0089ec7786943cb717b3eb78ecbe1",
-    "source/device/patches/xnu-12377/series": "a7c4ae008bb9f3ca34d605ca398f76d9e702ba7fe21d5ecb06549b0d99ba2e74",
+    "source/device/patches/xnu-12377/series": "85f719c9e786930438646997b9d7a7fdfbc1d30896b0a6e76c705c0dee67db8f",
     "source/device/patches/xnu-12377/source-storage-runtime.patch": "25c377c60db417b15fcc137acf380f0319cbff9d5ba012af1907f3485602b584",
     "source/device/patches/xnu-12377/vmwait-dyld-pager-source-release.patch": "916c930f4b6b2e7515329bafc8d2ab52ba014d4dacbc8c706e8cc5d603ff5a32",
     "source/device/patches/xnu-12377/vmwait-shared-region-source-release.patch": "892db3781f37ca6e22d6231d6ad8dbc51cad97db2a29ad895b4f440aa56c639f",
@@ -1642,6 +1642,7 @@
     "source/device/patches/xnu-12377/zzzzz-nezha-owner-data-console.patch": "cb29cedb0b5f7d388fcdff028140c6973628d65ea108d7796e23dcb956542828",
     "source/device/patches/xnu-12377/zzzzz-nezha-owner-data-ready.patch": "306414945401c128472d3b0acddd03c88bec57ec47d6988660173d0b432c3e4b",
     "source/device/patches/xnu-12377/zzzzzz-nezha-adreno840-start.patch": "d32bb0d5e678e5773786dcce90467e0258d844550b418b438e1548fb32392f79",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-app-model-spoof.patch": "a76ee161cd22a54ece79d6ef79946f43134337b082e1843a9d1e3b30cc870071",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-client-observer.patch": "619b5005bc0ea1bdbcfe15f8ff91c4c103362cad9001cec73340e4b568578f4b",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-dyld-policy.patch": "f8d0d761fd5601aa0b0f7ab0059ff81f8657b5a5fc9917a3af11447a80043ae6",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-exit-reason.patch": "90ae81b9f1fd9236ffdc03ba6128ec908ec5a225c58075a28097f8ead056060c",
@@ -1654,6 +1655,7 @@
     "source/device/patches/xnu-12377/zzzzzz-nezha-input-chain-trace.patch": "4f19ecf52c9dddd68859b4abd74bb0a00fcf4688a73adf5dccf52a2e6c0c4fc9",
     "source/device/patches/xnu-12377/zzzzzz-nezha-kernel-class-lock-order.patch": "cd90c61d6838f4e6a7248da81b6180f14db03d00f2f7a64f4bbe4034c0aa8dcb",
     "source/device/patches/xnu-12377/zzzzzz-nezha-sigp-startup-order.patch": "18275910b909d187e459c68f5d937cc09bc01923180141dc155aa7f4ff14aaf9",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "72cd30af1422bc19466e0276ae6d684aa0608aff4d9972043e09c5dbde6532d2",
     "source/device/patches/xnu-12377/zzzzzz-nezha-trim-dev-tests.patch": "fefac5cad2f4cec0e36716691ef72c96865177094e224d2c2d210f38ed1ce07d",
     "source/device/patches/xnu-12377/zzzzzz-nezha-unified-addons.patch": "92e1b0ea020ce3ae629308a9f341e3b739fc320ca5d10c91153a7ee15d6beb89",
     "source/device/patches/xnu-12377/zzzzzz-nezha-unified-device-access.patch": "5403b6cc60f1bfe91c0aa39e389d801fa7d61e746f3ad6496247cac80f4651c8",
@@ -1904,8 +1906,7 @@
     "source/software-aes/OriginalAESABI.h": "80ff874a6556d6908826e74622e449fb82eb217e99bd4384418fe08e06c95e2f",
     "source/software-aes/README.md": "fb6af9b196316b4a39aa504e3ff92ebbaa7b6a0bb005c35f27bc360490dd52a4",
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
-    "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-store27-injection.patch": "72cd30af1422bc19466e0276ae6d684aa0608aff4d9972043e09c5dbde6532d2"
+    "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4"
   },
   "framework": {
     "ci_gitlink_override": {
