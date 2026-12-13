@@ -350,6 +350,57 @@ int main(void) {
         check([[aaBuy valueForHTTPHeaderField:@"X-Mme-Device-Id"] isEqualToString:IOS_UDID], "AA helper ignores buy deviceId");
         passed("appleaccount_photo_and_non_icloud_exclusion");
 
+        /* Case 11: AAURLSessionContext / AKAppleIDSession addHdrs overrides iPhone CI back to Mac26 on setup.icloud.com */
+        reset_state();
+        g_is_akd = false;
+        strlcpy(g_proc, "Preferences", sizeof(g_proc));
+        seed_local_adi(ADI_UUID);
+        NSDictionary *origAdd = @{
+            @"X-Apple-I-MD-M": @"synthetic-mid-80",
+            @"X-Apple-I-MD": @"synthetic-otp-40",
+            @"X-Apple-I-MD-LU": @"synthetic-lu-64",
+            @"X-Apple-I-MD-RINFO": @"50660608",
+            @"X-MMe-Client-Info": aaIosCi,
+        };
+        NSDictionary *pairedAdd = rw_gsa_pair_appleid_session_headers(origAdd, [NSURL URLWithString:@"https://setup.icloud.com/setup/account/getPhoto"]);
+        check([pairedAdd[@"X-MMe-Client-Info"] isEqualToString:aaMacCi], "session addHdrs X-MMe-Client-Info rewritten to Mac26 preserving app");
+        check([pairedAdd[@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "session addHdrs X-Mme-Device-Id set to ADI UUID");
+        check([pairedAdd[@"X-Apple-I-MD-M"] isEqualToString:@"synthetic-mid-80"], "session addHdrs preserves X-Apple-I-MD-M");
+        check([pairedAdd[@"X-Apple-I-MD-LU"] isEqualToString:@"synthetic-lu-64"], "session addHdrs preserves X-Apple-I-MD-LU");
+        check(pairedAdd[@"Device-UDID"] == nil, "session addHdrs does not add Device-UDID when absent");
+        check([origAdd[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "caller origAdd remains immutable");
+        passed("aa_session_context_overrides_iphone_ci_on_setup_icloud");
+
+        /* Case 12: Case-insensitive deduplication + partitioned p54-setup.icloud.com + appleid.apple.com */
+        NSDictionary *lowerAdd = @{
+            @"x-mme-client-info": aaIosCi,
+            @"x-mme-device-id": IOS_UDID,
+            @"device-udid": IOS_UDID,
+        };
+        NSDictionary *pairedPart = rw_gsa_pair_appleid_session_headers(lowerAdd, [NSURL URLWithString:@"https://p54-setup.icloud.com/setup/signin/v2/login"]);
+        check([pairedPart[@"X-MMe-Client-Info"] isEqualToString:aaMacCi], "partitioned icloud CI paired");
+        check(pairedPart[@"x-mme-client-info"] == nil, "lowercase x-mme-client-info removed (no duplicate)");
+        check([pairedPart[@"X-Mme-Device-Id"] isEqualToString:ADI_UUID], "partitioned icloud deviceId paired");
+        check(pairedPart[@"x-mme-device-id"] == nil, "lowercase x-mme-device-id removed");
+        check([pairedPart[@"Device-UDID"] isEqualToString:ADI_UUID], "existing device-udid paired");
+        check(pairedPart[@"device-udid"] == nil, "lowercase device-udid removed");
+        NSDictionary *pairedAppleId = rw_gsa_pair_appleid_session_headers(origAdd, [NSURL URLWithString:@"https://appleid.apple.com/account/manage"]);
+        check([pairedAppleId[@"X-MMe-Client-Info"] isEqualToString:aaMacCi], "appleid.apple.com CI paired");
+        passed("aa_session_context_case_insensitive_and_partitioned_icloud");
+
+        /* Case 13: App Store itunes.apple.com, loopback, and missing/unstable ADI remain untouched */
+        NSDictionary *untouchedBuy = rw_gsa_pair_appleid_session_headers(origAdd, uBuy);
+        check([untouchedBuy[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "buy.itunes.apple.com addHdrs untouched");
+        check(untouchedBuy[@"X-Mme-Device-Id"] == nil, "buy.itunes.apple.com does not gain X-Mme-Device-Id");
+        NSDictionary *untouchedAuth = rw_gsa_pair_appleid_session_headers(origAdd, uAuthItunes);
+        check([untouchedAuth[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "auth.itunes.apple.com addHdrs untouched");
+        NSDictionary *untouchedLoop = rw_gsa_pair_appleid_session_headers(origAdd, uLoop);
+        check([untouchedLoop[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "loopback addHdrs untouched");
+        reset_state();
+        NSDictionary *untouchedNoAdi = rw_gsa_pair_appleid_session_headers(origAdd, uLogin);
+        check([untouchedNoAdi[@"X-MMe-Client-Info"] isEqualToString:aaIosCi], "missing ADI keeps addHdrs untouched");
+        passed("aa_session_context_excludes_itunes_and_loopback_and_missing_adi");
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -393,7 +444,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 10
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 13
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,
