@@ -19,7 +19,7 @@ struct __CFString { struct Obj h; char text[128]; };
 struct __CFNumber { struct Obj h; double value; };
 struct __CFBoolean { struct Obj h; bool value; };
 struct __CFArray { struct Obj h; CFIndex count; const void *values[32]; };
-struct __CFDictionary { struct Obj h; unsigned count; const void *keys[64], *values[64]; };
+struct __CFDictionary { struct Obj h; unsigned count; const void *keys[128], *values[128]; };
 struct OpaqueCMBaseObject { struct Obj h; const struct NezhaFigBaseClass *base; const void *class; unsigned char data[]; };
 struct __CVPixelBufferPool { struct Obj h; bool fail; };
 struct __CVBuffer { struct Obj h; bool locked; unsigned attachments; uint8_t data[36*6]; CFDictionaryRef metadata; };
@@ -31,7 +31,7 @@ const CFDictionaryValueCallBacks kCFTypeDictionaryValueCallBacks={0};
 static const struct __CFBoolean false_object={{BooleanKind,UINT32_MAX},false}, true_object={{BooleanKind,UINT32_MAX},true};
 CFBooleanRef kCFBooleanFalse=&false_object, kCFBooleanTrue=&true_object;
 static struct Obj clock_object={Clock,UINT32_MAX};
-static struct __CFString literals[128];
+static struct __CFString literals[256];
 static unsigned literal_count;
 static unsigned begins, ends, live_objects, allocations, live_pixels, high_water, previews, secondary, stills;
 static bool begin_fail, end_fail;
@@ -111,7 +111,7 @@ void CFRelease(CFTypeRef o)
 CFStringRef nezha_test_cfstr(const char *text)
 {
     for (unsigned i=0;i<literal_count;++i) if (!strcmp(literals[i].text,text)) return &literals[i];
-    assert(literal_count<64 && strlen(text)<128);struct __CFString *s=&literals[literal_count++];
+    assert(literal_count<256 && strlen(text)<128);struct __CFString *s=&literals[literal_count++];
     s->h=(struct Obj){String,UINT32_MAX};strcpy(s->text,text);return s;
 }
 CFStringRef CFStringCreateWithCString(CFAllocatorRef a,const char *text,CFStringEncoding encoding)
@@ -154,7 +154,7 @@ void CFDictionarySetValue(CFMutableDictionaryRef d,const void *key,const void *v
 {
     assert(d->h.type==Dictionary);unsigned i=0;
     while (i<d->count && !same(d->keys[i],key)) ++i;
-    assert(i<64);
+    assert(i<128);
     if (i==d->count) { d->keys[i]=CFRetain(key);++d->count; }
     else CFRelease(d->values[i]);
     d->values[i]=CFRetain(value);
@@ -333,6 +333,7 @@ int main(int argc,char **argv)
     const struct opaqueCMFormatDescription *description=CFDictionaryGetValue(format,CFSTR("FormatDescription"));
     assert(description && description->code==0x34323066 && description->width==4096 && description->height==3072);
     double value_number=0;
+    assert(CFNumberGetValue(CFDictionaryGetValue(format,CFSTR("VideoMinFrameRate")),kCFNumberDoubleType,&value_number) && value_number==2);
     assert(CFNumberGetValue(CFDictionaryGetValue(format,CFSTR("VideoMaxFrameRate")),kCFNumberDoubleType,&value_number) && value_number==30);
     assert(CFBooleanGetValue(CFDictionaryGetValue(format,CFSTR("VideoIsBinned"))));
     CFDictionaryRef supported_outputs=CFDictionaryGetValue(format,CFSTR("SupportedOutputs"));
@@ -367,13 +368,34 @@ int main(int argc,char **argv)
     assert(zoom_property && same(CFDictionaryGetValue(zoom_property,CFSTR("PropertyType")),CFSTR("Number")) &&
         same(CFDictionaryGetValue(zoom_property,CFSTR("ReadWriteStatus")),CFSTR("ReadWrite")));
     CFRelease(value);
-    double requested_zoom=1;
+    assert(st->base->copy_property(stream,CFSTR("MaxZoomFactor"),NULL,&value)==0 &&
+        CFNumberGetValue(value,kCFNumberDoubleType,&value_number) && value_number==8);CFRelease(value);
+    double requested_zoom=2;
     CFNumberRef zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
     assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==0);CFRelease(zoom);
     assert(st->base->copy_property(stream,CFSTR("ZoomFactor"),NULL,&value)==0 &&
-        CFNumberGetValue(value,kCFNumberDoubleType,&value_number) && value_number==1);CFRelease(value);
-    requested_zoom=2;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
+        CFNumberGetValue(value,kCFNumberDoubleType,&value_number) && value_number==2);CFRelease(value);
+    requested_zoom=8;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
+    assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==0);CFRelease(zoom);
+    requested_zoom=9;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
     assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==-12782);CFRelease(zoom);
+    requested_zoom=0.5;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
+    assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==-12782);CFRelease(zoom);
+    requested_zoom=1;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
+    assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==0);CFRelease(zoom);
+    assert(st->base->copy_property(stream,CFSTR("ZoomFactor"),NULL,&value)==0 &&
+        CFNumberGetValue(value,kCFNumberDoubleType,&value_number) && value_number==1);CFRelease(value);
+    assert(st->base->copy_property(stream,CFSTR("MultipleOutputSupportEnabled"),NULL,&value)==0 &&
+        CFBooleanGetValue(value)==1);CFRelease(value);
+    assert(st->base->set_property(stream,CFSTR("MultipleOutputSupportEnabled"),kCFBooleanTrue)==0);
+    double req_fps=24;
+    CFNumberRef fps_n=CFNumberCreate(NULL,kCFNumberDoubleType,&req_fps);
+    assert(st->base->set_property(stream,CFSTR("MinimumFrameRate"),fps_n)==0);
+    assert(st->base->set_property(stream,CFSTR("MaximumFrameRate"),fps_n)==0);CFRelease(fps_n);
+    assert(st->base->copy_property(stream,CFSTR("MaximumFrameRate"),NULL,&value)==0 &&
+        CFNumberGetValue(value,kCFNumberDoubleType,&value_number) && value_number==24);CFRelease(value);
+    req_fps=30;fps_n=CFNumberCreate(NULL,kCFNumberDoubleType,&req_fps);
+    assert(st->base->set_property(stream,CFSTR("MaximumFrameRate"),fps_n)==0);CFRelease(fps_n);
     assert(st->base->copy_property(stream,CFSTR("FormatDescription"),NULL,&value)==0 &&
         CFGetTypeID(value)==Format && ((CMVideoFormatDescriptionRef)value)->width==4096);
     CFRelease(value);

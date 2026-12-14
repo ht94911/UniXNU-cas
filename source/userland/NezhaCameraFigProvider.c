@@ -39,9 +39,15 @@ struct Stream {
     unsigned stills, generation;
     uint64_t delivered[3], first_time[3], last_time[3];
     struct NezhaAfState af;
+    double min_fps, max_fps, max_allowed_fps;
+    double exposure_bias, device_orientation, flash_mode, torch_level;
+    double max_integration_time, ae_max_gain, ae_min_gain, memory_pool_id;
+    double ae_metering_mode, max_frame_coalescing;
+    bool multiple_output_enabled, high_current_torch, face_detection;
+    bool video_recording, chroma_nr, temporal_nr, limit_ae_range;
     bool collecting, running, invalid, bound;
 };
-struct Device { NezhaFigObject stream; CFArrayRef streams; CFDictionaryRef supported; };
+struct Device { NezhaFigObject stream; CFArrayRef streams; CFDictionaryRef supported; double memory_pool_id; };
 
 static struct Stream *stream_of(NezhaFigObject o) { return nezha_fig_capture24_storage(o); }
 static struct Device *device_of(NezhaFigObject o) { return nezha_fig_capture24_storage(o); }
@@ -632,17 +638,37 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"SupportedPropertiesDictionary")) value=CFRetain(s->supported);
         else if (key_is(key,"Clock")) value=CFRetain(CMClockGetHostTimeClock());
         else if (key_is(key,"FormatIndex")) value=number(0);
-        else if (key_is(key,"MinimumFrameRate") || key_is(key,"MaximumFrameRate") ||
-            key_is(key,"MaximumAllowedFrameRate")) value=number(30);
+        else if (key_is(key,"MinimumFrameRate")) value=number(s->min_fps);
+        else if (key_is(key,"MaximumFrameRate")) value=number(s->max_fps);
+        else if (key_is(key,"MaximumAllowedFrameRate")) value=number(s->max_allowed_fps);
         else if (key_is(key,"FocalLength")) value=number(8.71);
         else if (key_is(key,"LensFNumber")) value=number(1.67);
         else if (key_is(key,"PixelSize")) value=number(3.2);
-        else if (key_is(key,"MaxZoomFactor") || key_is(key,"ZoomFactor")) value=number(1);
+        else if (key_is(key,"MaxZoomFactor")) value=number(8.0);
+        else if (key_is(key,"ZoomFactor")) value=number((double)s->preview.processing.zoom);
         else if (key_is(key,"ColorSpace")) value=number(0);
         else if (key_is(key,"SupportedColorSpaces")) {
             CFNumberRef srgb=number(0);
             if (srgb) { value=CFArrayCreate(NULL,(const void **)&srgb,1,&kCFTypeArrayCallBacks); CFRelease(srgb); }
         } else if (key_is(key,"HasAutoFocusPositionSensor") || key_is(key,"DeferAdditionOfAttachments")) value=CFRetain(kCFBooleanFalse);
+        else if (key_is(key,"MultipleOutputSupportEnabled")) value=CFRetain(s->multiple_output_enabled ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"HighCurrentTorchEnabled")) value=CFRetain(s->high_current_torch ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"FaceDetectionEnabled")) value=CFRetain(s->face_detection ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"VideoRecordingInProgress")) value=CFRetain(s->video_recording ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"ChromaNoiseReductionEnabled")) value=CFRetain(s->chroma_nr ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"TemporalNoiseReductionEnabled")) value=CFRetain(s->temporal_nr ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"LimitAERange")) value=CFRetain(s->limit_ae_range ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"ExposureBias")) value=number(s->exposure_bias);
+        else if (key_is(key,"DeviceOrientation")) value=number(s->device_orientation);
+        else if (key_is(key,"FlashMode")) value=number(s->flash_mode);
+        else if (key_is(key,"TorchLevel")) value=number(s->torch_level);
+        else if (key_is(key,"MaxIntegrationTime")) value=number(s->max_integration_time);
+        else if (key_is(key,"AEMaxGain")) value=number(s->ae_max_gain);
+        else if (key_is(key,"AEMinGain")) value=number(s->ae_min_gain);
+        else if (key_is(key,"MemoryPoolID")) value=number(s->memory_pool_id);
+        else if (key_is(key,"AEMeteringMode")) value=number(s->ae_metering_mode);
+        else if (key_is(key,"MaxFrameCoalescingDuration")) value=number(s->max_frame_coalescing);
+        else if (key_is(key,"RegionOfInterestForCameraControls")) value=dictionary();
         else if (key_is(key,"VideoOutputConfigurations")) value=CFRetain(s->configurations);
         else if (key_is(key,"VideoOutputsEnabled")) value=CFRetain(s->enabled);
         else if (key_is(key,"VideoOutputsColorInfo")) value=CFRetain(s->colors);
@@ -739,14 +765,75 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             result=value && CFGetTypeID(value)==CFBooleanGetTypeID() && !CFBooleanGetValue(value) ? 0 : Unsupported;
             return;
         }
-        if (key_is(key,"FormatIndex") || key_is(key,"ColorSpace") || key_is(key,"ZoomFactor") ||
-            key_is(key,"MinimumFrameRate") || key_is(key,"MaximumFrameRate") || key_is(key,"MaximumAllowedFrameRate")) {
+        if (key_is(key,"FormatIndex") || key_is(key,"ColorSpace")) {
             double n;
             if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
-            const double allowed=(key_is(key,"FormatIndex") || key_is(key,"ColorSpace")) ? 0 :
-                key_is(key,"ZoomFactor") ? 1 : 30;
-            result=n==allowed ? 0 : Unsupported;
+            result=n==0 ? 0 : Unsupported;
+            return;
+        }
+        if (key_is(key,"ZoomFactor")) {
+            double n;
+            if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
+                !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
+            if (!isfinite(n) || n<1.0 || n>8.0) { result=Unsupported;return; }
+            s->preview.processing.zoom=(float)n;
+            result=0;
+            return;
+        }
+        if (key_is(key,"MinimumFrameRate") || key_is(key,"MaximumFrameRate") || key_is(key,"MaximumAllowedFrameRate")) {
+            double n;
+            if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
+                !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
+            if (!isfinite(n) || n<1.0 || n>30.0) { result=Unsupported;return; }
+            if (key_is(key,"MinimumFrameRate")) s->min_fps=n;
+            else if (key_is(key,"MaximumFrameRate")) s->max_fps=n;
+            else s->max_allowed_fps=n;
+            result=0;
+            return;
+        }
+        if (key_is(key,"MultipleOutputSupportEnabled") || key_is(key,"HighCurrentTorchEnabled") ||
+            key_is(key,"FaceDetectionEnabled") || key_is(key,"VideoRecordingInProgress") ||
+            key_is(key,"ChromaNoiseReductionEnabled") || key_is(key,"TemporalNoiseReductionEnabled") ||
+            key_is(key,"LimitAERange")) {
+            if (!value || CFGetTypeID(value)!=CFBooleanGetTypeID()) { result=Invalid;return; }
+            const bool flag=CFBooleanGetValue(value)!=0;
+            if (key_is(key,"MultipleOutputSupportEnabled")) s->multiple_output_enabled=flag;
+            else if (key_is(key,"HighCurrentTorchEnabled")) s->high_current_torch=flag;
+            else if (key_is(key,"FaceDetectionEnabled")) s->face_detection=flag;
+            else if (key_is(key,"VideoRecordingInProgress")) s->video_recording=flag;
+            else if (key_is(key,"ChromaNoiseReductionEnabled")) s->chroma_nr=flag;
+            else if (key_is(key,"TemporalNoiseReductionEnabled")) s->temporal_nr=flag;
+            else s->limit_ae_range=flag;
+            result=0;
+            return;
+        }
+        if (key_is(key,"ExposureBias") || key_is(key,"DeviceOrientation") || key_is(key,"FlashMode") ||
+            key_is(key,"TorchLevel") || key_is(key,"MaxIntegrationTime") || key_is(key,"AEMaxGain") ||
+            key_is(key,"AEMinGain") || key_is(key,"MemoryPoolID") || key_is(key,"AEMeteringMode") ||
+            key_is(key,"MaxFrameCoalescingDuration")) {
+            double n;
+            if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
+                !CFNumberGetValue(value,kCFNumberDoubleType,&n) || !isfinite(n)) { result=Invalid;return; }
+            if (key_is(key,"ExposureBias")) s->exposure_bias=n;
+            else if (key_is(key,"DeviceOrientation")) s->device_orientation=n;
+            else if (key_is(key,"FlashMode")) s->flash_mode=n;
+            else if (key_is(key,"TorchLevel")) s->torch_level=n;
+            else if (key_is(key,"MaxIntegrationTime")) s->max_integration_time=n;
+            else if (key_is(key,"AEMaxGain")) s->ae_max_gain=n;
+            else if (key_is(key,"AEMinGain")) s->ae_min_gain=n;
+            else if (key_is(key,"MemoryPoolID")) s->memory_pool_id=n;
+            else if (key_is(key,"AEMeteringMode")) s->ae_metering_mode=n;
+            else s->max_frame_coalescing=n;
+            result=0;
+            return;
+        }
+        if (key_is(key,"LockAENow") || key_is(key,"UnlockAENow") ||
+            key_is(key,"LockAWBNow") || key_is(key,"UnlockAWBNow") ||
+            key_is(key,"TimeMachineSuspendNow") || key_is(key,"TimeMachineResumeNow") ||
+            key_is(key,"RegionOfInterestForCameraControls")) {
+            result=0;
+            return;
         }
     });return result;
 }
@@ -842,6 +929,8 @@ static NezhaFigStatus device_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
     if (key_is(key,"StreamArray")) *(CFTypeRef *)out=CFRetain(d->streams);
     else if (key_is(key,"Clock")) *(CFTypeRef *)out=CFRetain(CMClockGetHostTimeClock());
     else if (key_is(key,"SupportedPropertiesDictionary")) *(CFTypeRef *)out=CFRetain(d->supported);
+    else if (key_is(key,"MemoryPoolID")) *(CFTypeRef *)out=number(d->memory_pool_id);
+    else if (key_is(key,"SupportedSynchronizedStreamsGroups")) *(CFTypeRef *)out=CFArrayCreate(NULL,NULL,0,&kCFTypeArrayCallBacks);
     const NezhaFigStatus status=*(CFTypeRef *)out ? 0 : Unavailable;
     report_property(false,key,status,*(CFTypeRef *)out);
     return status;
@@ -855,6 +944,13 @@ static NezhaFigStatus device_set(NezhaFigObject o,NezhaFigString key,const void 
         if (s && s->queue)
             serial(s,^{ report_lifecycle(active ? "client-active":"client-inactive",s,0); });
         return active ? 0 : stream_stop(d->stream);
+    }
+    if (key_is(key,"MemoryPoolID")) {
+        double n;
+        if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
+            !CFNumberGetValue(value,kCFNumberDoubleType,&n) || !isfinite(n)) return Invalid;
+        d->memory_pool_id=n;
+        return 0;
     }
     return Unsupported;
 }
@@ -890,14 +986,34 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"FocusNow","Collection","WriteOnly"},{"PeakTrackingFocusNow","Collection","WriteOnly"},
         {"LockAFNow","Boolean","WriteOnly"},{"ManualFocusNow","Collection","WriteOnly"},
         {"AFWindowParams","Collection","ReadWrite"},{"AutoFocusMode","Number","ReadWrite"},
+        {"MultipleOutputSupportEnabled","Boolean","ReadWrite"},
+        {"ExposureBias","Number","ReadWrite"},{"DeviceOrientation","Number","ReadWrite"},
+        {"FlashMode","Number","ReadWrite"},{"TorchLevel","Number","ReadWrite"},
+        {"HighCurrentTorchEnabled","Boolean","ReadWrite"},
+        {"LockAENow","Boolean","WriteOnly"},{"UnlockAENow","Boolean","WriteOnly"},
+        {"LockAWBNow","Boolean","WriteOnly"},{"UnlockAWBNow","Boolean","WriteOnly"},
+        {"MaxIntegrationTime","Number","ReadWrite"},{"AEMaxGain","Number","ReadWrite"},
+        {"AEMinGain","Number","ReadWrite"},{"FaceDetectionEnabled","Boolean","ReadWrite"},
+        {"VideoRecordingInProgress","Boolean","ReadWrite"},{"MemoryPoolID","Number","ReadWrite"},
+        {"ChromaNoiseReductionEnabled","Boolean","ReadWrite"},
+        {"TemporalNoiseReductionEnabled","Boolean","ReadWrite"},
+        {"RegionOfInterestForCameraControls","Collection","ReadWrite"},
+        {"AEMeteringMode","Number","ReadWrite"},{"MaxFrameCoalescingDuration","Number","ReadWrite"},
+        {"LimitAERange","Boolean","ReadWrite"},
+        {"TimeMachineSuspendNow","Boolean","WriteOnly"},{"TimeMachineResumeNow","Boolean","WriteOnly"},
     };
     static const char *const device_props[][3]={{"StreamArray","Collection","ReadOnly"},
-        {"Clock","Clock","ReadOnly"},{"ClientIsActive","Boolean","ReadWrite"}};
+        {"Clock","Clock","ReadOnly"},{"ClientIsActive","Boolean","ReadWrite"},
+        {"MemoryPoolID","Number","ReadWrite"},
+        {"SupportedSynchronizedStreamsGroups","Collection","ReadOnly"}};
     NezhaFigObject stream=NULL,device=NULL;
     NezhaFigStatus status=nezha_fig_capture24_create_stream(allocator,&stream_table,&stream);
     if (status) return status;
     struct Stream *s=stream_of(stream);
     s->backend=*backend;s->formats=CFRetain(formats);
+    s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
+    s->multiple_output_enabled=true;
+    s->max_integration_time=66666.0;s->ae_max_gain=64.0;s->ae_min_gain=1.0;
     af_reset_window(&s->af);
     s->queue=dispatch_queue_create("org.unixnu.nezha.camera.main",DISPATCH_QUEUE_SERIAL);
     s->configurations=dictionary();s->handlers=dictionary();s->enabled=dictionary();s->colors=dictionary();

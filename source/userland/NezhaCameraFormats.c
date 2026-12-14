@@ -73,12 +73,17 @@ CFArrayRef nezha_camera_main_formats(void)
         CFRelease(key);
         if (!ok) goto done;
     }
-    if (!put_number(d,CFSTR("VideoMinFrameRate"),30) ||
+    if (!put_number(d,CFSTR("VideoMinFrameRate"),2) ||
         !put_number(d,CFSTR("VideoMaxFrameRate"),30) ||
+        !put_number(d,CFSTR("VideoMinIntegrationTime"),100) ||
+        !put_number(d,CFSTR("VideoMaxIntegrationTime"),66666) ||
+        !put_number(d,CFSTR("ISOBase"),32) ||
+        !put_number(d,CFSTR("DefaultAEMaxGain"),64) ||
         !put_number(d,CFSTR("VideoRawBitDepth"),10) ||
         !put_number(d,CFSTR("VideoBinningFactorHorizontal"),2) ||
         !put_number(d,CFSTR("VideoBinningFactorVertical"),2) ||
         !put_number(d,CFSTR("VideoFieldOfView"),72.8)) goto done;
+    CFDictionarySetValue(d,CFSTR("Experimental"),kCFBooleanFalse);
     CFDictionarySetValue(outputs,CFSTR("PrimaryScaler"),output);
     CFDictionarySetValue(outputs,CFSTR("SecondaryScaler"),output);
     CFDictionarySetValue(outputs,CFSTR("StillImage"),output);

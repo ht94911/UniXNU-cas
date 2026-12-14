@@ -24,6 +24,7 @@ static struct {
     unsigned busy;
     uintptr_t reservation;
     uint64_t last_sequence,last_time;
+    unsigned recoveries;
     int stopped_error;
     bool bound;
 } reader={.fd=-1};
@@ -74,6 +75,7 @@ static void frame_ready(void *context)
         header.bayer!=3 || header.black!=64 || header.sequence<=reader.last_sequence ||
         header.time<=reader.last_time) goto failed;
     reader.last_sequence=header.sequence;reader.last_time=header.time;
+    reader.recoveries=0;
     const struct NezhaCameraPreviewFrame geometry={4096,3072,5120,3,64,1023};
     failure_step="metadata";
     const char *names[]={"FrameSequence","ExposureLines","LineNanoseconds","AnalogGainQ8",
@@ -137,11 +139,43 @@ failed:
                 failure_step,(long long)bytes,(unsigned)FrameBytes,read_error,status,
                 (unsigned long long)reader.last_sequence);
     }
-    /* One bad native frame ends this reservation. No template frame or
-     * automatic reopen may conceal a native driver or copied-frame error. */
-    dispatch_source_cancel(reader.timer);
-    if (close(reader.fd)) reader.stopped_error=Unavailable;
-    reader.fd=-1;released(NULL);
+    if (reader.timer) {
+        dispatch_source_cancel(reader.timer);
+        dispatch_release(reader.timer);
+        reader.timer=NULL;
+    }
+    if (reader.fd>=0) {
+        if (close(reader.fd)) reader.stopped_error=Unavailable;
+        reader.fd=-1;
+    }
+    released(NULL);
+    /* Bounded transient recovery: if the capture stream is still active,
+     * reopen the native node up to 3 times with a 150 ms backoff instead of
+     * leaving the viewfinder permanently frozen. */
+    if (reader.stream && !reader.stopped_error && reader.recoveries<3u) {
+        const unsigned attempt=++reader.recoveries;
+        const uintptr_t expected_res=reader.reservation;
+        fprintf(stderr,"nezha-camera: scheduling transient reader recovery attempt=%u/3\n",attempt);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150LL*1000000LL),reader.queue,^{
+            if (reader.reservation!=expected_res || !reader.stream || reader.fd>=0 ||
+                reader.timer || reader.stopped_error ||
+                __atomic_load_n(&reader.busy,__ATOMIC_ACQUIRE)) return;
+            reader.fd=open("/dev/nezha-camera",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+            if (reader.fd<0) {
+                fprintf(stderr,"nezha-camera: transient reader reopen failed attempt=%u errno=%d\n",attempt,errno);
+                return;
+            }
+            reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
+            if (!reader.timer) { close(reader.fd);reader.fd=-1;return; }
+            ++reader.reservation;
+            reader.last_sequence=reader.last_time=0;
+            dispatch_set_context(reader.timer,(void *)reader.reservation);
+            dispatch_source_set_event_handler_f(reader.timer,frame_ready);
+            dispatch_source_set_timer(reader.timer,DISPATCH_TIME_NOW,16*1000000,2*1000000);
+            dispatch_resume(reader.timer);
+            fprintf(stderr,"nezha-camera: transient reader reopen succeeded attempt=%u\n",attempt);
+        });
+    }
 }
 
 static int begin(void *context)
@@ -184,6 +218,7 @@ static int end(void *context)
         if (__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<12)
             fprintf(stderr,"nezha-camera: reader end fd=%d timer=%u sequence=%llu error=%d\n",
                 reader.fd,(unsigned)(reader.timer!=NULL),(unsigned long long)reader.last_sequence,reader.stopped_error);
+        ++reader.reservation;
         if (reader.timer) {
             dispatch_source_cancel(reader.timer);
             dispatch_release(reader.timer);reader.timer=NULL;
@@ -191,7 +226,12 @@ static int end(void *context)
         if (reader.fd>=0 && close(reader.fd)) reader.stopped_error=Unavailable;
         reader.fd=-1;
     });
-    return reader.stopped_error;
+    const int status=reader.stopped_error;
+    dispatch_sync(reader.queue,^{
+        reader.stopped_error=0;
+        reader.recoveries=0;
+    });
+    return status;
 }
 
 static int exposure(void *context,const struct hakios_camera_command *command)
