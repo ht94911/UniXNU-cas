@@ -612,6 +612,16 @@ int main(void) {
             passed("mobilesms_ids_block_until_connected_guard");
         }
 
+        /* Case 26: auth033 InCallService non-blocking IDS guard */
+        {
+            check(rw_proc_is_incallservice_only("InCallService"), "InCallService matched");
+            check(!rw_proc_is_incallservice_only("MobilePhone"), "MobilePhone not matched");
+            check(rw_proc_uses_ids_nonblock_guard("MobileSMS"), "MobileSMS uses IDS nonblock guard");
+            check(rw_proc_uses_ids_nonblock_guard("InCallService"), "InCallService uses IDS nonblock guard");
+            check(!rw_proc_uses_ids_nonblock_guard("Preferences"), "Preferences does not use IDS nonblock guard");
+            passed("incallservice_ids_nonblock_guard");
+        }
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -655,7 +665,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 25
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 26
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

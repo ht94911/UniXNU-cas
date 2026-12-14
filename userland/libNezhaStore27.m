@@ -99,6 +99,7 @@ static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
 static bool g_is_mobilesms = false;
+static bool g_is_incallservice = false;
 static bool g_is_icloud_daemon = false;
 static bool g_is_passd = false;
 static bool g_is_itunescloudd = false;
@@ -115,6 +116,7 @@ static void rw_ensure_proc_flags(void);
 static volatile int g_itunescloudd_all_done = 0;
 static volatile int g_fp_guard_only_all_done = 0;
 static volatile int g_mobilesms_all_done = 0;
+static volatile int g_incallservice_all_done = 0;
 
 /* BEGIN RW_V54_AUTH_LOGIC */
 typedef enum {
@@ -1791,7 +1793,8 @@ rw_store_is_blocked_fairplay_xpc(bool fp_unavailable, const char *service_name)
 	}
 	return strcmp(service_name, "com.apple.fairplayd.xpc") == 0 ||
 	       strcmp(service_name, "com.apple.fairplayd.versioned") == 0 ||
-	       strcmp(service_name, "com.apple.fairplayd") == 0;
+	       strcmp(service_name, "com.apple.fairplayd") == 0 ||
+	       strcmp(service_name, "com.apple.fairplayd.H2") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -1867,6 +1870,7 @@ rw_proc_is_fp_guard_only(const char *proc)
 		"adprivacyd",
 		"promotedcontentd",
 		"absd",
+		"identityservicesd",
 	};
 	if (proc == NULL || proc[0] == '\0') {
 		return false;
@@ -3413,6 +3417,7 @@ interpose_bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp)
 		}
 		uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
 		if (prior < 4u) {
+			os_log(OS_LOG_DEFAULT, "nezha_store27[%{public}s]: interpose short-circuited bootstrap_look_up(%{public}s) #%{public}u", g_proc, service_name, prior + 1u);
 			rw_log("nezha_store27[%s]: interpose short-circuited bootstrap_look_up(%s) #%u\n",
 			    g_proc, service_name, prior + 1u);
 		}
@@ -3435,6 +3440,7 @@ interpose_bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp
 		}
 		uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
 		if (prior < 4u) {
+			os_log(OS_LOG_DEFAULT, "nezha_store27[%{public}s]: interpose short-circuited bootstrap_look_up2(%{public}s) #%{public}u", g_proc, service_name, prior + 1u);
 			rw_log("nezha_store27[%s]: interpose short-circuited bootstrap_look_up2(%s) #%u\n",
 			    g_proc, service_name, prior + 1u);
 		}
@@ -3487,6 +3493,7 @@ interpose_xpc_connection_create_mach_service(const char *name, void *targetq, ui
 			if (client != NULL) {
 				uint32_t prior = __atomic_fetch_add(&g_fp_c_ipc_blocked, 1u, __ATOMIC_RELAXED);
 				if (prior < 4u) {
+					os_log(OS_LOG_DEFAULT, "nezha_store27[%{public}s]: interpose short-circuited xpc_mach(%{public}s) #%{public}u", g_proc, name, prior + 1u);
 					rw_log("nezha_store27[%s]: interpose short-circuited xpc_mach(%s) #%u\n",
 					    g_proc, name, prior + 1u);
 				}
@@ -8231,6 +8238,17 @@ static inline bool
 rw_mobilesms_should_skip_ids_block(bool is_mobilesms, bool is_connected)
 {
 	return is_mobilesms && !is_connected;
+}
+static inline bool
+rw_proc_is_incallservice_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "InCallService") == 0;
+}
+
+static inline bool
+rw_proc_uses_ids_nonblock_guard(const char *proc)
+{
+	return rw_proc_is_mobilesms_only(proc) || rw_proc_is_incallservice_only(proc);
 }
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
@@ -14325,7 +14343,7 @@ static void
 hook_ids_daemon_block_until_connected(id self, SEL _cmd)
 {
 	bool connected = rw_ids_controller_is_connected(self);
-	if (rw_mobilesms_should_skip_ids_block(g_is_mobilesms, connected)) {
+	if (rw_mobilesms_should_skip_ids_block(g_is_mobilesms || g_is_incallservice, connected)) {
 		uint32_t n = __atomic_fetch_add(&g_mobilesms_ids_skip_cnt, 1u, __ATOMIC_RELAXED);
 		if (n < 16u) {
 			os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: skipped IDSDaemonController blockUntilConnected (not connected) (#%{public}u)", n + 1u);
@@ -14343,7 +14361,7 @@ static void
 hook_ids_daemon_block_send_queue(id self, SEL _cmd)
 {
 	bool connected = rw_ids_controller_is_connected(self);
-	if (rw_mobilesms_should_skip_ids_block(g_is_mobilesms, connected)) {
+	if (rw_mobilesms_should_skip_ids_block(g_is_mobilesms || g_is_incallservice, connected)) {
 		uint32_t n = __atomic_fetch_add(&g_mobilesms_ids_skip_cnt, 1u, __ATOMIC_RELAXED);
 		if (n < 16u) {
 			os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: skipped IDSDaemonController _blockUntilSendQueueIsEmpty (not connected) (#%{public}u)", n + 1u);
@@ -14402,9 +14420,40 @@ install_mobilesms_linkservices_hooks(void)
 }
 
 static void
+install_incallservice_ids_hooks(void)
+{
+	static int done_ids_blk = 0;
+	static int done_ids_sq = 0;
+	if (!done_ids_blk && objc_getClass("IDSDaemonController") != Nil) {
+		if (rw_hook_method("IDSDaemonController", "blockUntilConnected", false,
+		    (IMP)hook_ids_daemon_block_until_connected,
+		    (IMP *)&orig_ids_daemon_block_until_connected)) {
+			done_ids_blk = 1;
+		}
+	}
+	if (!done_ids_sq && objc_getClass("IDSDaemonController") != Nil) {
+		if (rw_hook_method("IDSDaemonController", "_blockUntilSendQueueIsEmpty", false,
+		    (IMP)hook_ids_daemon_block_send_queue,
+		    (IMP *)&orig_ids_daemon_block_send_queue)) {
+			done_ids_sq = 1;
+		}
+	}
+	if (done_ids_blk && done_ids_sq &&
+	    __atomic_exchange_n(&g_incallservice_all_done, 1, __ATOMIC_ACQ_REL) == 0) {
+		os_log(OS_LOG_DEFAULT, "nezha_store27[InCallService]: IDS hooks armed (ids_blk=%{public}d ids_sq=%{public}d)",
+		    done_ids_blk, done_ids_sq);
+	}
+}
+
+static void
 rw_install_all_objc_hooks(void)
 {
 	pthread_mutex_lock(&g_store_hook_lock);
+	if (g_is_incallservice) {
+		install_incallservice_ids_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
 	if (g_is_mobilesms) {
 		install_mobilesms_linkservices_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
@@ -14539,6 +14588,9 @@ rw_store_hooks_complete_for_proc(void)
 	if (g_is_mobilesms) {
 		return __atomic_load_n(&g_mobilesms_all_done, __ATOMIC_ACQUIRE) != 0;
 	}
+	if (g_is_incallservice) {
+		return __atomic_load_n(&g_incallservice_all_done, __ATOMIC_ACQUIRE) != 0;
+	}
 	return !rw_store_should_register_late_hooks_w22(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
@@ -14606,6 +14658,9 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	if (!complete && g_is_preferences && base != NULL &&
 	    (strcmp(base, "CoreCDPUI") == 0 || strcmp(base, "CoreCDP") == 0)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (!complete && g_is_incallservice && base != NULL && strcmp(base, "IDS") == 0) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && g_is_mobilesms && base != NULL &&
@@ -14974,6 +15029,7 @@ rw_ensure_proc_flags(void)
 		g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 		g_is_preferences = rw_proc_is_preferences_only(g_proc);
 		g_is_mobilesms = rw_proc_is_mobilesms_only(g_proc);
+		g_is_incallservice = rw_proc_is_incallservice_only(g_proc);
 		g_is_icloud_daemon = rw_proc_is_icloud_daemon(g_proc);
 		g_is_passd = false;
 		g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
@@ -15034,6 +15090,16 @@ redwood_store26_init(void)
 		rw_log("nezha_store27[mobileactivationd]: loaded\n");
 		return;
 	}
+	if (g_is_incallservice) {
+		rw_install_all_objc_hooks();
+		os_log(OS_LOG_DEFAULT, "nezha_store27[InCallService]: loaded (all_done=%{public}d)",
+		    __atomic_load_n(&g_incallservice_all_done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0);
+		if (!rw_store_hooks_complete_for_proc()) {
+			install_bundle_rehook();
+			rw_register_add_image_cb();
+		}
+		return;
+	}
 	if (g_is_mobilesms) {
 		rw_install_all_objc_hooks();
 		os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: loaded (all_done=%{public}d swift24=%{public}d)", __atomic_load_n(&g_mobilesms_all_done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0, __atomic_load_n(&g_swift_24mhz_fix_enabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0);
@@ -15062,6 +15128,7 @@ redwood_store26_init(void)
 	if (g_is_fp_guard_only) {
 		rw_install_all_objc_hooks();
 		install_fp_ipc_hooks();
+		os_log(OS_LOG_DEFAULT, "nezha_store27[%{public}s]: loaded (fp_guard_only=1 fp_ipc=%{public}d)", g_proc, g_needs_fp_ipc_guard ? 1 : 0);
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 hooks=%s)\n", g_proc, hooks_buf);
