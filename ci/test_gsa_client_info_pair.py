@@ -540,6 +540,17 @@ int main(void) {
         check(!rw_pref_should_notify_sidebar_delegate([NSObject new]), "plain NSObject -> false");
         passed("preferences_sidebar_delegate_predicate");
 
+        /* Case 22: Auth028 Swift ContinuousClock/SuspendingClock deadline delta helper */
+        int64_t d_ns = -1LL;
+        check(rw_swift_compute_deadline_delta_ns(301LL, 50000000LL, 301LL, 0LL, &d_ns) && d_ns == 50000000LL, "50ms same-sec delta");
+        check(rw_swift_compute_deadline_delta_ns(302LL, 30000000LL, 301LL, 980000000LL, &d_ns) && d_ns == 50000000LL, "50ms cross-sec delta");
+        check(rw_swift_compute_deadline_delta_ns(301LL, 25000000LL, 301LL, 0LL, &d_ns) && d_ns == 25000000LL, "25ms delta");
+        check(rw_swift_compute_deadline_delta_ns(300LL, 0LL, 301LL, 0LL, &d_ns) && d_ns == 0LL, "past deadline clamps to 0");
+        check(!rw_swift_compute_deadline_delta_ns(9999999999LL, 0LL, 301LL, 0LL, &d_ns), "distantFuture passes through");
+        check(!rw_swift_compute_deadline_delta_ns(-1LL, 0LL, 301LL, 0LL, &d_ns), "negative sec passes through");
+        check(!rw_swift_compute_deadline_delta_ns(301LL, 1000000000LL, 301LL, 0LL, &d_ns), "invalid nsec passes through");
+        passed("swift_deadline_delta_math");
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -583,7 +594,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 21
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 22
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

@@ -8017,6 +8017,24 @@ rw_pref_should_notify_sidebar_delegate(id obj)
 	    [obj respondsToSelector:sel_registerName("accountWasRemoved:")] ||
 	    [obj respondsToSelector:sel_registerName("accountWasModified:")];
 }
+
+static inline bool
+rw_swift_compute_deadline_delta_ns(long long sec, long long nsec,
+    long long now_sec, long long now_nsec, int64_t *delta_ns_out)
+{
+	if (delta_ns_out == NULL) return false;
+	if (sec < 0LL || nsec < 0LL || nsec >= 1000000000LL) return false;
+	if (now_sec < 0LL || now_nsec < 0LL || now_nsec >= 1000000000LL) return false;
+	long long dsec = sec - now_sec;
+	if (dsec > 315360000LL) return false;
+	if (dsec < -315360000LL) {
+		*delta_ns_out = 0LL;
+		return true;
+	}
+	int64_t delta = (int64_t)dsec * 1000000000LL + (int64_t)(nsec - now_nsec);
+	*delta_ns_out = delta > 0LL ? delta : 0LL;
+	return true;
+}
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
 static NSString *g_state_json_device_id = nil;
@@ -10222,10 +10240,68 @@ hook_pref_adaptor_modified(id self, SEL _cmd, id acct)
 	}
 }
 
+/* --- Fix #4 (Auth028): Swift ContinuousClock/SuspendingClock 19.2MHz deadline drift fix --- */
+typedef void (*rw_swift_deadline_orig_fn)(long long sec, long long nsec,
+    long long tsec, long long tnsec, int clock, void *job);
+typedef void (*rw_swift_deadline_hook_fn)(long long sec, long long nsec,
+    long long tsec, long long tnsec, int clock, void *job,
+    rw_swift_deadline_orig_fn original);
+typedef void (*rw_swift_get_time_fn)(long long *sec, long long *nsec, int clock);
+typedef void (*rw_swift_enqueue_global_fn)(void *job);
+
+static rw_swift_get_time_fn g_swift_get_time = NULL;
+static rw_swift_enqueue_global_fn g_swift_enqueue_global = NULL;
+static rw_swift_deadline_hook_fn g_swift_deadline_prev_hook = NULL;
+static volatile uint32_t g_swift_deadline_log_cnt = 0u;
+
 static void
-rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
+rw_pref_swift_enqueue_trampoline(void *ctx)
 {
-	(void)expectSignedOut;
+	if (g_swift_enqueue_global != NULL && ctx != NULL) {
+		g_swift_enqueue_global(ctx);
+	}
+}
+
+static void
+rw_pref_swift_enqueue_with_deadline(long long sec, long long nsec,
+    long long tsec, long long tnsec, int clock, void *job,
+    rw_swift_deadline_orig_fn original)
+{
+	if ((clock == 1 || clock == 2) && job != NULL &&
+	    g_swift_get_time != NULL && g_swift_enqueue_global != NULL) {
+		long long now_sec = 0LL, now_nsec = 0LL;
+		g_swift_get_time(&now_sec, &now_nsec, clock);
+		int64_t delta_ns = 0LL;
+		if (rw_swift_compute_deadline_delta_ns(sec, nsec, now_sec, now_nsec, &delta_ns)) {
+			if (__atomic_fetch_add(&g_swift_deadline_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+				rw_log("nezha_store27[Preferences]: swift deadline fix clock=%d now=%lld.%03lld target=%lld.%03lld delta_ms=%lld\n",
+				    clock, now_sec, now_nsec / 1000000LL, sec, nsec / 1000000LL, (long long)(delta_ns / 1000000LL));
+			}
+			if (delta_ns <= 0LL) {
+				g_swift_enqueue_global(job);
+			} else {
+				dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delta_ns),
+				    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+				    job, rw_pref_swift_enqueue_trampoline);
+			}
+			return;
+		}
+	}
+	if (g_swift_deadline_prev_hook != NULL) {
+		g_swift_deadline_prev_hook(sec, nsec, tsec, tnsec, clock, job, original);
+	} else if (original != NULL) {
+		original(sec, nsec, tsec, tnsec, clock, job);
+	}
+}
+
+static volatile int g_pref_last_primary_state = -1;
+static void (*orig_aaui_signin_did_complete)(id, SEL, id, id) = NULL;
+static void (*orig_ac_primary_with_comp)(id, SEL, id) = NULL;
+static volatile uint32_t g_pref_primary_comp_log_cnt = 0u;
+
+static void
+rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL allowReregister)
+{
 	if (__atomic_exchange_n(&g_pref_refresh_running, 1, __ATOMIC_ACQ_REL) != 0) {
 		return;
 	}
@@ -10273,6 +10349,14 @@ rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
 			}
 		}
 		BOOL hasPrimary = (prim != nil);
+		int curState = hasPrimary ? 1 : 0;
+		int prevState = __atomic_exchange_n(&g_pref_last_primary_state, curState, __ATOMIC_ACQ_REL);
+		BOOL stateFlipped = (prevState != -1 && prevState != curState);
+		BOOL isNotifOnly = (reasonStr != nil && [reasonStr isEqualToString:@"ac-store-did-change"]);
+		if (isNotifOnly && !stateFlipped && prevState != -1) {
+			__atomic_store_n(&g_pref_refresh_running, 0, __ATOMIC_RELEASE);
+			return;
+		}
 
 		Class aaCacheCls = objc_getClass("AAAppleAccountInformationCache");
 		if (aaCacheCls != Nil) {
@@ -10322,7 +10406,7 @@ rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
 					}
 				}
 			}
-			if ([ms respondsToSelector:reregSel]) {
+			if (allowReregister && [ms respondsToSelector:reregSel]) {
 				((void (*)(id, SEL, id))objc_msgSend)(ms, reregSel, @"com.apple.account.AppleAccount");
 				refreshedStores++;
 			}
@@ -10344,9 +10428,14 @@ rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
 				wokenDels++;
 			}
 		}
-		rw_log("nezha_store27[Preferences]: sidebar refresh (%s) primary=%d cache_cleared=%d aa_cache=%d delegates=%lu stores=%lu\n",
+		if (stateFlipped) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[[NSNotificationCenter defaultCenter] postNotificationName:@"AAUIProfilePictureStoreDidChangeNotification" object:nil];
+			});
+		}
+		rw_log("nezha_store27[Preferences]: sidebar refresh (%s) primary=%d flip=%d cache_cleared=%d aa_cache=%d delegates=%lu stores=%lu\n",
 		    reasonStr != nil ? reasonStr.UTF8String : "?",
-		    hasPrimary ? 1 : 0, cacheCleared, aaCacheSync, wokenDels, refreshedStores);
+		    hasPrimary ? 1 : 0, stateFlipped ? 1 : 0, cacheCleared, aaCacheSync, wokenDels, refreshedStores);
 	}
 	__atomic_store_n(&g_pref_refresh_running, 0, __ATOMIC_RELEASE);
 }
@@ -10354,22 +10443,16 @@ rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
 static void
 rw_pref_schedule_sidebar_refresh(const char *reason, BOOL expectSignedOut)
 {
+	(void)expectSignedOut;
 	if (!g_is_preferences) return;
 	NSString *reasonStr = reason != NULL ? [NSString stringWithUTF8String:reason] : @"refresh";
-	int64_t delaysMs[3] = { 0LL, 200LL, 1200LL };
-	for (size_t i = 0u; i < 3u; i++) {
-		int64_t ms = delaysMs[i];
-		if (ms == 0LL) {
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				rw_pref_run_sidebar_refresh_once(reasonStr, expectSignedOut);
-			});
-		} else {
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC),
-			    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				rw_pref_run_sidebar_refresh_once(reasonStr, expectSignedOut);
-			});
-		}
-	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		rw_pref_run_sidebar_refresh_once(reasonStr, YES);
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300LL * (int64_t)NSEC_PER_MSEC),
+	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		rw_pref_run_sidebar_refresh_once(reasonStr, NO);
+	});
 }
 
 static void
@@ -10379,12 +10462,12 @@ hook_pref_signin_did_complete(id self, SEL _cmd, id controller, id results)
 	rw_log("nezha_store27[Preferences]: AppleAccountSignInSheet didComplete cloud_ok=%d\n", cloudOk ? 1 : 0);
 	if (cloudOk && orig_pref_signin_did_complete != NULL) {
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-			rw_pref_run_sidebar_refresh_once(@"signin-sheet-did-complete", NO);
+			rw_pref_run_sidebar_refresh_once(@"signin-sheet-did-complete", YES);
 		});
 		id selfRef = self;
 		id ctrlRef = controller;
 		id resRef = results;
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400LL * (int64_t)NSEC_PER_MSEC),
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300LL * (int64_t)NSEC_PER_MSEC),
 		    dispatch_get_main_queue(), ^{
 			orig_pref_signin_did_complete(selfRef, _cmd, ctrlRef, resRef);
 		});
@@ -10393,6 +10476,56 @@ hook_pref_signin_did_complete(id self, SEL _cmd, id controller, id results)
 	if (orig_pref_signin_did_complete != NULL) {
 		orig_pref_signin_did_complete(self, _cmd, controller, results);
 	}
+}
+
+static void
+hook_aaui_signin_did_complete(id self, SEL _cmd, id serviceCtrl, id results)
+{
+	BOOL cloudOk = rw_aida_signin_result_cloud_ok(results) ? YES : NO;
+	rw_log("nezha_store27[Preferences]: AAUISignInController didComplete cloud_ok=%d\n", cloudOk ? 1 : 0);
+	if (cloudOk && orig_aaui_signin_did_complete != NULL) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			rw_pref_run_sidebar_refresh_once(@"aaui-signin-complete", YES);
+		});
+		id selfRef = self;
+		id svcRef = serviceCtrl;
+		id resRef = results;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300LL * (int64_t)NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{
+			orig_aaui_signin_did_complete(selfRef, _cmd, svcRef, resRef);
+		});
+		return;
+	}
+	if (orig_aaui_signin_did_complete != NULL) {
+		orig_aaui_signin_did_complete(self, _cmd, serviceCtrl, results);
+	}
+}
+
+static void
+hook_pref_ac_primary_with_completion(id self, SEL _cmd, id completion)
+{
+	if (orig_ac_primary_with_comp == NULL) return;
+	if (completion == nil) {
+		orig_ac_primary_with_comp(self, _cmd, completion);
+		return;
+	}
+	void (^origComp)(id, id) = [completion copy];
+	void (^wrapped)(id, id) = ^(id acct, id err) {
+		if (__atomic_fetch_add(&g_pref_primary_comp_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+			unsigned long fnLen = 0UL;
+			if (acct != nil) {
+				SEL fnSel = sel_registerName("userFullName");
+				if ([acct respondsToSelector:fnSel]) {
+					id fn = ((id (*)(id, SEL))objc_msgSend)(acct, fnSel);
+					if ([fn isKindOfClass:[NSString class]]) fnLen = [(NSString *)fn length];
+				}
+			}
+			rw_log("nezha_store27[Preferences]: aa_primaryAppleAccountWithCompletion -> acct=%d fullName_len=%lu err=%d\n",
+			    acct != nil ? 1 : 0, fnLen, err != nil ? 1 : 0);
+		}
+		origComp(acct, err);
+	};
+	orig_ac_primary_with_comp(self, _cmd, wrapped);
 }
 
 /* --- Fix #1: CoreCDP / CoreCDPInternal / CoreCDPUI no-SEP passcode crash guard --- */
@@ -10783,6 +10916,44 @@ install_anisette_hooks(void)
 			rw_log("nezha_store27[Preferences]: SettingsApp sidebar adaptor + SignInSheet hook armed (%d)\n", acnt);
 		}
 	}
+	static bool done_swift_deadline = false;
+	if (g_is_preferences && !done_swift_deadline) {
+		rw_swift_get_time_fn gt = (rw_swift_get_time_fn)dlsym(RTLD_DEFAULT, "swift_get_time");
+		rw_swift_enqueue_global_fn eq = (rw_swift_enqueue_global_fn)dlsym(RTLD_DEFAULT, "swift_task_enqueueGlobal");
+		rw_swift_deadline_hook_fn *slot = (rw_swift_deadline_hook_fn *)dlsym(RTLD_DEFAULT, "swift_task_enqueueGlobalWithDeadline_hook");
+		if (gt != NULL && eq != NULL && slot != NULL) {
+			g_swift_get_time = gt;
+			g_swift_enqueue_global = eq;
+			g_swift_deadline_prev_hook = *slot;
+			*slot = rw_pref_swift_enqueue_with_deadline;
+			done_swift_deadline = true;
+			rw_log("nezha_store27[Preferences]: Swift ContinuousClock/SuspendingClock 19.2MHz deadline hook armed\n");
+		}
+	}
+	static bool done_aaui_signin = false;
+	if (g_is_preferences && !done_aaui_signin && objc_getClass("AAUISignInController") != Nil) {
+		Class aauiCls = objc_getClass("AAUISignInController");
+		Method mAaui = class_getInstanceMethod(aauiCls, sel_registerName("serviceSignInController:didCompleteWithOperationsResults:"));
+		if (mAaui != NULL && method_getNumberOfArguments(mAaui) == 4) {
+			if (rw_hook_method("AAUISignInController", "serviceSignInController:didCompleteWithOperationsResults:", false,
+			    (IMP)hook_aaui_signin_did_complete, (IMP *)&orig_aaui_signin_did_complete)) {
+				done_aaui_signin = true;
+				rw_log("nezha_store27[Preferences]: AAUISignInController completion sync hook armed\n");
+			}
+		}
+	}
+	static bool done_pref_primary_comp = false;
+	if (g_is_preferences && !done_pref_primary_comp && objc_getClass("ACAccountStore") != Nil) {
+		Class acCls = objc_getClass("ACAccountStore");
+		Method mPrim = class_getInstanceMethod(acCls, sel_registerName("aa_primaryAppleAccountWithCompletion:"));
+		if (mPrim != NULL && method_getNumberOfArguments(mPrim) == 3) {
+			if (rw_hook_method("ACAccountStore", "aa_primaryAppleAccountWithCompletion:", false,
+			    (IMP)hook_pref_ac_primary_with_completion, (IMP *)&orig_ac_primary_with_comp)) {
+				done_pref_primary_comp = true;
+				rw_log("nezha_store27[Preferences]: aa_primaryAppleAccountWithCompletion diag armed\n");
+			}
+		}
+	}
 	static bool done_pref_acct_notif = false;
 	if (g_is_preferences && !done_pref_acct_notif) {
 		done_pref_acct_notif = true;
@@ -11125,7 +11296,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_ac_monitored && done_cdp_laui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_ac_monitored && done_swift_deadline && done_aaui_signin && done_cdp_laui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {
