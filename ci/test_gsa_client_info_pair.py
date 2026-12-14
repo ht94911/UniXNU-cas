@@ -603,6 +603,15 @@ int main(void) {
             passed("mobilesms_linkservices_empty_ebid_guard");
         }
 
+        /* Case 25: auth032 MobileSMS IDSDaemonController non-blocking guard */
+        {
+            check(rw_mobilesms_should_skip_ids_block(true, false), "MobileSMS disconnected skips IDS blockUntilConnected");
+            check(!rw_mobilesms_should_skip_ids_block(true, true), "MobileSMS connected passes through");
+            check(!rw_mobilesms_should_skip_ids_block(false, false), "non-MobileSMS never skips IDS block");
+            check(!rw_mobilesms_should_skip_ids_block(false, true), "non-MobileSMS connected passes through");
+            passed("mobilesms_ids_block_until_connected_guard");
+        }
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -646,7 +655,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 24
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 25
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

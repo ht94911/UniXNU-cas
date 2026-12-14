@@ -8227,6 +8227,11 @@ rw_mobilesms_ebid_guard_container(id orig_container, id fallback_item, const cha
 	}
 	return @[fallback_item];
 }
+static inline bool
+rw_mobilesms_should_skip_ids_block(bool is_mobilesms, bool is_connected)
+{
+	return is_mobilesms && !is_connected;
+}
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
 static NSString *g_state_json_device_id = nil;
@@ -14252,6 +14257,7 @@ hook_ln_action_metadata_effective_bundle_ids(id self, SEL _cmd)
 	id fixed = rw_mobilesms_ebid_guard_container(res, fb, attrs);
 	uint32_t n = __atomic_fetch_add(&g_mobilesms_ebid_fix_cnt, 1u, __ATOMIC_RELAXED);
 	if (n < 16u) {
+		os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: LNActionMetadata effectiveBundleIdentifiers empty -> synthesized %{public}s (#%{public}u)", fixed != nil ? class_getName(object_getClass(fixed)) : "nil", n + 1u);
 		rw_log("nezha_store27[MobileSMS]: LNActionMetadata effectiveBundleIdentifiers empty -> synthesized %s (orig=%s fb=%d) (#%u)\n",
 		    fixed != nil ? class_getName(object_getClass(fixed)) : "nil",
 		    res != nil ? class_getName(object_getClass(res)) : "nil",
@@ -14292,11 +14298,72 @@ hook_ln_default_value_load_static(id self, SEL _cmd, id bundleId, NSError *__aut
 	return orig_fn ? orig_fn(self, _cmd, bundleId, error) : nil;
 }
 
+/*
+ * MobileSMS (Messages) IDSDaemonController deadlock guard (auth032):
+ * On 24A446 without Apple hardware IDS activation, identityservicesd never replies to
+ * IDSDaemonController's xpc_connection_send_message_with_reply_sync on
+ * com.apple.IDSDaemonControllerConnectingQueue. When ChatKit calls
+ * -[CKFocusStatusAuthorizationManager presentFocusStatusAuthorizationAlertIfNecessaryFromViewController:]
+ * -> IMCore -> IMSharedUtilities -> -[IDSDaemonController blockUntilConnected] on the main thread,
+ * dispatch_sync(connectingQueue, ^{}) deadlocks for 10-20s until FrontBoard kills MobileSMS (0x8BADF00D).
+ * Skip synchronous blocking when ![self isConnected] so Messages proceeds in local SMS/imagent mode.
+ */
+static void (*orig_ids_daemon_block_until_connected)(id, SEL) = NULL;
+static void (*orig_ids_daemon_block_send_queue)(id, SEL) = NULL;
+static volatile uint32_t g_mobilesms_ids_skip_cnt = 0u;
+
+static bool
+rw_ids_controller_is_connected(id self)
+{
+	if (self == nil) return false;
+	SEL sel = sel_registerName("isConnected");
+	if (![self respondsToSelector:sel]) return false;
+	return ((BOOL (*)(id, SEL))objc_msgSend)(self, sel) ? true : false;
+}
+
+static void
+hook_ids_daemon_block_until_connected(id self, SEL _cmd)
+{
+	bool connected = rw_ids_controller_is_connected(self);
+	if (rw_mobilesms_should_skip_ids_block(g_is_mobilesms, connected)) {
+		uint32_t n = __atomic_fetch_add(&g_mobilesms_ids_skip_cnt, 1u, __ATOMIC_RELAXED);
+		if (n < 16u) {
+			os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: skipped IDSDaemonController blockUntilConnected (not connected) (#%{public}u)", n + 1u);
+			rw_log("nezha_store27[MobileSMS]: skipped IDSDaemonController blockUntilConnected (not connected) (#%u)\n", n + 1u);
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_daemon_block_until_connected, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd);
+	}
+}
+
+static void
+hook_ids_daemon_block_send_queue(id self, SEL _cmd)
+{
+	bool connected = rw_ids_controller_is_connected(self);
+	if (rw_mobilesms_should_skip_ids_block(g_is_mobilesms, connected)) {
+		uint32_t n = __atomic_fetch_add(&g_mobilesms_ids_skip_cnt, 1u, __ATOMIC_RELAXED);
+		if (n < 16u) {
+			os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: skipped IDSDaemonController _blockUntilSendQueueIsEmpty (not connected) (#%{public}u)", n + 1u);
+			rw_log("nezha_store27[MobileSMS]: skipped IDSDaemonController _blockUntilSendQueueIsEmpty (not connected) (#%u)\n", n + 1u);
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_daemon_block_send_queue, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd);
+	}
+}
+
 static void
 install_mobilesms_linkservices_hooks(void)
 {
 	static int done_meta = 0;
 	static int done_prov = 0;
+	static int done_ids_blk = 0;
+	static int done_ids_sq = 0;
 	if (!done_meta && objc_getClass("LNActionMetadata") != Nil) {
 		if (rw_hook_method("LNActionMetadata", "effectiveBundleIdentifiers", false,
 		    (IMP)hook_ln_action_metadata_effective_bundle_ids,
@@ -14311,8 +14378,26 @@ install_mobilesms_linkservices_hooks(void)
 			done_prov = 1;
 		}
 	}
-	if (done_meta && done_prov && __atomic_exchange_n(&g_mobilesms_all_done, 1, __ATOMIC_ACQ_REL) == 0) {
-		rw_log("nezha_store27[MobileSMS]: LinkServices hooks armed (meta=%d prov=%d)\n", done_meta, done_prov);
+	if (!done_ids_blk && objc_getClass("IDSDaemonController") != Nil) {
+		if (rw_hook_method("IDSDaemonController", "blockUntilConnected", false,
+		    (IMP)hook_ids_daemon_block_until_connected,
+		    (IMP *)&orig_ids_daemon_block_until_connected)) {
+			done_ids_blk = 1;
+		}
+	}
+	if (!done_ids_sq && objc_getClass("IDSDaemonController") != Nil) {
+		if (rw_hook_method("IDSDaemonController", "_blockUntilSendQueueIsEmpty", false,
+		    (IMP)hook_ids_daemon_block_send_queue,
+		    (IMP *)&orig_ids_daemon_block_send_queue)) {
+			done_ids_sq = 1;
+		}
+	}
+	if (done_meta && done_prov && done_ids_blk && done_ids_sq &&
+	    __atomic_exchange_n(&g_mobilesms_all_done, 1, __ATOMIC_ACQ_REL) == 0) {
+		os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: hooks armed (meta=%{public}d prov=%{public}d ids_blk=%{public}d ids_sq=%{public}d)",
+		    done_meta, done_prov, done_ids_blk, done_ids_sq);
+		rw_log("nezha_store27[MobileSMS]: hooks armed (meta=%d prov=%d ids_blk=%d ids_sq=%d)\n",
+		    done_meta, done_prov, done_ids_blk, done_ids_sq);
 	}
 }
 
@@ -14525,7 +14610,8 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	if (!complete && g_is_mobilesms && base != NULL &&
 	    (strcmp(base, "LinkMetadata") == 0 || strcmp(base, "LinkServices") == 0 ||
-	     strcmp(base, "AppIntents") == 0 || strcmp(base, "ChatKit") == 0)) {
+	     strcmp(base, "AppIntents") == 0 || strcmp(base, "ChatKit") == 0 ||
+	     strcmp(base, "IDS") == 0 || strcmp(base, "IMCore") == 0)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && (g_is_preferences || g_is_accountsd) && hdr64->filetype == RW_STORE_MH_BUNDLE) {
@@ -14950,6 +15036,7 @@ redwood_store26_init(void)
 	}
 	if (g_is_mobilesms) {
 		rw_install_all_objc_hooks();
+		os_log(OS_LOG_DEFAULT, "nezha_store27[MobileSMS]: loaded (all_done=%{public}d swift24=%{public}d)", __atomic_load_n(&g_mobilesms_all_done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0, __atomic_load_n(&g_swift_24mhz_fix_enabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0);
 		rw_log("nezha_store27[MobileSMS]: loaded (linkservices_done=%d swift24=%d)\n",
 		    __atomic_load_n(&g_mobilesms_all_done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0,
 		    __atomic_load_n(&g_swift_24mhz_fix_enabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0);

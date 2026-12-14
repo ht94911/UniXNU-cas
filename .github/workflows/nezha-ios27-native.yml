@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth031 MobileSMS LinkServices guard Mac CI
+name: nezha iPhone27 Store27 auth032 MobileSMS IDS deadlock guard Mac CI
 on:
   push:
-    branches: [codex/ios27-store27-auth031-userland-sms-20261214]
+    branches: [codex/ios27-store27-auth032-userland-sms-ids-20261214]
   workflow_dispatch:
 permissions:
   contents: read
