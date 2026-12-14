@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth028 swift-clock-deadline+aaui-signin Mac CI
+name: nezha iPhone27 Store27 auth029 swift-dispatch-interpose Mac CI
 on:
   push:
-    branches: [codex/ios27-store-auth028-swift-clock-sidebar-ci-20261214]
+    branches: [codex/ios27-store-auth029-swift-dispatch-interpose-ci-20261214]
   workflow_dispatch:
 permissions:
   contents: read

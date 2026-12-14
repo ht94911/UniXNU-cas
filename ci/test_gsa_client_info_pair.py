@@ -551,6 +551,24 @@ int main(void) {
         check(!rw_swift_compute_deadline_delta_ns(301LL, 1000000000LL, 301LL, 0LL, &d_ns), "invalid nsec passes through");
         passed("swift_deadline_delta_math");
 
+        /* Case 23: auth029 libswift_Concurrency 24MHz -> real mach_timebase_info rescaling */
+        {
+            uint64_t cont24 = 0x8000000000000000ULL | 7201200000ULL; /* 300.050s at 24MHz */
+            uint64_t cont19 = rw_fix_swift_24mhz_dispatch_time(cont24, 625u, 12u); /* SM8850 19.2MHz */
+            check(cont19 == (0x8000000000000000ULL | 5760960000ULL), "19.2MHz ContinuousClock 4/5 exact");
+            uint64_t cont19b = rw_fix_swift_24mhz_dispatch_time(cont24, 1250u, 24u);
+            check(cont19b == (0x8000000000000000ULL | 5760960000ULL), "19.2MHz 1250/24 exact");
+            uint64_t susp19 = rw_fix_swift_24mhz_dispatch_time(7201200000ULL, 625u, 12u);
+            check(susp19 == 5760960000ULL, "19.2MHz SuspendingClock 4/5 exact");
+            check(rw_fix_swift_24mhz_dispatch_time(cont24, 125u, 3u) == cont24, "24MHz identity unchanged");
+            uint64_t wall = (uint64_t)(-(int64_t)1797227980000000000LL);
+            check(rw_fix_swift_24mhz_dispatch_time(wall, 625u, 12u) == wall, "dispatch_walltime untouched");
+            check(rw_fix_swift_24mhz_dispatch_time(0ULL, 625u, 12u) == 0ULL, "DISPATCH_TIME_NOW untouched");
+            check(rw_fix_swift_24mhz_dispatch_time(~0ULL, 625u, 12u) == ~0ULL, "DISPATCH_TIME_FOREVER untouched");
+            check(rw_fix_swift_24mhz_dispatch_time(0x8000000000000000ULL, 625u, 12u) == 0x8000000000000000ULL, "zero cont ticks untouched");
+            passed("swift_24mhz_dispatch_time_rescale");
+        }
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -594,7 +612,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 22
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 23
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

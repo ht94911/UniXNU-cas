@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -5204,6 +5205,132 @@ interpose_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 DYLD_INTERPOSE(interpose_SecItemAdd, SecItemAdd)
 DYLD_INTERPOSE(interpose_SecItemUpdate, SecItemUpdate)
 
+/*
+ * auth029: iOS 27 (24A446) libswift_Concurrency.dylib _swift_dispatchEnqueueWithDeadline
+ * bypasses swift_task_enqueueGlobalWithDeadline_hook and hardcodes Apple Silicon 24 MHz
+ * ticks = (nsec * 3) / 125, passing that value into dispatch_after_f (DSC GOT 0x1e8d123b0)
+ * or dispatch_source_set_timer (DSC GOT 0x1e8d127e0). On SM8850 (19.2 MHz), this makes
+ * every ContinuousClock/SuspendingClock sleep/debounce wait an extra 0.25 * uptime (20-136s).
+ * Interpose both patchable DSC exports and rescale ONLY when return address is in
+ * libswift_Concurrency.dylib __TEXT (and only when enabled for Preferences on non-24MHz host).
+ */
+static uintptr_t g_swift_conc_text_start = 0;
+static uintptr_t g_swift_conc_text_end = 0;
+static uint32_t g_swift_tb_numer = 0;
+static uint32_t g_swift_tb_denom = 0;
+static int g_swift_24mhz_fix_enabled = 0;
+static uint32_t g_swift_dispatch_fix_log_cnt = 0;
+
+static void
+rw_record_swift_conc_range_from_hdr(const struct mach_header_64 *hdr64, intptr_t slide)
+{
+	if (hdr64 == NULL || hdr64->magic != MH_MAGIC_64) return;
+	if (__atomic_load_n(&g_swift_conc_text_end, __ATOMIC_ACQUIRE) != 0) return;
+	const uint8_t *cmds_base = (const uint8_t *)(hdr64 + 1);
+	uint32_t cmds_size = hdr64->sizeofcmds;
+	uint32_t off = 0u;
+	for (uint32_t i = 0; i < hdr64->ncmds && off <= cmds_size; i++) {
+		if (cmds_size - off < sizeof(struct load_command)) break;
+		const struct load_command *cmd = (const struct load_command *)(cmds_base + off);
+		if (cmd->cmdsize < sizeof(struct load_command) || cmd->cmdsize > cmds_size - off) break;
+		if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+			if (strncmp(seg->segname, "__TEXT", 16) == 0 && seg->vmsize > 0) {
+				uintptr_t start = (uintptr_t)(seg->vmaddr + (uint64_t)slide);
+				uintptr_t end = start + (uintptr_t)seg->vmsize;
+				g_swift_conc_text_start = start;
+				__atomic_store_n(&g_swift_conc_text_end, end, __ATOMIC_RELEASE);
+				return;
+			}
+		}
+		off += cmd->cmdsize;
+	}
+}
+
+static void
+rw_init_swift_24mhz_dispatch_fix(void)
+{
+	if (!g_is_preferences) return;
+	mach_timebase_info_data_t tb = { 0, 0 };
+	mach_timebase_info(&tb);
+	g_swift_tb_numer = tb.numer;
+	g_swift_tb_denom = tb.denom;
+	uint32_t count = _dyld_image_count();
+	for (uint32_t i = 0; i < count; i++) {
+		const char *iname = _dyld_get_image_name(i);
+		if (iname != NULL && strstr(iname, "libswift_Concurrency.dylib") != NULL) {
+			const struct mach_header *mh = _dyld_get_image_header(i);
+			intptr_t sl = _dyld_get_image_vmaddr_slide(i);
+			if (mh != NULL && mh->magic == MH_MAGIC_64) {
+				rw_record_swift_conc_range_from_hdr((const struct mach_header_64 *)mh, sl);
+			}
+			break;
+		}
+	}
+	bool need_fix = (tb.numer > 0u && tb.denom > 0u &&
+	    (uint64_t)tb.numer * 3ULL != (uint64_t)tb.denom * 125ULL);
+	if (need_fix) {
+		__atomic_store_n(&g_swift_24mhz_fix_enabled, 1, __ATOMIC_RELEASE);
+	}
+	rw_log("nezha_store27[Preferences]: Swift 24MHz->real dispatch interpose ready (tb=%u/%u enabled=%d sc=%p..%p)\n",
+	    tb.numer, tb.denom, need_fix ? 1 : 0,
+	    (void *)g_swift_conc_text_start,
+	    (void *)__atomic_load_n(&g_swift_conc_text_end, __ATOMIC_ACQUIRE));
+}
+
+static inline bool
+rw_retaddr_in_swift_concurrency(void *raw_ra)
+{
+	uintptr_t end = __atomic_load_n(&g_swift_conc_text_end, __ATOMIC_ACQUIRE);
+	if (__builtin_expect(end == 0, 0)) return false;
+	uintptr_t start = g_swift_conc_text_start;
+#if __has_feature(ptrauth_calls) && __has_include(<ptrauth.h>)
+	uintptr_t ra = (uintptr_t)ptrauth_strip(raw_ra, ptrauth_key_return_address);
+#else
+	uintptr_t ra = (uintptr_t)raw_ra;
+#endif
+	return (ra >= start && ra < end);
+}
+
+static void
+interpose_dispatch_after_f(dispatch_time_t when, dispatch_queue_t queue, void *context, dispatch_function_t work)
+{
+	dispatch_time_t adj = when;
+	if (__builtin_expect(__atomic_load_n(&g_swift_24mhz_fix_enabled, __ATOMIC_ACQUIRE) != 0, 0) &&
+	    rw_retaddr_in_swift_concurrency(__builtin_return_address(0))) {
+		adj = (dispatch_time_t)rw_fix_swift_24mhz_dispatch_time((uint64_t)when, g_swift_tb_numer, g_swift_tb_denom);
+		if (adj != when) {
+			uint32_t n = __atomic_fetch_add(&g_swift_dispatch_fix_log_cnt, 1u, __ATOMIC_RELAXED);
+			if (n < 24u) {
+				rw_log("nezha_store27[Preferences]: swift 24MHz->real dispatch_after_f 0x%llx -> 0x%llx (#%u)\n",
+				    (unsigned long long)when, (unsigned long long)adj, n + 1u);
+			}
+		}
+	}
+	dispatch_after_f(adj, queue, context, work);
+}
+
+static void
+interpose_dispatch_source_set_timer(dispatch_source_t source, dispatch_time_t start, uint64_t interval, uint64_t leeway)
+{
+	dispatch_time_t adj = start;
+	if (__builtin_expect(__atomic_load_n(&g_swift_24mhz_fix_enabled, __ATOMIC_ACQUIRE) != 0, 0) &&
+	    rw_retaddr_in_swift_concurrency(__builtin_return_address(0))) {
+		adj = (dispatch_time_t)rw_fix_swift_24mhz_dispatch_time((uint64_t)start, g_swift_tb_numer, g_swift_tb_denom);
+		if (adj != start) {
+			uint32_t n = __atomic_fetch_add(&g_swift_dispatch_fix_log_cnt, 1u, __ATOMIC_RELAXED);
+			if (n < 24u) {
+				rw_log("nezha_store27[Preferences]: swift 24MHz->real dispatch_source_set_timer 0x%llx -> 0x%llx leeway=%llu (#%u)\n",
+				    (unsigned long long)start, (unsigned long long)adj, (unsigned long long)leeway, n + 1u);
+			}
+		}
+	}
+	dispatch_source_set_timer(source, adj, interval, leeway);
+}
+
+DYLD_INTERPOSE(interpose_dispatch_after_f, dispatch_after_f)
+DYLD_INTERPOSE(interpose_dispatch_source_set_timer, dispatch_source_set_timer)
+
 static OSStatus
 hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
 {
@@ -8034,6 +8161,28 @@ rw_swift_compute_deadline_delta_ns(long long sec, long long nsec,
 	int64_t delta = (int64_t)dsec * 1000000000LL + (int64_t)(nsec - now_nsec);
 	*delta_ns_out = delta > 0LL ? delta : 0LL;
 	return true;
+}
+
+static inline uint64_t
+rw_fix_swift_24mhz_dispatch_time(uint64_t when, uint32_t tb_numer, uint32_t tb_denom)
+{
+	if (tb_numer == 0u || tb_denom == 0u) return when;
+	if ((uint64_t)tb_numer * 3ULL == (uint64_t)tb_denom * 125ULL) return when;
+	if (when == 0ULL || when == ~0ULL) return when;
+	uint64_t top2 = when & 0xC000000000000000ULL;
+	if (top2 == 0xC000000000000000ULL || top2 == 0x4000000000000000ULL) {
+		/* Walltime (dispatch_walltime negative int64) or unexpected bits: untouched. */
+		return when;
+	}
+	uint64_t ticks24 = when & 0x3FFFFFFFFFFFFFFFULL;
+	if (ticks24 == 0ULL) return when;
+	uint64_t ticks_real = (uint64_t)(((__uint128_t)ticks24 * 125ULL * (uint64_t)tb_denom) /
+	    (3ULL * (uint64_t)tb_numer));
+	if (ticks_real == 0ULL) ticks_real = 1ULL;
+	if (ticks_real > 0x3FFFFFFFFFFFFFFFULL) ticks_real = 0x3FFFFFFFFFFFFFFFULL;
+	return (top2 == 0x8000000000000000ULL)
+	    ? (ticks_real | 0x8000000000000000ULL)
+	    : ticks_real;
 }
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
@@ -14151,7 +14300,6 @@ static volatile int g_in_add_image_register = 0;
 static void
 rw_image_added(const struct mach_header *hdr, intptr_t slide)
 {
-	(void)slide;
 	if (__atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE) != 0) {
 		return;
 	}
@@ -14191,6 +14339,9 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	if (name != NULL) {
 		base = strrchr(name, '/');
 		base = base != NULL ? base + 1 : name;
+	}
+	if (g_is_preferences && base != NULL && strcmp(base, "libswift_Concurrency.dylib") == 0) {
+		rw_record_swift_conc_range_from_hdr(hdr64, slide);
 	}
 	bool complete = rw_store_hooks_complete_for_proc();
 	uint32_t act = rw_store_add_image_decide_v20(
@@ -14603,6 +14754,7 @@ redwood_store26_init(void)
 {
 	char hooks_buf[256];
 	rw_ensure_proc_flags();
+	rw_init_swift_24mhz_dispatch_fix();
 	rw_store_boot_summary_init(&g_boot_summary);
 	g_storefront = @DEFAULT_STOREFRONT;
 
