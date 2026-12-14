@@ -98,6 +98,7 @@ static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
+static bool g_is_mobilesms = false;
 static bool g_is_icloud_daemon = false;
 static bool g_is_passd = false;
 static bool g_is_itunescloudd = false;
@@ -113,6 +114,7 @@ static volatile uint32_t g_kc_retry_cnt = 0u;
 static void rw_ensure_proc_flags(void);
 static volatile int g_itunescloudd_all_done = 0;
 static volatile int g_fp_guard_only_all_done = 0;
+static volatile int g_mobilesms_all_done = 0;
 
 /* BEGIN RW_V54_AUTH_LOGIC */
 typedef enum {
@@ -5251,7 +5253,7 @@ rw_record_swift_conc_range_from_hdr(const struct mach_header_64 *hdr64, intptr_t
 static void
 rw_init_swift_24mhz_dispatch_fix(void)
 {
-	if (!g_is_preferences) return;
+	if (!g_is_preferences && !g_is_mobilesms) return;
 	mach_timebase_info_data_t tb = { 0, 0 };
 	mach_timebase_info(&tb);
 	g_swift_tb_numer = tb.numer;
@@ -5273,7 +5275,8 @@ rw_init_swift_24mhz_dispatch_fix(void)
 	if (need_fix) {
 		__atomic_store_n(&g_swift_24mhz_fix_enabled, 1, __ATOMIC_RELEASE);
 	}
-	rw_log("nezha_store27[Preferences]: Swift 24MHz->real dispatch interpose ready (tb=%u/%u enabled=%d sc=%p..%p)\n",
+	rw_log("nezha_store27[%s]: Swift 24MHz->real dispatch interpose ready (tb=%u/%u enabled=%d sc=%p..%p)\n",
+	    g_proc,
 	    tb.numer, tb.denom, need_fix ? 1 : 0,
 	    (void *)g_swift_conc_text_start,
 	    (void *)__atomic_load_n(&g_swift_conc_text_end, __ATOMIC_ACQUIRE));
@@ -5303,7 +5306,8 @@ interpose_dispatch_after_f(dispatch_time_t when, dispatch_queue_t queue, void *c
 		if (adj != when) {
 			uint32_t n = __atomic_fetch_add(&g_swift_dispatch_fix_log_cnt, 1u, __ATOMIC_RELAXED);
 			if (n < 24u) {
-				rw_log("nezha_store27[Preferences]: swift 24MHz->real dispatch_after_f 0x%llx -> 0x%llx (#%u)\n",
+				rw_log("nezha_store27[%s]: swift 24MHz->real dispatch_after_f 0x%llx -> 0x%llx (#%u)\n",
+				    g_proc,
 				    (unsigned long long)when, (unsigned long long)adj, n + 1u);
 			}
 		}
@@ -8184,6 +8188,44 @@ rw_fix_swift_24mhz_dispatch_time(uint64_t when, uint32_t tb_numer, uint32_t tb_d
 	return (top2 == 0x8000000000000000ULL)
 	    ? (ticks_real | 0x8000000000000000ULL)
 	    : ticks_real;
+}
+static inline bool
+rw_proc_is_mobilesms_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "MobileSMS") == 0;
+}
+
+static inline id
+rw_mobilesms_ebid_guard_container(id orig_container, id fallback_item, const char *prop_attrs)
+{
+	if (orig_container != nil &&
+	    [orig_container respondsToSelector:@selector(count)] &&
+	    ((NSUInteger (*)(id, SEL))objc_msgSend)(orig_container, @selector(count)) > 0u) {
+		return orig_container;
+	}
+	if (fallback_item == nil) {
+		return orig_container;
+	}
+	if (orig_container != nil) {
+		if ([orig_container isKindOfClass:[NSOrderedSet class]]) {
+			return [NSOrderedSet orderedSetWithObject:fallback_item];
+		}
+		if ([orig_container isKindOfClass:[NSSet class]]) {
+			return [NSSet setWithObject:fallback_item];
+		}
+		if ([orig_container isKindOfClass:[NSArray class]]) {
+			return @[fallback_item];
+		}
+	}
+	if (prop_attrs != NULL) {
+		if (strstr(prop_attrs, "NSOrderedSet") != NULL) {
+			return [NSOrderedSet orderedSetWithObject:fallback_item];
+		}
+		if (strstr(prop_attrs, "NSSet") != NULL) {
+			return [NSSet setWithObject:fallback_item];
+		}
+	}
+	return @[fallback_item];
 }
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
@@ -14158,10 +14200,131 @@ static volatile uint32_t g_late_image_epoch = 0;
 static volatile int g_late_retry_armed = 0;
 static _Thread_local int t_in_bundle_rehook = 0;
 
+/*
+ * MobileSMS (Messages) LinkServices guard (auth031):
+ * On 24A446 without a full LinkDaemon/AppIntents index for Messages,
+ * ChatKit -> AppIntents -> -[LNActionDefaultValueProvider loadStaticDefaultValueForBundleIdentifier:error:]
+ * -> +[LNConnectionPolicy policyWithActionMetadata:signals:schemaVersion:] -> LNConnectionPolicy.resolve
+ * hits Swift precondition(!effectiveBundleIdentifiers.isEmpty) (brk #0x1 / SIGTRAP at LinkServices+0xde8ec).
+ * Guard BOTH -[LNActionMetadata effectiveBundleIdentifiers] (synthesize com.apple.MobileSMS preserving exact
+ * collection class) AND -[LNActionDefaultValueProvider loadStaticDefaultValueForBundleIdentifier:error:]
+ * (safe NSError fallback if metadata still reports empty).
+ */
+static id (*orig_ln_action_metadata_effective_bundle_ids)(id, SEL) = NULL;
+static id (*orig_ln_default_value_load_static)(id, SEL, id, NSError *__autoreleasing *) = NULL;
+static volatile uint32_t g_mobilesms_ebid_fix_cnt = 0u;
+static volatile uint32_t g_mobilesms_dvp_guard_cnt = 0u;
+
+static id
+rw_mobilesms_make_fallback_ebid(NSString *preferred_bid)
+{
+	Class ebidCls = objc_getClass("LNEffectiveBundleIdentifier");
+	if (ebidCls == Nil) return nil;
+	NSString *bid = (preferred_bid != nil && preferred_bid.length > 0u) ? preferred_bid : nil;
+	if (bid == nil) {
+		bid = [[NSBundle mainBundle] bundleIdentifier];
+	}
+	if (bid == nil || bid.length == 0u) {
+		bid = @"com.apple.MobileSMS";
+	}
+	SEL initSel = sel_registerName("initWithType:bundleIdentifier:url:");
+	if ([ebidCls instancesRespondToSelector:initSel]) {
+		id obj = [ebidCls alloc];
+		if (obj != nil) {
+			return ((id (*)(id, SEL, NSInteger, id, id))objc_msgSend)(obj, initSel, (NSInteger)0, bid, nil);
+		}
+	}
+	return nil;
+}
+
+static id
+hook_ln_action_metadata_effective_bundle_ids(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ln_action_metadata_effective_bundle_ids, __ATOMIC_ACQUIRE);
+	id res = orig_fn ? orig_fn(self, _cmd) : nil;
+	if (res != nil && [res respondsToSelector:@selector(count)] &&
+	    ((NSUInteger (*)(id, SEL))objc_msgSend)(res, @selector(count)) > 0u) {
+		return res;
+	}
+	id fb = rw_mobilesms_make_fallback_ebid(nil);
+	objc_property_t prop = class_getProperty(object_getClass(self), "effectiveBundleIdentifiers");
+	const char *attrs = prop != NULL ? property_getAttributes(prop) : NULL;
+	id fixed = rw_mobilesms_ebid_guard_container(res, fb, attrs);
+	uint32_t n = __atomic_fetch_add(&g_mobilesms_ebid_fix_cnt, 1u, __ATOMIC_RELAXED);
+	if (n < 16u) {
+		rw_log("nezha_store27[MobileSMS]: LNActionMetadata effectiveBundleIdentifiers empty -> synthesized %s (orig=%s fb=%d) (#%u)\n",
+		    fixed != nil ? class_getName(object_getClass(fixed)) : "nil",
+		    res != nil ? class_getName(object_getClass(res)) : "nil",
+		    fb != nil ? 1 : 0, n + 1u);
+	}
+	return fixed;
+}
+
+static id
+hook_ln_default_value_load_static(id self, SEL _cmd, id bundleId, NSError *__autoreleasing *error)
+{
+	id (*orig_fn)(id, SEL, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_ln_default_value_load_static, __ATOMIC_ACQUIRE);
+	SEL metaSel = sel_registerName("actionMetadata");
+	if (self != nil && [self respondsToSelector:metaSel]) {
+		id meta = ((id (*)(id, SEL))objc_msgSend)(self, metaSel);
+		SEL ebidsSel = sel_registerName("effectiveBundleIdentifiers");
+		if (meta != nil && [meta respondsToSelector:ebidsSel]) {
+			id ebids = ((id (*)(id, SEL))objc_msgSend)(meta, ebidsSel);
+			NSUInteger cnt = (ebids != nil && [ebids respondsToSelector:@selector(count)])
+			    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(ebids, @selector(count)) : 0u;
+			if (cnt == 0u) {
+				uint32_t n = __atomic_fetch_add(&g_mobilesms_dvp_guard_cnt, 1u, __ATOMIC_RELAXED);
+				if (n < 16u) {
+					const char *bid_c = [bundleId isKindOfClass:[NSString class]] ? ((NSString *)bundleId).UTF8String : "nil";
+					rw_log("nezha_store27[MobileSMS]: LNActionDefaultValueProvider empty effectiveBundleIdentifiers -> NSError fallback (bid=%s) (#%u)\n",
+					    bid_c ? bid_c : "nil", n + 1u);
+				}
+				if (error != NULL) {
+					*error = [NSError errorWithDomain:@"LNConnectionPolicyErrorDomain"
+					    code:1
+					    userInfo:@{NSLocalizedDescriptionKey: @"Empty effectiveBundleIdentifiers guarded"}];
+				}
+				return nil;
+			}
+		}
+	}
+	return orig_fn ? orig_fn(self, _cmd, bundleId, error) : nil;
+}
+
+static void
+install_mobilesms_linkservices_hooks(void)
+{
+	static int done_meta = 0;
+	static int done_prov = 0;
+	if (!done_meta && objc_getClass("LNActionMetadata") != Nil) {
+		if (rw_hook_method("LNActionMetadata", "effectiveBundleIdentifiers", false,
+		    (IMP)hook_ln_action_metadata_effective_bundle_ids,
+		    (IMP *)&orig_ln_action_metadata_effective_bundle_ids)) {
+			done_meta = 1;
+		}
+	}
+	if (!done_prov && objc_getClass("LNActionDefaultValueProvider") != Nil) {
+		if (rw_hook_method("LNActionDefaultValueProvider", "loadStaticDefaultValueForBundleIdentifier:error:", false,
+		    (IMP)hook_ln_default_value_load_static,
+		    (IMP *)&orig_ln_default_value_load_static)) {
+			done_prov = 1;
+		}
+	}
+	if (done_meta && done_prov && __atomic_exchange_n(&g_mobilesms_all_done, 1, __ATOMIC_ACQ_REL) == 0) {
+		rw_log("nezha_store27[MobileSMS]: LinkServices hooks armed (meta=%d prov=%d)\n", done_meta, done_prov);
+	}
+}
+
 static void
 rw_install_all_objc_hooks(void)
 {
 	pthread_mutex_lock(&g_store_hook_lock);
+	if (g_is_mobilesms) {
+		install_mobilesms_linkservices_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
 	if (g_is_passd) {
 		install_passd_hooks();
 		install_fp_guard_hooks();
@@ -14288,6 +14451,9 @@ _Static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
+	if (g_is_mobilesms) {
+		return __atomic_load_n(&g_mobilesms_all_done, __ATOMIC_ACQUIRE) != 0;
+	}
 	return !rw_store_should_register_late_hooks_w22(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
@@ -14341,7 +14507,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 		base = strrchr(name, '/');
 		base = base != NULL ? base + 1 : name;
 	}
-	if (g_is_preferences && base != NULL && strcmp(base, "libswift_Concurrency.dylib") == 0) {
+	if ((g_is_preferences || g_is_mobilesms) && base != NULL && strcmp(base, "libswift_Concurrency.dylib") == 0) {
 		rw_record_swift_conc_range_from_hdr(hdr64, slide);
 	}
 	bool complete = rw_store_hooks_complete_for_proc();
@@ -14355,6 +14521,11 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	if (!complete && g_is_preferences && base != NULL &&
 	    (strcmp(base, "CoreCDPUI") == 0 || strcmp(base, "CoreCDP") == 0)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (!complete && g_is_mobilesms && base != NULL &&
+	    (strcmp(base, "LinkMetadata") == 0 || strcmp(base, "LinkServices") == 0 ||
+	     strcmp(base, "AppIntents") == 0 || strcmp(base, "ChatKit") == 0)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && (g_is_preferences || g_is_accountsd) && hdr64->filetype == RW_STORE_MH_BUNDLE) {
@@ -14716,6 +14887,7 @@ rw_ensure_proc_flags(void)
 		g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 		g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 		g_is_preferences = rw_proc_is_preferences_only(g_proc);
+		g_is_mobilesms = rw_proc_is_mobilesms_only(g_proc);
 		g_is_icloud_daemon = rw_proc_is_icloud_daemon(g_proc);
 		g_is_passd = false;
 		g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
@@ -14774,6 +14946,17 @@ redwood_store26_init(void)
 	if (g_is_mad) {
 		install_mad_hooks();
 		rw_log("nezha_store27[mobileactivationd]: loaded\n");
+		return;
+	}
+	if (g_is_mobilesms) {
+		rw_install_all_objc_hooks();
+		rw_log("nezha_store27[MobileSMS]: loaded (linkservices_done=%d swift24=%d)\n",
+		    __atomic_load_n(&g_mobilesms_all_done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0,
+		    __atomic_load_n(&g_swift_24mhz_fix_enabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0);
+		if (!rw_store_hooks_complete_for_proc()) {
+			install_bundle_rehook();
+			rw_register_add_image_cb();
+		}
 		return;
 	}
 	if (g_is_passd) {

@@ -569,6 +569,40 @@ int main(void) {
             passed("swift_24mhz_dispatch_time_rescale");
         }
 
+        /* Case 24: auth031 MobileSMS LinkServices empty effectiveBundleIdentifiers container guard */
+        {
+            check(rw_proc_is_mobilesms_only("MobileSMS"), "MobileSMS proc matched");
+            check(!rw_proc_is_mobilesms_only("Preferences"), "Preferences not MobileSMS");
+            check(!rw_proc_is_mobilesms_only(NULL), "NULL not MobileSMS");
+
+            NSString *fb = @"com.apple.MobileSMS";
+            NSOrderedSet *nonEmptyOS = [NSOrderedSet orderedSetWithObject:@"existing"];
+            check(rw_mobilesms_ebid_guard_container(nonEmptyOS, fb, NULL) == nonEmptyOS, "non-empty NSOrderedSet passthrough");
+
+            id fixedOS = rw_mobilesms_ebid_guard_container([NSOrderedSet orderedSet], fb, NULL);
+            check([fixedOS isKindOfClass:[NSOrderedSet class]] && [(NSOrderedSet *)fixedOS count] == 1 &&
+                [[(NSOrderedSet *)fixedOS firstObject] isEqual:fb], "empty NSOrderedSet synthesized");
+
+            id fixedSet = rw_mobilesms_ebid_guard_container([NSSet set], fb, NULL);
+            check([fixedSet isKindOfClass:[NSSet class]] && [(NSSet *)fixedSet count] == 1 &&
+                [(NSSet *)fixedSet containsObject:fb], "empty NSSet synthesized");
+
+            id fixedArr = rw_mobilesms_ebid_guard_container(@[], fb, NULL);
+            check([fixedArr isKindOfClass:[NSArray class]] && [(NSArray *)fixedArr count] == 1 &&
+                [[(NSArray *)fixedArr firstObject] isEqual:fb], "empty NSArray synthesized");
+
+            id nilOS = rw_mobilesms_ebid_guard_container(nil, fb, "T@\"NSOrderedSet\",R,C,N");
+            check([nilOS isKindOfClass:[NSOrderedSet class]] && [(NSOrderedSet *)nilOS count] == 1, "nil NSOrderedSet attr synthesized");
+
+            id nilSet = rw_mobilesms_ebid_guard_container(nil, fb, "T@\"NSSet\",R,C,N");
+            check([nilSet isKindOfClass:[NSSet class]] && [(NSSet *)nilSet count] == 1, "nil NSSet attr synthesized");
+
+            id nilDef = rw_mobilesms_ebid_guard_container(nil, fb, NULL);
+            check([nilDef isKindOfClass:[NSArray class]] && [(NSArray *)nilDef count] == 1, "nil default NSArray synthesized");
+
+            passed("mobilesms_linkservices_empty_ebid_guard");
+        }
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -612,7 +646,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 23
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 24
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,
