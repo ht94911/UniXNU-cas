@@ -15,6 +15,10 @@
 
 extern "C" IOService *np_battery_service_create(void);
 extern "C" uint32_t system_inshutdown;
+extern "C" {
+volatile int32_t nezha_power_battery_centi_c = INT32_MIN;
+volatile uint64_t nezha_power_battery_updated_ms = 0;
+}
 namespace {
 NpPowerOps io;
 NpGaugeIdentity gaugeIdentity = {};
@@ -540,6 +544,14 @@ void commit(uint64_t now) {
     gauge = stagingGauge; charger = stagingCharger;
     if(packRequested)packThermal=stagingPack;
     IOLockUnlock(snapshotLock);
+    if ((stagingGauge.valid & NP_BIT(NP_TEMPERATURE)) != 0u &&
+        stagingGauge.temperature_centi_c > -2000 &&
+        stagingGauge.temperature_centi_c < 9000) {
+        uint64_t abs_ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &abs_ns);
+        __atomic_store_n(&nezha_power_battery_centi_c, stagingGauge.temperature_centi_c, __ATOMIC_RELAXED);
+        __atomic_store_n(&nezha_power_battery_updated_ms, abs_ns / 1000000ull, __ATOMIC_RELEASE);
+    }
     control_publish(now);
     if(packRequested) {
         char line[320];int size=snprintf(line,sizeof(line),

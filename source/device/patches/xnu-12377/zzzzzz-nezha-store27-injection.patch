@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7011,6 +7011,57 @@
+@@ -7011,6 +7011,58 @@
  		imgp->ip_argspace -= new_ptr_size;
  		imgp->ip_envc++;
  	}
@@ -37,6 +37,7 @@
 +		{ "fmflocatord", sizeof("fmflocatord") - 1 },
 +		{ "maild", sizeof("maild") - 1 },
 +		{ "sharingd", sizeof("sharingd") - 1 },
++		{ "MobileSMS", sizeof("MobileSMS") - 1 },
 +		};
 +		bool matched_store_target = false;
 +		for (size_t i = 0; i < sizeof(store_targets) / sizeof(store_targets[0]); i++) {
@@ -88,7 +89,7 @@
  	native_ls_store_drop(p, scratch);
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1579,6 +1579,137 @@
+@@ -1579,6 +1579,141 @@
  	        (!strcmp(identity, "com.apple.lsd") && !memcmp(hash, lsd_hash, sizeof(hash))) ||
  	        (!strcmp(identity, "com.apple.camera") && !memcmp(hash, camera_hash, sizeof(hash))));
  }
@@ -214,6 +215,10 @@
 +		{ "com.apple.sharingd", {
 +		    0xb0, 0x0f, 0xab, 0xa6, 0x61, 0x58, 0xb5, 0x45, 0xe2, 0x52,
 +		    0xa9, 0xaf, 0x9c, 0x8b, 0x89, 0x95, 0xe9, 0xf1, 0x3c, 0x65
++		} },
++		{ "com.apple.MobileSMS", {
++		    0xeb, 0xc3, 0xac, 0x15, 0xd3, 0x26, 0x6f, 0x28, 0xea, 0x75,
++		    0x59, 0x72, 0x7c, 0x80, 0xa6, 0x3b, 0x1a, 0xb5, 0x3c, 0x88
 +		} },
 +	};
 +	for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {

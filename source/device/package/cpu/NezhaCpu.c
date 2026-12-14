@@ -587,7 +587,11 @@ static const uint32_t th_mhz[3][TH_STAGES] = {
 	{ 0, 3398, 2880, 2438, 2112, 1747 },   /* domain 1, cpus 6-7 */
 	{ 0, 826, 726, 646, 578, 500 },        /* GPU */
 };
-static uint32_t th_stage, th_hot_rounds, th_cool_rounds, th_steps, th_soft = 800, th_hard = 900;
+extern volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
+extern volatile uint64_t nezha_power_battery_updated_ms __attribute__((weak_import));
+static uint32_t th_stage, th_soc_stage, th_bat_stage, th_hot_rounds, th_cool_rounds, th_steps, th_soft = 800, th_hard = 900;
+static bool th_bat_enabled = true;
+static int32_t th_bat_last_centi_c = INT32_MIN;
 static int32_t th_max = INT32_MIN, th_win_max = INT32_MIN;
 static uint32_t th_max_at, th_win_max_at, th_win_stage_max;
 static uint32_t cpu_scap[2] = { ~0u, ~0u }, gpu_scap, gpu_tcap95;
@@ -746,30 +750,69 @@ cpu_thermal(void)
 			th_win_max = tmax;
 			th_win_max_at = at;
 		}
-		uint32_t stage = th_stage;
+		uint32_t soc_stage = th_soc_stage;
 		if (tmax != INT32_MIN && (int32_t)th_hard > 0 && tmax >= (int32_t)th_hard) {
 			th_cool_rounds = 0;
 			if (++th_hot_rounds >= 2) {
-				stage = TH_STAGES - 1;
+				soc_stage = TH_STAGES - 1;
 				th_hot_rounds = 0;
 			}
 		} else if (tmax != INT32_MIN && (int32_t)th_soft > 0 && tmax >= (int32_t)th_soft) {
 			th_cool_rounds = 0;
-			if (++th_hot_rounds == 2 && stage < TH_STAGES - 1) {
-				stage++;
+			if (++th_hot_rounds == 2 && soc_stage < TH_STAGES - 1) {
+				soc_stage++;
 			}
 			if (th_hot_rounds >= 6) {
 				th_hot_rounds = 1;
 			}
 		} else if (tmax != INT32_MIN && tmax < (int32_t)th_soft - 30) {
 			th_hot_rounds = 0;
-			if (stage && ++th_cool_rounds >= 5) {
+			if (soc_stage && ++th_cool_rounds >= 5) {
 				th_cool_rounds = 0;
-				stage--;
+				soc_stage--;
 			}
 		} else {
 			th_hot_rounds = th_cool_rounds = 0;
 		}
+		th_soc_stage = soc_stage;
+		/* T11.3: Battery-temperature safety ladder (45.0/47.5/49.0 C with 1.5 C hysteresis).
+		 * Prevents sustained >50 C battery heating during combined gaming + Wi-Fi/UFS/low-SOC load. */
+		uint32_t bat_stage = th_bat_stage;
+		int32_t bat_cc = INT32_MIN;
+		if (th_bat_enabled && &nezha_power_battery_centi_c && &nezha_power_battery_updated_ms) {
+			const uint64_t upd_ms = __atomic_load_n(&nezha_power_battery_updated_ms, __ATOMIC_ACQUIRE);
+			const int32_t raw_cc = __atomic_load_n(&nezha_power_battery_centi_c, __ATOMIC_RELAXED);
+			uint64_t now_ns = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+			const uint64_t now_ms = now_ns / 1000000ull;
+			if (upd_ms != 0 && now_ms >= upd_ms && (now_ms - upd_ms) <= 20000ull &&
+			    raw_cc > -2000 && raw_cc < 9000) {
+				bat_cc = raw_cc;
+				if (raw_cc >= 4900) {
+					bat_stage = TH_STAGES - 1;
+				} else if (raw_cc >= 4750) {
+					if (bat_stage < 4) bat_stage = 4;
+				} else if (raw_cc >= 4500) {
+					if (bat_stage < 2) bat_stage = 2;
+				}
+				if (bat_stage >= TH_STAGES - 1 && raw_cc < 4750) {
+					bat_stage = 4;
+				}
+				if (bat_stage >= 4 && raw_cc < 4600) {
+					bat_stage = 2;
+				}
+				if (bat_stage >= 2 && raw_cc < 4350) {
+					bat_stage = 0;
+				}
+			} else if (bat_stage != 0) {
+				bat_stage = 0;
+			}
+		} else {
+			bat_stage = 0;
+		}
+		th_bat_stage = bat_stage;
+		th_bat_last_centi_c = bat_cc;
+		uint32_t stage = soc_stage > bat_stage ? soc_stage : bat_stage;
 		if (stage > th_win_stage_max) {
 			th_win_stage_max = stage;
 		}
@@ -1114,7 +1157,12 @@ cpu_loop(void)
 			    win_top[0] * 100 / win_rounds, win_top[1] * 100 / win_rounds, win_gtop * 100 / win_rounds,
 			    win_khz[0] / win_rounds / 1000, win_khz[1] / win_rounds / 1000, win_gmhz / win_rounds,
 			    nezha_cpufreq_boost[0], nezha_cpufreq_boost[1]);
-			printf("NEZHA %s\n", native_thermal_row);
+			if (th_bat_last_centi_c != INT32_MIN) {
+				const int32_t b10 = th_bat_last_centi_c / 10;
+				printf("NEZHA %s bat=%d.%dC bst=%u\n", native_thermal_row, b10 / 10, (b10 < 0 ? -b10 : b10) % 10, th_bat_stage);
+			} else {
+				printf("NEZHA %s\n", native_thermal_row);
+			}
 			win_rounds = win_top[0] = win_top[1] = win_gtop = 0;
 			win_khz[0] = win_khz[1] = win_gmhz = 0;
 			th_win_max = INT32_MIN;
@@ -1300,6 +1348,11 @@ cpu_thread(__unused void *arg, __unused wait_result_t wr)
 #ifdef NEZHA_CPU_IOS27
     if(nz_mode>=2)nz_thermal_on=true;
 #endif
+	{
+		uint32_t bat_th = 1;
+		(void)PE_parse_boot_argn("nezha-bat-th", &bat_th, sizeof(bat_th));
+		th_bat_enabled = bat_th != 0;
+	}
 	if (PE_parse_boot_argn("nezha-thermal-test", &test, sizeof(test)) && test > 0 && test < 80) {
 		cpu_t_test = test * 10;
 		printf("NEZHA THERMAL: test: every threshold %d C lower\n", test);
