@@ -5214,6 +5214,7 @@ DYLD_INTERPOSE(interpose_SecItemUpdate, SecItemUpdate)
  * Interpose both patchable DSC exports and rescale ONLY when return address is in
  * libswift_Concurrency.dylib __TEXT (and only when enabled for Preferences on non-24MHz host).
  */
+static inline uint64_t rw_fix_swift_24mhz_dispatch_time(uint64_t when, uint32_t tb_numer, uint32_t tb_denom);
 static uintptr_t g_swift_conc_text_start = 0;
 static uintptr_t g_swift_conc_text_end = 0;
 static uint32_t g_swift_tb_numer = 0;
