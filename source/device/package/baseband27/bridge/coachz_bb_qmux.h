@@ -54,6 +54,7 @@
 #define CBQ_INTERNAL CBQ_CHANNELS      /* clients the bridge itself holds */
 #define CBQ_MAX_SERVERS 64u
 #define CBQ_MAX_CLIENTS 128u   /* actual iOS27 dual-SIM bootstrap exhausts 64 */
+#define CBQ_SVC_MFSE 0x2cu
 #define CBQ_PORT_BASE 0x4100u          /* local QRTR ports: base + client slot (Wi-Fi and IPA use 0x4000..0x4003) */
 
 static inline int cbq_private_service(uint32_t service) { return service >= 0xe1u && service <= 0xeau; }
@@ -68,9 +69,10 @@ struct cbq_bridge {
     struct cbq_client client[CBQ_MAX_CLIENTS];
     uint8_t last_cid[CBQ_CHANNELS + 1][256];
     uint32_t ctl_other, dropped;
-    /* Optional local PDS provider; available with a real LOC v2 endpoint.
-     * It is separate from the modem's service catalogue and never forwarded. */
+    /* Optional local PDS (0x06) and MFSE (0x2c) providers.
+     * Separate from the modem's service catalogue and never forwarded. */
     uint8_t local_pds;
+    uint8_t local_mfse;
 };
 
 enum cbq_kind {
@@ -142,7 +144,7 @@ static inline int cbq_client_alloc(struct cbq_bridge *b, uint32_t channel, uint3
 {
     if (channel > CBQ_INTERNAL || !service || service > 0xffu) return -1;
     const struct cbq_server *server = cbq_private_service(service) ? 0 : cbq_server_find(b, service);
-    const int local = service == 6u && b->local_pds && !server;
+    const int local = ((service == 6u && b->local_pds) || (service == CBQ_SVC_MFSE && b->local_mfse)) && !server;
     if (!cbq_private_service(service) && !server && !local) return -1;
     int slot = -1;
     for (unsigned i = 0; i < CBQ_MAX_CLIENTS; i++)
@@ -284,7 +286,7 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
         v = cbq_tlv(tlvs, tlen, 0x01, &vlen);
         if (!v || vlen < 1) { r.len = cbq_ctl_answer(out, room, txn, id, CBQ_ERR_MISSING_ARGUMENT, 0, 0); break; }
         const uint32_t service = v[0];
-        if (!service || (!cbq_private_service(service) && !cbq_server_find(b, service) && !(service == 6u && b->local_pds))) {
+        if (!service || (!cbq_private_service(service) && !cbq_server_find(b, service) && !(service == 6u && b->local_pds) && !(service == CBQ_SVC_MFSE && b->local_mfse))) {
             r.len = cbq_ctl_answer(out, room, txn, id, CBQ_ERR_INVALID_SERVICE_TYPE, 0, 0);
             break;
         }
@@ -312,7 +314,7 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
         break;
     case CBQ_CTL_GET_VERSION_INFO: {
         /* nezha has 52 distinct QMI services; report the whole retained catalogue. */
-        uint8_t list[1 + 5 * (CBQ_MAX_SERVERS + 1u)];
+        uint8_t list[1 + 5 * (CBQ_MAX_SERVERS + 2u)];
         uint32_t count = 0;
         for (unsigned i = 0; i < CBQ_MAX_SERVERS; i++) {
             const struct cbq_server *s2 = &b->server[i];
@@ -323,6 +325,10 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
         if (b->local_pds && !cbq_server_find(b, 6u)) {
             uint8_t *e = list + 1 + 5 * count++;
             e[0] = 6; cbq_wr16(e + 1, 1); cbq_wr16(e + 3, 0);
+        }
+        if (b->local_mfse && !cbq_server_find(b, CBQ_SVC_MFSE)) {
+            uint8_t *e = list + 1 + 5 * count++;
+            e[0] = (uint8_t)CBQ_SVC_MFSE; cbq_wr16(e + 1, 1); cbq_wr16(e + 3, 0);
         }
         list[0] = (uint8_t)count;
         r.len = cbq_ctl_answer(out, room, txn, id, 0, list, 1 + 5 * count);

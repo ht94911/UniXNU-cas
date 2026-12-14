@@ -16,7 +16,7 @@ static void bb_gnss_revoke(void)
     bb_qmux.local_pds = 0;
     for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
         struct cbq_client *c = &bb_qmux.client[i];
-        if (c->used && c->local_service) {
+        if (c->used && c->local_service && c->service == NB_GNSS_PDS_SERVICE) {
             c->used = 0; c->revoke_pending = 1; nb_gnss_retire(&bb_gnss, i);
         }
     }
@@ -67,8 +67,8 @@ static void bb_gnss_reconcile(void)
     for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
         const struct cbq_client *c = &bb_qmux.client[i];
         const NbGnssClient *g = &bb_gnss.clients[i];
-        if (g->used && (!c->used || !c->local_service || c->channel != g->channel || c->cid != g->cid)) nb_gnss_retire(&bb_gnss, i);
-        if (c->used && c->local_service) nb_gnss_attach(&bb_gnss, i, c->channel, c->cid);
+        if (g->used && (!c->used || !c->local_service || c->service != NB_GNSS_PDS_SERVICE || c->channel != g->channel || c->cid != g->cid)) nb_gnss_retire(&bb_gnss, i);
+        if (c->used && c->local_service && c->service == NB_GNSS_PDS_SERVICE) nb_gnss_attach(&bb_gnss, i, c->channel, c->cid);
     }
 }
 /* Read-only export through the existing baseband diagnostic provider. Its

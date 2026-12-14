@@ -142,6 +142,7 @@ static void bb_init(void)
   bb_lock = IOLockAlloc();
   bb_complete_call = thread_call_allocate(bb_complete, nullptr);
   cbq_init(&bb_qmux);
+  bb_qmux.local_mfse = 1;
   nb_nas_init(&bb_nas, nullptr, bb_nas_allocate, bb_nas_release, bb_nas_emit);
   bb_gnss_enabled = nezha_gnss_enabled() == 1;
   nb_gnss_init(&bb_gnss, BB_GNSS_PORT_BASE, nullptr, bb_gnss_emit, nullptr);
@@ -492,6 +493,54 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
   return 0;
 }
 
+// Local MFSE (QMI service 0x2c) for RAM-only non-persistent host RMTFS.
+// Stock SM8850 Qualcomm modem does not advertise Apple MFSE (0x2c). Without it,
+// CommCenter QMIRFSCommandDriver stays disconnected and FSModule's 7200s periodic
+// sync timer expires its 9s watchdog and triggers HardReset ("Remote FSSync Error").
+// Per 24A446 libBasebandCommandDriversQMI.dylib (SyncFinalCallback) and
+// libBasebandManager.dylib (FSModule):
+// - 0x0800 EnableSyncEvent -> QMI_RESULT_SUCCESS (0)
+// - 0x0020 SyncNoWait -> QMI_RESULT_FAILURE (error=3 QMI_ERR_INTERNAL) +
+//   TLV 0x11 errno=31 ("Nothing to sync" -> FSModule "No new data to sync; skipping rfs sync",
+//   clears 9s watchdog cleanly without writing flash or stalling on refs channel).
+#define BB_MFSE_SYNC_NO_WAIT 0x0020u
+#define BB_MFSE_ENABLE_SYNC_EVENT 0x0800u
+#define BB_MFSE_ERR_INTERNAL 3u
+#define BB_MFSE_ERRNO_NOTHING_TO_SYNC 31u
+#define BB_SVC_DMS 0x02u
+#define BB_DMS_SET_EVENT_REPORT 0x0001u
+#define BB_DMS_GET_OPERATING_MODE 0x002du
+static uint32_t bb_mfse_enable_count, bb_mfse_sync_count;
+static uint8_t bb_dms_opmode_known, bb_dms_last_opmode;
+static uint8_t bb_dms_post_reset_ind, bb_dms_report_pending;
+static uint8_t bb_dms_report_channel, bb_dms_report_cid;
+static uint16_t bb_dms_report_txn;
+
+static void bb_mfse_request(uint32_t channel, const struct cbq_result &r, const uint8_t *sdu)
+{
+  if (r.len < CBQ_SDU_HDR) return;
+  const uint32_t message = cbd_rd16(sdu + 3);
+  uint32_t n = 0;
+  if (message == BB_MFSE_ENABLE_SYNC_EVENT) {
+    n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+    if (++bb_mfse_enable_count <= 4u)
+      printf("COACHZ baseband: MFSE EnableSyncEvent answered success (count=%u)\n", bb_mfse_enable_count);
+  } else if (message == BB_MFSE_SYNC_NO_WAIT) {
+    static const uint8_t nothing_to_sync[7] = {
+      0x11, 0x04, 0x00,
+      (uint8_t)(BB_MFSE_ERRNO_NOTHING_TO_SYNC & 0xffu), 0x00, 0x00, 0x00
+    };
+    n = cbq_private_answer(sdu, r.service, r.cid, BB_MFSE_ERR_INTERNAL,
+                           nothing_to_sync, sizeof nothing_to_sync, bb_out, sizeof bb_out);
+    if (++bb_mfse_sync_count <= 8u)
+      printf("COACHZ baseband: MFSE SyncNoWait answered nothing-to-sync (errno=31, count=%u)\n", bb_mfse_sync_count);
+  } else {
+    bb_private_note(r.service, message);
+    n = cbq_private_unsupported(sdu, r.service, r.cid, bb_out, sizeof bb_out);
+  }
+  if (n) bb_push(channel, bb_out, n);
+}
+
 // One write from ABM on a channel, after its bytes were copied in.
 static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 {
@@ -541,6 +590,17 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (n) bb_push(channel, bb_out, n);
       break;
     }
+    if (bb_dms_post_reset_ind && r.service == BB_SVC_DMS && r.len >= CBQ_SDU_HDR &&
+        cbd_rd16(data + CBQ_HDR + 3) == BB_DMS_SET_EVENT_REPORT) {
+      uint32_t vlen = 0;
+      const uint8_t *v = cbd_find(data + CBQ_HDR, r.len, 0x16, &vlen);
+      if (v && vlen >= 1u && v[0]) {
+        bb_dms_report_pending = 1;
+        bb_dms_report_channel = r.channel;
+        bb_dms_report_cid = r.cid;
+        bb_dms_report_txn = cbd_rd16(data + CBQ_HDR + 1);
+      }
+    }
     if (r.service == NB_NAS_SERVICE) bb_nas_request(r, data + CBQ_HDR);
     else bb_to_modem(r, data + CBQ_HDR);
     break;
@@ -553,7 +613,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     break;
   }
   case CBQ_LOCAL:
-    bb_gnss_request(r, data + CBQ_HDR);
+    if (r.service == CBQ_SVC_MFSE) bb_mfse_request(channel, r, data + CBQ_HDR);
+    else bb_gnss_request(r, data + CBQ_HDR);
     break;
   case CBQ_DROP:
     break;
@@ -683,12 +744,14 @@ public:
     IOLockLock(bb_lock);
     if (bb_ch[fChannel].owner == this) {
       bb_ch[fChannel].owner = nullptr;
-      if (bb_gnss_enabled && (fChannel == CBH_QMUX1 || fChannel == CBH_QMUX2)) {
+      if (fChannel == CBH_QMUX1 || fChannel == CBH_QMUX2) {
         const uint32_t channel = fChannel == CBH_QMUX1 ? 0u : 1u;
         for (unsigned i = 0; i < CBQ_MAX_CLIENTS; ++i) {
           struct cbq_client *c = &bb_qmux.client[i];
           if (c->used && c->local_service && c->channel == channel) {
-            cbq_client_free(&bb_qmux, i); nb_gnss_retire(&bb_gnss, i);
+            const uint8_t svc = c->service;
+            cbq_client_free(&bb_qmux, i);
+            if (bb_gnss_enabled && svc == NB_GNSS_PDS_SERVICE) nb_gnss_retire(&bb_gnss, i);
           }
         }
       }
@@ -1040,6 +1103,8 @@ public:
     if (!result && (selector == CBC_RESET_MODEM || selector == CBC_POWERCYCLE || (selector == CBC_POWER && args->scalarInputCount && args->scalarInput[0]))) {
       bb_boot_image_sent = false;
       bb_flush(CBH_SAHARA);
+      if (bb_dms_opmode_known) bb_dms_post_reset_ind = 1;
+      bb_dms_report_pending = 0;
     }
     IOLockUnlock(bb_lock);
     if (result == CBC_UNSUPPORTED) printf("COACHZ baseband: AppleBaseband selector %u unsupported\n", selector);
@@ -1278,6 +1343,32 @@ extern "C" int coachz_baseband_qrtr(uint32_t dst_port, uint32_t src_node, uint32
       printf("NEZHA WDS completion: failed IPv%u Start cid %u channel %u txn %u 3GPP cause %u projected disconnected queued %u\n",
         wds_failure[20], r.cid, r.channel, cbd_rd16(static_cast<const uint8_t *>(body) + 1),
         cbd_rd16(wds_failure + 15), bb_ch[channel].count != queued);
+    }
+    if (r.service == BB_SVC_DMS && cbd_sdu_ok(sdu, size)) {
+      const uint32_t msg = cbd_rd16(sdu + 3);
+      uint32_t vlen = 0;
+      if (sdu[0] == CBQ_QMI_RESPONSE && msg == BB_DMS_GET_OPERATING_MODE && !cbd_error(sdu, size)) {
+        const uint8_t *v = cbd_find(sdu, size, 0x01, &vlen);
+        if (v && vlen >= 1u) { bb_dms_last_opmode = v[0]; bb_dms_opmode_known = 1; }
+      } else if (sdu[0] == CBQ_QMI_INDICATION && msg == BB_DMS_SET_EVENT_REPORT) {
+        const uint8_t *v = cbd_find(sdu, size, 0x14, &vlen);
+        if (v && vlen >= 1u) { bb_dms_last_opmode = v[0]; bb_dms_opmode_known = 1; }
+      } else if (bb_dms_post_reset_ind && bb_dms_report_pending && bb_dms_opmode_known &&
+                 sdu[0] == CBQ_QMI_RESPONSE && msg == BB_DMS_SET_EVENT_REPORT &&
+                 r.channel == bb_dms_report_channel && r.cid == bb_dms_report_cid &&
+                 cbd_rd16(sdu + 1) == bb_dms_report_txn && !cbd_error(sdu, size)) {
+        bb_dms_post_reset_ind = 0;
+        bb_dms_report_pending = 0;
+        const uint8_t opmode_tlv[4] = { 0x14, 0x01, 0x00, bb_dms_last_opmode };
+        const uint32_t ind_len = cbq_private_indication(BB_DMS_SET_EVENT_REPORT, BB_SVC_DMS,
+                                                        r.cid, opmode_tlv, sizeof opmode_tlv,
+                                                        bb_out, sizeof bb_out);
+        if (ind_len) {
+          bb_push(r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, ind_len);
+          printf("COACHZ baseband: post-reset DMS operating mode synced (mode=%u cid=%u)\n",
+                 bb_dms_last_opmode, r.cid);
+        }
+      }
     }
     bb_sim_answer(r, sdu, size);   // after the original answer; the activation uses bb_out
     bb_voice_answer(r, src_node, src_port, sdu, size);
