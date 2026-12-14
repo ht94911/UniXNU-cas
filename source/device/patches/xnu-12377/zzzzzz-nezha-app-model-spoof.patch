@@ -1,14 +1,15 @@
---- a/bsd/kern/kern_mib.c	2026-12-12 06:25:15.601444772 +0800
-+++ b/bsd/kern/kern_mib.c	2026-12-12 06:25:15.601444772 +0800
+diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c	2026-11-17 13:49:57.862163563 +0800
++++ b/bsd/kern/kern_mib.c	2026-12-14 19:48:44.544203561 +0800
 @@ -73,6 +73,7 @@
  #include <sys/systm.h>
  #include <sys/sysctl.h>
  #include <sys/proc_internal.h>
-+#include <sys/codesign.h>
++#include <sys/proc_private.h>
  #include <sys/unistd.h>
  
  #if defined(SMP)
-@@ -303,6 +304,33 @@
+@@ -303,6 +304,154 @@
   * Supporting some variables requires us to do "real" work.  We
   * gather some of that here.
   */
@@ -16,21 +17,62 @@
 +static char nezha_app_model[64];
 +static char nezha_app_target[64];
 +static uint32_t nezha_app_spoof_logs;
++static uint32_t nezha_app_iokit_logs;
++
++bool nezha_should_spoof_hw_identity(struct proc *p);
++bool nezha_app_get_iokit_override(struct proc *p, const char *prop_name,
++    bool is_platform_expert, bool is_product_node,
++    char *out_buf, size_t out_buf_size, size_t *out_len);
 +
 +static bool
-+nezha_should_spoof_hw_identity(struct proc *p)
++nezha_proc_is_third_party_app(struct proc *p)
 +{
-+	if (p == NULL || nezha_app_machine[0] == '\0') {
++	if (p == NULL || p == kernproc || nezha_app_machine[0] == '\0') {
 +		return false;
 +	}
-+	if (csproc_get_platform_binary(p) != 0) {
++	/*
++	 * Use task_get_platform_binary() rather than csproc_get_platform_binary():
++	 * appsync-user-trust keeps csblob->csb_platform_binary=1 for dyld
++	 * consistency and clears load_result.platform_binary (TFRO_PLATFORM) on
++	 * the task. Apple platform binaries always have TFRO_PLATFORM=1.
++	 */
++	task_t t = proc_task(p);
++	if (t == TASK_NULL || task_get_platform_binary(t)) {
 +		return false;
 +	}
 +	const char *comm = proc_best_name(p);
 +	if (comm != NULL && (strncmp(comm, "unixnu-", 7) == 0 || strncmp(comm, "Nezha", 5) == 0)) {
 +		return false;
 +	}
-+	if (os_atomic_inc_orig(&nezha_app_spoof_logs, relaxed) < 16) {
++	/* Double-lock: only spoof user app bundles under /var/containers/Bundle/Application/. */
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (vp == NULLVP) {
++		return false;
++	}
++	bool is_user_app = false;
++	int pathlen = MAXPATHLEN;
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (path != NULL) {
++		if (vn_getpath(vp, path, &pathlen) == 0) {
++			if (strncmp(path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++			    strncmp(path, "/var/containers/Bundle/Application/", 35) == 0) {
++				is_user_app = true;
++			}
++		}
++		kfree_data(path, MAXPATHLEN);
++	}
++	vnode_put(vp);
++	return is_user_app;
++}
++
++bool
++nezha_should_spoof_hw_identity(struct proc *p)
++{
++	if (!nezha_proc_is_third_party_app(p)) {
++		return false;
++	}
++	if (os_atomic_inc_orig(&nezha_app_spoof_logs, relaxed) < 32) {
++		const char *comm = proc_best_name(p);
 +		printf("nezha-app-model: spoof pid=%d (%s) -> machine=%s model=%s target=%s\n",
 +		    proc_getpid(p), comm ? comm : "?", nezha_app_machine,
 +		    nezha_app_model[0] ? nezha_app_model : "-",
@@ -39,10 +81,90 @@
 +	return true;
 +}
 +
++bool
++nezha_app_get_iokit_override(struct proc *p, const char *prop_name,
++    bool is_platform_expert, bool is_product_node,
++    char *out_buf, size_t out_buf_size, size_t *out_len)
++{
++	if (prop_name == NULL || out_buf == NULL || out_len == NULL || out_buf_size < 64) {
++		return false;
++	}
++	/* Fast reject before touching proc/vnode. */
++	if (is_platform_expert) {
++		if (strcmp(prop_name, "model") != 0 &&
++		    strcmp(prop_name, "compatible") != 0 &&
++		    strcmp(prop_name, "target-type") != 0) {
++			return false;
++		}
++	} else if (is_product_node) {
++		if (strcmp(prop_name, "unique-model") != 0) {
++			return false;
++		}
++	} else {
++		return false;
++	}
++	if (!nezha_proc_is_third_party_app(p)) {
++		return false;
++	}
++
++	size_t n = 0;
++	if (is_platform_expert && strcmp(prop_name, "model") == 0) {
++		n = strlen(nezha_app_machine) + 1;
++		if (n > out_buf_size) {
++			return false;
++		}
++		memcpy(out_buf, nezha_app_machine, n);
++	} else if (is_platform_expert && strcmp(prop_name, "compatible") == 0) {
++		if (nezha_app_model[0] == '\0') {
++			return false;
++		}
++		/* Match Apple DT multi-string NUL-separated format: "<model>\0<machine>\0AppleARM\0". */
++		size_t mlen = strlen(nezha_app_model) + 1;
++		size_t machlen = strlen(nezha_app_machine) + 1;
++		static const char arm_str[] = "AppleARM";
++		size_t alen = sizeof(arm_str);
++		n = mlen + machlen + alen;
++		if (n > out_buf_size) {
++			return false;
++		}
++		memcpy(out_buf, nezha_app_model, mlen);
++		memcpy(out_buf + mlen, nezha_app_machine, machlen);
++		memcpy(out_buf + mlen + machlen, arm_str, alen);
++	} else if (is_platform_expert && strcmp(prop_name, "target-type") == 0) {
++		if (nezha_app_target[0] == '\0') {
++			return false;
++		}
++		n = strlen(nezha_app_target) + 1;
++		if (n > out_buf_size) {
++			return false;
++		}
++		memcpy(out_buf, nezha_app_target, n);
++	} else if (is_product_node && strcmp(prop_name, "unique-model") == 0) {
++		if (nezha_app_model[0] == '\0') {
++			return false;
++		}
++		n = strlen(nezha_app_model) + 1;
++		if (n > out_buf_size) {
++			return false;
++		}
++		memcpy(out_buf, nezha_app_model, n);
++	} else {
++		return false;
++	}
++
++	*out_len = n;
++	if (os_atomic_inc_orig(&nezha_app_iokit_logs, relaxed) < 32) {
++		const char *comm = proc_best_name(p);
++		printf("nezha-app-model: iokit pid=%d (%s) prop=%s -> %s (len=%u)\n",
++		    proc_getpid(p), comm ? comm : "?", prop_name, out_buf, (unsigned int)n);
++	}
++	return true;
++}
++
  static int
  sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
      int arg2, struct sysctl_req *req)
-@@ -525,14 +553,18 @@
+@@ -525,14 +674,18 @@
  	}
  	case HW_TARGET:
  		bzero(dummy, sizeof(dummy));
@@ -63,7 +185,7 @@
  			return EINVAL;
  		}
  		dummy[64] = 0;
-@@ -577,14 +609,18 @@
+@@ -577,14 +730,18 @@
  #else
  	case HW_MACHINE:
  		bzero(dummy, sizeof(dummy));
@@ -84,7 +206,7 @@
  			return EINVAL;
  		}
  		dummy[64] = 0;
-@@ -750,6 +786,30 @@
+@@ -750,6 +907,30 @@
  		}
  	}
  
@@ -115,3 +237,163 @@
  	eng_sample_dev_fused = !ml_device_is_prod_fused();
  }
  STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, sysctl_load_devicetree_entries);
+diff -ruN a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp	2026-11-17 13:52:15.970697625 +0800
++++ b/iokit/Kernel/IOUserClient.cpp	2026-12-14 19:48:44.544203561 +0800
+@@ -3648,6 +3648,86 @@
+ }
+ 
+ 
++extern "C" {
++bool nezha_should_spoof_hw_identity(struct proc *p);
++bool nezha_app_get_iokit_override(struct proc *p, const char *prop_name,
++    bool is_platform_expert, bool is_product_node,
++    char *out_buf, size_t out_buf_size, size_t *out_len);
++}
++
++static bool
++nezha_classify_dt_identity_entry(IORegistryEntry * regEntry, bool * is_pe_out, bool * is_prod_out)
++{
++	*is_pe_out = false;
++	*is_prod_out = false;
++	if (!regEntry) {
++		return false;
++	}
++	if (regEntry->metaCast("IOPlatformExpertDevice") != NULL) {
++		*is_pe_out = true;
++		return true;
++	}
++	const char * en = regEntry->getName();
++	if (en && strcmp(en, "product") == 0) {
++		IORegistryEntry * parent = regEntry->copyParentEntry(gIODTPlane);
++		if (parent) {
++			bool parent_is_pe = (parent->metaCast("IOPlatformExpertDevice") != NULL);
++			parent->release();
++			if (parent_is_pe) {
++				*is_prod_out = true;
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static OSObject *
++nezha_copy_spoofed_iokit_property(IORegistryEntry * regEntry, const char * name)
++{
++	if (!regEntry || !name) {
++		return NULL;
++	}
++	/* Fast single-char reject for 99.9%+ of unrelated IOKit properties. */
++	char c0 = name[0];
++	if (c0 != 'm' && c0 != 'c' && c0 != 't' && c0 != 'u') {
++		return NULL;
++	}
++	bool is_pe = false;
++	bool is_prod = false;
++	if (!nezha_classify_dt_identity_entry(regEntry, &is_pe, &is_prod)) {
++		return NULL;
++	}
++	proc_t p = (proc_t)get_bsdtask_info(current_task());
++	char buf[160];
++	size_t out_len = 0;
++	if (!nezha_app_get_iokit_override(p, name, is_pe, is_prod, buf, sizeof(buf), &out_len)) {
++		return NULL;
++	}
++	return OSData::withBytes(buf, (unsigned int)out_len);
++}
++
++static void
++nezha_apply_spoofed_iokit_dict(IORegistryEntry * regEntry, OSDictionary * dict)
++{
++	bool is_pe = false;
++	bool is_prod = false;
++	if (!dict || !nezha_classify_dt_identity_entry(regEntry, &is_pe, &is_prod)) {
++		return;
++	}
++	static const char * const pe_keys[] = { "model", "compatible", "target-type" };
++	static const char * const prod_keys[] = { "unique-model" };
++	const char * const * keys = is_pe ? pe_keys : prod_keys;
++	size_t count = is_pe ? (sizeof(pe_keys) / sizeof(pe_keys[0])) : (sizeof(prod_keys) / sizeof(prod_keys[0]));
++	for (size_t i = 0; i < count; i++) {
++		OSObject * spoof = nezha_copy_spoofed_iokit_property(regEntry, keys[i]);
++		if (spoof) {
++			dict->setObject(keys[i], spoof);
++			spoof->release();
++		}
++	}
++}
++
+ static OSObject *
+ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ {
+@@ -3655,6 +3735,11 @@
+ 	OSObject     * compatProperties;
+ 	OSDictionary * props;
+ 
++	obj = nezha_copy_spoofed_iokit_property(regEntry, name);
++	if (obj) {
++		return obj;
++	}
++
+ 	obj = regEntry->copyProperty(name);
+ 	if (obj) {
+ 		return obj;
+@@ -3820,8 +3905,11 @@
+ 	}
+ #endif
+ 
+-	obj = entry->copyProperty( property_name,
+-	    IORegistryEntry::getPlane( plane ), options );
++	obj = nezha_copy_spoofed_iokit_property( entry, property_name );
++	if (!obj) {
++		obj = entry->copyProperty( property_name,
++		    IORegistryEntry::getPlane( plane ), options );
++	}
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3930,22 +4018,38 @@
+ 		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
+ 	}
+ 
+-	if (compatProperties) {
++	bool nezha_spoof_dict = false;
++	{
++		bool is_pe = false, is_prod = false;
++		if (nezha_classify_dt_identity_entry(entry, &is_pe, &is_prod)) {
++			proc_t p = (proc_t)get_bsdtask_info(current_task());
++			nezha_spoof_dict = nezha_should_spoof_hw_identity(p);
++		}
++	}
++
++	if (compatProperties || nezha_spoof_dict) {
+ 		OSDictionary * dict;
+ 
+ 		dict = entry->dictionaryWithProperties();
+ 		if (!dict) {
+ 			err = kIOReturnNoMemory;
+ 		} else {
+-			dict->removeObject(gIOUserServicePropertiesKey);
+-			dict->removeObject(gIOCompatibilityPropertiesKey);
+-			dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			if (compatProperties) {
++				dict->removeObject(gIOUserServicePropertiesKey);
++				dict->removeObject(gIOCompatibilityPropertiesKey);
++				dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			}
++			if (nezha_spoof_dict) {
++				nezha_apply_spoofed_iokit_dict(entry, dict);
++			}
+ 			if (!dict->serialize(s)) {
+ 				err = kIOReturnUnsupported;
+ 			}
+ 			dict->release();
+ 		}
+-		compatProperties->release();
++		if (compatProperties) {
++			compatProperties->release();
++		}
+ 	} else if (!entry->serializeProperties(s)) {
+ 		err = kIOReturnUnsupported;
+ 	}
