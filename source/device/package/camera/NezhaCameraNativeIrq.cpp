@@ -5,13 +5,17 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <sys/systm.h>
 
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *),
     void *, uint32_t *, uint64_t *);
 
 namespace {
+constexpr uint32_t TopStatus = 0x180;
 constexpr uint32_t TopMask = 0x184, BufferMask = 0x1a4, RxMask = 0x1b4, RdiMask = 0x228;
 constexpr uint32_t TopEvents = (1u << 2) | (1u << 3) | (1u << 16);
+constexpr unsigned MaxDrainPasses = 8;
+constexpr unsigned RescueIdleWaits = 8;
 constexpr uint32_t RdiRupMiss = 1u << 8;
 constexpr uint32_t RdiEvents = (1u << 23) | (1u << 12) | (1u << 9) | (1u << 4) | (1u << 3) | RdiRupMiss;
 // The stock 1080 common v1 table also exposes informational lane and
@@ -34,6 +38,7 @@ struct NezhaCameraNativeIrq {
     NezhaCameraNativeIrqFailureSnapshot failure_snapshot{};
     uint32_t fault{}, handlers{}, spi_readback{};
     uint32_t wake_generation{};
+    uint32_t idle_waits{}, rescues{};
     uint64_t spi_route{};
     uint32_t mask_before[4]{};
     bool used{}, armed{}, stopped{}, retired{};
@@ -86,11 +91,13 @@ static void capture_failure(NezhaCameraNativeIrq *owner)
     }
 }
 
-static void interrupt(void *cookie)
+static void drain_pending(NezhaCameraNativeIrq *owner)
 {
-    auto *owner = static_cast<NezhaCameraNativeIrq *>(cookie);
-    __atomic_add_fetch(&owner->handlers, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST)) {
+    bool should_notify = false;
+    /* CSID0 SPI 0x259 (INTID 633) is rising-edge triggered. Drain and ACK
+     * until TOP_IRQ_STATUS & TopEvents drops to zero so an event arriving
+     * during ACK never leaves the CSID IRQ line latched high across frames. */
+    for (unsigned pass = 0; pass < MaxDrainPasses; ++pass) {
         NezhaCamera1080Events event{};
         const bool read = nezha_camera1080_take_rdi0_events(&owner->csid, &owner->vfe, &event);
         const bool failed = (event.rx_irq & RxErrors) || (event.rdi0_irq & RdiErrors);
@@ -106,10 +113,24 @@ static void interrupt(void *cookie)
             __atomic_store_n(&owner->fault, !read ? 1u : failed ? 2u : 3u, __ATOMIC_RELEASE);
             stop_sources(owner);
             __atomic_store_n(&owner->armed, false, __ATOMIC_SEQ_CST);
+            should_notify = true;
+            break;
         }
+        if (frame_event) should_notify = true;
+        const uint32_t remaining = owner->csid.read(owner->csid.context, TopStatus);
+        if (remaining == UINT32_MAX || (remaining & TopEvents) == 0) break;
+    }
+    if (should_notify || __atomic_load_n(&owner->fault, __ATOMIC_ACQUIRE)) notify(owner);
+}
+
+static void interrupt(void *cookie)
+{
+    auto *owner = static_cast<NezhaCameraNativeIrq *>(cookie);
+    __atomic_add_fetch(&owner->handlers, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST)) {
         // Match Qualcomm's interrupt-driven completion delivery. Only
         // the normal worker acquires CPU frames and submits replacements.
-        if (frame_event || __atomic_load_n(&owner->fault, __ATOMIC_ACQUIRE)) notify(owner);
+        drain_pending(owner);
     }
     __atomic_sub_fetch(&owner->handlers, 1u, __ATOMIC_SEQ_CST);
 }
@@ -144,6 +165,8 @@ bool nezha_camera_native_irq_open(NezhaCameraNativeIrq **out,
     irq.failure = {};
     irq.last_completed = {};
     irq.failure_snapshot = {};
+    irq.idle_waits = 0;
+    irq.rescues = 0;
     irq.csid = *csid;
     irq.vfe = *vfe;
     for (unsigned i = 0; i < 4; ++i) irq.mask_before[i] = before[i];
@@ -186,11 +209,41 @@ bool nezha_camera_native_irq_next(NezhaCameraNativeIrq *owner, NezhaCamera1080Ev
     return true;
 }
 
+static void try_rescue_latched_edge(NezhaCameraNativeIrq *owner)
+{
+    if (!__atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&owner->fault, __ATOMIC_ACQUIRE)) return;
+    const uint32_t observed_top = owner->csid.read(owner->csid.context, TopStatus);
+    if (observed_top == UINT32_MAX || (observed_top & TopEvents) == 0) return;
+    /* Temporarily mask CSID TOP events and wait for any active ISR to exit
+     * before draining the latched status, then re-enable TOP events so the
+     * rising-edge SPI line returns cleanly to LOW. */
+    owner->csid.write(owner->csid.context, TopMask, owner->mask_before[0]);
+    for (unsigned us = 0; us < 100 && __atomic_load_n(&owner->handlers, __ATOMIC_SEQ_CST) != 0; ++us) {
+        IODelay(1);
+    }
+    if (__atomic_load_n(&owner->handlers, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST)) {
+        drain_pending(owner);
+        ++owner->rescues;
+        if (owner->rescues <= 8) {
+            printf("NEZHA CAMERA: rescued latched CSID edge count=%u top=%#x\n",
+                owner->rescues, observed_top);
+        }
+    }
+    if (__atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST)) {
+        owner->csid.write(owner->csid.context, TopMask, TopEvents | owner->mask_before[0]);
+    }
+}
+
 void nezha_camera_native_irq_wait(NezhaCameraNativeIrq *owner, unsigned milliseconds)
 {
     if (owner != &irq || !milliseconds || milliseconds > 1000) return;
     const uint32_t generation = __atomic_load_n(&owner->wake_generation, __ATOMIC_ACQUIRE);
-    if (pending(owner)) return;
+    if (pending(owner)) {
+        owner->idle_waits = 0;
+        return;
+    }
     const wait_result_t armed = assert_wait_timeout((event_t)&owner->wake_generation,
         THREAD_UNINT, milliseconds, NSEC_PER_MSEC);
     if (armed != THREAD_WAITING) return;
@@ -201,6 +254,12 @@ void nezha_camera_native_irq_wait(NezhaCameraNativeIrq *owner, unsigned millisec
     if (pending(owner) || generation != __atomic_load_n(&owner->wake_generation, __ATOMIC_ACQUIRE))
         clear_wait(current_thread(), THREAD_AWAKENED);
     thread_block(THREAD_CONTINUE_NULL);
+    if (pending(owner)) {
+        owner->idle_waits = 0;
+    } else if (++owner->idle_waits >= RescueIdleWaits) {
+        owner->idle_waits = 0;
+        try_rescue_latched_edge(owner);
+    }
 }
 
 void nezha_camera_native_irq_wake(void)

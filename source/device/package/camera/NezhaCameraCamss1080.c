@@ -239,10 +239,13 @@ bool nezha_camera1080_take_rdi0_events(const struct NezhaCameraRegisterIo *csid,
         return false;
     }
     *events = (struct NezhaCamera1080Events){0};
-    events->top_irq = csid->read(csid->context, CsidTopIrqStatus);
+    /* Read child status words before TOP so an event latching between child
+     * and TOP reads is always reflected in TOP and cleared together, preventing
+     * CSID0 rising-edge SPI 633 from staying latched high. */
     events->rx_irq = csid->read(csid->context, CsidRxIrqStatus);
     events->buffer_irq = csid->read(csid->context, CsidBufferIrqStatus);
     events->rdi0_irq = csid->read(csid->context, CsidRdi0IrqStatus);
+    events->top_irq = csid->read(csid->context, CsidTopIrqStatus);
     if (events->top_irq == UINT32_MAX || events->rx_irq == UINT32_MAX ||
         events->buffer_irq == UINT32_MAX || events->rdi0_irq == UINT32_MAX) {
         return false;
@@ -273,8 +276,15 @@ bool nezha_camera1080_take_rdi0_events(const struct NezhaCameraRegisterIo *csid,
      * and prevents the next rising-edge delivery, including later faults.
      * Other RDI clients and buffer completions are outside this owner. */
     uint32_t top = events->top_irq & (CsidTopRdi0 | CsidTopRx);
-    if (buffer != 0 && buffer == events->buffer_irq) {
-        top |= events->top_irq & CsidTopBuffer;
+    if (rdi != 0) {
+        top |= CsidTopRdi0;
+    }
+    if (rx != 0) {
+        top |= CsidTopRx;
+    }
+    if ((buffer != 0 && buffer == events->buffer_irq) ||
+        (events->buffer_irq == 0 && (events->top_irq & CsidTopBuffer) != 0)) {
+        top |= CsidTopBuffer;
     }
     /* Clear registers are sticky until reset, so write zero for an empty
      * group before committing another group's acknowledgement. */
