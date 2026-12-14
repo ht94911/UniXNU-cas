@@ -1,0 +1,50 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6336,8 +6336,46 @@
+ 		if (os_atomic_inc(&cs_text_fixup_applied, relaxed) <= 16) {
+ 			printf("text-fixup: %s+0x%llx (%u bytes) applied\n", f->name, f->offset, f->length);
+ 		}
+ 	}
++#if __arm64__ && !__ARM_16K_PG__
++	/*
++	 * Adapt 16 KiB ARM64 vm_remap trampoline pages (WCAop/Stinger) to 4 KiB
++	 * user pages: the C allocator pairs data_page and code_page at runtime
++	 * vm_page_size (4 KiB), while the assembly page hardcodes 16 KiB offsets
++	 * (sub x12, x12, #0x4000; mask 0xffffffffffffc000).
++	 */
++	if (PAGE_SIZE == 4096 && kva != NULL) {
++		uint32_t *ins = (uint32_t *)kva;
++		if (ins[0] == 0xd10023ccU && ins[1] == 0xd140118cU) {
++			static const uint32_t stinger_16k[12] = {
++				0xd10023ccU, /* sub x12, x30, #8 */
++				0xd140118cU, /* sub x12, x12, #4, lsl #12 (-16 KiB) */
++				0xaa0d03feU, /* mov x30, x13 */
++				0xf940018dU, /* ldr x13, [x12] */
++				0x929fffebU, /* mov x11, #-65536 */
++				0x9140316bU, /* add x11, x11, #12, lsl #12 (~0x3fff) */
++				0x8a0b018cU, /* and x12, x12, x11 */
++				0xf940018cU, /* ldr x12, [x12] */
++				0xd61f0180U, /* br  x12 */
++				0xd503201fU, /* nop */
++				0xaa1e03edU, /* mov x13, x30 */
++				0x97fffff5U, /* bl  #-44 */
++			};
++			static uint32_t tramp4k_logged = 0;
++			if (memcmp(ins, stinger_16k, sizeof(stinger_16k)) == 0) {
++				ins[1] = 0xd140058cU; /* sub x12, x12, #1, lsl #12 (-4 KiB) */
++				ins[5] = 0x91403d6bU; /* add x11, x11, #15, lsl #12 (~0xfff) */
++				written++;
++				if (os_atomic_inc(&tramp4k_logged, relaxed) <= 16) {
++					printf("nezha-4k-trampoline: patched WCAop/Stinger 16K->4K at %s+0x%llx\n",
++					    (vp != NULLVP && vp->v_name != NULL) ? vp->v_name : "?",
++					    (unsigned long long)page_offset);
++				}
++			}
++		}
++	}
++#endif
+ 	return written;
+ }
+ 
+ boolean_t
