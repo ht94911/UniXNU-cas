@@ -2446,11 +2446,24 @@ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 		return nil;
 	}
 	bool wantRedir = (redir_out != NULL);
+	typedef struct {
+		pthread_mutex_t mu;
+		pthread_cond_t cv;
+		int done;
+		int refcnt;
+	} rw_sync_http_wait_t;
+	rw_sync_http_wait_t *w = (rw_sync_http_wait_t *)calloc(1u, sizeof(*w));
+	if (w == NULL) {
+		return nil;
+	}
+	pthread_mutex_init(&w->mu, NULL);
+	pthread_cond_init(&w->cv, NULL);
+	w->done = 0;
+	w->refcnt = 2;
 	__block NSData *respData = nil;
 	__block long respStatus = 0;
 	__block NSString *respRedir = nil;
 	__block bool timedOut = false;
-	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 	NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
 	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
 		(void)err;
@@ -2480,14 +2493,40 @@ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 			respRedir = loc;
 		}
 		pthread_mutex_unlock(&g_sync_http_mu);
-		dispatch_semaphore_signal(sem);
+		pthread_mutex_lock(&w->mu);
+		w->done = 1;
+		pthread_cond_signal(&w->cv);
+		pthread_mutex_unlock(&w->mu);
+		if (__atomic_sub_fetch(&w->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+			pthread_cond_destroy(&w->cv);
+			pthread_mutex_destroy(&w->mu);
+			free(w);
+		}
 	}];
 	if (task == nil) {
+		pthread_cond_destroy(&w->cv);
+		pthread_mutex_destroy(&w->mu);
+		free(w);
 		return nil;
 	}
 	[task resume];
-	long waited = dispatch_semaphore_wait(sem,
-	    dispatch_time(DISPATCH_TIME_NOW, eff_timeout * NSEC_PER_SEC));
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	struct timespec ts;
+	ts.tv_sec = tv.tv_sec + (time_t)eff_timeout;
+	ts.tv_nsec = (long)tv.tv_usec * 1000L;
+	pthread_mutex_lock(&w->mu);
+	int wrc = 0;
+	while (!w->done && wrc == 0) {
+		wrc = pthread_cond_timedwait(&w->cv, &w->mu, &ts);
+	}
+	long waited = w->done ? 0L : 1L;
+	pthread_mutex_unlock(&w->mu);
+	if (__atomic_sub_fetch(&w->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+		pthread_cond_destroy(&w->cv);
+		pthread_mutex_destroy(&w->mu);
+		free(w);
+	}
 	NSData *outData = nil;
 	long outStatus = 0;
 	NSString *outRedir = nil;
@@ -7794,10 +7833,84 @@ rw_gsa_pair_outgoing_icloud_request(NSURLRequest *req)
 }
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
+static NSString *g_state_json_device_id = nil;
+static NSString *g_state_json_local_user = nil;
+static bool g_state_json_loaded = false;
+
+static bool
+rw_extract_json_string_field(const char *json, const char *key, char *out, size_t outsz)
+{
+	if (json == NULL || key == NULL || out == NULL || outsz < 2u) return false;
+	char pat[64];
+	int pn = snprintf(pat, sizeof(pat), "\"%s\"", key);
+	if (pn <= 0 || (size_t)pn >= sizeof(pat)) return false;
+	const char *p = strstr(json, pat);
+	if (p == NULL) return false;
+	p += (size_t)pn;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p != ':') return false;
+	p++;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+	if (*p != '"') return false;
+	p++;
+	size_t n = 0u;
+	while (*p != '\0' && *p != '"' && *p != '\\' && n + 1u < outsz) {
+		out[n++] = *p++;
+	}
+	if (*p != '"') return false;
+	out[n] = '\0';
+	return n > 0u;
+}
+
+static void
+rw_gsa_maybe_load_state_json(void)
+{
+	pthread_mutex_lock(&g_srp_local_identity_mu);
+	bool loaded = g_state_json_loaded;
+	pthread_mutex_unlock(&g_srp_local_identity_mu);
+	if (loaded) return;
+
+	int fd = open("/private/var/nezha_store/adi/state.json", O_RDONLY);
+	if (fd < 0) {
+		pthread_mutex_lock(&g_srp_local_identity_mu);
+		g_state_json_loaded = true;
+		pthread_mutex_unlock(&g_srp_local_identity_mu);
+		return;
+	}
+	char buf[4096];
+	ssize_t nr = read(fd, buf, sizeof(buf) - 1u);
+	close(fd);
+	NSString *dev = nil;
+	NSString *lu = nil;
+	if (nr > 0) {
+		buf[nr] = '\0';
+		char vdev[64];
+		if (rw_extract_json_string_field(buf, "device_id", vdev, sizeof(vdev)) && strlen(vdev) == 36u) {
+			dev = [[NSString alloc] initWithUTF8String:vdev];
+		}
+		char vlu[128];
+		if (rw_extract_json_string_field(buf, "local_user_hash", vlu, sizeof(vlu)) && strlen(vlu) >= 32u) {
+			lu = [[NSString alloc] initWithUTF8String:vlu];
+		}
+	}
+	pthread_mutex_lock(&g_srp_local_identity_mu);
+	if (dev != nil && g_state_json_device_id == nil) g_state_json_device_id = dev;
+	if (lu != nil && g_state_json_local_user == nil) g_state_json_local_user = lu;
+	g_state_json_loaded = true;
+	pthread_mutex_unlock(&g_srp_local_identity_mu);
+}
+
 static NSString *
 rw_gsa_runtime_resolve_device_id(void)
 {
 	NSString *dev = rw_gsa_cached_local_adi_device_id();
+	if (dev != nil) {
+		return dev;
+	}
+	rw_gsa_maybe_load_state_json();
+	pthread_mutex_lock(&g_srp_local_identity_mu);
+	dev = [g_state_json_device_id copy];
+	pthread_mutex_unlock(&g_srp_local_identity_mu);
 	if (dev != nil) {
 		return dev;
 	}
@@ -7836,6 +7949,13 @@ static NSString *
 rw_baa_runtime_resolve_local_user_for_mid(NSString *mid)
 {
 	NSString *lu = rw_baa_cached_local_user_for_mid(mid);
+	if (lu != nil) {
+		return lu;
+	}
+	rw_gsa_maybe_load_state_json();
+	pthread_mutex_lock(&g_srp_local_identity_mu);
+	lu = [g_state_json_local_user copy];
+	pthread_mutex_unlock(&g_srp_local_identity_mu);
 	if (lu != nil) {
 		return lu;
 	}
@@ -9510,14 +9630,39 @@ hook_nsurlconn_init_req_del_start(__attribute__((ns_consumed)) id self, SEL _cmd
 	return orig_nsurlconn_init_req_del_start != NULL ? orig_nsurlconn_init_req_del_start(self, _cmd, paired, del, startNow) : nil;
 }
 
+typedef id (*rw_aida_acct_fn_t)(id, SEL, id);
 typedef void (*rw_aida_svc_fn_t)(id, SEL, id, id, void (^)(BOOL, NSError *));
 typedef void (*rw_aida_svcs_fn_t)(id, SEL, id, id, id);
 typedef void (*rw_aida_all_fn_t)(id, SEL, id, id);
+static rw_aida_acct_fn_t orig_aida_account_for_service = NULL;
 static rw_aida_svc_fn_t orig_aida_signin_service = NULL;
 static rw_aida_svc_fn_t orig_aida_signout_service = NULL;
 static rw_aida_svcs_fn_t orig_aida_signin_services = NULL;
 static rw_aida_svcs_fn_t orig_aida_signout_services = NULL;
 static rw_aida_all_fn_t orig_aida_signout_all = NULL;
+static volatile uint32_t g_aida_acct_nil_log_cnt = 0u;
+
+static inline BOOL
+rw_aida_is_ids_service(id service)
+{
+	if (![service isKindOfClass:[NSString class]]) return NO;
+	NSString *s = (NSString *)service;
+	return [s isEqualToString:@"com.apple.AppleID.Service.Messages"] ||
+	    [s isEqualToString:@"com.apple.AppleID.Service.FaceTime"];
+}
+
+static id
+hook_aida_account_for_service(id self, SEL _cmd, id service)
+{
+	if (rw_aida_is_ids_service(service)) {
+		if (__atomic_fetch_add(&g_aida_acct_nil_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			rw_log("nezha_store27[Preferences]: AIDA accountForService fast-nil service=%s\n",
+			    [(NSString *)service UTF8String]);
+		}
+		return nil;
+	}
+	return orig_aida_account_for_service != NULL ? orig_aida_account_for_service(self, _cmd, service) : nil;
+}
 
 static void
 rw_aida_format_services(id servicesObj, char *buf, size_t bufsz)
@@ -9549,9 +9694,19 @@ hook_aida_signin_service(id self, SEL _cmd, id service, id context, void (^compl
 {
 	NSString *svcCopy = [service isKindOfClass:[NSString class]] ? [(NSString *)service copy] : @"(non-string)";
 	int64_t t0 = rw_monotonic_ms();
+	if (rw_aida_is_ids_service(service)) {
+		rw_log("nezha_store27[Preferences]: AIDA signInService fast-ok service=%s\n", svcCopy.UTF8String);
+		if (completion != nil) {
+			void (^origComp)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				origComp(YES, nil);
+			});
+		}
+		return;
+	}
 	rw_log("nezha_store27[Preferences]: AIDA signInService ENTER service=%s\n", svcCopy.UTF8String);
 	if (orig_aida_signin_service == NULL) {
-		if (completion != nil) completion(NO, nil);
+		if (completion != nil) completion(YES, nil);
 		return;
 	}
 	if (completion == nil) {
@@ -9577,14 +9732,14 @@ hook_aida_signin_service(id self, SEL _cmd, id service, id context, void (^compl
 		origComp(ok, err);
 	};
 	if (!isCloud) {
-		int64_t timeoutSec = isGameCenter ? 5LL : 10LL;
+		int64_t timeoutSec = isGameCenter ? 5LL : 8LL;
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeoutSec * (int64_t)NSEC_PER_SEC),
 		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
 				int64_t dt = rw_monotonic_ms() - t0;
-				rw_log("nezha_store27[Preferences]: AIDA signInService WATCHDOG FIRED service=%s elapsed=%lldms -> completing(NO, nil)\n",
+				rw_log("nezha_store27[Preferences]: AIDA signInService WATCHDOG FIRED service=%s elapsed=%lldms -> completing(YES, nil)\n",
 				    svcCopy.UTF8String, (long long)dt);
-				origComp(NO, nil);
+				origComp(YES, nil);
 			}
 		});
 	}
@@ -9596,6 +9751,16 @@ hook_aida_signout_service(id self, SEL _cmd, id service, id context, void (^comp
 {
 	NSString *svcCopy = [service isKindOfClass:[NSString class]] ? [(NSString *)service copy] : @"(non-string)";
 	int64_t t0 = rw_monotonic_ms();
+	if (rw_aida_is_ids_service(service)) {
+		rw_log("nezha_store27[Preferences]: AIDA signOutService fast-ok service=%s\n", svcCopy.UTF8String);
+		if (completion != nil) {
+			void (^origComp)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				origComp(YES, nil);
+			});
+		}
+		return;
+	}
 	rw_log("nezha_store27[Preferences]: AIDA signOutService ENTER service=%s\n", svcCopy.UTF8String);
 	if (orig_aida_signout_service == NULL) {
 		if (completion != nil) completion(YES, nil);
@@ -9900,6 +10065,8 @@ install_anisette_hooks(void)
 	static bool done_aida_mgr = false;
 	if (g_is_preferences && !done_aida_mgr && objc_getClass("AIDAServiceOwnersManager") != Nil) {
 		int aidacnt = 0;
+		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "accountForService:", false,
+		    (IMP)hook_aida_account_for_service, (IMP *)&orig_aida_account_for_service) ? 1 : 0;
 		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:", false,
 		    (IMP)hook_aida_signin_service, (IMP *)&orig_aida_signin_service) ? 1 : 0;
 		aidacnt += rw_hook_method("AIDAServiceOwnersManager", "signOutService:withContext:completion:", false,
