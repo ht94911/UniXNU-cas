@@ -527,6 +527,19 @@ int main(void) {
         check(!rw_aida_service_triggers_sidebar_refresh(nil), "nil does not trigger");
         passed("preferences_sidebar_refresh_service_predicate");
 
+        /* Case 20: Auth027 AIDA sign-in Cloud result helper */
+        check(!rw_aida_signin_result_cloud_ok(nil), "nil results -> false");
+        check(!rw_aida_signin_result_cloud_ok(@{}), "empty results -> false");
+        check(rw_aida_signin_result_cloud_ok(@{@"com.apple.AppleID.Service.Cloud": @YES}), "Cloud=@YES -> true");
+        check(!rw_aida_signin_result_cloud_ok(@{@"com.apple.AppleID.Service.Cloud": @NO}), "Cloud=@NO -> false");
+        check(!rw_aida_signin_result_cloud_ok(@{@"com.apple.AppleID.Service.Store": @YES}), "Store only -> false");
+        passed("aida_signin_cloud_result_predicate");
+
+        /* Case 21: Auth027 sidebar delegate predicate */
+        check(!rw_pref_should_notify_sidebar_delegate(nil), "nil delegate -> false");
+        check(!rw_pref_should_notify_sidebar_delegate([NSObject new]), "plain NSObject -> false");
+        passed("preferences_sidebar_delegate_predicate");
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -570,7 +583,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 19
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 21
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

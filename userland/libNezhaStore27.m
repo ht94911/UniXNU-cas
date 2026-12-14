@@ -7993,6 +7993,30 @@ rw_seed_checkpoint_plist_at_paths(const char *xmlPath, const char *cachePath,
 	if (outBytes != NULL) *outBytes = (unsigned long)total;
 	return 1;
 }
+static inline bool
+rw_aida_signin_result_cloud_ok(id resultsObj)
+{
+	if (resultsObj == nil || ![resultsObj isKindOfClass:[NSDictionary class]]) return false;
+	id cloudRes = [(NSDictionary *)resultsObj objectForKey:@"com.apple.AppleID.Service.Cloud"];
+	if (cloudRes == nil) return false;
+	SEL succSel = sel_registerName("success");
+	if ([cloudRes respondsToSelector:succSel]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(cloudRes, succSel) ? true : false;
+	}
+	if ([cloudRes isKindOfClass:[NSNumber class]]) {
+		return [(NSNumber *)cloudRes boolValue] ? true : false;
+	}
+	return false;
+}
+
+static inline bool
+rw_pref_should_notify_sidebar_delegate(id obj)
+{
+	if (obj == nil) return false;
+	return [obj respondsToSelector:sel_registerName("accountWasAdded:")] ||
+	    [obj respondsToSelector:sel_registerName("accountWasRemoved:")] ||
+	    [obj respondsToSelector:sel_registerName("accountWasModified:")];
+}
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
 static NSString *g_state_json_device_id = nil;
@@ -9893,8 +9917,8 @@ hook_aida_signin_service(id self, SEL _cmd, id service, id context, void (^compl
 		    err != nil ? (long)err.code : 0L,
 		    (long long)dt);
 		origComp(ok, err);
-		if (isCloud && ok) {
-			rw_pref_schedule_sidebar_refresh("aida-signin-cloud-done", NO);
+		if (ok && rw_aida_service_triggers_sidebar_refresh(svcCopy)) {
+			rw_pref_schedule_sidebar_refresh(isCloud ? "aida-signin-cloud-done" : "aida-signin-svc-done", NO);
 		}
 	};
 	if (!isCloud) {
@@ -10038,12 +10062,36 @@ rw_maybe_seed_checkpoint_plist_async(void)
 	});
 }
 
-/* --- Fix #3: Preferences ACMonitoredAccountStore sidebar auto-refresh --- */
+/* --- Fix #3 (Auth027): Preferences AccountsStateProvider / MonitoredAccountStoreDelegateAdaptor auto-refresh --- */
 static pthread_mutex_t g_pref_mon_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSHashTable *g_pref_mon_stores = nil;
+static NSHashTable *g_pref_mon_delegates = nil;
+static volatile int g_pref_refresh_running = 0;
+static volatile int64_t g_pref_notif_last_ms = 0LL;
+static volatile uint32_t g_pref_adaptor_log_cnt = 0u;
+
+typedef id (*rw_acmon_init_td_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id)
+    __attribute__((ns_returns_retained));
+typedef id (*rw_acmon_init_tpd_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
+    __attribute__((ns_returns_retained));
+typedef id (*rw_acmon_init_full_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id, id, id)
+    __attribute__((ns_returns_retained));
+typedef id (*rw_pref_adaptor_init_fn_t)(__attribute__((ns_consumed)) id, SEL)
+    __attribute__((ns_returns_retained));
+
+static rw_acmon_init_td_fn_t orig_acmon_init_td = NULL;
+static rw_acmon_init_tpd_fn_t orig_acmon_init_tpd = NULL;
+static rw_acmon_init_full_fn_t orig_acmon_init_full = NULL;
+static void (*orig_acmon_add_del)(id, SEL, id) = NULL;
 static void (*orig_acmon_reg_comp)(id, SEL, id) = NULL;
 static BOOL (*orig_acmon_reg_sync)(id, SEL, NSError *__autoreleasing *) = NULL;
 static id (*orig_acmon_accounts)(id, SEL) = NULL;
+
+static rw_pref_adaptor_init_fn_t orig_pref_adaptor_init = NULL;
+static void (*orig_pref_adaptor_added)(id, SEL, id) = NULL;
+static void (*orig_pref_adaptor_removed)(id, SEL, id) = NULL;
+static void (*orig_pref_adaptor_modified)(id, SEL, id) = NULL;
+static void (*orig_pref_signin_did_complete)(id, SEL, id, id) = NULL;
 
 static void
 rw_pref_track_monitored_store(id store)
@@ -10055,6 +10103,56 @@ rw_pref_track_monitored_store(id store)
 	}
 	[g_pref_mon_stores addObject:store];
 	pthread_mutex_unlock(&g_pref_mon_mu);
+}
+
+static void
+rw_pref_track_monitored_delegate(id delegateObj)
+{
+	if (!g_is_preferences || delegateObj == nil) return;
+	if (!rw_pref_should_notify_sidebar_delegate(delegateObj)) return;
+	pthread_mutex_lock(&g_pref_mon_mu);
+	if (g_pref_mon_delegates == nil) {
+		g_pref_mon_delegates = [NSHashTable weakObjectsHashTable];
+	}
+	[g_pref_mon_delegates addObject:delegateObj];
+	pthread_mutex_unlock(&g_pref_mon_mu);
+}
+
+static id __attribute__((ns_returns_retained))
+hook_acmon_init_td(__attribute__((ns_consumed)) id self, SEL _cmd, id types, id delegateObj)
+{
+	rw_pref_track_monitored_delegate(delegateObj);
+	id ret = orig_acmon_init_td != NULL ? orig_acmon_init_td(self, _cmd, types, delegateObj) : nil;
+	rw_pref_track_monitored_store(ret);
+	return ret;
+}
+
+static id __attribute__((ns_returns_retained))
+hook_acmon_init_tpd(__attribute__((ns_consumed)) id self, SEL _cmd, id types, id props, id delegateObj)
+{
+	rw_pref_track_monitored_delegate(delegateObj);
+	id ret = orig_acmon_init_tpd != NULL ? orig_acmon_init_tpd(self, _cmd, types, props, delegateObj) : nil;
+	rw_pref_track_monitored_store(ret);
+	return ret;
+}
+
+static id __attribute__((ns_returns_retained))
+hook_acmon_init_full(__attribute__((ns_consumed)) id self, SEL _cmd, id ep, id bid, id types, id props, id delegateObj)
+{
+	rw_pref_track_monitored_delegate(delegateObj);
+	id ret = orig_acmon_init_full != NULL ? orig_acmon_init_full(self, _cmd, ep, bid, types, props, delegateObj) : nil;
+	rw_pref_track_monitored_store(ret);
+	return ret;
+}
+
+static void
+hook_acmon_add_del(id self, SEL _cmd, id delegateObj)
+{
+	rw_pref_track_monitored_store(self);
+	rw_pref_track_monitored_delegate(delegateObj);
+	if (orig_acmon_add_del != NULL) {
+		orig_acmon_add_del(self, _cmd, delegateObj);
+	}
 }
 
 static void
@@ -10080,52 +10178,177 @@ hook_acmon_accounts(id self, SEL _cmd)
 	return orig_acmon_accounts != NULL ? orig_acmon_accounts(self, _cmd) : nil;
 }
 
+static id __attribute__((ns_returns_retained))
+hook_pref_adaptor_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	id ret = orig_pref_adaptor_init != NULL ? orig_pref_adaptor_init(self, _cmd) : nil;
+	rw_pref_track_monitored_delegate(ret);
+	return ret;
+}
+
+static void
+hook_pref_adaptor_added(id self, SEL _cmd, id acct)
+{
+	rw_pref_track_monitored_delegate(self);
+	if (__atomic_fetch_add(&g_pref_adaptor_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		rw_log("nezha_store27[Preferences]: MonitoredAccountStoreDelegateAdaptor accountWasAdded (acct=%d)\n", acct != nil ? 1 : 0);
+	}
+	if (orig_pref_adaptor_added != NULL) {
+		orig_pref_adaptor_added(self, _cmd, acct);
+	}
+}
+
+static void
+hook_pref_adaptor_removed(id self, SEL _cmd, id acct)
+{
+	rw_pref_track_monitored_delegate(self);
+	if (__atomic_fetch_add(&g_pref_adaptor_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		rw_log("nezha_store27[Preferences]: MonitoredAccountStoreDelegateAdaptor accountWasRemoved (acct=%d)\n", acct != nil ? 1 : 0);
+	}
+	if (orig_pref_adaptor_removed != NULL) {
+		orig_pref_adaptor_removed(self, _cmd, acct);
+	}
+}
+
+static void
+hook_pref_adaptor_modified(id self, SEL _cmd, id acct)
+{
+	rw_pref_track_monitored_delegate(self);
+	if (__atomic_fetch_add(&g_pref_adaptor_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+		rw_log("nezha_store27[Preferences]: MonitoredAccountStoreDelegateAdaptor accountWasModified (acct=%d)\n", acct != nil ? 1 : 0);
+	}
+	if (orig_pref_adaptor_modified != NULL) {
+		orig_pref_adaptor_modified(self, _cmd, acct);
+	}
+}
+
 static void
 rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
 {
+	(void)expectSignedOut;
+	if (__atomic_exchange_n(&g_pref_refresh_running, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
 	@autoreleasepool {
-		BOOL hasPrimary = NO;
-		BOOL cacheReset = NO;
-		Class acStoreCls = objc_getClass("ACAccountStore");
-		if (acStoreCls != Nil) {
-			id store = [[acStoreCls alloc] init];
-			SEL primSel = sel_registerName("aa_primaryAppleAccount");
-			if (store != nil && [store respondsToSelector:primSel]) {
-				id prim = ((id (*)(id, SEL))objc_msgSend)(store, primSel);
-				hasPrimary = (prim != nil);
-			}
-		}
-		if (expectSignedOut && !hasPrimary) {
-			Class cacheCls = objc_getClass("AAAppleAccountInformationCache");
-			SEL resetSel = sel_registerName("resetAccountInfoToSignedOutState");
-			if (cacheCls != Nil) {
-				id cache = [[cacheCls alloc] init];
-				if (cache != nil && [cache respondsToSelector:resetSel]) {
-					((void (*)(id, SEL))objc_msgSend)(cache, resetSel);
-					cacheReset = YES;
+		int cacheCleared = 0;
+		int aaCacheSync = 0;
+		Class storeCacheCls = objc_getClass("ACAccountStoreCache");
+		if (storeCacheCls != Nil) {
+			SEL sharedSel = sel_registerName("sharedCache");
+			if ([storeCacheCls respondsToSelector:sharedSel]) {
+				id sc = ((id (*)(id, SEL))objc_msgSend)(storeCacheCls, sharedSel);
+				if (sc != nil) {
+					SEL clearAllSel = sel_registerName("_clearAllCaches");
+					SEL clearTypeSel = sel_registerName("clearCachedAccountsForType:");
+					if ([sc respondsToSelector:clearAllSel]) {
+						((void (*)(id, SEL))objc_msgSend)(sc, clearAllSel);
+						cacheCleared |= 1;
+					} else if ([sc respondsToSelector:clearTypeSel]) {
+						((void (*)(id, SEL, id))objc_msgSend)(sc, clearTypeSel, @"com.apple.account.AppleAccount");
+						cacheCleared |= 1;
+					}
 				}
 			}
 		}
-		NSArray *stores = nil;
-		pthread_mutex_lock(&g_pref_mon_mu);
-		if (g_pref_mon_stores != nil) {
-			stores = [g_pref_mon_stores allObjects];
-		}
-		pthread_mutex_unlock(&g_pref_mon_mu);
-
-		unsigned long refreshed = 0UL;
-		SEL reregSel = sel_registerName("_reregisterForAccountType:");
-		for (id ms in stores) {
-			if (ms != nil && [ms respondsToSelector:reregSel]) {
-				((void (*)(id, SEL, id))objc_msgSend)(ms, reregSel, nil);
-				((void (*)(id, SEL, id))objc_msgSend)(ms, reregSel, @"com.apple.account.AppleAccount");
-				refreshed++;
+		id prim = nil;
+		Class acStoreCls = objc_getClass("ACAccountStore");
+		if (acStoreCls != Nil) {
+			SEL defSel = sel_registerName("defaultStore");
+			if ([acStoreCls respondsToSelector:defSel]) {
+				id defStore = ((id (*)(id, SEL))objc_msgSend)(acStoreCls, defSel);
+				SEL pacSel = sel_registerName("_primaryAppleAccountCache");
+				if (defStore != nil && [defStore respondsToSelector:pacSel]) {
+					id pac = ((id (*)(id, SEL))objc_msgSend)(defStore, pacSel);
+					SEL clrSel = sel_registerName("clearCachedAccounts");
+					if (pac != nil && [pac respondsToSelector:clrSel]) {
+						((void (*)(id, SEL))objc_msgSend)(pac, clrSel);
+						cacheCleared |= 2;
+					}
+				}
+			}
+			id freshStore = [[acStoreCls alloc] init];
+			SEL primSel = sel_registerName("aa_primaryAppleAccount");
+			if (freshStore != nil && [freshStore respondsToSelector:primSel]) {
+				prim = ((id (*)(id, SEL))objc_msgSend)(freshStore, primSel);
 			}
 		}
-		rw_log("nezha_store27[Preferences]: sidebar refresh (%s) primary=%d cache_reset=%d stores=%lu\n",
+		BOOL hasPrimary = (prim != nil);
+
+		Class aaCacheCls = objc_getClass("AAAppleAccountInformationCache");
+		if (aaCacheCls != Nil) {
+			id aaCache = [[aaCacheCls alloc] init];
+			if (aaCache != nil) {
+				if (!hasPrimary) {
+					SEL resetSel = sel_registerName("resetAccountInfoToSignedOutState");
+					if ([aaCache respondsToSelector:resetSel]) {
+						((void (*)(id, SEL))objc_msgSend)(aaCache, resetSel);
+						aaCacheSync = 1;
+					}
+				} else {
+					SEL updSel = sel_registerName("updateAccountInformationCacheForAppleAccount:");
+					if ([aaCache respondsToSelector:updSel]) {
+						((void (*)(id, SEL, id))objc_msgSend)(aaCache, updSel, prim);
+						aaCacheSync = 2;
+					}
+				}
+			}
+		}
+
+		NSArray *stores = nil;
+		NSArray *trackedDels = nil;
+		pthread_mutex_lock(&g_pref_mon_mu);
+		if (g_pref_mon_stores != nil) stores = [g_pref_mon_stores allObjects];
+		if (g_pref_mon_delegates != nil) trackedDels = [g_pref_mon_delegates allObjects];
+		pthread_mutex_unlock(&g_pref_mon_mu);
+
+		NSMutableArray *allDels = [NSMutableArray array];
+		for (id d in trackedDels) {
+			if (rw_pref_should_notify_sidebar_delegate(d) && [allDels indexOfObjectIdenticalTo:d] == NSNotFound) {
+				[allDels addObject:d];
+			}
+		}
+		SEL allDelsSel = sel_registerName("_allDelegates");
+		unsigned long refreshedStores = 0UL;
+		SEL reregSel = sel_registerName("_reregisterForAccountType:");
+		for (id ms in stores) {
+			if (ms == nil) continue;
+			if ([ms respondsToSelector:allDelsSel]) {
+				id ds = ((id (*)(id, SEL))objc_msgSend)(ms, allDelsSel);
+				if ([ds isKindOfClass:[NSArray class]]) {
+					for (id d in (NSArray *)ds) {
+						if (rw_pref_should_notify_sidebar_delegate(d) && [allDels indexOfObjectIdenticalTo:d] == NSNotFound) {
+							[allDels addObject:d];
+						}
+					}
+				}
+			}
+			if ([ms respondsToSelector:reregSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(ms, reregSel, @"com.apple.account.AppleAccount");
+				refreshedStores++;
+			}
+		}
+
+		unsigned long wokenDels = 0UL;
+		SEL addSel = sel_registerName("accountWasAdded:");
+		SEL remSel = sel_registerName("accountWasRemoved:");
+		SEL modSel = sel_registerName("accountWasModified:");
+		for (id d in allDels) {
+			if (hasPrimary && [d respondsToSelector:addSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(d, addSel, prim);
+				wokenDels++;
+			} else if (!hasPrimary && [d respondsToSelector:remSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(d, remSel, nil);
+				wokenDels++;
+			} else if ([d respondsToSelector:modSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(d, modSel, prim);
+				wokenDels++;
+			}
+		}
+		rw_log("nezha_store27[Preferences]: sidebar refresh (%s) primary=%d cache_cleared=%d aa_cache=%d delegates=%lu stores=%lu\n",
 		    reasonStr != nil ? reasonStr.UTF8String : "?",
-		    hasPrimary ? 1 : 0, cacheReset ? 1 : 0, refreshed);
+		    hasPrimary ? 1 : 0, cacheCleared, aaCacheSync, wokenDels, refreshedStores);
 	}
+	__atomic_store_n(&g_pref_refresh_running, 0, __ATOMIC_RELEASE);
 }
 
 static void
@@ -10133,13 +10356,42 @@ rw_pref_schedule_sidebar_refresh(const char *reason, BOOL expectSignedOut)
 {
 	if (!g_is_preferences) return;
 	NSString *reasonStr = reason != NULL ? [NSString stringWithUTF8String:reason] : @"refresh";
-	int64_t delaysMs[2] = { 150LL, 1000LL };
-	for (size_t i = 0u; i < 2u; i++) {
+	int64_t delaysMs[3] = { 0LL, 200LL, 1200LL };
+	for (size_t i = 0u; i < 3u; i++) {
 		int64_t ms = delaysMs[i];
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC),
-		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-			rw_pref_run_sidebar_refresh_once(reasonStr, expectSignedOut);
+		if (ms == 0LL) {
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				rw_pref_run_sidebar_refresh_once(reasonStr, expectSignedOut);
+			});
+		} else {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC),
+			    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				rw_pref_run_sidebar_refresh_once(reasonStr, expectSignedOut);
+			});
+		}
+	}
+}
+
+static void
+hook_pref_signin_did_complete(id self, SEL _cmd, id controller, id results)
+{
+	BOOL cloudOk = rw_aida_signin_result_cloud_ok(results) ? YES : NO;
+	rw_log("nezha_store27[Preferences]: AppleAccountSignInSheet didComplete cloud_ok=%d\n", cloudOk ? 1 : 0);
+	if (cloudOk && orig_pref_signin_did_complete != NULL) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			rw_pref_run_sidebar_refresh_once(@"signin-sheet-did-complete", NO);
 		});
+		id selfRef = self;
+		id ctrlRef = controller;
+		id resRef = results;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400LL * (int64_t)NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{
+			orig_pref_signin_did_complete(selfRef, _cmd, ctrlRef, resRef);
+		});
+		return;
+	}
+	if (orig_pref_signin_did_complete != NULL) {
+		orig_pref_signin_did_complete(self, _cmd, controller, results);
 	}
 }
 
@@ -10451,6 +10703,26 @@ install_anisette_hooks(void)
 	if (g_is_preferences && !done_ac_monitored && objc_getClass("ACMonitoredAccountStore") != Nil) {
 		int mscnt = 0;
 		Class monCls = objc_getClass("ACMonitoredAccountStore");
+		Method mi1 = class_getInstanceMethod(monCls, sel_registerName("initWithAccountTypes:delegate:"));
+		if (mi1 != NULL && method_getNumberOfArguments(mi1) == 4) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "initWithAccountTypes:delegate:", false,
+			    (IMP)hook_acmon_init_td, (IMP *)&orig_acmon_init_td) ? 1 : 0;
+		}
+		Method mi2 = class_getInstanceMethod(monCls, sel_registerName("initWithAccountTypes:propertiesToPrefetch:delegate:"));
+		if (mi2 != NULL && method_getNumberOfArguments(mi2) == 5) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "initWithAccountTypes:propertiesToPrefetch:delegate:", false,
+			    (IMP)hook_acmon_init_tpd, (IMP *)&orig_acmon_init_tpd) ? 1 : 0;
+		}
+		Method mi3 = class_getInstanceMethod(monCls, sel_registerName("initWithWithRemoteEndpoint:effectiveBundleID:accountTypes:propertiesToPrefetch:delegate:"));
+		if (mi3 != NULL && method_getNumberOfArguments(mi3) == 7) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "initWithWithRemoteEndpoint:effectiveBundleID:accountTypes:propertiesToPrefetch:delegate:", false,
+			    (IMP)hook_acmon_init_full, (IMP *)&orig_acmon_init_full) ? 1 : 0;
+		}
+		Method mad = class_getInstanceMethod(monCls, sel_registerName("addDelegate:"));
+		if (mad != NULL && method_getNumberOfArguments(mad) == 3) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "addDelegate:", false,
+			    (IMP)hook_acmon_add_del, (IMP *)&orig_acmon_add_del) ? 1 : 0;
+		}
 		Method m1 = class_getInstanceMethod(monCls, sel_registerName("registerWithCompletion:"));
 		if (m1 != NULL && method_getNumberOfArguments(m1) == 3) {
 			mscnt += rw_hook_method("ACMonitoredAccountStore", "registerWithCompletion:", false,
@@ -10470,6 +10742,73 @@ install_anisette_hooks(void)
 			done_ac_monitored = true;
 			rw_log("nezha_store27[Preferences]: ACMonitoredAccountStore sidebar-refresh tracker armed (%d)\n", mscnt);
 		}
+	}
+	static bool done_pref_adaptor = false;
+	if (g_is_preferences && !done_pref_adaptor) {
+		int acnt = 0;
+		Class adCls = objc_getClass("_TtC11SettingsApp36MonitoredAccountStoreDelegateAdaptor");
+		if (adCls != Nil) {
+			Method ma0 = class_getInstanceMethod(adCls, sel_registerName("init"));
+			if (ma0 != NULL && method_getNumberOfArguments(ma0) == 2) {
+				acnt += rw_hook_method("_TtC11SettingsApp36MonitoredAccountStoreDelegateAdaptor", "init", false,
+				    (IMP)hook_pref_adaptor_init, (IMP *)&orig_pref_adaptor_init) ? 1 : 0;
+			}
+			Method ma1 = class_getInstanceMethod(adCls, sel_registerName("accountWasAdded:"));
+			if (ma1 != NULL && method_getNumberOfArguments(ma1) == 3) {
+				acnt += rw_hook_method("_TtC11SettingsApp36MonitoredAccountStoreDelegateAdaptor", "accountWasAdded:", false,
+				    (IMP)hook_pref_adaptor_added, (IMP *)&orig_pref_adaptor_added) ? 1 : 0;
+			}
+			Method ma2 = class_getInstanceMethod(adCls, sel_registerName("accountWasRemoved:"));
+			if (ma2 != NULL && method_getNumberOfArguments(ma2) == 3) {
+				acnt += rw_hook_method("_TtC11SettingsApp36MonitoredAccountStoreDelegateAdaptor", "accountWasRemoved:", false,
+				    (IMP)hook_pref_adaptor_removed, (IMP *)&orig_pref_adaptor_removed) ? 1 : 0;
+			}
+			Method ma3 = class_getInstanceMethod(adCls, sel_registerName("accountWasModified:"));
+			if (ma3 != NULL && method_getNumberOfArguments(ma3) == 3) {
+				acnt += rw_hook_method("_TtC11SettingsApp36MonitoredAccountStoreDelegateAdaptor", "accountWasModified:", false,
+				    (IMP)hook_pref_adaptor_modified, (IMP *)&orig_pref_adaptor_modified) ? 1 : 0;
+			}
+		}
+		Class scCls = objc_getClass("_TtCV11SettingsApp23AppleAccountSignInSheet11Coordinator");
+		if (scCls != Nil) {
+			Method msc = class_getInstanceMethod(scCls, sel_registerName("signInController:didCompleteWithOperationsResults:"));
+			if (msc != NULL && method_getNumberOfArguments(msc) == 4) {
+				acnt += rw_hook_method("_TtCV11SettingsApp23AppleAccountSignInSheet11Coordinator",
+				    "signInController:didCompleteWithOperationsResults:", false,
+				    (IMP)hook_pref_signin_did_complete, (IMP *)&orig_pref_signin_did_complete) ? 1 : 0;
+			}
+		}
+		if (acnt > 0) {
+			done_pref_adaptor = true;
+			rw_log("nezha_store27[Preferences]: SettingsApp sidebar adaptor + SignInSheet hook armed (%d)\n", acnt);
+		}
+	}
+	static bool done_pref_acct_notif = false;
+	if (g_is_preferences && !done_pref_acct_notif) {
+		done_pref_acct_notif = true;
+		[[NSNotificationCenter defaultCenter] addObserverForName:@"ACDAccountStoreDidChangeNotification"
+		    object:nil queue:nil usingBlock:^(NSNotification *note) {
+			(void)note;
+			int64_t now = rw_monotonic_ms();
+			int64_t prev = __atomic_load_n(&g_pref_notif_last_ms, __ATOMIC_RELAXED);
+			if (now - prev >= 250LL && __atomic_compare_exchange_n(&g_pref_notif_last_ms, &prev, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					rw_pref_run_sidebar_refresh_once(@"ac-store-did-change", NO);
+				});
+			}
+		}];
+		[[NSNotificationCenter defaultCenter] addObserverForName:@"ACAccountStoreDidChangeNotification"
+		    object:nil queue:nil usingBlock:^(NSNotification *note) {
+			(void)note;
+			int64_t now = rw_monotonic_ms();
+			int64_t prev = __atomic_load_n(&g_pref_notif_last_ms, __ATOMIC_RELAXED);
+			if (now - prev >= 250LL && __atomic_compare_exchange_n(&g_pref_notif_last_ms, &prev, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					rw_pref_run_sidebar_refresh_once(@"ac-store-did-change", NO);
+				});
+			}
+		}];
+		rw_log("nezha_store27[Preferences]: ACAccountStoreDidChangeNotification sidebar bridge armed\n");
 	}
 	static bool done_cdp_local_secret = false;
 	if (rw_proc_wants_cdp_nosep_guard(g_proc) && !done_cdp_local_secret &&
