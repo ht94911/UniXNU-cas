@@ -18,7 +18,11 @@ HEADERS = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static bool g_is_akd = false;
 static char g_proc[64] = "akd";
@@ -459,6 +463,70 @@ int main(void) {
         check([akOut3[@"X-MMe-Client-Info"] hasPrefix:@RW_ANI_GSA_CLIENT_INFO_PREFIX], "gateway.icloud.com.cn paired to Mac");
         passed("ak_session_pairs_manage_security_and_cn_cloudkit");
 
+        /* Case 17: Auth026 Checkpoint.plist cache seeder (exact st_mtimespec match + idempotent) */
+        {
+            NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+            [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *xmlPath = [tmpDir stringByAppendingPathComponent:@"Checkpoint.xml"];
+            NSString *cachePath = [tmpDir stringByAppendingPathComponent:@"Caches/Checkpoint.plist"];
+            NSDictionary *sampleXml = @{
+                @"FamilyID": @(10001),
+                @"ImageSpecifications": @[
+                    @"901", @{@"FormatId": @(901), @"RenderWidth": @(132), @"RenderHeight": @(132)},
+                    @"4035", @{@"FormatId": @(4035), @"RenderWidth": @(1536), @"RenderHeight": @(1536)},
+                ],
+            };
+            NSData *xmlBytes = [NSPropertyListSerialization dataWithPropertyList:sampleXml
+                format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+            check([xmlBytes writeToFile:xmlPath atomically:YES], "wrote sample Checkpoint.xml");
+            struct timespec fixedTs[2];
+            fixedTs[0].tv_sec = 1790433677;
+            fixedTs[0].tv_nsec = 123456789;
+            fixedTs[1] = fixedTs[0];
+            check(utimensat(AT_FDCWD, xmlPath.UTF8String, fixedTs, 0) == 0, "set ns mtime on Checkpoint.xml");
+
+            int err1 = 0;
+            unsigned long bytes1 = 0;
+            int rc1 = rw_seed_checkpoint_plist_at_paths(xmlPath.UTF8String, cachePath.UTF8String, &err1, &bytes1);
+            check(rc1 == 1 && err1 == 0 && bytes1 > 256, "first seed wrote binary Checkpoint.plist");
+            struct stat stXml, stCache;
+            check(stat(xmlPath.UTF8String, &stXml) == 0 && stat(cachePath.UTF8String, &stCache) == 0, "both stat OK");
+            check(rw_checkpoint_mtime_matches(&stXml, &stCache), "exact st_mtimespec match (sec+nsec)");
+            NSData *outData = [NSData dataWithContentsOfFile:cachePath];
+            NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+            NSDictionary *outDict = [NSPropertyListSerialization propertyListWithData:outData options:0 format:&fmt error:nil];
+            check(fmt == NSPropertyListBinaryFormat_v1_0, "Checkpoint.plist is binary format");
+            check([outDict[@"ScreenWidth"] intValue] == 1200 && [outDict[@"ScreenHeight"] intValue] == 2608 && [outDict[@"ScreenScaleFactor"] intValue] == 3, "screen keys populated");
+            check([outDict[@"ImageSpecifications"] isKindOfClass:[NSArray class]] && [(NSArray *)outDict[@"ImageSpecifications"] count] == 4, "ImageSpecifications preserved");
+
+            int err2 = 0;
+            unsigned long bytes2 = 0;
+            int rc2 = rw_seed_checkpoint_plist_at_paths(xmlPath.UTF8String, cachePath.UTF8String, &err2, &bytes2);
+            check(rc2 == 0 && err2 == 0 && bytes2 == bytes1, "second seed is 0-write cache hit");
+            [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+            passed("checkpoint_plist_cache_seeder_exact_mtime");
+        }
+
+        /* Case 18: Auth026 no-SEP CDP guard & checkpoint seeder process scope */
+        check(rw_proc_wants_cdp_nosep_guard("cdpd"), "cdpd wants no-SEP CDP guard");
+        check(rw_proc_wants_cdp_nosep_guard("Preferences"), "Preferences wants no-SEP CDP guard");
+        check(!rw_proc_wants_cdp_nosep_guard("akd"), "akd does not get CDP guard");
+        check(!rw_proc_wants_cdp_nosep_guard("accountsd"), "accountsd does not get CDP guard");
+        check(rw_proc_wants_checkpoint_seed("accountsd"), "accountsd seeds Checkpoint.plist");
+        check(rw_proc_wants_checkpoint_seed("Preferences"), "Preferences seeds Checkpoint.plist");
+        check(rw_proc_wants_checkpoint_seed("cloudphotod"), "cloudphotod seeds Checkpoint.plist");
+        check(!rw_proc_wants_checkpoint_seed("akd"), "akd does not seed Checkpoint.plist");
+        passed("cdp_nosep_and_checkpoint_process_scope");
+
+        /* Case 19: Auth026 Preferences sidebar refresh service trigger predicate */
+        check(rw_aida_service_triggers_sidebar_refresh(@"com.apple.AppleID.Service.Cloud"), "Cloud triggers sidebar refresh");
+        check(rw_aida_service_triggers_sidebar_refresh(@"com.apple.AppleID.Service.Store"), "Store triggers sidebar refresh");
+        check(rw_aida_service_triggers_sidebar_refresh(@"com.apple.AppleID.Service.GameCenter"), "GameCenter triggers sidebar refresh");
+        check(!rw_aida_service_triggers_sidebar_refresh(@"com.apple.AppleID.Service.Messages"), "Messages does not trigger");
+        check(!rw_aida_service_triggers_sidebar_refresh(@"com.apple.AppleID.Service.FaceTime"), "FaceTime does not trigger");
+        check(!rw_aida_service_triggers_sidebar_refresh(nil), "nil does not trigger");
+        passed("preferences_sidebar_refresh_service_predicate");
+
         printf("ALL_GSA_PAIR_TESTS_PASSED cases=%u assertions=%u\n", cases, assertions);
     }
     return 0;
@@ -502,7 +570,7 @@ def main():
     proc = subprocess.run([str(harness_bin)], check=True, capture_output=True, text=True)
     print(proc.stdout, end="", flush=True)
     cases_n = sum(1 for line in proc.stdout.splitlines() if line.startswith("CASE "))
-    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 16
+    assert "ALL_GSA_PAIR_TESTS_PASSED" in proc.stdout and cases_n == 19
     result = dict(
         status="passed",
         gsa_client_info_pair_tests=cases_n,

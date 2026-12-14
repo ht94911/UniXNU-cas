@@ -7831,6 +7831,168 @@ rw_gsa_pair_outgoing_icloud_request(NSURLRequest *req)
 	}
 	return [mreq copy];
 }
+
+/* ============================================================================
+ * Auth026 helpers:
+ * 1) No-SEP CDP local-secret / LAUI crash guard scope (cdpd + Preferences)
+ * 2) Checkpoint.plist binary cache seeder (eliminates 408s checkpointd->fairplayd.H2
+ *    deadlock in assetsd that left synced iCloud photo thumbnails gray)
+ * 3) Preferences sidebar refresh trigger predicate after AIDA sign-out / sign-in
+ * ============================================================================ */
+
+static inline bool
+rw_proc_wants_cdp_nosep_guard(const char *proc)
+{
+	if (proc == NULL) return false;
+	return strcmp(proc, "cdpd") == 0 || strcmp(proc, "Preferences") == 0;
+}
+
+static inline bool
+rw_proc_wants_checkpoint_seed(const char *proc)
+{
+	if (proc == NULL) return false;
+	return strcmp(proc, "accountsd") == 0 ||
+	    strcmp(proc, "Preferences") == 0 ||
+	    strcmp(proc, "cloudphotod") == 0;
+}
+
+static inline bool
+rw_aida_service_triggers_sidebar_refresh(NSString *svc)
+{
+	if (svc == nil || ![svc isKindOfClass:[NSString class]]) return false;
+	return [svc isEqualToString:@"com.apple.AppleID.Service.Cloud"] ||
+	    [svc isEqualToString:@"com.apple.AppleID.Service.Store"] ||
+	    [svc isEqualToString:@"com.apple.AppleID.Service.GameCenter"];
+}
+
+static inline bool
+rw_checkpoint_mtime_matches(const struct stat *xml_st, const struct stat *cache_st)
+{
+	if (xml_st == NULL || cache_st == NULL) return false;
+	return cache_st->st_size > 256 &&
+	    cache_st->st_mtimespec.tv_sec == xml_st->st_mtimespec.tv_sec &&
+	    cache_st->st_mtimespec.tv_nsec == xml_st->st_mtimespec.tv_nsec;
+}
+
+/*
+ * Returns:
+ *   0  -> cache already exists and st_mtimespec matches Checkpoint.xml (no write needed)
+ *   1  -> cache newly generated and atomically renamed with exact st_mtimespec
+ *  -1  -> error (outErrno populated when non-NULL)
+ */
+static int
+rw_seed_checkpoint_plist_at_paths(const char *xmlPath, const char *cachePath,
+    int *outErrno, unsigned long *outBytes)
+{
+	if (outErrno != NULL) *outErrno = 0;
+	if (outBytes != NULL) *outBytes = 0UL;
+	if (xmlPath == NULL || cachePath == NULL || *xmlPath == '\0' || *cachePath == '\0') {
+		if (outErrno != NULL) *outErrno = EINVAL;
+		return -1;
+	}
+	struct stat xml_st;
+	if (stat(xmlPath, &xml_st) != 0) {
+		if (outErrno != NULL) *outErrno = errno;
+		return -1;
+	}
+	struct stat cache_st;
+	if (stat(cachePath, &cache_st) == 0 && rw_checkpoint_mtime_matches(&xml_st, &cache_st)) {
+		if (outBytes != NULL) *outBytes = (unsigned long)cache_st.st_size;
+		return 0;
+	}
+
+	NSData *xmlData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:xmlPath]];
+	if (xmlData == nil || xmlData.length == 0) {
+		if (outErrno != NULL) *outErrno = ENOENT;
+		return -1;
+	}
+	NSError *plistErr = nil;
+	id parsed = [NSPropertyListSerialization propertyListWithData:xmlData
+	    options:NSPropertyListMutableContainersAndLeaves
+	     format:NULL
+	      error:&plistErr];
+	if (![parsed isKindOfClass:[NSMutableDictionary class]]) {
+		if (outErrno != NULL) *outErrno = EFTYPE;
+		return -1;
+	}
+	NSMutableDictionary *dict = (NSMutableDictionary *)parsed;
+	if (dict[@"FamilyID"] == nil) dict[@"FamilyID"] = @(10001);
+	if (dict[@"ScreenWidth"] == nil) dict[@"ScreenWidth"] = @(1200);
+	if (dict[@"ScreenHeight"] == nil) dict[@"ScreenHeight"] = @(2608);
+	if (dict[@"ScreenScaleFactor"] == nil) dict[@"ScreenScaleFactor"] = @(3);
+	if (dict[@"HomeScreenIconWidth"] == nil) dict[@"HomeScreenIconWidth"] = @(60);
+	if (dict[@"HomeScreenIconHeight"] == nil) dict[@"HomeScreenIconHeight"] = @(60);
+	if (dict[@"HomeScreenIconRows"] == nil) dict[@"HomeScreenIconRows"] = @(6);
+	if (dict[@"HomeScreenIconColumns"] == nil) dict[@"HomeScreenIconColumns"] = @(4);
+	if (dict[@"HomeScreenIconDockMaxCount"] == nil) dict[@"HomeScreenIconDockMaxCount"] = @(4);
+	if (dict[@"SupportsCarrierBundleInstall"] == nil) dict[@"SupportsCarrierBundleInstall"] = @YES;
+	if (dict[@"Ringtones"] == nil) dict[@"Ringtones"] = @YES;
+	if (dict[@"MinITunesVersion"] == nil) dict[@"MinITunesVersion"] = @"12.0";
+
+	NSError *serErr = nil;
+	NSData *binData = [NSPropertyListSerialization dataWithPropertyList:dict
+	    format:NSPropertyListBinaryFormat_v1_0
+	   options:0
+	     error:&serErr];
+	if (binData == nil || binData.length < 256) {
+		if (outErrno != NULL) *outErrno = EIO;
+		return -1;
+	}
+
+	/* Ensure parent directory exists */
+	NSString *cacheStr = [NSString stringWithUTF8String:cachePath];
+	NSString *parentDir = [cacheStr stringByDeletingLastPathComponent];
+	if (parentDir.length > 1) {
+		(void)mkdir(parentDir.UTF8String, 0755);
+	}
+
+	char tmpPath[512];
+	int pn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%d", cachePath, (int)getpid());
+	if (pn <= 0 || (size_t)pn >= sizeof(tmpPath)) {
+		if (outErrno != NULL) *outErrno = ENAMETOOLONG;
+		return -1;
+	}
+
+	int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		if (outErrno != NULL) *outErrno = errno;
+		return -1;
+	}
+	const uint8_t *bytes = (const uint8_t *)binData.bytes;
+	size_t total = (size_t)binData.length;
+	size_t written = 0;
+	while (written < total) {
+		ssize_t nw = write(fd, bytes + written, total - written);
+		if (nw <= 0) {
+			if (nw < 0 && errno == EINTR) continue;
+			int err = errno;
+			close(fd);
+			unlink(tmpPath);
+			if (outErrno != NULL) *outErrno = err;
+			return -1;
+		}
+		written += (size_t)nw;
+	}
+	(void)fchmod(fd, 0644);
+	struct timespec times[2];
+	times[0] = xml_st.st_mtimespec;
+	times[1] = xml_st.st_mtimespec;
+	if (futimens(fd, times) != 0) {
+		(void)utimensat(AT_FDCWD, tmpPath, times, 0);
+	}
+	close(fd);
+	/* Re-apply exact st_mtimespec after close so libMobileCheckpoint __cacheValid() matches ns-exact */
+	(void)utimensat(AT_FDCWD, tmpPath, times, 0);
+
+	if (rename(tmpPath, cachePath) != 0) {
+		int err = errno;
+		unlink(tmpPath);
+		if (outErrno != NULL) *outErrno = err;
+		return -1;
+	}
+	if (outBytes != NULL) *outBytes = (unsigned long)total;
+	return 1;
+}
 /* END NEZHA_GSA_CLIENT_INFO_PAIR */
 
 static NSString *g_state_json_device_id = nil;
@@ -9730,6 +9892,9 @@ hook_aida_signin_service(id self, SEL _cmd, id service, id context, void (^compl
 		    err != nil ? (long)err.code : 0L,
 		    (long long)dt);
 		origComp(ok, err);
+		if (isCloud && ok) {
+			rw_pref_schedule_sidebar_refresh("aida-signin-cloud-done", NO);
+		}
 	};
 	if (!isCloud) {
 		int64_t timeoutSec = isGameCenter ? 5LL : 8LL;
@@ -9787,6 +9952,9 @@ hook_aida_signout_service(id self, SEL _cmd, id service, id context, void (^comp
 		    err != nil ? (long)err.code : 0L,
 		    (long long)dt);
 		origComp(ok, err);
+		if (rw_aida_service_triggers_sidebar_refresh(svcCopy)) {
+			rw_pref_schedule_sidebar_refresh("aida-signout-done", YES);
+		}
 	};
 	if (!isCloud) {
 		int64_t timeoutSec = isGameCenter ? 5LL : 8LL;
@@ -9797,6 +9965,9 @@ hook_aida_signout_service(id self, SEL _cmd, id service, id context, void (^comp
 				rw_log("nezha_store27[Preferences]: AIDA signOutService WATCHDOG FIRED service=%s elapsed=%lldms -> completing(YES, nil)\n",
 				    svcCopy.UTF8String, (long long)dt);
 				origComp(YES, nil);
+				if (rw_aida_service_triggers_sidebar_refresh(svcCopy)) {
+					rw_pref_schedule_sidebar_refresh("aida-signout-watchdog", YES);
+				}
 			}
 		});
 	}
@@ -9831,6 +10002,219 @@ hook_aida_signout_all(id self, SEL _cmd, id context, id completion)
 	rw_log("nezha_store27[Preferences]: AIDA signOutOfAllServices ENTER\n");
 	if (orig_aida_signout_all != NULL) {
 		orig_aida_signout_all(self, _cmd, context, completion);
+	}
+}
+
+/* ============================================================================
+ * Auth026 Runtime Fixes:
+ *   1) Checkpoint.plist async cache seeder (accountsd/Preferences/cloudphotod)
+ *   2) Preferences ACMonitoredAccountStore tracker + sign-out/sign-in sidebar refresh
+ *   3) CoreCDP / CoreCDPInternal / CoreCDPUI no-SEP passcode crash guard
+ * ============================================================================ */
+
+static void
+rw_maybe_seed_checkpoint_plist_async(void)
+{
+	if (!rw_proc_wants_checkpoint_seed(g_proc)) return;
+	static volatile int seeded_once = 0;
+	if (__atomic_exchange_n(&seeded_once, 1, __ATOMIC_ACQ_REL) != 0) return;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			int err = 0;
+			unsigned long bytes = 0UL;
+			int rc = rw_seed_checkpoint_plist_at_paths(
+			    "/System/Library/CoreServices/Checkpoint.xml",
+			    "/var/mobile/Library/Caches/Checkpoint.plist",
+			    &err, &bytes);
+			if (rc == 1) {
+				rw_log("nezha_store27[%s]: Checkpoint.plist cache seeded (bytes=%lu)\n", g_proc, bytes);
+			} else if (rc == 0) {
+				rw_log("nezha_store27[%s]: Checkpoint.plist cache already valid (bytes=%lu)\n", g_proc, bytes);
+			} else {
+				rw_log("nezha_store27[%s]: Checkpoint.plist cache seed failed rc=%d errno=%d\n", g_proc, rc, err);
+			}
+		}
+	});
+}
+
+/* --- Fix #3: Preferences ACMonitoredAccountStore sidebar auto-refresh --- */
+static pthread_mutex_t g_pref_mon_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSHashTable *g_pref_mon_stores = nil;
+static void (*orig_acmon_reg_comp)(id, SEL, id) = NULL;
+static BOOL (*orig_acmon_reg_sync)(id, SEL, NSError *__autoreleasing *) = NULL;
+static id (*orig_acmon_accounts)(id, SEL) = NULL;
+
+static void
+rw_pref_track_monitored_store(id store)
+{
+	if (!g_is_preferences || store == nil) return;
+	pthread_mutex_lock(&g_pref_mon_mu);
+	if (g_pref_mon_stores == nil) {
+		g_pref_mon_stores = [NSHashTable weakObjectsHashTable];
+	}
+	[g_pref_mon_stores addObject:store];
+	pthread_mutex_unlock(&g_pref_mon_mu);
+}
+
+static void
+hook_acmon_reg_comp(id self, SEL _cmd, id completion)
+{
+	rw_pref_track_monitored_store(self);
+	if (orig_acmon_reg_comp != NULL) {
+		orig_acmon_reg_comp(self, _cmd, completion);
+	}
+}
+
+static BOOL
+hook_acmon_reg_sync(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	rw_pref_track_monitored_store(self);
+	return orig_acmon_reg_sync != NULL ? orig_acmon_reg_sync(self, _cmd, error) : NO;
+}
+
+static id
+hook_acmon_accounts(id self, SEL _cmd)
+{
+	rw_pref_track_monitored_store(self);
+	return orig_acmon_accounts != NULL ? orig_acmon_accounts(self, _cmd) : nil;
+}
+
+static void
+rw_pref_run_sidebar_refresh_once(NSString *reasonStr, BOOL expectSignedOut)
+{
+	@autoreleasepool {
+		BOOL hasPrimary = NO;
+		BOOL cacheReset = NO;
+		Class acStoreCls = objc_getClass("ACAccountStore");
+		if (acStoreCls != Nil) {
+			id store = [[acStoreCls alloc] init];
+			SEL primSel = sel_registerName("aa_primaryAppleAccount");
+			if (store != nil && [store respondsToSelector:primSel]) {
+				id prim = ((id (*)(id, SEL))objc_msgSend)(store, primSel);
+				hasPrimary = (prim != nil);
+			}
+		}
+		if (expectSignedOut && !hasPrimary) {
+			Class cacheCls = objc_getClass("AAAppleAccountInformationCache");
+			SEL resetSel = sel_registerName("resetAccountInfoToSignedOutState");
+			if (cacheCls != Nil) {
+				id cache = [[cacheCls alloc] init];
+				if (cache != nil && [cache respondsToSelector:resetSel]) {
+					((void (*)(id, SEL))objc_msgSend)(cache, resetSel);
+					cacheReset = YES;
+				}
+			}
+		}
+		NSArray *stores = nil;
+		pthread_mutex_lock(&g_pref_mon_mu);
+		if (g_pref_mon_stores != nil) {
+			stores = [g_pref_mon_stores allObjects];
+		}
+		pthread_mutex_unlock(&g_pref_mon_mu);
+
+		unsigned long refreshed = 0UL;
+		SEL reregSel = sel_registerName("_reregisterForAccountType:");
+		for (id ms in stores) {
+			if (ms != nil && [ms respondsToSelector:reregSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(ms, reregSel, nil);
+				((void (*)(id, SEL, id))objc_msgSend)(ms, reregSel, @"com.apple.account.AppleAccount");
+				refreshed++;
+			}
+		}
+		rw_log("nezha_store27[Preferences]: sidebar refresh (%s) primary=%d cache_reset=%d stores=%lu\n",
+		    reasonStr != nil ? reasonStr.UTF8String : "?",
+		    hasPrimary ? 1 : 0, cacheReset ? 1 : 0, refreshed);
+	}
+}
+
+static void
+rw_pref_schedule_sidebar_refresh(const char *reason, BOOL expectSignedOut)
+{
+	if (!g_is_preferences) return;
+	NSString *reasonStr = reason != NULL ? [NSString stringWithUTF8String:reason] : @"refresh";
+	int64_t delaysMs[2] = { 150LL, 1000LL };
+	for (size_t i = 0u; i < 2u; i++) {
+		int64_t ms = delaysMs[i];
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC),
+		    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			rw_pref_run_sidebar_refresh_once(reasonStr, expectSignedOut);
+		});
+	}
+}
+
+/* --- Fix #1: CoreCDP / CoreCDPInternal / CoreCDPUI no-SEP passcode crash guard --- */
+static volatile int g_pref_cdp_done = 0;
+static volatile uint32_t g_cdp_no_secret_log_cnt = 0u;
+static volatile uint32_t g_cdp_laui_log_cnt = 0u;
+
+static BOOL (*orig_cdp_proxy_has_local_secret)(id, SEL) = NULL;
+static BOOL (*orig_cdp_dev_has_local_secret)(id, SEL) = NULL;
+static BOOL (*orig_cdp_laui_avail)(id, SEL) = NULL;
+static void (*orig_cdp_ui_prompt_local)(id, SEL, id, id) = NULL;
+static void (*orig_cdp_ui_create_local)(id, SEL, id, id) = NULL;
+
+static BOOL
+hook_cdp_proxy_has_local_secret(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	if (__atomic_fetch_add(&g_cdp_no_secret_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("nezha_store27[%s]: CDPDLocalDeviceSecretProxyImpl hasLocalSecret -> NO (no SEP)\n", g_proc);
+	}
+	return NO;
+}
+
+static BOOL
+hook_cdp_dev_has_local_secret(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	if (__atomic_fetch_add(&g_cdp_no_secret_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		rw_log("nezha_store27[%s]: CDPLocalDevice hasLocalSecret -> NO (no SEP)\n", g_proc);
+	}
+	return NO;
+}
+
+static BOOL
+hook_cdp_laui_avail(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	if (__atomic_fetch_add(&g_cdp_laui_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		rw_log("nezha_store27[Preferences]: CDPLAUIService isLAUIAvailableForCurrentProcess -> NO (no SEP)\n");
+	}
+	return NO;
+}
+
+static void
+hook_cdp_ui_prompt_local(id self, SEL _cmd, id ctx, void (^completion)(id, NSError *))
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	rw_log("nezha_store27[Preferences]: CDPUIController promptForLocalSecret -> fast-fail CDPStateError:-5306 (no SEP)\n");
+	if (completion != nil) {
+		void (^comp)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSError *err = [NSError errorWithDomain:@"CDPStateError" code:-5306 userInfo:nil];
+			comp(nil, err);
+		});
+	}
+}
+
+static void
+hook_cdp_ui_create_local(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *))
+{
+	(void)self;
+	(void)_cmd;
+	(void)ctx;
+	rw_log("nezha_store27[Preferences]: CDPUIController createLocalSecret -> fast-cancel CDPStateError:-5307 (no SEP)\n");
+	if (completion != nil) {
+		void (^comp)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSError *err = [NSError errorWithDomain:@"CDPStateError" code:-5307 userInfo:nil];
+			comp(NO, err);
+		});
 	}
 }
 
@@ -10060,6 +10444,86 @@ install_anisette_hooks(void)
 		        (IMP)hook_nsxml_init_data, (IMP *)&orig_nsxml_init_data)) {
 			done_nsxml_diag = true;
 			rw_log("nezha_store27[Preferences]: NSXMLParser big-doc non-PII diag armed\n");
+		}
+	}
+	static bool done_ac_monitored = false;
+	if (g_is_preferences && !done_ac_monitored && objc_getClass("ACMonitoredAccountStore") != Nil) {
+		int mscnt = 0;
+		Class monCls = objc_getClass("ACMonitoredAccountStore");
+		Method m1 = class_getInstanceMethod(monCls, sel_registerName("registerWithCompletion:"));
+		if (m1 != NULL && method_getNumberOfArguments(m1) == 3) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "registerWithCompletion:", false,
+			    (IMP)hook_acmon_reg_comp, (IMP *)&orig_acmon_reg_comp) ? 1 : 0;
+		}
+		Method m2 = class_getInstanceMethod(monCls, sel_registerName("registerSynchronouslyWithError:"));
+		if (m2 != NULL && method_getNumberOfArguments(m2) == 3) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "registerSynchronouslyWithError:", false,
+			    (IMP)hook_acmon_reg_sync, (IMP *)&orig_acmon_reg_sync) ? 1 : 0;
+		}
+		Method m3 = class_getInstanceMethod(monCls, sel_registerName("monitoredAccounts"));
+		if (m3 != NULL && method_getNumberOfArguments(m3) == 2) {
+			mscnt += rw_hook_method("ACMonitoredAccountStore", "monitoredAccounts", false,
+			    (IMP)hook_acmon_accounts, (IMP *)&orig_acmon_accounts) ? 1 : 0;
+		}
+		if (mscnt > 0) {
+			done_ac_monitored = true;
+			rw_log("nezha_store27[Preferences]: ACMonitoredAccountStore sidebar-refresh tracker armed (%d)\n", mscnt);
+		}
+	}
+	static bool done_cdp_local_secret = false;
+	if (rw_proc_wants_cdp_nosep_guard(g_proc) && !done_cdp_local_secret &&
+	    (objc_getClass("CDPDLocalDeviceSecretProxyImpl") != Nil || objc_getClass("CDPLocalDevice") != Nil)) {
+		int ccnt = 0;
+		Class pCls = objc_getClass("CDPDLocalDeviceSecretProxyImpl");
+		if (pCls != Nil) {
+			Method pm = class_getInstanceMethod(pCls, sel_registerName("hasLocalSecret"));
+			if (pm != NULL && method_getNumberOfArguments(pm) == 2) {
+				ccnt += rw_hook_method("CDPDLocalDeviceSecretProxyImpl", "hasLocalSecret", false,
+				    (IMP)hook_cdp_proxy_has_local_secret, (IMP *)&orig_cdp_proxy_has_local_secret) ? 1 : 0;
+			}
+		}
+		Class dCls = objc_getClass("CDPLocalDevice");
+		if (dCls != Nil) {
+			Method dm = class_getInstanceMethod(dCls, sel_registerName("hasLocalSecret"));
+			if (dm != NULL && method_getNumberOfArguments(dm) == 2) {
+				ccnt += rw_hook_method("CDPLocalDevice", "hasLocalSecret", false,
+				    (IMP)hook_cdp_dev_has_local_secret, (IMP *)&orig_cdp_dev_has_local_secret) ? 1 : 0;
+			}
+		}
+		if (ccnt > 0) {
+			done_cdp_local_secret = true;
+			rw_log("nezha_store27[%s]: CoreCDP hasLocalSecret no-SEP guard armed (%d)\n", g_proc, ccnt);
+		}
+	}
+	static bool done_cdp_laui = false;
+	if (g_is_preferences && !done_cdp_laui &&
+	    (objc_getClass("CDPLAUIService") != Nil || objc_getClass("CDPUIController") != Nil)) {
+		int lcnt = 0;
+		Class laCls = objc_getClass("CDPLAUIService");
+		if (laCls != Nil) {
+			Method lm = class_getClassMethod(laCls, sel_registerName("isLAUIAvailableForCurrentProcess"));
+			if (lm != NULL && method_getNumberOfArguments(lm) == 2) {
+				lcnt += rw_hook_method("CDPLAUIService", "isLAUIAvailableForCurrentProcess", true,
+				    (IMP)hook_cdp_laui_avail, (IMP *)&orig_cdp_laui_avail) ? 1 : 0;
+			}
+		}
+		Class uiCls = objc_getClass("CDPUIController");
+		if (uiCls != Nil) {
+			Method um1 = class_getInstanceMethod(uiCls, sel_registerName("cdpContext:promptForLocalSecretWithCompletion:"));
+			if (um1 != NULL && method_getNumberOfArguments(um1) == 4) {
+				lcnt += rw_hook_method("CDPUIController", "cdpContext:promptForLocalSecretWithCompletion:", false,
+				    (IMP)hook_cdp_ui_prompt_local, (IMP *)&orig_cdp_ui_prompt_local) ? 1 : 0;
+			}
+			Method um2 = class_getInstanceMethod(uiCls, sel_registerName("cdpContext:createLocalSecretWithCompletion:"));
+			if (um2 != NULL && method_getNumberOfArguments(um2) == 4) {
+				lcnt += rw_hook_method("CDPUIController", "cdpContext:createLocalSecretWithCompletion:", false,
+				    (IMP)hook_cdp_ui_create_local, (IMP *)&orig_cdp_ui_create_local) ? 1 : 0;
+			}
+		}
+		if (lcnt > 0) {
+			done_cdp_laui = true;
+			__atomic_store_n(&g_pref_cdp_done, 1, __ATOMIC_RELEASE);
+			rw_log("nezha_store27[Preferences]: CoreCDPUI LAUI/local-secret no-SEP crash guard armed (%d)\n", lcnt);
 		}
 	}
 	static bool done_aida_mgr = false;
@@ -10321,7 +10785,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_ac_monitored && done_cdp_laui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {
@@ -13074,6 +13538,8 @@ hook_bundle_load(id self, SEL _cmd)
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL need_late = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
 	    objc_getClass("PSGAboutDataSource") != Nil) ||
+	    (g_is_preferences && __atomic_load_n(&g_pref_cdp_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (objc_getClass("CDPUIController") != Nil || objc_getClass("CDPLAUIService") != Nil)) ||
 	    (g_is_accountsd && __atomic_load_n(&g_acd_mb_done, __ATOMIC_ACQUIRE) == 0 &&
 	    (objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil || objc_getClass("MBConnection") != Nil));
 	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_late) && t_in_bundle_rehook == 0) {
@@ -13098,6 +13564,8 @@ hook_bundle_load_err(id self, SEL _cmd, NSError *__autoreleasing *error)
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL need_late = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
 	    objc_getClass("PSGAboutDataSource") != Nil) ||
+	    (g_is_preferences && __atomic_load_n(&g_pref_cdp_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (objc_getClass("CDPUIController") != Nil || objc_getClass("CDPLAUIService") != Nil)) ||
 	    (g_is_accountsd && __atomic_load_n(&g_acd_mb_done, __ATOMIC_ACQUIRE) == 0 &&
 	    (objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil || objc_getClass("MBConnection") != Nil));
 	if ((rw_bundle_load_needs_rehook(ok, before, after) || need_late) && t_in_bundle_rehook == 0) {
@@ -13121,6 +13589,8 @@ hook_bundle_principal_class(id self, SEL _cmd)
 	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
 	BOOL need_late = (g_is_preferences && __atomic_load_n(&g_pref_about_done, __ATOMIC_ACQUIRE) == 0 &&
 	    objc_getClass("PSGAboutDataSource") != Nil) ||
+	    (g_is_preferences && __atomic_load_n(&g_pref_cdp_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (objc_getClass("CDPUIController") != Nil || objc_getClass("CDPLAUIService") != Nil)) ||
 	    (g_is_accountsd && __atomic_load_n(&g_acd_mb_done, __ATOMIC_ACQUIRE) == 0 &&
 	    (objc_getClass("MBPrebuddyAccountNotificationPlugin") != Nil || objc_getClass("MBConnection") != Nil));
 	if ((rw_bundle_load_needs_rehook(cls != Nil, before, after) || need_late) && t_in_bundle_rehook == 0) {
@@ -13218,6 +13688,10 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    complete, hdr64->filetype, base != NULL, base);
 	if (!complete && (act & RW_STORE_IMG_ACT_REHOOK) == 0u && base != NULL &&
 	    rw_store_image_wants_rehook_w22(g_is_passd, g_is_preferences, g_is_fp_guard_only, base)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (!complete && g_is_preferences && base != NULL &&
+	    (strcmp(base, "CoreCDPUI") == 0 || strcmp(base, "CoreCDP") == 0)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && (g_is_preferences || g_is_accountsd) && hdr64->filetype == RW_STORE_MH_BUNDLE) {
@@ -13665,6 +14139,7 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_preferences) {
+		rw_maybe_seed_checkpoint_plist_async();
 		rw_install_all_objc_hooks();
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 		rw_log("nezha_store27[Preferences]: loaded (kc=%d fpipc=%d hooks=%s)\n",
@@ -13676,6 +14151,7 @@ redwood_store26_init(void)
 		return;
 	}
 	if (g_is_icloud_daemon) {
+		rw_maybe_seed_checkpoint_plist_async();
 		rw_install_all_objc_hooks();
 		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 		rw_log("nezha_store27[%s]: loaded (icloud=1 hooks=%s)\n", g_proc, hooks_buf);
@@ -13683,6 +14159,7 @@ redwood_store26_init(void)
 		rw_register_add_image_cb();
 		return;
 	}
+	rw_maybe_seed_checkpoint_plist_async();
 	if (rw_store_proc_needs_storefront(g_is_store_proc)) {
 		rw_load_storefront();
 	}

@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth025 sbd-pthread-cond+IDSServiceOwner-fastpath Mac CI
+name: nezha iPhone27 Store27 auth026 photos-checkpoint+cdp-nosep+sidebar-refresh Mac CI
 on:
   push:
-    branches: [codex/ios27-store-auth025-sbd-spinner-ci-20261214]
+    branches: [codex/ios27-store-auth026-photos-cdp-sidebar-ci-20261214]
   workflow_dispatch:
 permissions:
   contents: read
