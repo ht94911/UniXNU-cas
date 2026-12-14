@@ -9803,6 +9803,7 @@ static rw_aida_svcs_fn_t orig_aida_signin_services = NULL;
 static rw_aida_svcs_fn_t orig_aida_signout_services = NULL;
 static rw_aida_all_fn_t orig_aida_signout_all = NULL;
 static volatile uint32_t g_aida_acct_nil_log_cnt = 0u;
+static void rw_pref_schedule_sidebar_refresh(const char *reason, BOOL expectSignedOut);
 
 static inline BOOL
 rw_aida_is_ids_service(id service)
