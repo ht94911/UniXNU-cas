@@ -1009,7 +1009,7 @@ static void dispatchSessionMsg(IrisCtx *c, const void *msgBuf, uint32_t msgBytes
                         (void)c->iris.rd32(IRIS_CTRL_STATUS_REG, &cst);
                         (void)c->iris.rd32(IRIS_VCODEC_SS_IDLE_STATUSN, &vidle);
                         printf("NEZHA IRIS VPU4: runtime SYS_ERROR type=0x%08x flags=0x%x ctrl=%#x idle=%#x fsr=%#x far=%#llx sfr='%s'\n",
-                               pkt->type, pkt->flags, cst, vidle, fsr, (unsigned long long)far, sfr);
+                               sysResp.err_type, sysResp.err_flags, cst, vidle, fsr, (unsigned long long)far, sfr);
                     }
         }
         return;
