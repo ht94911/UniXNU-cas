@@ -183,6 +183,8 @@ extern "C" {
 #define IRIS_WRAPPER_TZ_QNS4PDXFIFO_RST 0x0C0018u
 #define IRIS_AON_MVP_NOC_LPI_CONTROL    0x0E0000u  /* Verified from Linux iris_vpu_register_defines.h */
 #define IRIS_AON_MVP_NOC_LPI_STATUS     0x0E0004u
+#define IRIS_AON_MVP_CTL_NOC_LPI_CTL    0x0E002Cu  /* AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_CONTROL */
+#define IRIS_AON_MVP_CTL_NOC_LPI_ST     0x0E0030u  /* AON_WRAPPER_MVP_VIDEO_CTL_NOC_LPI_STATUS */
 
 /* VPU 4.0 power-collapse bitmasks (Linux iris_vpu4x.c) */
 #define IRIS_VPU4_MVP_NOC_RESET_MASK    0x00070103u
@@ -203,6 +205,8 @@ extern "C" {
 #define IRIS_INTR_A2H_BIT               (1u << 2)
 #define IRIS_INTR_A2HWD_BIT             (1u << 3)
 #define IRIS_CTRL_ERROR_MASK            0x000000FEu
+#define IRIS_CTRL_STATUS_PC_READY       0x00000100u
+#define IRIS_CTRL_INIT_IDLE_MSG_MASK    0x40000000u
 
 /* Compatibility aliases */
 #define IRIS_CPU_IC_SOFTINT_REG         IRIS_CPU_IC_SOFTINT
