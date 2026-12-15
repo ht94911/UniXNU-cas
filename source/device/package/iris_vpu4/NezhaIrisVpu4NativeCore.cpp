@@ -604,25 +604,43 @@ static int irisRuntimeSuspendLocked(IrisCtx *c)
 {
     if (!c || !__atomic_load_n(&c->powered, __ATOMIC_ACQUIRE)) return 0;
 
-    IOLockLock(c->cmdLock);
-    const uint32_t pcLen = nezha_iris_hfi_build_sys_pc_prep(&c->hfi, c->cmdPktBuf, sizeof(c->cmdPktBuf));
-    const int hrc = pcLen ? nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, pcLen) : -22;
-    IOLockUnlock(c->cmdLock);
-    if (hrc != 0) return hrc;
-
-    const uint64_t deadline = nowUs() + 200000ULL;
-    bool wfi = false;
-    while (nowUs() < deadline) {
-        uint32_t st = 0u;
-        if (c->iris.rd32(IRIS_WRAPPER_TZ_CPU_STATUS, &st) == 0 && (st & 1u)) {
-            wfi = true;
-            break;
-        }
-        if (__atomic_load_n(&c->intrStatus, __ATOMIC_ACQUIRE) != 0u)
+    /* Match upstream Linux iris_vpu_prepare_pc(): check PC_READY or (WFI && IDLE) first,
+     * then send SYS_PC_PREP and wait for CTRL_STATUS_PC_READY (0x100) followed by WFI. */
+    uint32_t ctrlSt = 0u, wfiSt = 0u;
+    (void)c->iris.rd32(IRIS_CTRL_STATUS_REG, &ctrlSt);
+    if ((ctrlSt & IRIS_CTRL_STATUS_PC_READY) == 0u) {
+        (void)c->iris.rd32(IRIS_WRAPPER_TZ_CPU_STATUS, &wfiSt);
+        if ((wfiSt & 1u) == 0u || (ctrlSt & IRIS_CTRL_INIT_IDLE_MSG_MASK) == 0u)
             return -16;
-        IOSleep(2u);
+
+        IOLockLock(c->cmdLock);
+        const uint32_t pcLen = nezha_iris_hfi_build_sys_pc_prep(&c->hfi, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+        const int hrc = pcLen ? nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, pcLen) : -22;
+        IOLockUnlock(c->cmdLock);
+        if (hrc != 0) return hrc;
+
+        const uint64_t pcDeadline = nowUs() + 50000ULL;
+        bool pcReady = false;
+        while (nowUs() < pcDeadline) {
+            if (c->iris.rd32(IRIS_CTRL_STATUS_REG, &ctrlSt) == 0 && (ctrlSt & IRIS_CTRL_STATUS_PC_READY)) {
+                pcReady = true;
+                break;
+            }
+            IODelay(250u);
+        }
+        if (!pcReady) return -16;
+
+        const uint64_t wfiDeadline = nowUs() + 50000ULL;
+        bool wfi = false;
+        while (nowUs() < wfiDeadline) {
+            if (c->iris.rd32(IRIS_WRAPPER_TZ_CPU_STATUS, &wfiSt) == 0 && (wfiSt & 1u)) {
+                wfi = true;
+                break;
+            }
+            IODelay(250u);
+        }
+        if (!wfi) return -16;
     }
-    if (!wfi) return -16;
 
     (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
     __atomic_store_n(&c->powered, 0u, __ATOMIC_RELEASE);
@@ -659,26 +677,47 @@ static int irisRuntimeResumeLocked(IrisCtx *c)
     __atomic_store_n(&c->powered, 1u, __ATOMIC_RELEASE);
     (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, false);
 
+    /* Upstream iris_set_hw_state(core, true) -> qcom_pas_set_remote_state(1, 0):
+     * MUST un-suspend Xtensa in QTEE before writing CTRL_INIT for warm resume! */
+    int ssrc = nezha_iris_pas_set_remote_state(1u, 0u);
+    if (ssrc != 0) {
+        printf("NEZHA IRIS VPU4: pas_set_remote_state(1,0) rc=%d\n", ssrc);
+    }
+
     uint32_t ctrlStatus = 0u;
     rc = nezha_iris_boot_firmware_regs(&c->vpuIo, c->ucIova, NEZHA_IRIS_UC_REGION_SIZE,
                                        c->ucIova, c->ucIova + NEZHA_IRIS_SFR_OFFSET, &ctrlStatus);
     if (rc != 0) {
-        printf("NEZHA IRIS VPU4: warm resume boot_regs rc=%d ctrl=%#x -> cold PAS reload\n",
-               rc, ctrlStatus);
+        printf("NEZHA IRIS VPU4: warm resume boot_regs rc=%d ctrl=%#x ssrc=%d -> cold PAS reload\n",
+               rc, ctrlStatus, ssrc);
         (void)nezha_iris_pas_shutdown(NEZHA_IRIS_PAS_ID);
         (void)nezha_iris_hfi_init(&c->hfi, c->ucVa, c->ucIova, 0x4e5a49523430ULL, &c->hfiOps);
         rc = nezha_iris_pas_load_auth(c->fwElf, c->fwLen, NEZHA_IRIS_PAS_ID,
                                       NEZHA_IRIS_FW_CARVEOUT_PA, NEZHA_IRIS_FW_CARVEOUT_SIZE);
         if (!rc) {
+            /* QTEE resets video CP windows on PAS shutdown; must re-apply mem_protect_video
+             * or Xtensa rejects UC_REGION with ctrl_status=0x4 (invalid uc_region)! */
+            int mp1 = nezha_iris_mem_protect_video(NEZHA_IRIS_CP_V2_TYPE_NONPXL, 0u,
+                                                   NEZHA_IRIS_CP_NONPXL_START, NEZHA_IRIS_CP_NONPXL_SIZE);
+            int mp2 = nezha_iris_mem_protect_video(NEZHA_IRIS_CP_V2_TYPE_NONSEC, 0u,
+                                                   NEZHA_IRIS_CP_NONSEC_START, NEZHA_IRIS_CP_NONSEC_SIZE);
+            if (mp1 || mp2) {
+                printf("NEZHA IRIS VPU4: cold resume mem_protect_video nonpxl=%d nonsec=%d\n", mp1, mp2);
+            }
             rc = nezha_iris_boot_firmware_regs(&c->vpuIo, c->ucIova, NEZHA_IRIS_UC_REGION_SIZE,
                                                c->ucIova, c->ucIova + NEZHA_IRIS_SFR_OFFSET, &ctrlStatus);
         }
         if (rc != 0) {
+            uint64_t far = 0u;
+            uint32_t fsr = nezha_iris_smmu_fault_status(&far);
+            char sfr[128] = {};
+            nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
             (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
             __atomic_store_n(&c->powered, 0u, __ATOMIC_RELEASE);
             nezha_iris_vpu4_power_off_hardware(&c->gccIo, &c->vccIo, &c->vpuIo, c->efuse);
             nezha_iris_vpu4_power_off_controller(&c->gccIo, &c->vccIo, &c->vpuIo);
-            printf("NEZHA IRIS VPU4: PM cold resume FAILED rc=%d ctrl=%#x\n", rc, ctrlStatus);
+            printf("NEZHA IRIS VPU4: PM cold resume FAILED rc=%d ctrl=%#x fsr=%#x far=%#llx sfr='%s'\n",
+                   rc, ctrlStatus, fsr, (unsigned long long)far, sfr);
             return -5;
         }
         IOLockLock(c->cmdLock);

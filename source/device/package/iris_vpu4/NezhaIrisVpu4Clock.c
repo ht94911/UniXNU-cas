@@ -163,6 +163,8 @@ int nezha_iris_videocc_power_on_hardware(const NezhaIrisMmioIo *gcc, const Nezha
     set_bits(vcc, VIDEO_CC_MVS0_FREERUN_MEM_CBCR, CBCR_ENABLE);
     if ((rc = enable_cbcr(vcc, 54u, VIDEO_CC_MVS0_FREERUN_CBCR, true))) return rc;
     if ((rc = enable_cbcr(vcc, 55u, VIDEO_CC_MVS0_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, 551u, VIDEO_CC_MVS0B_FREERUN_CBCR, true))) return rc;
+    if ((rc = enable_cbcr(vcc, 552u, VIDEO_CC_MVS0B_CBCR, true))) return rc;
     if (!(efuse & BIT(29))) {
         if ((rc = enable_cbcr(vcc, 56u, VIDEO_CC_MVS0_VPP0_FREERUN_CBCR, true))) return rc;
         if ((rc = enable_cbcr(vcc, 57u, VIDEO_CC_MVS0_VPP0_CBCR, true))) return rc;
@@ -409,14 +411,26 @@ void nezha_iris_vpu4_power_off_controller(const NezhaIrisMmioIo *gcc, const Nezh
                                           const NezhaIrisMmioIo *vpu)
 {
     if (!vcc || !vpu) return;
+    /* Upstream Linux iris_vpu35_vpu4x_power_off_controller exact LPI sequence */
     vpu->write32(vpu->ctx, IRIS_CPU_CS_X2RPMH, 0x3u);
     vpu->write32(vpu->ctx, IRIS_WRAPPER_CPU_NOC_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
     if (poll_bits(vpu, 96u, IRIS_WRAPPER_CPU_NOC_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u) == 0) {
         vpu->write32(vpu->ctx, IRIS_WRAPPER_CPU_NOC_LPI_CTL, 0u);
+        for (uint32_t count = 0u; count < 1000u; ++count) {
+            vpu->write32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
+            vpu->delay_us(vpu->ctx, 15u);
+            uint32_t val = vpu->read32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_ST);
+            if ((val & IRIS_LPI_STATUS_DONE) || !(val & (IRIS_LPI_STATUS_DENY | IRIS_LPI_STATUS_ACTIVE)))
+                break;
+            vpu->write32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_CTL, 0u);
+            vpu->delay_us(vpu->ctx, 15u);
+        }
+        if (poll_bits(vpu, 97u, IRIS_AON_MVP_CTL_NOC_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u) == 0) {
+            vpu->write32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_CTL, 0u);
+            vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, 0u);
+            (void)poll_bits(vpu, 98u, IRIS_WRAPPER_DBG_BRIDGE_LPI_ST, 0xFFFFFFFFu, 0u, 2000u);
+        }
     }
-    vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
-    (void)poll_bits(vpu, 97u, IRIS_WRAPPER_DBG_BRIDGE_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u);
-    vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, 0u);
 
     disable_cbcr(vcc, VIDEO_CC_MVS0C_CBCR);
     disable_cbcr(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR);
