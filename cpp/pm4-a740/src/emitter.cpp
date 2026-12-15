@@ -85,6 +85,14 @@ bool pre_vsc_fb_guard_disabled() {
     return disabled;
 }
 
+static inline bool scoped_fence_sync_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
 bool hw_vsc_disabled() {
     static const bool disabled = []() {
         const char *env = std::getenv("NATIVE_METAL_DISABLE_HW_VSC");
@@ -1902,10 +1910,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE: {
                 pstate.indirect_wfm_done = false;
-                // In-pass MTLFence updateFence:/waitForFence: synchronization (safe in Sysmem & GMEM replay).
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
+                }
+                if (!scoped_fence_sync_disabled() && c.inline_args[0] == 0ULL && c.inline_args[1] != 0ULL) {
+                    const uint32_t f_src = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                    const uint32_t f_dst = static_cast<uint32_t>((c.inline_args[1] >> 32u) & 0xFFFFFFFFu);
+                    const uint32_t f_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                    return dst_writer.emit_a740_barrier_ex(true, true, !record_only, f_src, f_dst, f_hints);
                 }
                 return dst_writer.emit_a740_barrier(true, true, !record_only);
             }
@@ -1913,7 +1926,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.indirect_wfm_done = false;
                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
-                const bool fb_fetch_only = (c.inline_args[0] == 1ULL);
+                const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
                 if (!record_only) {
                     if (fb_fetch_only) {
                         rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
@@ -1922,14 +1935,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                     if (rs != NM_EMIT_OK) return rs;
+                    if (!scoped_fence_sync_disabled() && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
+                        const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                        const uint32_t b_dst = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                        const uint32_t b_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                        return dst_writer.emit_a740_barrier_ex(flush, inv, flush || inv, b_src, b_dst, b_hints);
+                    }
                     return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
                 }
-                // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
-                // WFI + UCHE invalidate + WFI (zero CCU clean, zero DDR roundtrip!).
                 if (fb_fetch_only) {
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
-                // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
+                if (!scoped_fence_sync_disabled() && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
+                    const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                    const uint32_t b_dst = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                    const uint32_t b_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                    return dst_writer.emit_a740_barrier_ex(flush, inv, false, b_src, b_dst, b_hints);
+                }
                 return dst_writer.emit_a740_barrier(flush, inv, false);
             }
             default:
@@ -6713,6 +6735,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                     break;
                 }
+                if (!scoped_fence_sync_disabled() && event_va == 0ULL && cmd.inline_args[1] != 0ULL) {
+                    const uint32_t f_src = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                    const uint32_t f_dst = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFFFFFu);
+                    const uint32_t f_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                    st = writer.emit_a740_barrier_ex(true, true, true, f_src, f_dst, f_hints);
+                    if (st != NM_EMIT_OK) return st;
+                    break;
+                }
                 st = writer.emit_a740_barrier(true, true, true);
                 if (st != NM_EMIT_OK) return st;
                 if (event_va != 0ULL) {
@@ -6757,6 +6787,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();
                     if (st != NM_EMIT_OK) return st;
+                    break;
+                }
+                if (!scoped_fence_sync_disabled() && event_va == 0ULL && cmd.inline_args[1] != 0ULL) {
+                    const uint32_t f_src = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                    const uint32_t f_dst = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFFFFFu);
+                    const uint32_t f_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                    st = writer.emit_a740_barrier_ex(true, true, true, f_src, f_dst, f_hints);
+                    if (st != NM_EMIT_OK) return st;
+                    if (f_src == 0u || f_dst == 0u) {
+                        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                        if (st != NM_EMIT_OK) return st;
+                    }
                     break;
                 }
                 if (event_va != 0ULL && gpu_poll) {

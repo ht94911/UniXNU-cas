@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -904,7 +904,11 @@ impl NmV2Device {
 pub struct NmV2CommandBatch {
     owner_device_id: u64,
     plan: Mutex<CommandPlan>,
+    /// Packed committing queue priorities (foreground | background << 8), or NO_BATCH_PRIORITY.
+    priority: AtomicU32,
 }
+
+const NO_BATCH_PRIORITY: u32 = u32::MAX;
 
 fn guard_ffi<F>(f: F) -> i32
 where
@@ -1249,6 +1253,22 @@ pub extern "C" fn nm_v2_device_set_priority(
             Ok(()) => NM_V2_OK,
             Err(_) => NM_V2_ERR_BACKEND,
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_priority(
+    batch: *mut NmV2CommandBatch,
+    foreground: u32,
+    background: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || foreground > 5 || foreground == 3 || background > 5 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        b.priority.store(foreground | (background << 8), Ordering::Relaxed);
+        NM_V2_OK
     })
 }
 
@@ -2955,6 +2975,7 @@ pub extern "C" fn nm_v2_batch_create(
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
             plan: Mutex::new(plan),
+            priority: AtomicU32::new(NO_BATCH_PRIORITY),
         });
         unsafe {
             *out_batch = Box::into_raw(batch);
@@ -5933,6 +5954,17 @@ pub extern "C" fn nm_v2_batch_fence_sync(
     batch: *mut NmV2CommandBatch,
     is_signal: u32,
 ) -> i32 {
+    nm_v2_batch_fence_sync_scoped(batch, is_signal, 0, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_fence_sync_scoped(
+    batch: *mut NmV2CommandBatch,
+    is_signal: u32,
+    src_stages: u32,
+    dst_stages: u32,
+    res_hints: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -5941,7 +5973,7 @@ pub extern "C" fn nm_v2_batch_fence_sync(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        p.fence_sync(is_signal != 0);
+        p.fence_sync_scoped(is_signal != 0, src_stages, dst_stages, res_hints);
         NM_V2_OK
     })
 }
@@ -6008,6 +6040,34 @@ pub extern "C" fn nm_v2_batch_barrier(
         let fb_fetch_only = flush_cache == 2;
         let cs_buf_only = flush_cache == 3;
         p.explicit_barrier_scoped(flush_cache != 0, invalidate_cache != 0, fb_fetch_only, cs_buf_only);
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_barrier_scoped(
+    batch: *mut NmV2CommandBatch,
+    flush_cache: u32,
+    invalidate_cache: u32,
+    src_stages: u32,
+    dst_stages: u32,
+    res_hints: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.explicit_barrier_stages(
+            flush_cache != 0,
+            invalidate_cache != 0,
+            src_stages,
+            dst_stages,
+            res_hints,
+        );
         NM_V2_OK
     })
 }
@@ -7633,6 +7693,11 @@ fn batch_commit_impl(
             core::mem::replace(&mut *p, replacement)
         };
 
+        static EMPTY_BATCH_ELIDE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disable_empty_batch_elide = *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
+            matches!(std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+        });
+
         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
@@ -7643,6 +7708,19 @@ fn batch_commit_impl(
             };
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
+            if !disable_empty_batch_elide
+                && taken_plan.is_empty()
+                && g.last_submitted_fence > 0
+                && g.backend.poll_status().is_ok()
+            {
+                let reused_fence = g.last_submitted_fence;
+                g.checkin_plan(taken_plan);
+                drop(g);
+                unsafe {
+                    *out_fence_value = reused_fence;
+                }
+                return NM_V2_OK;
+            }
             let as_gen = g.backend.address_space_generation();
             let prepared_vecs = g.checkout_prepared_vecs();
             let prepared_res = {
@@ -8013,6 +8091,10 @@ fn batch_commit_impl(
             return NM_V2_ERR_FAULT;
         };
         d.drain_pending_cpu_writes(&mut g);
+        let prio = b.priority.load(Ordering::Relaxed);
+        if prio != NO_BATCH_PRIORITY {
+            g.backend.ensure_priority(prio & 0xff, (prio >> 8) & 0xff);
+        }
 
         // Mirror view cache transitions onto their owning root BO token and evaluate verified
         // Managed NoCopy roots atomically under Phase 3 lock using `root_cleaned_cpu_gen`:
@@ -8288,6 +8370,26 @@ fn batch_commit_impl(
                 idx_by_id.clear();
                 g.scoped_idx_scratch = idx_by_id;
             }
+        }
+
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        if seg_res.segment_count == 0
+            && !disable_empty_batch_elide
+            && g.last_submitted_fence > 0
+            && g.backend.poll_status().is_ok()
+        {
+            let reused_fence = g.last_submitted_fence;
+            if scoped_imports.capacity() <= 1024 {
+                scoped_imports.clear();
+                g.scoped_imports_scratch = scoped_imports;
+            }
+            g.managed_roots_phase3.clear();
+            drop(borrowed_pm4);
+            drop(g);
+            unsafe {
+                *out_fence_value = reused_fence;
+            }
+            return NM_V2_OK;
         }
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
