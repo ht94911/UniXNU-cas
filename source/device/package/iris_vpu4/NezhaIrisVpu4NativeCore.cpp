@@ -234,6 +234,7 @@ struct IrisCtx {
     volatile uint32_t ready = 0u;
     uint8_t encEnabled = 1u;
     uint8_t pmEnabled = 1u;
+    uint8_t zcEnabled = 1u;
     uint8_t zcFlushMode = 1u;
     MmioWin gcc, videocc, iris;
     NezhaIrisMmioIo gccIo, vccIo, vpuIo;
@@ -1398,9 +1399,11 @@ static int prepareAndQueueOutSlot(NezhaIrisDecSession *s, uint32_t idx, const Ne
 
     if (os.zeroCopy) {
         auto *mem = static_cast<IOMemoryDescriptor *>(sf.mem_desc);
-        (void)native_legacy_surface_lock(static_cast<OSObject *>(sf.surface), 0u);
+        if (!s->selftestPixelCb)
+            (void)native_legacy_surface_lock(static_cast<OSObject *>(sf.surface), 0u);
         if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-            (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            if (!s->selftestPixelCb)
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
             os.active = false;
             return -12;
         }
@@ -1409,7 +1412,8 @@ static int prepareAndQueueOutSlot(NezhaIrisDecSession *s, uint32_t idx, const Ne
         int rc = irisMapOutSlot(s->ctx, mem, sf.total_bytes, &os.cbSlot, &os.iova, &os.cbPages);
         if (rc) {
             mem->complete(kIODirectionInOut);
-            (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            if (!s->selftestPixelCb)
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
             os.active = false;
             return rc;
         }
@@ -1443,7 +1447,8 @@ static int prepareAndQueueOutSlot(NezhaIrisDecSession *s, uint32_t idx, const Ne
         if (os.zeroCopy) {
             irisUnmapOutSlot(s->ctx, os.cbSlot, os.cbPages);
             static_cast<IOMemoryDescriptor *>(sf.mem_desc)->complete(kIODirectionInOut);
-            (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+            if (!s->selftestPixelCb)
+                (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
         }
         os.active = false;
     }
@@ -1507,7 +1512,7 @@ static void releaseAllOutputSlotsAndDpbs(NezhaIrisDecSession *s)
                 irisUnmapOutSlot(c, cbSlot, cbPages);
                 if (sf.mem_desc)
                     static_cast<IOMemoryDescriptor *>(sf.mem_desc)->complete(kIODirectionInOut);
-                if (sf.surface)
+                if (sf.surface && !s->selftestPixelCb)
                     (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
             }
             if (sf.surface && dcnt < kMaxOutSlots) {
@@ -1564,7 +1569,7 @@ static int configureAndStartOutputPort(NezhaIrisDecSession *s, const NezhaIrisSu
     }
 
     uint32_t zStr = 0u, zPixStr = 0u, zScan = 0u, zSize = 0u;
-    if (surfaceMatchesZeroCopy(initialSurfs[0], s->codedW, s->codedH, is10Bit, &zStr, &zPixStr, &zScan, &zSize)) {
+    if (s->ctx->zcEnabled && surfaceMatchesZeroCopy(initialSurfs[0], s->codedW, s->codedH, is10Bit, &zStr, &zPixStr, &zScan, &zSize)) {
         s->zeroCopyMode = true;
         s->nv12Stride = zStr;
         s->outPixelStride = zPixStr;
@@ -1592,12 +1597,12 @@ static int configureAndStartOutputPort(NezhaIrisDecSession *s, const NezhaIrisSu
                              IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, 1u);
     if (!rc)
         rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_COLOR_FORMAT,
-                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, outFmt);
+                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32_ENUM, outFmt);
     if (!rc) {
         const uint32_t yPacked  = (s->outPixelStride << 16) | s->nv12ScanY;
         const uint32_t uvPacked = (s->outPixelStride << 16) | (s->nv12ScanY / 2u);
-        rc = irisSendPropU64Ex(s->ctx, s->sessionId, IRIS_HFI_PROP_LINEAR_STRIDE_SCAN,
-                               IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U64, yPacked, uvPacked);
+        rc = irisSendPropU64(s->ctx, s->sessionId, IRIS_HFI_PROP_LINEAR_STRIDE_SCAN,
+                             IRIS_HFI_PORT_RAW, yPacked, uvPacked);
     }
 
     /* 2. Allocate QC08C (8-bit) or QC10C (10-bit) UBWC DPB buffers (queued AFTER PORT_RAW START).
@@ -1947,8 +1952,10 @@ static void irisSessionWorker(void *param, wait_result_t)
             const bool zc = os.zeroCopy;
             const uint32_t cbSlot = os.cbSlot;
             const uint32_t cbPages = os.cbPages;
+            const uint64_t doneIova = os.iova;
             const uint32_t dSize = os.doneDataSize;
             const uint64_t frameId = os.doneTimestamp;
+            const uint64_t nextEm = s->framesEmitted + 1u;
             NezhaIrisOutputSurface sf = os.surf;
             os.readyToEmit = false;
             os.active = false;
@@ -1964,8 +1971,18 @@ static void irisSessionWorker(void *param, wait_result_t)
                 auto *mem = static_cast<IOMemoryDescriptor *>(sf.mem_desc);
                 if (dSize > 0u && !isClosing && s->ctx->zcFlushMode <= 1u)
                     flushMemDescDcache(mem, irisActiveFlushSpan(sf, s->nv12Size));
+                if (dSize > 0u && !isClosing && s->selftestPixelCb) {
+                    IOMemoryMap *smap = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+                    if (smap) {
+                        const auto *base = reinterpret_cast<const uint8_t *>(smap->getVirtualAddress());
+                        if (base && sf.p0_offset < sf.total_bytes)
+                            s->selftestPixelCb(s->cbCtx, base + sf.p0_offset, s->dispW, s->dispH, s->nv12Stride, s->nv12ScanY);
+                        smap->release();
+                    }
+                }
                 mem->complete(kIODirectionInOut);
-                (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
+                if (!s->selftestPixelCb)
+                    (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
             } else if (dSize > 0u && !isClosing) {
                 if (s->selftestPixelCb && os.staging.va) {
                     dcacheInvalRange(os.staging.va, os.staging.allocBytes);
@@ -1979,6 +1996,65 @@ static void irisSessionWorker(void *param, wait_result_t)
             }
 
             if (dSize > 0u && !isClosing) {
+                if (!s->selftestPixelCb && (nextEm == 1u || nextEm == 10u) && sf.mem_desc && sf.surface) {
+                    auto *dmem = static_cast<IOMemoryDescriptor *>(sf.mem_desc);
+                    (void)native_legacy_surface_lock(static_cast<OSObject *>(sf.surface), 1u /* RO */);
+                    if (dmem->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+                        IOByteCount segL = 0u;
+                        const addr64_t pa0 = dmem->getPhysicalSegment(sf.p0_offset, &segL, kIOMemoryMapperNone);
+                        IOMemoryMap *dmap = dmem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+                        if (dmap) {
+                            const auto *b = reinterpret_cast<const uint8_t *>(dmap->getVirtualAddress());
+                            const uint32_t w = s->dispW ? s->dispW : 16u;
+                            const uint32_t h = s->dispH ? s->dispH : 16u;
+                            uint8_t yPts[5] = {};
+                            uint8_t minY = 255u, maxY = 0u, uC = 0u, vC = 0u;
+                            uint32_t nzY = 0u, nzUV = 0u;
+                            const uint32_t ptsX[5] = { w / 2u, w / 4u, (3u * w) / 4u, w / 4u, (3u * w) / 4u };
+                            const uint32_t ptsY[5] = { h / 2u, h / 4u, h / 4u, (3u * h) / 4u, (3u * h) / 4u };
+                            for (uint32_t k = 0u; k < 5u; ++k) {
+                                const uint64_t off = sf.p0_offset + (uint64_t)ptsY[k] * sf.p0_stride + ptsX[k];
+                                if (off < sf.total_bytes) yPts[k] = b[off];
+                            }
+                            for (uint32_t gy = 0u; gy < 16u; ++gy) {
+                                const uint32_t yy = (gy * h) / 16u;
+                                for (uint32_t gx = 0u; gx < 16u; ++gx) {
+                                    const uint32_t xx = (gx * w) / 16u;
+                                    const uint64_t off = sf.p0_offset + (uint64_t)yy * sf.p0_stride + xx;
+                                    if (off < sf.total_bytes) {
+                                        const uint8_t v = b[off];
+                                        if (v != 0u) nzY++;
+                                        if (v < minY) minY = v;
+                                        if (v > maxY) maxY = v;
+                                    }
+                                }
+                            }
+                            if (sf.p1_offset > 0u && sf.p1_stride > 0u) {
+                                const uint64_t uvC = sf.p1_offset + (uint64_t)(h / 4u) * sf.p1_stride + ((w / 2u) & ~1u);
+                                if (uvC + 1u < sf.total_bytes) { uC = b[uvC]; vC = b[uvC + 1u]; }
+                                for (uint32_t gy = 0u; gy < 8u; ++gy) {
+                                    const uint32_t yy = (gy * (h / 2u)) / 8u;
+                                    for (uint32_t gx = 0u; gx < 16u; ++gx) {
+                                        const uint32_t xx = ((gx * w) / 16u) & ~1u;
+                                        const uint64_t off = sf.p1_offset + (uint64_t)yy * sf.p1_stride + xx;
+                                        if (off + 1u < sf.total_bytes && (b[off] != 0u || b[off + 1u] != 0u)) nzUV++;
+                                    }
+                                }
+                            }
+                            printf("NEZHA IRIS VPU4: sid=%u PIX#%llu zc=%u iova=%#llx pa0=%#llx p0=%llu/%llu p1=%llu/%llu tot=%llu Y=[%02x,%02x,%02x,%02x,%02x] mm=%02x..%02x nzY=%u UV=(%02x,%02x) nzUV=%u\n",
+                                   s->sessionId, (unsigned long long)nextEm, zc ? 1u : 0u,
+                                   (unsigned long long)doneIova, (unsigned long long)pa0,
+                                   (unsigned long long)sf.p0_offset, (unsigned long long)sf.p0_stride,
+                                   (unsigned long long)sf.p1_offset, (unsigned long long)sf.p1_stride,
+                                   (unsigned long long)sf.total_bytes,
+                                   yPts[0], yPts[1], yPts[2], yPts[3], yPts[4],
+                                   minY, maxY, nzY, uC, vC, nzUV);
+                            dmap->release();
+                        }
+                        dmem->complete(kIODirectionInOut);
+                    }
+                    (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 1u /* RO */);
+                }
                 const uint32_t infoFlags = (dflags & 1u) ? 1u : 0u;
                 s->cbs.emit_frame(s->cbCtx, frameId, sf.uuid, 0, infoFlags, sf.surface);
                 IOLockLock(s->lock);
@@ -2085,6 +2161,7 @@ static void irisThreadEntry(void *param, wait_result_t)
     c->mode = 2u;
     c->encEnabled = (readConfigU32("nv-enc", 1u) != 0u) ? 1u : 0u;
     c->pmEnabled  = (readConfigU32("nv-pm", 1u) != 0u) ? 1u : 0u;
+    c->zcEnabled  = (readConfigU32("nv-zc", 1u) != 0u) ? 1u : 0u;
     c->zcFlushMode = 1u;
     c->nextSessionId = 1u;
     strlcpy(c->fwVersion, "uninitialized", sizeof(c->fwVersion));
@@ -3775,6 +3852,46 @@ static int selftestAllocOut(void *ctx, uint64_t /*hint_frame_id*/, NezhaIrisOutp
 
 static void selftestDiscardOut(void *, const uint8_t *, uint32_t, void **) {}
 static void selftestDrainDone(void *, uint64_t, int32_t) {}
+static int selftestZcAllocOut(void *ctx, uint64_t, NezhaIrisOutputSurface *out)
+{
+    auto *st = static_cast<SelftestDecState *>(ctx);
+    if (!st || !out) return -22;
+    memset(out, 0, sizeof(*out));
+    out->uuid[0] = (uint8_t)(++st->allocIdx & 0xffu);
+    /* Simulate real iOS 27 420v IOSurface layout: p0_offset=4096, stride=256 (non-default > 128!), scanY=128,
+     * p1_offset=4096+256*128=36864, total_bytes=65536, mapped into L1[2] 0x80000000 via irisMapOutSlot! */
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), 65536u, 4096u);
+    if (!buf) return -12;
+    void *va = buf->getBytesNoCopy();
+    if (va) memset(va, 0, 65536u);
+    out->surface = buf;
+    out->mem_desc = buf;
+    out->planes = 2u;
+    out->p0_offset = 4096u;
+    out->p0_stride = 256u;
+    out->p1_offset = 4096u + 256u * 128u;
+    out->p1_stride = 256u;
+    out->total_bytes = 65536u;
+    return 0;
+}
+static void selftestZcDiscardOut(void *, const uint8_t *, uint32_t count, void **surfaces)
+{
+    if (!surfaces) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (surfaces[i]) static_cast<IOBufferMemoryDescriptor *>(surfaces[i])->release();
+    }
+}
+static void selftestZcEmitFrame(void *ctx, uint64_t, const uint8_t *, int32_t, uint32_t, void *surface)
+{
+    if (surface) static_cast<IOBufferMemoryDescriptor *>(surface)->release();
+    auto *st = static_cast<SelftestDecState *>(ctx);
+    if (!st) return;
+    IOLockLock(st->lock);
+    st->gotFrame = true;
+    thread_wakeup((event_t)&st->gotFrame);
+    IOLockUnlock(st->lock);
+}
 static void selftestEmitFrame(void *ctx, uint64_t, const uint8_t *, int32_t, uint32_t, void *)
 {
     auto *st = static_cast<SelftestDecState *>(ctx);
@@ -3823,7 +3940,8 @@ static void selftestPixelInspect(void *ctx, const uint8_t *nv12, uint32_t dispW,
 }
 
 static bool runOneDecodeSelftest(IrisCtx *c, const char *tag, uint32_t fourcc,
-                                 const uint8_t *annex, uint32_t annexLen, uint32_t hdrLen)
+                                 const uint8_t *annex, uint32_t annexLen, uint32_t hdrLen,
+                                 bool useZc = false)
 {
     if (!annex || annexLen <= hdrLen + 4u) return false;
     const uint64_t t0 = nowUs();
@@ -3832,9 +3950,9 @@ static bool runOneDecodeSelftest(IrisCtx *c, const char *tag, uint32_t fourcc,
     if (!st.lock) return false;
 
     NezhaIrisDecodeCallbacks cbs = {};
-    cbs.alloc_output = selftestAllocOut;
-    cbs.discard_outputs = selftestDiscardOut;
-    cbs.emit_frame = selftestEmitFrame;
+    cbs.alloc_output = useZc ? selftestZcAllocOut : selftestAllocOut;
+    cbs.discard_outputs = useZc ? selftestZcDiscardOut : selftestDiscardOut;
+    cbs.emit_frame = useZc ? selftestZcEmitFrame : selftestEmitFrame;
     cbs.drain_done = selftestDrainDone;
 
     NezhaIrisDecSession *s = nullptr;
@@ -3972,6 +4090,9 @@ static void irisBootSelftestThread(void *param, wait_result_t)
     const bool hevcOk = nezha_iris_decode_ready() &&
                         runOneDecodeSelftest(c, "HEVC 128x128", 0x68766331u /* 'hvc1' */,
                                              kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u);
+    const bool zcOk   = nezha_iris_decode_ready() &&
+                        runOneDecodeSelftest(c, "ZC_HEVC_256", 0x68766331u /* 'hvc1' */,
+                                             kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u, true);
     const bool encOk  = nezha_iris_decode_ready() && runOneEncodeSelftest(c);
 
     bool pmHevcOk = false;
@@ -3982,9 +4103,10 @@ static void irisBootSelftestThread(void *param, wait_result_t)
                                         kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u);
     }
 
-    const uint32_t passed = (avcOk ? 1u : 0u) + (hevcOk ? 1u : 0u) + (encOk ? 1u : 0u) + (pmHevcOk ? 1u : 0u);
-    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/4 avc=%u hevc=%u enc=%u pm_hevc=%u\n",
-           passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, encOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
+    const uint32_t passed = (avcOk ? 1u : 0u) + (hevcOk ? 1u : 0u) + (zcOk ? 1u : 0u) +
+                            (encOk ? 1u : 0u) + (pmHevcOk ? 1u : 0u);
+    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/5 avc=%u hevc=%u zc256=%u enc=%u pm_hevc=%u\n",
+           passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, zcOk ? 1u : 0u, encOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
 }
 
 } /* namespace */
