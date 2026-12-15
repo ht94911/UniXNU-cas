@@ -2332,6 +2332,10 @@ static char kNMV2PresentQueueKey = 0;
     uint16_t _ycbcrFmt;           // 0=normal, NM_FMT_YCBCR_420V/420F/P010 -> RGBA8 shadow conversion
     uint8_t _ycbcrMatrix;         // 0=BT.601, 1=BT.709, 2=BT.2020
     uint8_t _ycbcrFullRange;      // 1=full range (420f/xf20), 0=video range (420v/x420)
+    id<MTLBuffer> _ycbcrSrcBuf;   // V1: cached zero-copy RO GPU import of source IOSurface
+    void *_ycbcrSrcBase;
+    size_t _ycbcrSrcBytes;
+    id<MTLBuffer> _ycbcrDstBuf;   // V1: cached non-owning NMV2Buffer aliasing _res
     uint32_t _refCount;           // Top-level wrapper refcount (protected by st->_shadowCond)
     NMV2IoSurfaceShadowRootState _state;
     BOOL _reserved;               // Cross-thread exclusive reservation (protected by st->_shadowCond)
@@ -2346,6 +2350,10 @@ static char kNMV2PresentQueueKey = 0;
 
 @implementation NMV2IoSurfaceShadowRoot
 - (void)dealloc {
+    _ycbcrSrcBuf = nil;
+    _ycbcrSrcBase = nullptr;
+    _ycbcrSrcBytes = 0;
+    _ycbcrDstBuf = nil;
     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
     if (_res.token_id != 0) {
         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
@@ -2426,6 +2434,10 @@ struct NMV2CmdPhysAccess {
     // v77: Shared device-wide bump-allocated desc/data transient arena chunks so dozens of
     // concurrent/small command buffers pack tightly into ~4-8 shared 1M/512K BOs per frame
     // instead of allocating 160+ per-CB chunks and draining _transientBoPool under d.inner.lock().
+    NMV2Lock _ycbcrGpuLock;
+    BOOL _ycbcrGpuInitAttempted;
+    id<MTLComputePipelineState> _ycbcrGpuPso;
+    id<MTLCommandQueue> _ycbcrGpuQueue;
     NMV2Lock _sharedArenaLock;
     NMV2TransientBO *_sharedDescArenaChunk;
     uint64_t _sharedDescArenaOffset;
@@ -6459,6 +6471,38 @@ static inline uint8_t nm_v2_clamp_u8_i32(int32_t v) {
 //   BT.601 Video: (Y-16)*298 + 409*(Cr-128), (Y-16)*298 - 100*(Cb-128) - 208*(Cr-128), (Y-16)*298 + 516*(Cb-128)
 //   BT.709 Video: (Y-16)*298 + 459*(Cr-128), (Y-16)*298 - 55*(Cb-128) - 136*(Cr-128), (Y-16)*298 + 541*(Cb-128)
 //   BT.2020 Video:(Y-16)*298 + 430*(Cr-128), (Y-16)*298 - 48*(Cb-128) - 166*(Cr-128), (Y-16)*298 + 548*(Cb-128)
+static inline void nm_v2_ycbcr_coeffs(uint8_t matrix, uint8_t fullRange,
+                                      int32_t &cY, int32_t &yOff,
+                                      int32_t &cRv, int32_t &cGu, int32_t &cGv, int32_t &cBu) {
+    if (fullRange) {
+        cY = 256; yOff = 0;
+        if (matrix == 1u)      { cRv = 403; cGu = 48;  cGv = 120; cBu = 475; } // BT.709 full
+        else if (matrix == 2u) { cRv = 377; cGu = 42;  cGv = 146; cBu = 482; } // BT.2020 full
+        else                   { cRv = 359; cGu = 88;  cGv = 183; cBu = 454; } // BT.601 full
+    } else {
+        cY = 298; yOff = 16;
+        if (matrix == 0u)      { cRv = 409; cGu = 100; cGv = 208; cBu = 516; } // BT.601 video
+        else if (matrix == 2u) { cRv = 430; cGu = 48;  cGv = 166; cBu = 548; } // BT.2020 video
+        else                   { cRv = 459; cGu = 55;  cGv = 136; cBu = 541; } // BT.709 video
+    }
+}
+
+static inline bool nm_v2_ycbcr_force_cpu() {
+    static const bool sForce = []() {
+        const char *e = getenv("NATIVE_METAL_YCBCR_CPU");
+        return (e && e[0] == '1');
+    }();
+    return sForce;
+}
+
+static inline bool nm_v2_ycbcr_gpu_async() {
+    static const bool sAsync = []() {
+        const char *e = getenv("NATIVE_METAL_YCBCR_ASYNC");
+        return (e && e[0] == '1');
+    }();
+    return sAsync;
+}
+
 static void nm_v2_ycbcr_to_rgba8(uint16_t ycbcrFmt, uint8_t matrix, uint8_t fullRange,
                                  uint32_t width, uint32_t height,
                                  const uint8_t *yBase, size_t yBpr, size_t yH,
@@ -7720,6 +7764,164 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
     toReap = nil;
 }
 
+
+// V1: Zero-copy A840 GPU compute converter for bi-planar YCbCr (420v/420f/P010) -> RGBA8 shadow BO.
+// Uses embedded standard AIR MTLB (`kNMV2YCbCrToRgba8Mtlb`, zero MTLCompilerService XPC / sandbox calls)
+// and safely falls back to u043 ARM64 NEON CPU conversion on any failure or small thumbnail (<256x256).
+- (BOOL)_ensureYcbcrGpuPipeline:(id<MTLDevice>)device
+                         outPso:(id<MTLComputePipelineState> __strong *)outPso
+                       outQueue:(id<MTLCommandQueue> __strong *)outQueue {
+    if (outPso) *outPso = nil;
+    if (outQueue) *outQueue = nil;
+#if !NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+    (void)device;
+    return NO;
+#else
+    if (!device || nm_v2_ycbcr_force_cpu()) return NO;
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLCommandQueue> queue = nil;
+    BOOL needInit = NO;
+    NMV2_LOCK_RAW(_ycbcrGpuLock) {
+        if (_ycbcrGpuInitAttempted) {
+            pso = _ycbcrGpuPso;
+            queue = _ycbcrGpuQueue;
+        } else {
+            _ycbcrGpuInitAttempted = YES;
+            needInit = YES;
+        }
+    }
+    if (needInit) {
+        dispatch_data_t mtlbData = dispatch_data_create(
+            kNMV2YCbCrToRgba8Mtlb, kNMV2YCbCrToRgba8MtlbSize,
+            nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *libErr = nil;
+        id<MTLLibrary> lib = mtlbData ? [device newLibraryWithData:mtlbData error:&libErr] : nil;
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"nm_ycbcr_to_rgba8"] : nil;
+        NSError *psoErr = nil;
+        id<MTLComputePipelineState> builtPso = fn ? [device newComputePipelineStateWithFunction:fn error:&psoErr] : nil;
+        id<MTLCommandQueue> builtQueue = builtPso ? [device newCommandQueue] : nil;
+        if (!builtPso || !builtQueue) {
+            nm_v2_oslog_err("YCBCR_GPU init fallback to CPU NEON: lib=%d fn=%d pso=%d err=%s",
+                            lib != nil, fn != nil, builtPso != nil,
+                            (psoErr ? psoErr.localizedDescription.UTF8String :
+                             (libErr ? libErr.localizedDescription.UTF8String : "none")));
+            builtPso = nil;
+            builtQueue = nil;
+        }
+        NMV2_LOCK_RAW(_ycbcrGpuLock) {
+            _ycbcrGpuPso = builtPso;
+            _ycbcrGpuQueue = builtQueue;
+            pso = builtPso;
+            queue = builtQueue;
+        }
+    }
+    if (!pso || !queue) return NO;
+    if (outPso) *outPso = pso;
+    if (outQueue) *outQueue = queue;
+    return YES;
+#endif
+}
+
+- (BOOL)_runYcbcrGpuConvertForRoot:(NMV2IoSurfaceShadowRoot *)r
+                          surfBase:(void *)surfBase
+                         allocSize:(size_t)allocSize
+                              yOff:(uint32_t)yOff
+                              yBpr:(uint32_t)yBpr
+                                yH:(uint32_t)yH
+                             uvOff:(uint32_t)uvOff
+                             uvBpr:(uint32_t)uvBpr
+                               uvH:(uint32_t)uvH {
+#if !NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+    (void)r; (void)surfBase; (void)allocSize; (void)yOff; (void)yBpr; (void)yH; (void)uvOff; (void)uvBpr; (void)uvH;
+    return NO;
+#else
+    id<MTLDevice> device = r->_device ? r->_device : _deviceWrapper;
+    if (!device || !surfBase || allocSize < 4096u || r->_res.token_id == 0) return NO;
+    if (((uintptr_t)surfBase & 4095u) != 0u) return NO;
+    if ((r->_shadowBpr & 3u) != 0u || r->_rotLogicalW == 0u || r->_rotLogicalH == 0u) return NO;
+
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLCommandQueue> queue = nil;
+    if (![self _ensureYcbcrGpuPipeline:device outPso:&pso outQueue:&queue]) return NO;
+
+    const size_t alignedAlloc = (allocSize + 4095u) & ~(size_t)4095u;
+    if (!r->_ycbcrSrcBuf || r->_ycbcrSrcBase != surfBase || r->_ycbcrSrcBytes != alignedAlloc) {
+        id<MTLBuffer> sb = [device newBufferWithBytesNoCopy:surfBase
+                                                     length:alignedAlloc
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+        if (!sb) return NO;
+        if ([sb isKindOfClass:[NMV2Buffer class]]) {
+            ((NMV2Buffer *)sb)->_skipShadowInvalidate = YES;
+        }
+        r->_ycbcrSrcBuf = sb;
+        r->_ycbcrSrcBase = surfBase;
+        r->_ycbcrSrcBytes = alignedAlloc;
+    }
+    if (!r->_ycbcrDstBuf) {
+        NMV2Buffer *db = [[NMV2Buffer alloc] init];
+        db->_device = device;
+        db->_backendBox = _backendBox;
+        db->_res = r->_res;
+        db->_length = (NSUInteger)r->_shadowAllocBytes;
+        db->_options = MTLResourceStorageModeShared;
+        db->_nonOwningExternalRes = YES;
+        db->_skipShadowInvalidate = YES;
+        r->_ycbcrDstBuf = db;
+    }
+
+    int32_t cY = 256, yBias = 0, cRv = 359, cGu = 88, cGv = 183, cBu = 454;
+    nm_v2_ycbcr_coeffs(r->_ycbcrMatrix, r->_ycbcrFullRange, cY, yBias, cRv, cGu, cGv, cBu);
+    const uint32_t params[16] = {
+        r->_rotLogicalW,
+        r->_rotLogicalH,
+        yOff,
+        yBpr,
+        uvOff,
+        uvBpr,
+        (uint32_t)r->_shadowBpr,
+        (r->_ycbcrFmt == NM_FMT_YCBCR_P010) ? 1u : 0u,
+        (uint32_t)cY,
+        (uint32_t)yBias,
+        (uint32_t)cRv,
+        (uint32_t)cGu,
+        (uint32_t)cGv,
+        (uint32_t)cBu,
+        yH,
+        uvH,
+    };
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+    if (!enc) return NO;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:r->_ycbcrSrcBuf offset:0 atIndex:0];
+    [enc setBuffer:r->_ycbcrDstBuf offset:0 atIndex:1];
+    [enc setBytes:params length:sizeof(params) atIndex:2];
+    const NSUInteger tgW = 16u, tgH = 16u;
+    const NSUInteger gW = ((NSUInteger)r->_rotLogicalW + tgW - 1u) / tgW;
+    const NSUInteger gH = ((NSUInteger)r->_rotLogicalH + tgH - 1u) / tgH;
+    [enc dispatchThreadgroups:MTLSizeMake(gW, gH, 1u) threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
+    [enc endEncoding];
+    [cb commit];
+    if (!nm_v2_ycbcr_gpu_async()) {
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            return NO;
+        }
+    }
+    static std::atomic<uint32_t> sYcbcrGpuLogs{0u};
+    const uint32_t gi = sYcbcrGpuLogs.fetch_add(1u, std::memory_order_relaxed);
+    if (gi < 8u) {
+        nm_v2_oslog_err("YCBCR_GPU#%u %ux%u fmt=%u mat=%u fr=%u yoff=%u uvoff=%u ybpr=%u uvbpr=%u sbpr=%u",
+                        gi, r->_rotLogicalW, r->_rotLogicalH, (unsigned)r->_ycbcrFmt,
+                        (unsigned)r->_ycbcrMatrix, (unsigned)r->_ycbcrFullRange,
+                        yOff, uvOff, yBpr, uvBpr, (unsigned)r->_shadowBpr);
+    }
+    return YES;
+#endif
+}
+
 - (BOOL)_prepareShadowEntriesForSubmit:(NSArray<NMV2ShadowSyncEntry *> *)entries
                      selfDirectLeaseId:(uint64_t)selfDirectLeaseId
                               outError:(NSError **)outErr {
@@ -7762,71 +7964,137 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
             [_shadowCond lock];
             needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
             [_shadowCond unlock];
-            BOOL copyOk = YES;
-            if (needsUpload) {
-                void *surfBase = IOSurfaceGetBaseAddress(r->_iosurface);
-                const size_t allocSize = IOSurfaceGetAllocSize(r->_iosurface);
-                if (!surfBase || !r->_res.cpu_ptr ||
-                    r->_physRange.relOffset > (uint64_t)allocSize ||
-                    r->_physRange.byteExtent > (uint64_t)allocSize - r->_physRange.relOffset) {
-                    copyOk = NO;
-                } else {
-                    const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
-                    uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
-                    if (r->_ycbcrFmt != 0u) {
-                        const uint8_t *yP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 0);
-                        const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 0);
-                        const size_t yH = IOSurfaceGetHeightOfPlane(r->_iosurface, 0);
-                        const uint8_t *uvP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 1);
-                        const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 1);
-                        const size_t uvH = IOSurfaceGetHeightOfPlane(r->_iosurface, 1);
-                        if (yP && uvP && yBpr > 0 && uvBpr > 0 && yH > 0 && uvH > 0) {
-                            nm_v2_ycbcr_to_rgba8(r->_ycbcrFmt, r->_ycbcrMatrix, r->_ycbcrFullRange,
-                                                 r->_rotLogicalW, r->_rotLogicalH,
-                                                 yP, yBpr, yH, uvP, uvBpr, uvH,
-                                                 dstBase, (size_t)r->_shadowBpr);
-                        } else {
-                            copyOk = NO;
+
+            BOOL gpuConverted = NO;
+            if (needsUpload && r->_ycbcrFmt != 0u && !nm_v2_ycbcr_force_cpu() &&
+                (uint64_t)r->_rotLogicalW * (uint64_t)r->_rotLogicalH >= (256ULL * 256ULL)) {
+                void *gSurfBase = IOSurfaceGetBaseAddress(r->_iosurface);
+                const size_t gAllocSize = IOSurfaceGetAllocSize(r->_iosurface);
+                const uint8_t *gYP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 0);
+                const size_t gYBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 0);
+                const size_t gYH = IOSurfaceGetHeightOfPlane(r->_iosurface, 0);
+                const uint8_t *gUvP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 1);
+                const size_t gUvBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 1);
+                const size_t gUvH = IOSurfaceGetHeightOfPlane(r->_iosurface, 1);
+                if (gSurfBase && gYP && gUvP && gYBpr > 0 && gUvBpr > 0 && gYH > 0 && gUvH > 0 &&
+                    gAllocSize >= 4096u &&
+                    (uintptr_t)gYP >= (uintptr_t)gSurfBase &&
+                    (uintptr_t)gUvP >= (uintptr_t)gSurfBase &&
+                    (size_t)((uintptr_t)gYP - (uintptr_t)gSurfBase) < gAllocSize &&
+                    (size_t)((uintptr_t)gUvP - (uintptr_t)gSurfBase) < gAllocSize) {
+                    const uint32_t gYOff = (uint32_t)((uintptr_t)gYP - (uintptr_t)gSurfBase);
+                    const uint32_t gUvOff = (uint32_t)((uintptr_t)gUvP - (uintptr_t)gSurfBase);
+                    IOSurfaceIncrementUseCount(r->_iosurface);
+                    const IOReturn gUnlockRc = IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+                    [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
+                    if (gUnlockRc == kIOReturnSuccess) {
+                        gpuConverted = [self _runYcbcrGpuConvertForRoot:r
+                                                               surfBase:gSurfBase
+                                                              allocSize:gAllocSize
+                                                                   yOff:gYOff
+                                                                   yBpr:(uint32_t)gYBpr
+                                                                     yH:(uint32_t)gYH
+                                                                  uvOff:gUvOff
+                                                                  uvBpr:(uint32_t)gUvBpr
+                                                                    uvH:(uint32_t)gUvH];
+                    }
+                    IOSurfaceDecrementUseCount(r->_iosurface);
+                    if (!gpuConverted) {
+                        // Seamless fallback to u043 CPU NEON: re-acquire CPU scope + IOSurfaceLock(RO).
+                        const int32_t rePrepRc = [self _beginDirectCpuCacheScopeForRanges:{r->_physRange}
+                                                                              extraTokens:{}
+                                                                              skipLeaseId:selfDirectLeaseId
+                                                                               isCpuWrite:NO
+                                                                         doPrepareCpuRead:YES
+                                                                                 outScope:&upScope
+                                                                              outHasAlias:&hasLeasedAlias];
+                        if (rePrepRc != NM_V2_OK) {
+                            if (outErr) *outErr = nm_make_error(rePrepRc, @"prepare_cpu_read failed on YCbCr CPU fallback");
+                            return NO;
                         }
-                    } else if (r->_rotation >= 1u && r->_rotation <= 4u) {
-                        nm_v2_rotate_copy_plane(r->_rotation, r->_rotLogicalW, r->_rotLogicalH, r->_rotBpp,
-                                                YES, srcBase, r->_origBpr, dstBase, (size_t)r->_shadowBpr);
-                    } else {
-                        for (size_t y = 0; y < r->_planeHeight; ++y) {
-                            const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
-                            uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
-                            memcpy(dstRow, srcBase + y * r->_origBpr, rowCopy);
-                            if ((size_t)r->_shadowBpr > rowCopy) {
-                                memset(dstRow + rowCopy, 0, (size_t)r->_shadowBpr - rowCopy);
-                            }
+                        if (IOSurfaceLock(r->_iosurface, kIOSurfaceLockReadOnly, &curSeed) != kIOReturnSuccess) {
+                            [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
+                            if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"IOSurfaceLock(RO) failed on YCbCr CPU fallback");
+                            return NO;
                         }
                     }
                 }
             }
-            const IOReturn unlockRc = IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
-            [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
-            if (!copyOk || unlockRc != kIOReturnSuccess) {
-                [_shadowCond lock];
-                r->_shadowHasValidData = NO;
-                [_shadowCond unlock];
-                if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"shadow upload copy or IOSurfaceUnlock failed");
-                return NO;
-            }
-            if (needsUpload) {
-                const int32_t mrc = nm_v2_resource_mark_cpu_written(
-                    _dev, r->_res.token_id, r->_res.token_generation, r->_res.token_kind, r->_res.token_flags);
-                if (mrc != NM_V2_OK) {
-                    [_shadowCond lock];
-                    r->_shadowHasValidData = NO;
-                    [_shadowCond unlock];
-                    if (outErr) *outErr = nm_make_error(mrc, @"mark_cpu_written failed after shadow upload");
-                    return NO;
-                }
+
+            if (gpuConverted) {
+                // GPU wrote RGBA8 directly into r->_res; zero CPU copy and zero dc cvac needed.
                 [_shadowCond lock];
                 r->_lastSyncedSeed = curSeed;
                 r->_shadowHasValidData = YES;
                 [_shadowCond unlock];
                 _diagShadowUploadCount.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                BOOL copyOk = YES;
+                if (needsUpload) {
+                    void *surfBase = IOSurfaceGetBaseAddress(r->_iosurface);
+                    const size_t allocSize = IOSurfaceGetAllocSize(r->_iosurface);
+                    if (!surfBase || !r->_res.cpu_ptr ||
+                        r->_physRange.relOffset > (uint64_t)allocSize ||
+                        r->_physRange.byteExtent > (uint64_t)allocSize - r->_physRange.relOffset) {
+                        copyOk = NO;
+                    } else {
+                        const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
+                        uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
+                        if (r->_ycbcrFmt != 0u) {
+                            const uint8_t *yP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 0);
+                            const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 0);
+                            const size_t yH = IOSurfaceGetHeightOfPlane(r->_iosurface, 0);
+                            const uint8_t *uvP = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(r->_iosurface, 1);
+                            const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(r->_iosurface, 1);
+                            const size_t uvH = IOSurfaceGetHeightOfPlane(r->_iosurface, 1);
+                            if (yP && uvP && yBpr > 0 && uvBpr > 0 && yH > 0 && uvH > 0) {
+                                nm_v2_ycbcr_to_rgba8(r->_ycbcrFmt, r->_ycbcrMatrix, r->_ycbcrFullRange,
+                                                     r->_rotLogicalW, r->_rotLogicalH,
+                                                     yP, yBpr, yH, uvP, uvBpr, uvH,
+                                                     dstBase, (size_t)r->_shadowBpr);
+                            } else {
+                                copyOk = NO;
+                            }
+                        } else if (r->_rotation >= 1u && r->_rotation <= 4u) {
+                            nm_v2_rotate_copy_plane(r->_rotation, r->_rotLogicalW, r->_rotLogicalH, r->_rotBpp,
+                                                    YES, srcBase, r->_origBpr, dstBase, (size_t)r->_shadowBpr);
+                        } else {
+                            for (size_t y = 0; y < r->_planeHeight; ++y) {
+                                const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
+                                uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
+                                memcpy(dstRow, srcBase + y * r->_origBpr, rowCopy);
+                                if ((size_t)r->_shadowBpr > rowCopy) {
+                                    memset(dstRow + rowCopy, 0, (size_t)r->_shadowBpr - rowCopy);
+                                }
+                            }
+                        }
+                    }
+                }
+                const IOReturn unlockRc = IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+                [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
+                if (!copyOk || unlockRc != kIOReturnSuccess) {
+                    [_shadowCond lock];
+                    r->_shadowHasValidData = NO;
+                    [_shadowCond unlock];
+                    if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"shadow upload copy or IOSurfaceUnlock failed");
+                    return NO;
+                }
+                if (needsUpload) {
+                    const int32_t mrc = nm_v2_resource_mark_cpu_written(
+                        _dev, r->_res.token_id, r->_res.token_generation, r->_res.token_kind, r->_res.token_flags);
+                    if (mrc != NM_V2_OK) {
+                        [_shadowCond lock];
+                        r->_shadowHasValidData = NO;
+                        [_shadowCond unlock];
+                        if (outErr) *outErr = nm_make_error(mrc, @"mark_cpu_written failed after shadow upload");
+                        return NO;
+                    }
+                    [_shadowCond lock];
+                    r->_lastSyncedSeed = curSeed;
+                    r->_shadowHasValidData = YES;
+                    [_shadowCond unlock];
+                    _diagShadowUploadCount.fetch_add(1ULL, std::memory_order_relaxed);
+                }
             }
         }
         if ((e->_accessFlags & (kNMV2ShadowAccessDirectRead | kNMV2ShadowAccessDirectWrite)) != 0u &&
@@ -8980,6 +9248,8 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _childViewPinCount;
     std::atomic<uint64_t> _purgeGen;
     BOOL _backingPurged;
+    BOOL _nonOwningExternalRes;   // V1: borrows external NmV2ResourceInfo without destroying it
+    BOOL _skipShadowInvalidate;   // V1: internal GPU helper buffer; never invalidates shadow roots
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -12427,8 +12697,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     return [self newLinearTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow bytesPerImage:0];
 }
 - (void)dealloc {
+    if (_nonOwningExternalRes) {
+        _res.token_id = 0;
+        _rootRes.token_id = 0;
+        return;
+    }
     NMV2DeviceState *st = nm_v2_state(_device);
-    if (_physRange.byteExtent > 0ULL && st) {
+    if (!_skipShadowInvalidate && _physRange.byteExtent > 0ULL && st) {
         [st _invalidateShadowRootsOverlappingRange:_physRange];
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -37717,6 +37992,7 @@ static Class nm_v2_metal_device_class(void) {
 
 #if defined(__APPLE__) && !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
 #include "NMV2GopScanoutClient.h"
+#include "NMV2YCbCrComputeAir.h"
 #endif
 
 @implementation NativeAdrenoMetalDevice
