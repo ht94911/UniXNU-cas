@@ -750,6 +750,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
 
     const NmAirReflection &r = shader->reflection;
     if (r.binary_bytes != shader->ir3_byte_count ||
+        r.branchstack > NM_AIR_MAX_BRANCHSTACK || (r.branchstack & 1u) ||
         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
         r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
@@ -997,7 +998,8 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     if (file_rev != expected_rev) return NM_AIR_CACHE_ERR_MISMATCH;
 
     NmAirReflection &r = out_shader->reflection;
-    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id) {
+    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id ||
+        r.branchstack > NM_AIR_MAX_BRANCHSTACK || (r.branchstack & 1u)) {
         nm_air_shader_free(out_shader);
         return NM_AIR_CACHE_ERR_CORRUPT;
     }

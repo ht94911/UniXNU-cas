@@ -88,6 +88,8 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
 };
 
+#define NM_AIR_MAX_BRANCHSTACK           UINT32_C(64)
+
 typedef enum NmAirBindingKind {
     NM_AIR_BIND_BUFFER_DEVICE      = 1,
     NM_AIR_BIND_BUFFER_CONSTANT    = 2,

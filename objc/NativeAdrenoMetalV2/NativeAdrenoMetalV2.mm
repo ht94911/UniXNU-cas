@@ -486,8 +486,28 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
         return NO;
     };
 
+    // 0. iOS daemons outside a container (backboardd) get a DARWIN_USER_CACHE_DIR under
+    //    /var/mobile/tmp or /private/var/tmp, which launchd dirs_cleaner empties on every boot.
+    //    Route them to <home>/Library/Caches/<identifier>/<subName>, which persists across reboots
+    //    and is allowed by backboardd's sandbox (filipnavara a238115).
+    const BOOL darwinCacheVolatile = darwinCache.length == 0 || [darwinCache containsString:@"/tmp/"] ||
+                                     [darwinCache hasSuffix:@"/tmp"];
+    if (darwinCacheVolatile) {
+        NSString *home = NSHomeDirectory();
+        const char *prog = getprogname();
+        NSString *ident = bundleId.length > 0 ? bundleId
+                        : (prog && prog[0] ? [@"com.apple." stringByAppendingString:@(prog)] : nil);
+        if (home.length > 1 && ident.length > 0 && ![home containsString:@"/tmp"]) {
+            NSString *dir = [[[[home stringByAppendingPathComponent:@"Library"]
+                               stringByAppendingPathComponent:@"Caches"]
+                              stringByAppendingPathComponent:ident]
+                             stringByAppendingPathComponent:subName];
+            if (tryDir(dir, nullptr, NO)) return dir;
+        }
+    }
+
     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
-    if (darwinCache.length > 0) {
+    if (darwinCache.length > 0 && !darwinCacheVolatile) {
         NSString *topDir = [darwinCache stringByAppendingPathComponent:subName];
         if (tryDir(topDir, nullptr, NO)) return topDir;
 
@@ -1347,7 +1367,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     const char *prog = getprogname();
     const bool isCompositor =
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
-    (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 2u, isCompositor ? 0u : 3u);
+    (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 1u, isCompositor ? 0u : 2u);
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -2642,6 +2662,7 @@ struct NMV2CmdPhysAccess {
 - (void)_freeTier2TexSlot:(uint32_t)slot;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
+- (BOOL)_prepareTier2ForShader:(NSData *)code constantOffset:(uint32_t)offsetBytes error:(NSError **)error;
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
@@ -8383,6 +8404,25 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
         }
     }
 }
+- (BOOL)_prepareTier2ForShader:(NSData *)code constantOffset:(uint32_t)offsetBytes error:(NSError **)error {
+    const uint8_t *bytes = (const uint8_t *)code.bytes;
+    const NSUInteger size = offsetBytes ? MIN(code.length, (NSUInteger)offsetBytes) : code.length;
+    for (NSUInteger offset = 0; offset + 8 <= size; offset += 8) {
+        uint64_t instr;
+        memcpy(&instr, bytes + offset, sizeof(instr));
+        if ((instr >> 61) != 5u || !(instr & (1ULL << 51))) continue;
+        const uint32_t mode = (instr >> 29) & 7u;
+        if (mode == 0u || mode == 4u) continue;
+        const uint32_t base = (((instr >> 19) & 3u) << 1) | ((instr >> 47) & 1u);
+        if (base != 2u && base != 3u) continue;
+        NMV2_LOCK_RAW(_tier2HeapLock) {
+            if ([self _ensureTier2HeapsLocked]) return YES;
+        }
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"Tier 2 descriptor heap allocation failed");
+        return NO;
+    }
+    return YES;
+}
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
     BOOL ready = NO;
     NMV2_LOCK_RAW(_tier2HeapLock) {
@@ -10312,9 +10352,18 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
 @interface NMV2Fence : NMV2Object <MTLFence> {
 @public
     __weak id<MTLDevice> _device;
+    std::atomic<uint32_t> _lastSignalStages;
 }
 @property(copy, nullable) NSString *label;
 @end
+
+static inline uint32_t nm_v2_map_render_fence_stages(MTLRenderStages stages) {
+    if (stages == MTLRenderStageVertex) {
+        return NM_V2_STAGE_VERTEX;
+    }
+    return NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT |
+           NM_V2_STAGE_COLOR_OUTPUT | NM_V2_STAGE_DEPTH_STENCIL;
+}
 
 @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
 @public
@@ -10862,6 +10911,8 @@ struct NMV2RenderSlotTable {
     NMV2BackendBox *_backendBox;
     NMV2CommandQueue *_queue;
     NmV2CommandBatch *_batch;
+    uint32_t _submitGpuPriority, _submitBgPriority;
+    BOOL _hasSubmitPriority;
     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
     BOOL _renderSlotTableInUse;
     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
@@ -20065,8 +20116,8 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
     self = [super init];
     if (!self) return nil;
     _maxCommandBufferCount = 64;
-    _gpuPriority = 2; // Normal (Ring 1); avoids 0 (High / Ring 0) when only bg priority is set
-    _bgPriority = 3;  // Low (Ring 1)
+    _gpuPriority = 1; // MTLGPUPriority normal (filipnavara 48ac2ee)
+    _bgPriority = 2;  // MTLGPUPriority low in background
     _executionEnabled = YES;
     _queueCond = [[NSCondition alloc] init];
     _enqueuedOrder = [[NSMutableArray alloc] init];
@@ -20135,7 +20186,7 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
 - (BOOL)commitsWithQoS { return NO; }
 - (BOOL)disableCrossQueueHazardTracking { return NO; }
 - (NSUInteger)qosLevel { return 0; }
-- (BOOL)supportsBackgroundAppRole { return NO; }
+- (BOOL)supportsBackgroundAppRole { return YES; }
 - (void)setCompletionQueue:(dispatch_queue_t)queue {
     if (queue) {
         // Tag custom completion queues with our private key so `waitUntilScheduled` /
@@ -20317,10 +20368,6 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
     (void)offset;
     if (priority == 3 || priority > 5) return NO;
     _gpuPriority = priority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
     return YES;
 }
 - (NSUInteger)getGPUPriority { return _gpuPriority; }
@@ -20331,10 +20378,6 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
     (void)offset;
     if (priority > 5) return NO;
     _bgPriority = priority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
     return YES;
 }
 - (NSUInteger)getBackgroundGPUPriority { return _bgPriority; }
@@ -20342,10 +20385,6 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
     if (priority == 3 || priority > 5 || bgPriority > 5) return NO;
     _gpuPriority = priority;
     _bgPriority = bgPriority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
     return YES;
 }
 - (pid_t)responsibleProcess { return _responsiblePid; }
@@ -20353,6 +20392,9 @@ static const uint32_t kNmV2ArchiveVersion = 1u;
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
     [cb _runCommitTimeUboCopies];
+    cb->_submitGpuPriority = (uint32_t)_gpuPriority;
+    cb->_submitBgPriority = (uint32_t)_bgPriority;
+    cb->_hasSubmitPriority = YES;
     NSArray<NMV2ResidencySet *> *queueSets = nil;
     NMV2_LOCK(self) {
         if (_residencySets.count > 0) queueSets = [_residencySets copy];
@@ -22365,6 +22407,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     }
                     uint64_t segFence = 0;
                     BOOL segPreFault = NO;
+                    if (_hasSubmitPriority) {
+                        (void)nm_v2_batch_set_priority(seg->_batch, _submitGpuPriority, _submitBgPriority);
+                    }
                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
                                                                outFence:&segFence
@@ -22661,6 +22706,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _committingTailBatch = YES;
         }
         BOOL tailPreFault = NO;
+        if (_hasSubmitPriority) {
+            (void)nm_v2_batch_set_priority(_batch, _submitGpuPriority, _submitBgPriority);
+        }
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
                                           outFence:&submittedFence
@@ -24506,7 +24554,12 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
                 }
             }
         }
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+        static const bool sDisableSyncResNoInv = []() {
+            const char *e = getenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        // Flush-only GPU->CPU sync keeps A840 2 MiB L2 UCHE hot (opt-out NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1).
+        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, sDisableSyncResNoInv ? 1u : 0u);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"synchronizeResource barrier failed");
@@ -26658,14 +26711,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    f->_lastSignalStages.store(NM_V2_STAGE_BLIT, std::memory_order_release);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_BLIT, 0u, 0u);
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)waitForFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_BLIT, 0u);
     _cmdBuf->_hasGpuCommands = YES;
 }
 @end
@@ -28193,14 +28250,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    f->_lastSignalStages.store(NM_V2_STAGE_COMPUTE, std::memory_order_release);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_COMPUTE, NM_V2_STAGE_COMPUTE,
+                                  1u | 2u | 32u);
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)waitForFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+    const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+    const uint32_t hints = (src != 0u && (src & ~spStages) == 0u) ? (1u | 2u | 32u) : 0u;
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_COMPUTE, hints);
     _cmdBuf->_hasGpuCommands = YES;
 }
 @end
@@ -28504,7 +28568,24 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
         if (![self _flushPendingIndexedDraws]) return;
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, fbFetchOnly ? 2u : 1u, 1u);
+        int32_t rc = NM_V2_OK;
+        if (fbFetchOnly) {
+            rc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+        } else if ((scope & MTLBarrierScopeRenderTargets) == 0 &&
+                   (scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) != 0) {
+            uint32_t src = 0u;
+            if (after & MTLRenderStageVertex) src |= NM_V2_STAGE_VERTEX;
+            if (after & MTLRenderStageFragment) src |= NM_V2_STAGE_FRAGMENT;
+            if (src == 0u) src = NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+            uint32_t dst = 0u;
+            if (before & MTLRenderStageVertex) dst |= NM_V2_STAGE_VERTEX;
+            if (before & MTLRenderStageFragment) dst |= NM_V2_STAGE_FRAGMENT;
+            if (dst == 0u) dst = NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+            const uint32_t hints = ((scope & MTLBarrierScopeTextures) != 0) ? (1u | 2u | 32u) : 4u;
+            rc = nm_v2_batch_barrier_scoped(_cmdBuf->_batch, 1u, 1u, src, dst, hints);
+        } else {
+            rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+        }
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"render memoryBarrier failed"];
             return;
@@ -30399,19 +30480,32 @@ static inline uint32_t nm_v2_fill_viewport_scissor_entries(
     [self useHeaps:heaps count:count stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
-    (void)stages;
     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = nm_v2_map_render_fence_stages(stages);
+    f->_lastSignalStages.store(src, std::memory_order_release);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    if (src == NM_V2_STAGE_VERTEX) {
+        nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_VERTEX, NM_V2_STAGE_VERTEX,
+                                      1u | 2u | 32u);
+    } else {
+        nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, src, 0u, 0u);
+    }
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
-    (void)stages;
     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+    const uint32_t dst = nm_v2_map_render_fence_stages(stages);
+    const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+    const uint32_t hints = (src != 0u && (src & ~spStages) == 0u && (dst & ~spStages) == 0u)
+        ? (1u | 2u | 32u)
+        : 0u;
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, dst, hints);
     _cmdBuf->_hasGpuCommands = YES;
 }
 
@@ -31493,7 +31587,7 @@ static inline Class nm_v2_device_superclass(void) {
     return MTLSizeMake(0, 0, 0);
 }
 - (BOOL)supportPriorityBand { return NO; }
-- (BOOL)supportsBackgroundAppRole { return NO; }
+- (BOOL)supportsBackgroundAppRole { return YES; }
 - (BOOL)isSlotted { return NO; }
 - (BOOL)supportsResourceDetachBacking { return NO; }
 - (BOOL)supportsVertexAmplification { return NO; }
@@ -34172,8 +34266,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
         q->_bgPriority = 0;
     } else {
-        q->_gpuPriority = 2; // Normal client apps default to Ring 1
-        q->_bgPriority = 3;
+        q->_gpuPriority = 1; // Normal (MTLGPUPriorityNormal) - prevents RenderBox 250ms re-prio stalls
+        q->_bgPriority = 2;  // Low in background
     }
     return q;
 }
@@ -34457,6 +34551,10 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
     if (!url) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
         return nil;
+    }
+    // MetalFX passes a bundle's absolute path through +URLWithString: (FoXLinne f3cfc3e).
+    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
+        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
     }
     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
     if (!data && url.isFileURL && url.path.length > 0) {
@@ -36491,6 +36589,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
 
+    if (![st _prepareTier2ForShader:fn->_ir3Bytecode constantOffset:fn->_constantDataOffset error:error]) return nil;
+
     // 10-dimensional PipelineCacheKey (Contract 7 rejects unresolved linked functions).
     uint8_t layoutHash[32]{};
     {
@@ -36914,6 +37014,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         return nil;
     }
+
+    if (![st _prepareTier2ForShader:vsFn->_ir3Bytecode constantOffset:vsFn->_constantDataOffset error:error] ||
+        ![st _prepareTier2ForShader:fsFn->_ir3Bytecode constantOffset:fsFn->_constantDataOffset error:error]) return nil;
 
     // Parse optional MTLVertexDescriptor before allocating shader BOs so errors fail cleanly.
     uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};
@@ -37936,6 +38039,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (id<MTLFence>)newFence {
     NMV2Fence *f = [[NMV2Fence alloc] init];
     f->_device = (id<MTLDevice>)self;
+    f->_lastSignalStages.store(0u, std::memory_order_relaxed);
     return f;
 }
 

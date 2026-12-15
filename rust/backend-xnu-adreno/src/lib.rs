@@ -401,6 +401,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pm4_ring_initial_bytes: usize,
     pm4_ring_promoted: bool,
     is_ws_process: bool,
+    /// Last GPU priorities (MTLGPUPriority fg, bg) sent to the kernel for this connection.
+    sent_priority: Option<(u32, u32)>,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
     pub ib_pool_hits: u64,
@@ -561,6 +563,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             pm4_ring_initial_bytes,
             pm4_ring_promoted: false,
             is_ws_process,
+            sent_priority: None,
             pm4_ring_hits: 0,
             pm4_ring_fallbacks: 0,
             ib_pool_hits: 0,
@@ -1689,9 +1692,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             foreground,
             background,
         };
+        self.sent_priority = Some((foreground, background));
         self.transport
             .call_tunnel(method::SET_PRIORITY, as_bytes(&req), &mut [])?;
         Ok(())
+    }
+
+    /// Sends committing queue priorities only when they differ from what the kernel was last told.
+    pub fn ensure_priority(&mut self, foreground: u32, background: u32) {
+        if self.sent_priority != Some((foreground, background)) {
+            let _ = self.set_priority(foreground, background);
+        }
     }
 
     pub fn query_gop_mode(&mut self) -> Result<NgpMode, XnuAdrenoError> {
