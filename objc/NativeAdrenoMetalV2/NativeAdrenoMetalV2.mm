@@ -9196,17 +9196,62 @@ static void nm_v2_register_spi_protocols(void);
 
     const size_t alignedAlloc = (allocSize + 4095u) & ~(size_t)4095u;
     if (!r->_ycbcrSrcBuf || r->_ycbcrSrcBase != surfBase || r->_ycbcrSrcBytes != alignedAlloc) {
-        id<MTLBuffer> sb = [device newBufferWithBytesNoCopy:surfBase
-                                                     length:alignedAlloc
-                                                    options:MTLResourceStorageModeShared
-                                                deallocator:nil];
-        if (!sb) return NO;
-        if ([sb isKindOfClass:[NMV2Buffer class]]) {
-            ((NMV2Buffer *)sb)->_skipShadowInvalidate = YES;
+        // V1-fix: Import source IOSurface pages directly as RO without registering _physRange or
+        // _liveHostImportAnchors. _runYcbcrGpuConvertForRoot runs inside the outer CB shadow
+        // reservation (r->_reserved == YES), so a normal bytesNoCopy buffer with _physRange
+        // overlapping r->_physRange would self-deadlock on _shadowCond in inner [cb commit]!
+        const uint64_t pageSz = nm_v2_import_page_size();
+        const uint64_t pageMask = pageSz - 1ULL;
+        const uintptr_t addr = (uintptr_t)surfBase;
+        const uint64_t pageBase = ((uint64_t)addr) & ~pageMask;
+        const uint64_t headSlack = (uint64_t)addr - pageBase;
+        if ((uint64_t)alignedAlloc > UINT32_MAX - headSlack - pageMask) return NO;
+        const uint64_t pinBytes = (headSlack + (uint64_t)alignedAlloc + pageMask) & ~pageMask;
+        if (pinBytes == 0ULL || pinBytes > UINT64_MAX - pageBase) return NO;
+        int32_t rootRc = NM_V2_OK;
+        NMV2NoCopyImportRoot *ncRoot = [self _acquireNoCopyRootForDevice:device
+                                                                pageBase:pageBase
+                                                                pinBytes:pinBytes
+                                                                  wantRo:YES
+                                                               isManaged:NO
+                                                                   outRc:&rootRc];
+        if (!ncRoot || ncRoot->_res.token_id == 0) return NO;
+        const uint64_t viewOff = (uint64_t)addr - ncRoot->_pageBase;
+        NmV2ResourceInfo viewInfo{};
+        const int32_t vrc = nm_v2_resource_create_view(
+            _dev, ncRoot->_res.token_id, ncRoot->_res.token_generation,
+            ncRoot->_res.token_kind, ncRoot->_res.token_flags,
+            NM_RES_BUFFER, viewOff, (uint64_t)alignedAlloc,
+            NM_FMT_NONE, (uint32_t)alignedAlloc, 1u, (uint32_t)alignedAlloc, &viewInfo);
+        if (vrc != NM_V2_OK || viewInfo.token_id == 0) {
+            uint32_t dropStatus = NM_V2_DESTROY_FREED;
+            [self _releaseNoCopyRoot:ncRoot outDestroyStatus:&dropStatus];
+            return NO;
         }
+        if (!viewInfo.cpu_ptr) viewInfo.cpu_ptr = surfBase;
+        NMV2Buffer *sb = [[NMV2Buffer alloc] init];
+        sb->_device = device;
+        sb->_backendBox = _backendBox;
+        sb->_res = viewInfo;
+        sb->_noCopyRoot = ncRoot;
+        sb->_length = alignedAlloc;
+        sb->_options = MTLResourceStorageModeShared | (MTLResourceOptions)(1UL << 24);
+        sb->_noCopyPtr = surfBase;
+        sb->_noCopyLen = alignedAlloc;
+        sb->_isHostImport = YES;
+        sb->_isGpuRo = YES;
+        sb->_skipShadowInvalidate = YES;
+        sb->_physRange = NMV2PhysRange{};
         r->_ycbcrSrcBuf = sb;
         r->_ycbcrSrcBase = surfBase;
         r->_ycbcrSrcBytes = alignedAlloc;
+    }
+    if ([r->_ycbcrSrcBuf isKindOfClass:[NMV2Buffer class]]) {
+        NMV2Buffer *sb = (NMV2Buffer *)r->_ycbcrSrcBuf;
+        (void)nm_v2_resource_mark_cpu_written_range(
+            _dev, sb->_res.token_id, sb->_res.token_generation,
+            sb->_res.token_kind, sb->_res.token_flags,
+            0ULL, (uint64_t)alignedAlloc);
     }
     if (!r->_ycbcrDstBuf) {
         NMV2Buffer *db = [[NMV2Buffer alloc] init];
