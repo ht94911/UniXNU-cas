@@ -28,9 +28,9 @@
 extern "C" {
 extern bool sm8850_usb_domain_ready(void);
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *),
-                                  void *ctx, uint32_t *flags, uint64_t *router) __attribute__((weak_import));
-extern IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
-extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
+                                  void *ctx, uint32_t *flags, uint64_t *router);
+extern IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
+extern uint64_t armcpu_spi_count(uint32_t intid);
 extern void flush_dcache64(addr64_t addr, unsigned length, boolean_t phys);
 extern IOReturn native_legacy_surface_lock(OSObject *surf, uint32_t options);
 extern IOReturn native_legacy_surface_unlock(OSObject *surf, uint32_t options);
@@ -303,7 +303,7 @@ static void irisSpiIsr(void *arg)
     if (!c || !c->iris.va) return;
     __atomic_fetch_add(&c->isrActive, 1u, __ATOMIC_ACQ_REL);
     if (!__atomic_load_n(&c->powered, __ATOMIC_ACQUIRE)) {
-        if (armcpu_spi_mask) (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
+        (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
         __atomic_fetch_sub(&c->isrActive, 1u, __ATOMIC_RELEASE);
         return;
     }
@@ -625,7 +625,7 @@ static int irisRuntimeSuspendLocked(IrisCtx *c)
     }
     if (!wfi) return -16;
 
-    if (armcpu_spi_mask) (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
+    (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
     __atomic_store_n(&c->powered, 0u, __ATOMIC_RELEASE);
     for (unsigned i = 0u; i < 100u && __atomic_load_n(&c->isrActive, __ATOMIC_ACQUIRE) != 0u; ++i)
         IODelay(10u);
@@ -658,7 +658,7 @@ static int irisRuntimeResumeLocked(IrisCtx *c)
 
     __atomic_store_n(&c->intrStatus, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->powered, 1u, __ATOMIC_RELEASE);
-    if (armcpu_spi_mask) (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, false);
+    (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, false);
 
     uint32_t ctrlStatus = 0u;
     rc = nezha_iris_boot_firmware_regs(&c->vpuIo, c->ucIova, NEZHA_IRIS_UC_REGION_SIZE,
@@ -675,7 +675,7 @@ static int irisRuntimeResumeLocked(IrisCtx *c)
                                                c->ucIova, c->ucIova + NEZHA_IRIS_SFR_OFFSET, &ctrlStatus);
         }
         if (rc != 0) {
-            if (armcpu_spi_mask) (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
+            (void)armcpu_spi_mask(NEZHA_IRIS_GIC_INTID, true);
             __atomic_store_n(&c->powered, 0u, __ATOMIC_RELEASE);
             nezha_iris_vpu4_power_off_hardware(&c->gccIo, &c->vccIo, &c->vpuIo, c->efuse);
             nezha_iris_vpu4_power_off_controller(&c->gccIo, &c->vccIo, &c->vpuIo);
@@ -2042,7 +2042,7 @@ static void irisThreadEntry(void *param, wait_result_t)
     }
 
     __atomic_store_n(&c->powered, 1u, __ATOMIC_RELEASE);
-    if (armcpu_spi_attach) {
+    {
         IOReturn ir = armcpu_spi_attach(NEZHA_IRIS_GIC_INTID, false, irisSpiIsr, c,
                                         &c->irqReadback, &c->irqRoute);
         printf("NEZHA IRIS VPU4: GIC INTID %u attach rc=%#x\n", NEZHA_IRIS_GIC_INTID, (unsigned)ir);

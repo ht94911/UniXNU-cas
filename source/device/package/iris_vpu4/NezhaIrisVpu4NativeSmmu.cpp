@@ -213,20 +213,28 @@ extern "C" int nezha_iris_smmu_setup_dyn(struct nezha_iris_smmu_dyn_info *out)
         return 0;
     }
 
-    Sm8850Resources *common = Sm8850Resources::shared();
+    if (!sm8850_usb_domain_ready()) {
+        return -11;
+    }
+    Sm8850Resources *common = sm8850_native_resources();
     if (!common) {
-        printf("NEZHA IRIS SMMU: Sm8850Resources::shared() null\n");
+        printf("NEZHA IRIS SMMU: sm8850_native_resources() null\n");
         return -19;
     }
-    g_smmu.common = common;
-
-    uint64_t lease = 0;
-    Sm8850ResourceStatus rrc = sm8850_resource_lease(common, IrisResource, IrisOwner, &lease);
-    if (rrc != Sm8850Okay) {
-        printf("NEZHA IRIS SMMU: lease failed rc=%d\n", (int)rrc);
+    if (sm8850_resource_acquire(common, IrisResource, IrisOwner, &g_smmu.lease) != Sm8850Okay) {
+        printf("NEZHA IRIS SMMU: resource %u acquire failed\n", IrisResource);
         return -16;
     }
-    g_smmu.lease = lease;
+    g_smmu.common = common;
+    uint64_t lease = g_smmu.lease;
+    g_smmu.assignment = {
+        IrisBank, IrisAsid,
+        { NezhaIrisVpuFirstSlot + 0u, NezhaIrisVpuFirstSlot + 1u,
+          NezhaIrisVpuFirstSlot + 2u, NezhaIrisVpuFirstSlot + 3u },
+        { NEZHA_IRIS_SID_NS0, NEZHA_IRIS_SID_NS1,
+          NEZHA_IRIS_SID_NS2, NEZHA_IRIS_SID_NS_PXL },
+        4u
+    };
 
     vm_offset_t mmio_va = ml_io_map(NEZHA_IRIS_SMMU_PA, NEZHA_IRIS_SMMU_SIZE);
     if (!mmio_va) {
@@ -242,10 +250,9 @@ extern "C" int nezha_iris_smmu_setup_dyn(struct nezha_iris_smmu_dyn_info *out)
     if (sm8850_resource_enter(common, IrisResource, IrisOwner, lease) != Sm8850Okay) {
         return -16;
     }
-    int assign_rc = sm8850_resource_smmu_assignment(common, IrisResource, IrisOwner, lease, &g_smmu.assignment);
+    int assign_rc = sm8850_smmu_check_assignment(common, &g_smmu.assignment);
     uint32_t id1 = 0, id2 = 0;
     bool geo_ok = (assign_rc == Sm8850Okay) &&
-                  (g_smmu.assignment.bank == IrisBank) &&
                   !g_smmu.io.read32(g_smmu.io.cookie, 0x24, &id1) &&
                   !g_smmu.io.read32(g_smmu.io.cookie, 0x28, &id2);
     sm8850_resource_leave(common);
@@ -495,15 +502,9 @@ extern "C" uint32_t nezha_iris_smmu_fault_status(uint64_t *out_far)
 extern "C" void nezha_iris_smmu_quiesce(void)
 {
     if (!g_smmu.ready || !g_smmu.common) return;
-    const ArmSmmu4KStream streams[4] = {
-        { NezhaIrisVpuFirstSlot + 0u, (uint16_t)NEZHA_IRIS_SID_NS0 },
-        { NezhaIrisVpuFirstSlot + 1u, (uint16_t)NEZHA_IRIS_SID_NS1 },
-        { NezhaIrisVpuFirstSlot + 2u, (uint16_t)NEZHA_IRIS_SID_NS2 },
-        { NezhaIrisVpuFirstSlot + 3u, (uint16_t)NEZHA_IRIS_SID_NS_PXL },
-    };
     ArmSmmu4KStreamResult qres{};
     if (sm8850_resource_enter(g_smmu.common, IrisResource, IrisOwner, g_smmu.lease) == Sm8850Okay) {
-        (void)ArmSmmu4KQuiesceStreams(&g_smmu.io, &g_smmu.stream_state, streams, 4u, IrisBank, &g_smmu.context, &qres);
+        (void)ArmSmmu4KFaultStreams(&g_smmu.io, &g_smmu.stream_state, &qres);
         sm8850_resource_leave(g_smmu.common);
     }
     g_smmu.ready = false;
