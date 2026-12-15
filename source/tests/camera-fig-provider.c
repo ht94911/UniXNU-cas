@@ -39,6 +39,7 @@ static bool backend_available;
 static bool ae_reject;
 static unsigned ae_requests;
 static bool metadata_controls_expected;
+static double expected_zoom=1;
 /* The production renderer supplies this diagnostic callback. Darwin's
  * linker requires a definition even for the weak declaration; the graph
  * fixture validates the arguments without installing a system renderer. */
@@ -218,7 +219,7 @@ void CVBufferSetAttachment(CVPixelBufferRef p,CFStringRef key,CFTypeRef value,CV
         assert(CFGetTypeID(time)==Dictionary &&
             CFNumberGetValue(CFDictionaryGetValue(time,CFSTR("value")),kCFNumberDoubleType,&actual) && actual==77);
         const char *names[]={"ExposureTime","AGC","sensorDGain","ispDGain","CurrentFrameRate","ZoomFactor"};
-        const double expected[]={0.002,256,256,256,31.25,1};
+        const double expected[]={0.002,256,256,256,31.25,expected_zoom};
         for (unsigned i=0;i<6;++i) {
             CFTypeRef number=CFDictionaryGetValue(value,CFSTR(names[i]));
             if (metadata_controls_expected || i==5) {
@@ -228,7 +229,7 @@ void CVBufferSetAttachment(CVPixelBufferRef p,CFStringRef key,CFTypeRef value,CV
             } else assert(!number);
         }
         const char *geometry_names[]={"RawSensorWidth","RawSensorHeight","SecondaryScalerZoomFactor"};
-        const double geometry_values[]={4096,3072,1};
+        const double geometry_values[]={4096,3072,expected_zoom};
         for (unsigned i=0;i<3;++i) {
             CFTypeRef field=CFDictionaryGetValue(value,CFSTR(geometry_names[i]));
             assert(field && CFGetTypeID(field)==Number &&
@@ -388,6 +389,15 @@ int main(int argc,char **argv)
     assert(st->base->copy_property(stream,CFSTR("MultipleOutputSupportEnabled"),NULL,&value)==0 &&
         CFBooleanGetValue(value)==1);CFRelease(value);
     assert(st->base->set_property(stream,CFSTR("MultipleOutputSupportEnabled"),kCFBooleanTrue)==0);
+    assert(st->base->set_property(stream,CFSTR("AEMeteringMode"),CFSTR("MeteringModeSpot"))==0);
+    assert(st->base->set_property(stream,CFSTR("Apply3AWindowSettings"),kCFBooleanTrue)==0);
+    assert(st->base->set_property(stream,CFSTR("AEWindowParams"),kCFBooleanTrue)==0);
+    assert(st->base->set_property(stream,CFSTR("HistogramParams"),kCFBooleanTrue)==0);
+    assert(st->base->set_property(stream,CFSTR("FaceDetectionConfiguration"),kCFBooleanTrue)==0);
+    assert(st->base->set_property(stream,CFSTR("AFEarlyOutParams"),kCFBooleanTrue)==0);
+    assert(st->base->set_property(stream,CFSTR("AFSearchPositions"),kCFBooleanTrue)==0);
+    double req_stab=18;CFNumberRef stab_n=CFNumberCreate(NULL,kCFNumberDoubleType,&req_stab);
+    assert(st->base->set_property(stream,CFSTR("AEStability"),stab_n)==0);CFRelease(stab_n);
     double req_fps=24;
     CFNumberRef fps_n=CFNumberCreate(NULL,kCFNumberDoubleType,&req_fps);
     assert(st->base->set_property(stream,CFSTR("MinimumFrameRate"),fps_n)==0);
@@ -427,7 +437,11 @@ int main(int argc,char **argv)
     assert(st->stream->start(stream)==-7 && begins==2);
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==-12783);
     begin_fail=false;
+    requested_zoom=2;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
+    assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==0);CFRelease(zoom);
     assert(st->stream->start(stream)==0 && begins==3);
+    assert(st->base->copy_property(stream,CFSTR("ZoomFactor"),NULL,&value)==0 &&
+        CFNumberGetValue(value,kCFNumberDoubleType,&value_number) && value_number==2);CFRelease(value);
     double unsupported_fps=60;
     n=CFNumberCreate(NULL,kCFNumberDoubleType,&unsupported_fps);
     assert(st->base->set_property(stream,CFSTR("MaximumFrameRate"),n)==-12782);CFRelease(n);
@@ -448,8 +462,12 @@ int main(int argc,char **argv)
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728639,77,metadata)==-12780 && !allocations);
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,0,metadata)==-12780 && !allocations);
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,(CFDictionaryRef)kCFBooleanTrue)==-12780 && !allocations);
+    expected_zoom=2;
     for (unsigned i=0;i<7;++i) assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==0);
     assert(previews==7 && live_pixels==3 && high_water==3);
+    requested_zoom=1;zoom=CFNumberCreate(NULL,kCFNumberDoubleType,&requested_zoom);
+    assert(st->base->set_property(stream,CFSTR("ZoomFactor"),zoom)==0);CFRelease(zoom);
+    expected_zoom=1;
     if(ae_mode) {
         assert(ae_requests==0); // sequence-only metadata does not drive sensor writes
         const char *names[]={"FrameSequence","ExposureLines","LineNanoseconds","AnalogGainQ8","GainUnity",
