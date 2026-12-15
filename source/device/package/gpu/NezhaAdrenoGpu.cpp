@@ -752,6 +752,7 @@ nezha_metal_publish(void)
 	 * ever opening the GPU), as in myron zzz-myron-poster-grant.patch (UniXNU-myron 4ae097a). */
 	accelerator->setProperty("NativeSandboxGrantProcess", "backboardd,iconservicesagent,WidgetRenderer_Default,PosterBoard,CollectionsPoster");
 	accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+	accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
 	nezha_metal_stage = 4;
 	if (!accelerator->attach(IOService::getPlatform())) {
 		accelerator->release();

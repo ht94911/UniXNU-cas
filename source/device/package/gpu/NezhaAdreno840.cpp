@@ -244,6 +244,7 @@ IOReturn publishMetal()
     if(!service->init()) {service->release();return kIOReturnError;}
     service->setProperty("MetalPluginName","NativeAdrenoMetal");
     service->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice");
+    service->setProperty("IOGLESBundleName","AppleMetalGLRenderer");
     service->setProperty("NativeSandboxGrantProcess","*");
     if(!service->attach(IOService::getPlatform())) {service->release();return kIOReturnNotAttached;}
     // NEZHA_GPU_DIAGNOSTIC_PUBLICATION_BEGIN

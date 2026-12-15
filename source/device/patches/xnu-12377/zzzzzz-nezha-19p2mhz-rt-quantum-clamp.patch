@@ -1,0 +1,21 @@
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -403,6 +403,18 @@
+ 
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
++		/*
++		 * Apple 24 MHz userspace (e.g. CoreAudio HALS_IOThread for 4096-frame
++		 * Safari playback) caps computation at 1,200,000 ticks (50 ms @ 24 MHz),
++		 * exceeding SM8850 19.2 MHz max_rt_quantum (960,000 ticks). Clamp that
++		 * 24 MHz-capped band (<= 5/4 * max_rt_quantum) to max_rt_quantum so
++		 * thread_policy_set succeeds instead of returning KERN_INVALID_ARGUMENT.
++		 */
++		if (info->computation > max_rt_quantum &&
++		    info->computation <= (uint32_t)((uint64_t)max_rt_quantum * 5ULL / 4ULL) &&
++		    info->constraint >= info->computation) {
++			info->computation = max_rt_quantum;
++		}
+ 
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
