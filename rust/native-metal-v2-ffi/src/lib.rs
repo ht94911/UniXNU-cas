@@ -7708,6 +7708,10 @@ fn batch_commit_impl(
             };
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
+            let prio_early = b.priority.load(Ordering::Relaxed);
+            if prio_early != NO_BATCH_PRIORITY {
+                g.backend.ensure_priority(prio_early & 0xff, (prio_early >> 8) & 0xff);
+            }
             if !disable_empty_batch_elide
                 && taken_plan.is_empty()
                 && g.last_submitted_fence > 0
@@ -8374,6 +8378,8 @@ fn batch_commit_impl(
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if seg_res.segment_count == 0
+            && scoped_imports.is_empty()
+            && g.managed_roots_phase3.is_empty()
             && !disable_empty_batch_elide
             && g.last_submitted_fence > 0
             && g.backend.poll_status().is_ok()
