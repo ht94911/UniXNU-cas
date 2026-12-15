@@ -560,11 +560,34 @@ static int irisSendPropU32(IrisCtx *c, uint32_t sid, uint32_t prop, uint32_t por
     return irisSendSessCmd(c, sid, prop, 0u, port, pinfo, &val, sizeof(val));
 }
 
+static int irisSendPropU64Ex(IrisCtx *c, uint32_t sid, uint32_t prop, uint32_t port,
+                             uint32_t payloadType, uint32_t lo, uint32_t hi)
+{
+    uint32_t pay[2] = { lo, hi };
+    return irisSendSessCmd(c, sid, prop, 0u, port, payloadType, pay, sizeof(pay));
+}
+
 static int irisSendPropU64(IrisCtx *c, uint32_t sid, uint32_t prop, uint32_t port,
                            uint32_t lo, uint32_t hi)
 {
-    uint32_t pay[2] = { lo, hi };
-    return irisSendSessCmd(c, sid, prop, 0u, port, IRIS_HFI_PAYLOAD_64_PACKED, pay, sizeof(pay));
+    return irisSendPropU64Ex(c, sid, prop, port, IRIS_HFI_PAYLOAD_64_PACKED, lo, hi);
+}
+
+/* Exact Xiaomi SM8850 qcom,canoe-vidc-v2 buffer region mapping (msm_vidc_memory.c:546-584 +
+ * msm_vidc_canoe.c:3985-3999): RAW, DPB, VPSS, PARTIAL_DATA use CB_NON_SECURE_PIXEL (0x2000);
+ * BITSTREAM, BIN, COMV, NON_COMV, LINE, PERSIST, ARP use CB_NON_SECURE (0x200).
+ * All 4 SIDs (0x1940/0x1A20/0x1944/0x1943) share our Bank 11 SMMU page table. */
+static uint32_t irisBufCbFlag(uint32_t hfiBufType)
+{
+    switch (hfiBufType) {
+    case IRIS_HFI_BUF_RAW:
+    case IRIS_HFI_BUF_DPB:
+    case IRIS_HFI_BUF_VPSS:
+    case IRIS_HFI_BUF_PARTIAL:
+        return IRIS_HFI_BUF_HOST_CB_NON_SECURE_PIXEL;
+    default:
+        return IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+    }
 }
 
 static int irisSendSubscribePsc(IrisCtx *c, uint32_t sid, uint32_t hfiCodec, uint32_t port)
@@ -740,7 +763,12 @@ static int irisRuntimeResumeLocked(IrisCtx *c)
     }
 
     IOLockLock(c->cmdLock);
-    uint32_t pcLen = nezha_iris_hfi_build_intra_pc(&c->hfi, 1u, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    uint32_t dbgLen = nezha_iris_hfi_build_sys_debug_config(
+        &c->hfi, 0u,
+        IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL | IRIS_HFI_DEBUG_LOG_HIGH,
+        c->cmdPktBuf, sizeof(c->cmdPktBuf));
+    if (dbgLen) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, dbgLen);
+    uint32_t pcLen = nezha_iris_hfi_build_intra_pc(&c->hfi, 0u, c->cmdPktBuf, sizeof(c->cmdPktBuf));
     if (pcLen) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, pcLen);
     IOLockUnlock(c->cmdLock);
     (void)nezha_iris_vpu4_set_hwmode_ready(&c->vpuIo, &c->vccIo, c->efuse);
@@ -793,6 +821,7 @@ static void irisMarkSessionClosed(IrisCtx *c)
 
 /* ---------- Decode Session Struct & Worker ---------- */
 static void irisSessionWorker(void *param, wait_result_t);
+static void irisBootSelftestThread(void *param, wait_result_t);
 
 struct PendingBsNode {
     PendingBsNode *next = nullptr;
@@ -929,6 +958,8 @@ struct NezhaIrisDecSession {
     uint32_t numDpbBufs = 0u;
     IrisOutSlot outSlots[kMaxOutSlots];
     uint32_t numOutSlots = 0u;
+    void (*selftestPixelCb)(void *ctx, const uint8_t *nv12, uint32_t dispW, uint32_t dispH,
+                            uint32_t stride, uint32_t scanY) = nullptr;
 };
 
 namespace {
@@ -937,18 +968,24 @@ static void drainDebugQueue(IrisCtx *c, bool logAll)
 {
     if (!c) return;
     uint8_t dbgBuf[512];
-    for (unsigned n = 0; n < 16u; ++n) {
+    const uint32_t limit = logAll ? 256u : 96u;
+    for (unsigned n = 0; n < 32u; ++n) {
         int got = nezha_iris_hfi_queue_pop(&c->hfi, IRIS_HFI_Q_DBG, dbgBuf, sizeof(dbgBuf));
         if (got <= (int)sizeof(IrisHfiDebugHeader)) break;
         IrisHfiDebugHeader hdr;
         memcpy(&hdr, dbgBuf, sizeof(hdr));
-        const uint32_t msgLen = (uint32_t)got - (uint32_t)sizeof(IrisHfiDebugHeader);
+        uint32_t msgLen = (uint32_t)got - (uint32_t)sizeof(IrisHfiDebugHeader);
         if (msgLen == 0u) continue;
-        const bool isErr = (hdr.debug_level & 0x3u) != 0u;
-        if ((logAll || isErr) && c->dbgLogCount < 64u) {
+        const bool isErr = (hdr.debug_level & (IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL)) != 0u;
+        if ((logAll || isErr) && c->dbgLogCount < limit) {
+            const uint8_t *src = dbgBuf + sizeof(IrisHfiDebugHeader);
+            while (msgLen > 0u && (*src == '\n' || *src == '\r')) {
+                src++;
+                msgLen--;
+            }
             char line[256];
             uint32_t copyLen = msgLen < (sizeof(line) - 1u) ? msgLen : (sizeof(line) - 1u);
-            memcpy(line, dbgBuf + sizeof(IrisHfiDebugHeader), copyLen);
+            memcpy(line, src, copyLen);
             line[copyLen] = '\0';
             while (copyLen > 0u && (line[copyLen - 1u] == '\n' || line[copyLen - 1u] == '\r'))
                 line[--copyLen] = '\0';
@@ -963,17 +1000,35 @@ static void drainDebugQueue(IrisCtx *c, bool logAll)
 static void irisDumpHwState(IrisCtx *c, const char *tag)
 {
     if (!c) return;
-    uint32_t ctrl = 0u, intrSt = 0u, intrMask = 0u, tzCpu = 0u;
+    drainDebugQueue(c, true);
+    uint32_t ctrl = 0u, intrSt = 0u, intrMask = 0u, tzCpu = 0u, vidle = 0u, pwrSt = 0u;
     (void)c->iris.rd32(IRIS_CPU_CS_CTRL_STATUS, &ctrl);
     (void)c->iris.rd32(IRIS_WRAPPER_INTR_STATUS, &intrSt);
     (void)c->iris.rd32(IRIS_WRAPPER_INTR_MASK, &intrMask);
     (void)c->iris.rd32(IRIS_WRAPPER_TZ_CPU_STATUS, &tzCpu);
+    (void)c->iris.rd32(IRIS_VCODEC_SS_IDLE_STATUSN, &vidle);
+    (void)c->iris.rd32(IRIS_WRAPPER_CORE_PWR_STATUS, &pwrSt);
+    uint32_t nocVld = 0u, nl0 = 0u, nh0 = 0u, nl1 = 0u, nh1 = 0u, nl2 = 0u, nh2 = 0u;
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRVLD_LOW, &nocVld);
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRLOG0_LOW, &nl0);
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRLOG0_HIGH, &nh0);
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRLOG1_LOW, &nl1);
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRLOG1_HIGH, &nh1);
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRLOG2_LOW, &nl2);
+    (void)c->iris.rd32(IRIS_NOC_ERL_ERRLOG2_HIGH, &nh2);
+    uint32_t gMvs0c = 0u, gMvs0 = 0u, gVpp0 = 0u, gVpp1 = 0u;
+    (void)c->videocc.rd32(VIDEO_CC_MVS0C_GDSCR, &gMvs0c);
+    (void)c->videocc.rd32(VIDEO_CC_MVS0_GDSCR, &gMvs0);
+    (void)c->videocc.rd32(VIDEO_CC_MVS0_VPP0_GDSCR, &gVpp0);
+    (void)c->videocc.rd32(VIDEO_CC_MVS0_VPP1_GDSCR, &gVpp1);
     uint64_t cbFar = 0u;
     uint32_t cbFsr = nezha_iris_smmu_fault_status(&cbFar);
-    char sfr[128] = {};
+    char sfr[160] = {};
     nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
-    printf("NEZHA IRIS VPU4: DUMP[%s] ctrl=%#x intr=%#x mask=%#x tz=%#x irqs=%u fsr=%#x far=%#llx sfr='%s'\n",
-           tag ? tag : "?", ctrl, intrSt, intrMask, tzCpu, c->irqCount, cbFsr, (unsigned long long)cbFar, sfr);
+    printf("NEZHA IRIS VPU4: DUMP[%s] ctrl=%#x idle=%#x pwr=%#x intr=%#x mask=%#x tz=%#x irqs=%u fsr=%#x far=%#llx sfr='%s'\n",
+           tag ? tag : "?", ctrl, vidle, pwrSt, intrSt, intrMask, tzCpu, c->irqCount, cbFsr, (unsigned long long)cbFar, sfr);
+    printf("NEZHA IRIS VPU4: DUMP[%s] gdsc(mvs0c=%#x mvs0=%#x vpp0=%#x vpp1=%#x) noc(vld=%#x e0=%#x/%#x e1=%#x/%#x e2=%#x/%#x)\n",
+           tag ? tag : "?", gMvs0c, gMvs0, gVpp0, gVpp1, nocVld, nl0, nh0, nl1, nh1, nl2, nh2);
 }
 
 static bool waitFlag(NezhaIrisDecSession *s, const bool *flag, uint32_t timeoutMs)
@@ -1000,17 +1055,9 @@ static void dispatchSessionMsg(IrisCtx *c, const void *msgBuf, uint32_t msgBytes
         NezhaIrisInitResp sysResp = {};
         nezha_iris_hfi_parse_msg(msgBuf, msgBytes, &sysResp);
         if (sysResp.sys_error) {
-            char sfr[160];
-            nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
-            {
-                        uint64_t far = 0u;
-                        uint32_t fsr = nezha_iris_smmu_fault_status(&far);
-                        uint32_t cst = 0u, vidle = 0u;
-                        (void)c->iris.rd32(IRIS_CTRL_STATUS_REG, &cst);
-                        (void)c->iris.rd32(IRIS_VCODEC_SS_IDLE_STATUSN, &vidle);
-                        printf("NEZHA IRIS VPU4: runtime SYS_ERROR type=0x%08x flags=0x%x ctrl=%#x idle=%#x fsr=%#x far=%#llx sfr='%s'\n",
-                               sysResp.err_type, sysResp.err_flags, cst, vidle, fsr, (unsigned long long)far, sfr);
-                    }
+            printf("NEZHA IRIS VPU4: runtime SYS_ERROR type=0x%08x flags=0x%x\n",
+                   sysResp.err_type, sysResp.err_flags);
+            irisDumpHwState(c, "sys_error");
         }
         return;
     }
@@ -1174,7 +1221,7 @@ static void dispatchSessionMsg(IrisCtx *c, const void *msgBuf, uint32_t msgBytes
     thread_wakeup((event_t)&s->workerEv);
     IOLockUnlock(s->lock);
     if (needNoOutDbg)
-        drainDebugQueue(c, false);
+        drainDebugQueue(c, true);
 }
 
 static int queueInternalBuf(NezhaIrisDecSession *s, uint32_t hfiType, uint32_t port,
@@ -1187,7 +1234,7 @@ static int queueInternalBuf(NezhaIrisDecSession *s, uint32_t hfiType, uint32_t p
     hb.index = index;
     hb.base_address = b->iova;
     hb.buffer_size = b->reqBytes;
-    hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+    hb.flags = irisBufCbFlag(hfiType);
     int rc = irisSendBuffer(s->ctx, s->sessionId, port, IRIS_HFI_HOST_INTR_REQ, &hb);
     if (rc == 0) {
         b->queued = true;
@@ -1207,7 +1254,7 @@ static void releaseInternalBufIfNeeded(NezhaIrisDecSession *s, uint32_t hfiType,
         hb.index = index;
         hb.base_address = b->iova;
         hb.buffer_size = b->reqBytes;
-        hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE | IRIS_HFI_BUF_HOST_RELEASE;
+        hb.flags = irisBufCbFlag(hfiType) | IRIS_HFI_BUF_HOST_RELEASE;
         /* Match Linux iris_release_internal_buffers: send RELEASE non-blocking and defer DMA free
          * until firmware returns RELEASE_DONE (after RESUME on PSC) or session teardown! */
         (void)irisSendBuffer(s->ctx, s->sessionId, port,
@@ -1234,9 +1281,11 @@ static void releaseInternalBufIfNeeded(NezhaIrisDecSession *s, uint32_t hfiType,
 static int ensureInputInternalBufs(NezhaIrisDecSession *s, uint32_t w, uint32_t h, uint32_t fwMin,
                                    bool forceRequeue = false, bool stageAfter = false)
 {
-    /* Match Linux iris_vpu3x_4x_dec_comv_size & iris_hfi_gen2_set_comv_buffer_count:
-     * COMV_BUFFER_COUNT MUST match fwMin (not an inflated constant mismatched with DPB count). */
-    const uint32_t comvCount = fwMin;
+    /* Match Xiaomi SM8850 msm_vidc_buffer_iris4.c:70-85:
+     * AV1 requires fwMin + 7 (<=4K) or fwMin + 3 (>4K); AVC/HEVC use fwMin. */
+    const uint32_t comvCount = (s->hfiCodec == IRIS_HFI_CODEC_DEC_AV1)
+        ? ((w > 4096u || h > 2176u) ? (fwMin + 3u) : (fwMin + 7u))
+        : fwMin;
     NezhaIrisVpuBufSizes sz;
     nezha_iris_vpu40_buf_sizes_ex(s->hfiCodec, w, h, comvCount, s->is10Bit ? 1 : 0, 0, &sz);
 
@@ -1376,7 +1425,7 @@ static int prepareAndQueueOutSlot(NezhaIrisDecSession *s, uint32_t idx, const Ne
     hb.index = idx;
     hb.base_address = os.iova;
     hb.buffer_size = os.bufSize;
-    hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+    hb.flags = irisBufCbFlag(IRIS_HFI_BUF_RAW);
     IOLockLock(s->lock);
     os.queued = true;
     IOLockUnlock(s->lock);
@@ -1537,12 +1586,12 @@ static int configureAndStartOutputPort(NezhaIrisDecSession *s, const NezhaIrisSu
                              IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, 1u);
     if (!rc)
         rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_COLOR_FORMAT,
-                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32_ENUM, outFmt);
+                             IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, outFmt);
     if (!rc) {
         const uint32_t yPacked  = (s->outPixelStride << 16) | s->nv12ScanY;
         const uint32_t uvPacked = (s->outPixelStride << 16) | (s->nv12ScanY / 2u);
-        rc = irisSendPropU64(s->ctx, s->sessionId, IRIS_HFI_PROP_LINEAR_STRIDE_SCAN,
-                             IRIS_HFI_PORT_RAW, yPacked, uvPacked);
+        rc = irisSendPropU64Ex(s->ctx, s->sessionId, IRIS_HFI_PROP_LINEAR_STRIDE_SCAN,
+                               IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U64, yPacked, uvPacked);
     }
 
     /* 2. Allocate QC08C (8-bit) or QC10C (10-bit) UBWC DPB buffers (queued AFTER PORT_RAW START).
@@ -1571,7 +1620,8 @@ static int configureAndStartOutputPort(NezhaIrisDecSession *s, const NezhaIrisSu
     if (!rc) rc = irisSendPropU64(s->ctx, s->sessionId, IRIS_HFI_PROP_CROP_OFFSETS, IRIS_HFI_PORT_RAW, sp.crop_offsets[0], sp.crop_offsets[1]);
     if (!rc && s->hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
         rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_CODED_FRAMES, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.coded_frames);
-    if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_BIT_DEPTH, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.bit_depth ? sp.bit_depth : IRIS_HFI_BIT_DEPTH_8);
+    if (!rc && s->hfiCodec != IRIS_HFI_CODEC_DEC_AVC)
+        rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_BIT_DEPTH, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.bit_depth ? sp.bit_depth : IRIS_HFI_BIT_DEPTH_8);
     if (!rc) rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_BUF_FW_MIN_OUT_CNT, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, plan.fw_min);
     if (!rc && s->hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
         rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_PIC_ORDER_CNT_TYPE, IRIS_HFI_PORT_RAW, IRIS_HFI_PAYLOAD_U32, sp.pic_order_cnt);
@@ -1911,10 +1961,15 @@ static void irisSessionWorker(void *param, wait_result_t)
                 mem->complete(kIODirectionInOut);
                 (void)native_legacy_surface_unlock(static_cast<OSObject *>(sf.surface), 0u);
             } else if (dSize > 0u && !isClosing) {
-                IrisOutSlot tmp;
-                tmp.staging = os.staging;
-                tmp.surf = sf;
-                copyNv12StagingToSurface(tmp, s->dispW, s->dispH, s->nv12Stride, s->nv12ScanY, s->is10Bit);
+                if (s->selftestPixelCb && os.staging.va) {
+                    dcacheInvalRange(os.staging.va, os.staging.allocBytes);
+                    s->selftestPixelCb(s->cbCtx, os.staging.va, s->dispW, s->dispH, s->nv12Stride, s->nv12ScanY);
+                } else {
+                    IrisOutSlot tmp;
+                    tmp.staging = os.staging;
+                    tmp.surf = sf;
+                    copyNv12StagingToSurface(tmp, s->dispW, s->dispH, s->nv12Stride, s->nv12ScanY, s->is10Bit);
+                }
             }
 
             if (dSize > 0u && !isClosing) {
@@ -2155,7 +2210,12 @@ static void irisThreadEntry(void *param, wait_result_t)
     if (hrc == 0) {
         len = nezha_iris_hfi_build_image_version(&c->hfi, c->cmdPktBuf, sizeof(c->cmdPktBuf));
         if (len) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
-        len = nezha_iris_hfi_build_intra_pc(&c->hfi, 1u, c->cmdPktBuf, sizeof(c->cmdPktBuf));
+        len = nezha_iris_hfi_build_sys_debug_config(
+            &c->hfi, 0u,
+            IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL | IRIS_HFI_DEBUG_LOG_HIGH,
+            c->cmdPktBuf, sizeof(c->cmdPktBuf));
+        if (len) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
+        len = nezha_iris_hfi_build_intra_pc(&c->hfi, 0u, c->cmdPktBuf, sizeof(c->cmdPktBuf));
         if (len) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
     }
     if (hrc != 0) {
@@ -2198,15 +2258,24 @@ static void irisThreadEntry(void *param, wait_result_t)
     printf("NEZHA IRIS VPU4: READY version=\"%s\" ctrl=%#x irqs=%u dec=AVC|HEVC(8+10)|VP9|AV1 enc=%u(AVC|HEVC) pm=%u\n",
            c->fwVersion, ctrlStatus, c->irqCount, c->encEnabled, c->pmEnabled);
 
+    {
+        uint32_t runSelf = 1u;
+        (void)PE_parse_boot_argn("nezha_vpu_selftest", &runSelf, sizeof(runSelf));
+        if (runSelf) {
+            thread_t stThr = THREAD_NULL;
+            if (kernel_thread_start(irisBootSelftestThread, c, &stThr) == KERN_SUCCESS && stThr != THREAD_NULL)
+                thread_deallocate(stThr);
+        }
+    }
+
     for (;;) {
         const bool isPowered = (__atomic_load_n(&c->powered, __ATOMIC_ACQUIRE) != 0u);
         bool gotAny = false;
         if (isPowered) {
             uint32_t st = __atomic_exchange_n(&c->intrStatus, 0u, __ATOMIC_ACQ_REL);
             if (st & IRIS_INTR_A2HWD_BIT) {
-                char sfr[160];
-                nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
-                printf("NEZHA IRIS VPU4: WATCHDOG IRQ! disabling Phase 2 decode sfr='%s'\n", sfr);
+                printf("NEZHA IRIS VPU4: WATCHDOG IRQ! disabling Phase 2 decode\n");
+                irisDumpHwState(c, "watchdog");
                 __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
                 IOLockLock(c->sessTblLock);
                 for (uint32_t i = 0; i < kMaxSessions; ++i) {
@@ -2472,7 +2541,8 @@ extern "C" int nezha_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32
     } else if (hfiCodec == IRIS_HFI_CODEC_DEC_VP9) {
         prof = 0u; lvl = 11u; tier = 0u; initFwMin = 9u;
     } else if (hfiCodec == IRIS_HFI_CODEC_DEC_AV1) {
-        prof = 0u; lvl = 17u; tier = 0u; initFwMin = 4u;
+        /* SM8850 Canoe max AV1 level is HFI_AV1_LEVEL_6_0 = 16 (msm_vidc_canoe.c:2992). */
+        prof = 0u; lvl = 16u; tier = 0u; initFwMin = 4u;
     }
     const uint32_t colorInfo = (5u << 26); /* unspecified */
 
@@ -2490,9 +2560,27 @@ extern "C" int nezha_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32
     s->subcr.film_grain = 0u;
     s->subcr.super_block = 0u;
 
+    /* Match Xiaomi msm_vdec.c:1609-1664 exact order:
+     * 1. Session-level caps (BUF_HOST_MAX_COUNT, START_RAP, DECODE_ORDER, AV1 DRAP/OP_POINT)
+     * 2. Input internal buffers (STAGE/PIPE + PERSIST + BIN/COMV/NON_COMV/LINE/PARTIAL)
+     * 3. SUBSCRIBE_MODE(PSC) FIRST, then initial PSC property values (msm_vdec.c:984-1007)
+     * 4. SUBSCRIBE_MODE(PROP) + CMD_START(PORT_BITSTREAM) */
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BUF_HOST_MAX_COUNT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 64u);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_DEC_START_RAP, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 1u);
+    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_DECODE_ORDER_OUTPUT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 1u);
+    if (!rc && hfiCodec == IRIS_HFI_CODEC_DEC_AV1) {
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_AV1_DRAP_CONFIG, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 0u);
+        if (!rc)
+            rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_AV1_OP_POINT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 0u);
+    }
+
+    if (!rc) rc = ensureInputInternalBufs(s, probeW, probeH, initFwMin);
+
+    if (!rc) rc = irisSendSubscribePsc(c, s->sessionId, hfiCodec, IRIS_HFI_PORT_BITSTREAM);
     if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BITSTREAM_RES, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, resPacked);
     if (!rc) rc = irisSendPropU64(c, s->sessionId, IRIS_HFI_PROP_CROP_OFFSETS, IRIS_HFI_PORT_BITSTREAM, 0u, cropRB);
-    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BIT_DEPTH, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, IRIS_HFI_BIT_DEPTH_8);
+    if (!rc && hfiCodec != IRIS_HFI_CODEC_DEC_AVC)
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BIT_DEPTH, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, IRIS_HFI_BIT_DEPTH_8);
     if (!rc && hfiCodec == IRIS_HFI_CODEC_DEC_AVC)
         rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_CODED_FRAMES, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, IRIS_HFI_CODED_PROGRESSIVE);
     if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BUF_FW_MIN_OUT_CNT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, initFwMin);
@@ -2501,29 +2589,14 @@ extern "C" int nezha_iris_dec_open(uint32_t codec_fourcc, uint32_t width, uint32
     if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_PROFILE, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, prof);
     if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_LEVEL, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, lvl);
     if (!rc && (hfiCodec == IRIS_HFI_CODEC_DEC_HEVC || hfiCodec == IRIS_HFI_CODEC_DEC_AV1))
-        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_TIER, IRIS_HFI_PORT_BITSTREAM,
-                             (hfiCodec == IRIS_HFI_CODEC_DEC_AV1) ? IRIS_HFI_PAYLOAD_U32 : IRIS_HFI_PAYLOAD_U32_ENUM, tier);
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_TIER, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, tier);
     if (!rc && hfiCodec == IRIS_HFI_CODEC_DEC_AV1) {
-        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_AV1_DRAP_CONFIG, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 0u);
+        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_AV1_FILM_GRAIN, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, 0u);
         if (!rc)
-            rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_AV1_OP_POINT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 0u);
+            rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_AV1_SUPER_BLOCK, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32_ENUM, 0u);
     }
     if (!rc && hfiCodec != IRIS_HFI_CODEC_DEC_VP9)
         rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_SIGNAL_COLOR_INFO, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_32_PACKED, colorInfo);
-    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_BUF_HOST_MAX_COUNT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 64u);
-    if (!rc) rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_DEC_START_RAP, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 1u);
-    /* Enable DECODE_ORDER_OUTPUT on PORT_BITSTREAM before PORT_BITSTREAM START so synchronous
-     * VideoToolbox decode emits frame #1 immediately without waiting for display reordering. */
-    if (!rc)
-        rc = irisSendPropU32(c, s->sessionId, IRIS_HFI_PROP_DECODE_ORDER_OUTPUT, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32, 1u);
-
-    /* Allocate & queue PERSIST + initial probe-sized (320x240/320x256) input internal buffers +
-     * STAGE/PIPE, matching Linux iris_vdec_streamon_input; handleFirstPsc unconditionally releases
-     * and re-queues them at the stream's true (codedW, codedH, fwMin). */
-    if (!rc) rc = ensureInputInternalBufs(s, probeW, probeH, initFwMin);
-
-    /* Subscribe PSC + NO_OUTPUT on PORT_BITSTREAM and START input port */
-    if (!rc) rc = irisSendSubscribePsc(c, s->sessionId, hfiCodec, IRIS_HFI_PORT_BITSTREAM);
     if (!rc) rc = irisSendSubscribeProp(c, s->sessionId, hfiCodec, IRIS_HFI_PORT_BITSTREAM);
     if (!rc) {
         rc = irisSendSessCmd(c, s->sessionId, IRIS_HFI_CMD_START,
@@ -3407,7 +3480,7 @@ extern "C" int nezha_iris_encode_frame(NezhaIrisEncSession *sess,
         hb.buffer_size = rawBufSize;
         hb.data_size = rawBufSize;
         hb.timestamp = in->ptsNs;
-        hb.flags = IRIS_HFI_BUF_HOST_CB_NON_SECURE;
+        hb.flags = irisBufCbFlag(IRIS_HFI_BUF_RAW);
 
         IOLockLock(s->lock);
         es->inRawIova = rawIova;
@@ -3637,4 +3710,272 @@ extern "C" void nezha_iris_encode_close(NezhaIrisEncSession *sess)
     s->enc = nullptr;
     if (s->lock) IOLockFree(s->lock);
     IOFreeData(s, sizeof(*s));
+}
+
+/* =========================================================================
+ * Boot-Time Deterministic Silicon Pixel Selftest (AVC + HEVC + ENC + PM)
+ * Decouples SM8850 Iris VPU 4.0 hardware verification from VideoToolbox/Apps.
+ * Synthetic copyright-free 128x128 solid NV12 streams (Y=0x52, U=0x68, V=0x98),
+ * verified 0-warning with ffprobe/ffmpeg (modeled on UniXNU-zizhan).
+ * ========================================================================= */
+namespace {
+
+static const uint8_t kSelftestH264Idr128x128[106] = {
+    0x00u, 0x00u, 0x00u, 0x01u, 0x67u, 0x42u, 0xc0u, 0x14u, 0xdcu, 0x20u, 0x46u, 0x84u,
+    0x00u, 0x00u, 0x03u, 0x00u, 0x04u, 0x00u, 0x00u, 0x03u, 0x00u, 0xf0u, 0x3cu, 0x50u,
+    0xaeu,
+    0x00u, 0x00u, 0x00u, 0x01u, 0x68u, 0xceu, 0x01u, 0x4cu, 0xb2u,
+    0x00u, 0x00u, 0x00u, 0x01u, 0x65u, 0x88u, 0x84u, 0x3au, 0x11u, 0x8au, 0x00u, 0x02u,
+    0xceu, 0x31u, 0xc0u, 0x00u, 0x48u, 0x0eu, 0x38u, 0x00u, 0x09u, 0x01u, 0x49u, 0xc9u,
+    0xc9u, 0xc9u, 0xc9u, 0xc9u, 0xc9u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u,
+    0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u,
+    0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u,
+    0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xd7u, 0x5du, 0x75u, 0xe0u,
+};
+
+static const uint8_t kSelftestHevcIdr128x128[124] = {
+    0x00u, 0x00u, 0x00u, 0x01u, 0x40u, 0x01u, 0x0cu, 0x01u, 0xffu, 0xffu, 0x01u, 0x60u,
+    0x00u, 0x00u, 0x03u, 0x00u, 0x90u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x03u, 0x00u,
+    0x5du, 0xbau, 0x02u, 0x40u,
+    0x00u, 0x00u, 0x00u, 0x01u, 0x42u, 0x01u, 0x01u, 0x01u, 0x60u, 0x00u, 0x00u, 0x03u,
+    0x00u, 0x90u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x03u, 0x00u, 0x5du, 0xa0u, 0x10u,
+    0x20u, 0x20u, 0x59u, 0x6eu, 0xa4u, 0x93u, 0x2bu, 0x9au, 0x80u, 0x80u, 0x80u, 0x82u,
+    0x00u, 0x00u, 0x07u, 0xd0u, 0x00u, 0x00u, 0xc3u, 0x50u, 0x10u,
+    0x00u, 0x00u, 0x00u, 0x01u, 0x44u, 0x01u, 0xc1u, 0x72u, 0xb4u, 0x22u, 0x40u,
+    0x00u, 0x00u, 0x00u, 0x01u, 0x28u, 0x01u, 0xafu, 0x04u, 0x78u, 0x3cu, 0x12u, 0x9au,
+    0x79u, 0xfcu, 0xddu, 0xffu, 0xffu, 0xfeu, 0x1au, 0xffu, 0x65u, 0xf1u, 0x68u, 0x66u,
+    0x5au, 0x25u, 0x98u, 0x44u, 0x18u, 0x5fu, 0x31u, 0xbau, 0x64u, 0xe0u, 0x54u, 0x3cu,
+    0x50u, 0x00u, 0x01u, 0x7fu,
+};
+
+struct SelftestDecState {
+    IOLock *lock = nullptr;
+    bool gotFrame = false;
+    bool pixelOk = false;
+    uint32_t dispW = 0u, dispH = 0u;
+    uint32_t sampleY = 0u, sampleU = 0u, sampleV = 0u;
+    uint32_t maxDiff = 0u;
+    uint32_t allocIdx = 0u;
+};
+
+static int selftestAllocOut(void *ctx, uint64_t /*hint_frame_id*/, NezhaIrisOutputSurface *out)
+{
+    auto *st = static_cast<SelftestDecState *>(ctx);
+    if (!st || !out) return -22;
+    memset(out, 0, sizeof(*out));
+    out->uuid[0] = (uint8_t)(++st->allocIdx & 0xffu);
+    return 0;
+}
+
+static void selftestDiscardOut(void *, const uint8_t *, uint32_t, void **) {}
+static void selftestEmitFrame(void *ctx, uint64_t, const uint8_t *, int32_t, uint32_t, void *)
+{
+    auto *st = static_cast<SelftestDecState *>(ctx);
+    if (!st) return;
+    IOLockLock(st->lock);
+    st->gotFrame = true;
+    thread_wakeup((event_t)&st->gotFrame);
+    IOLockUnlock(st->lock);
+}
+
+static void selftestPixelInspect(void *ctx, const uint8_t *nv12, uint32_t dispW, uint32_t dispH,
+                                 uint32_t stride, uint32_t scanY)
+{
+    auto *st = static_cast<SelftestDecState *>(ctx);
+    if (!st || !nv12 || dispW < 16u || dispH < 16u || stride < dispW || scanY < dispH) return;
+    const uint8_t *uvBase = nv12 + (size_t)stride * scanY;
+    uint32_t maxDiff = 0u;
+    const uint32_t coords[5][2] = {
+        { 8u, 8u }, { dispW / 2u, dispH / 2u }, { dispW - 8u, dispH - 8u },
+        { 8u, dispH - 8u }, { dispW - 8u, 8u },
+    };
+    for (unsigned i = 0u; i < 5u; ++i) {
+        const uint32_t x = coords[i][0] & ~1u;
+        const uint32_t y = coords[i][1] & ~1u;
+        const uint32_t py = nv12[(size_t)y * stride + x];
+        const uint32_t pu = uvBase[(size_t)(y / 2u) * stride + x];
+        const uint32_t pv = uvBase[(size_t)(y / 2u) * stride + x + 1u];
+        const uint32_t dy = (py > 0x52u) ? (py - 0x52u) : (0x52u - py);
+        const uint32_t du = (pu > 0x68u) ? (pu - 0x68u) : (0x68u - pu);
+        const uint32_t dv = (pv > 0x98u) ? (pv - 0x98u) : (0x98u - pv);
+        if (dy > maxDiff) maxDiff = dy;
+        if (du > maxDiff) maxDiff = du;
+        if (dv > maxDiff) maxDiff = dv;
+        if (i == 1u) {
+            st->sampleY = py;
+            st->sampleU = pu;
+            st->sampleV = pv;
+        }
+    }
+    IOLockLock(st->lock);
+    st->dispW = dispW;
+    st->dispH = dispH;
+    st->maxDiff = maxDiff;
+    st->pixelOk = (dispW == 128u && dispH == 128u && maxDiff <= 8u);
+    IOLockUnlock(st->lock);
+}
+
+static bool runOneDecodeSelftest(IrisCtx *c, const char *tag, uint32_t fourcc,
+                                 const uint8_t *annex, uint32_t annexLen, uint32_t hdrLen)
+{
+    if (!annex || annexLen <= hdrLen + 4u) return false;
+    const uint64_t t0 = nowUs();
+    SelftestDecState st;
+    st.lock = IOLockAlloc();
+    if (!st.lock) return false;
+
+    NezhaIrisDecodeCallbacks cbs = {};
+    cbs.alloc_output = selftestAllocOut;
+    cbs.discard_outputs = selftestDiscardOut;
+    cbs.emit_frame = selftestEmitFrame;
+
+    NezhaIrisDecSession *s = nullptr;
+    int rc = nezha_iris_dec_open(fourcc, 128u, 128u, annex, hdrLen, 4u, &cbs, &st, &s);
+    if (rc != 0 || !s) {
+        printf("NEZHA IRIS VPU4: SELFTEST %s FAIL open rc=%d\n", tag, rc);
+        irisDumpHwState(c, tag);
+        IOLockFree(st.lock);
+        return false;
+    }
+    s->selftestPixelCb = selftestPixelInspect;
+
+    /* Convert IDR slice (after 4B Annex-B start code at hdrLen) to 4B-BE AVCC/HVCC AU */
+    const uint32_t sliceLen = annexLen - (hdrLen + 4u);
+    uint8_t avccBuf[256];
+    avccBuf[0] = (uint8_t)((sliceLen >> 24) & 0xffu);
+    avccBuf[1] = (uint8_t)((sliceLen >> 16) & 0xffu);
+    avccBuf[2] = (uint8_t)((sliceLen >> 8) & 0xffu);
+    avccBuf[3] = (uint8_t)(sliceLen & 0xffu);
+    memcpy(avccBuf + 4u, annex + hdrLen + 4u, sliceLen);
+
+    uint32_t infoFlags = 0u;
+    rc = nezha_iris_dec_decode(s, 1ULL, 1u /* async */, avccBuf, sliceLen + 4u, &infoFlags);
+    if (rc == 0) {
+        const uint64_t dl = nowUs() + 2500000ULL;
+        IOLockLock(st.lock);
+        while (!st.gotFrame && !s->failed && nowUs() < dl) {
+            assert_wait_timeout((event_t)&st.gotFrame, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
+            IOLockUnlock(st.lock);
+            thread_block(THREAD_CONTINUE_NULL);
+            IOLockLock(st.lock);
+        }
+        IOLockUnlock(st.lock);
+    }
+
+    const uint64_t dtMs = (nowUs() - t0) / 1000ULL;
+    const bool ok = (rc == 0 && st.gotFrame && st.pixelOk);
+    if (ok) {
+        printf("NEZHA IRIS VPU4: SELFTEST %s PASS (%ux%u Y=%#x U=%#x V=%#x diff=%u dt=%llu ms)\n",
+               tag, st.dispW, st.dispH, st.sampleY, st.sampleU, st.sampleV,
+               st.maxDiff, (unsigned long long)dtMs);
+    } else {
+        printf("NEZHA IRIS VPU4: SELFTEST %s FAIL rc=%d got=%u pixOk=%u (%ux%u Y=%#x U=%#x V=%#x diff=%u failed=%u dt=%llu ms)\n",
+               tag, rc, st.gotFrame ? 1u : 0u, st.pixelOk ? 1u : 0u,
+               st.dispW, st.dispH, st.sampleY, st.sampleU, st.sampleV, st.maxDiff,
+               s->failed ? 1u : 0u, (unsigned long long)dtMs);
+        irisDumpHwState(c, tag);
+    }
+
+    nezha_iris_dec_close(s);
+    IOLockFree(st.lock);
+    return ok;
+}
+
+static bool runOneEncodeSelftest(IrisCtx *c)
+{
+    if (!nezha_iris_encode_available()) return false;
+    const uint64_t t0 = nowUs();
+    NezhaIrisEncConfig cfg = {};
+    cfg.codec = NEZHA_IRIS_ENC_CODEC_H264;
+    cfg.width = 128u;
+    cfg.height = 128u;
+    cfg.fpsNum = 30u;
+    cfg.fpsDen = 1u;
+    cfg.bitrate = 500000u;
+    cfg.gopFrames = 30u;
+    cfg.rcMode = NEZHA_IRIS_ENC_RC_VBR_CFR;
+    cfg.profile = 1u; /* Baseline/Main */
+    cfg.level = 11u;  /* 4.0 */
+
+    NezhaIrisEncSession *es = nullptr;
+    int rc = nezha_iris_encode_open(&cfg, &es);
+    if (rc != 0 || !es) {
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_AVC FAIL open rc=%d\n", rc);
+        irisDumpHwState(c, "selftest_enc_open");
+        return false;
+    }
+
+    const uint32_t yBytes = 128u * 128u;
+    const uint32_t uvBytes = 128u * 64u;
+    uint8_t *yuv = static_cast<uint8_t *>(IOMallocData(yBytes + uvBytes));
+    uint8_t *bs  = static_cast<uint8_t *>(IOMallocData(65536u));
+    bool ok = false;
+    uint32_t outBytes = 0u;
+    if (yuv && bs) {
+        memset(yuv, 0x52, yBytes);
+        for (uint32_t i = 0u; i < uvBytes; i += 2u) {
+            yuv[yBytes + i] = 0x68u;
+            yuv[yBytes + i + 1u] = 0x98u;
+        }
+        NezhaIrisEncFrameIn fin = {};
+        fin.yBuf = yuv;
+        fin.uvBuf = yuv + yBytes;
+        fin.strideY = 128u;
+        fin.strideUV = 128u;
+        fin.scanlineY = 128u;
+        fin.ptsNs = 1000000ULL;
+        fin.forceKeyframe = 1u;
+
+        NezhaIrisEncFrameOut fout = {};
+        fout.outBuf = bs;
+        fout.outCap = 65536u;
+        fout.outAnnexB = 1u;
+        rc = nezha_iris_encode_frame(es, &fin, &fout);
+        outBytes = fout.outLen;
+        ok = (rc == 0 && outBytes >= 8u && bs[0] == 0x00u && bs[1] == 0x00u &&
+              (bs[2] == 0x01u || (bs[2] == 0x00u && bs[3] == 0x01u)));
+    }
+    const uint64_t dtMs = (nowUs() - t0) / 1000ULL;
+    if (ok) {
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_AVC 128x128 PASS (bytes=%u dt=%llu ms)\n",
+               outBytes, (unsigned long long)dtMs);
+    } else {
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_AVC 128x128 FAIL rc=%d bytes=%u dt=%llu ms\n",
+               rc, outBytes, (unsigned long long)dtMs);
+        irisDumpHwState(c, "selftest_enc");
+    }
+    if (yuv) IOFreeData(yuv, yBytes + uvBytes);
+    if (bs)  IOFreeData(bs, 65536u);
+    nezha_iris_encode_close(es);
+    return ok;
+}
+
+} /* namespace */
+
+static void irisBootSelftestThread(void *param, wait_result_t)
+{
+    IrisCtx *c = static_cast<IrisCtx *>(param);
+    if (!c) return;
+    /* Brief yield so dispatcher loop is already pumping MSGQ before selftest opens session #1. */
+    IOSleep(100u);
+    if (!nezha_iris_decode_ready()) return;
+
+    const bool avcOk  = runOneDecodeSelftest(c, "AVC 128x128",  0x61766331u /* 'avc1' */,
+                                             kSelftestH264Idr128x128, (uint32_t)sizeof(kSelftestH264Idr128x128), 34u);
+    const bool hevcOk = nezha_iris_decode_ready() &&
+                        runOneDecodeSelftest(c, "HEVC 128x128", 0x68766331u /* 'hvc1' */,
+                                             kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u);
+    const bool encOk  = nezha_iris_decode_ready() && runOneEncodeSelftest(c);
+
+    bool pmHevcOk = false;
+    if (hevcOk && c->pmEnabled && nezha_iris_decode_ready()) {
+        /* Wait 2.0s for idle power collapse, then re-decode HEVC to prove warm PM resume works! */
+        IOSleep(2000u);
+        pmHevcOk = runOneDecodeSelftest(c, "PM_RESUME_HEVC", 0x68766331u /* 'hvc1' */,
+                                        kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u);
+    }
+
+    const uint32_t passed = (avcOk ? 1u : 0u) + (hevcOk ? 1u : 0u) + (encOk ? 1u : 0u) + (pmHevcOk ? 1u : 0u);
+    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/4 avc=%u hevc=%u enc=%u pm_hevc=%u\n",
+           passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, encOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
 }

@@ -146,6 +146,15 @@ extern "C" {
 #define IRIS_AON_BASE_OFFS              0x000E0000u
 
 #define IRIS_VCODEC_SS_IDLE_STATUSN     0x000070u
+#define IRIS_NOC_ERL_ERRVLD_LOW         0x01A010u  /* NOC_ERL_ERRORLOGGER_MAIN_ERRORLOGGER_ERRVLD_LOW */
+#define IRIS_NOC_ERL_ERRLOG0_LOW        0x01A020u
+#define IRIS_NOC_ERL_ERRLOG0_HIGH       0x01A024u
+#define IRIS_NOC_ERL_ERRLOG1_LOW        0x01A028u
+#define IRIS_NOC_ERL_ERRLOG1_HIGH       0x01A02Cu
+#define IRIS_NOC_ERL_ERRLOG2_LOW        0x01A030u
+#define IRIS_NOC_ERL_ERRLOG2_HIGH       0x01A034u
+#define IRIS_NOC_ERL_ERRLOG3_LOW        0x01A038u
+#define IRIS_NOC_ERL_ERRLOG3_HIGH       0x01A03Cu
 #define IRIS_AON_MVP_NOC_RESET_REQ      0x01F000u
 #define IRIS_AON_MVP_NOC_RESET_ACK      0x01F004u
 #define IRIS_AON_MVP_NOC_RESET_SYNCRST  0x01F008u
@@ -156,9 +165,10 @@ extern "C" {
 #define IRIS_CPU_CS_QTBL_INFO           0x0A0050u  /* 0x1 = QTBL_ENABLE */
 #define IRIS_CPU_CS_QTBL_ADDR           0x0A0054u  /* 32-bit IOVA of queue table */
 #define IRIS_CPU_CS_SCIACMDARG3_REG     0x0A0058u
-#define IRIS_SFR_ADDR_REG               0x0A005Cu
-#define IRIS_CPU_CS_SFR_ADDR            0x0A0060u  /* 32-bit IOVA of 4K SFR buffer (VPU4) */
-#define IRIS_SFR_ADDR_V4_REG            IRIS_CPU_CS_SFR_ADDR
+#define IRIS_SFR_ADDR_REG               0x0A005Cu  /* HFI_SFR_ADDR_IRIS4 (SCIBCMD): write sfr_iova | VIDEO_ARCH_LX(1) */
+#define IRIS_CPU_CS_SFR_ADDR            IRIS_SFR_ADDR_REG
+#define IRIS_SFR_ADDR_V4_REG            IRIS_SFR_ADDR_REG
+#define IRIS_CPU_CS_MMAP_ADDR           0x0A0060u  /* HFI_MMAP_ADDR_IRIS4 (SCIBCMDARG0): leave 0 unless MMAP buf allocated */
 #define IRIS_CPU_CS_UC_REGION_ADDR      0x0A0064u  /* 32-bit IOVA of UC region */
 #define IRIS_CPU_CS_UC_REGION_SIZE      0x0A0068u  /* 0x300000 (3 MiB) */
 #define IRIS_CPU_CS_H2XSOFTINTEN        0x0A0148u  /* BIT(0) enable Host->Xtensa IRQ */
@@ -291,7 +301,14 @@ struct nezha_iris_fw_header {
 #define IRIS_HFI_PROP_UBWC_SWZL_L2  0x03000007u
 #define IRIS_HFI_PROP_UBWC_SWZL_L3  0x03000008u
 #define IRIS_HFI_PROP_UBWC_SPREAD   0x03000009u
+#define IRIS_HFI_PROP_DEBUG_CONFIG  0x0300000au
 #define IRIS_HFI_PROP_DEBUG_LOG_LEVEL 0x0300000bu
+#define IRIS_HFI_DEBUG_LOG_ERROR    0x00000001u
+#define IRIS_HFI_DEBUG_LOG_FATAL    0x00000002u
+#define IRIS_HFI_DEBUG_LOG_PERF     0x00000004u
+#define IRIS_HFI_DEBUG_LOG_HIGH     0x00000008u
+#define IRIS_HFI_DEBUG_LOG_MEDIUM   0x00000010u
+#define IRIS_HFI_DEBUG_LOG_LOW      0x00000020u
 
 /* Session properties (iris_hfi_gen2_defines.h) */
 #define IRIS_HFI_PROP_CODEC               0x03000100u
@@ -393,7 +410,8 @@ struct nezha_iris_fw_header {
 /* HFI buffer flags */
 #define IRIS_HFI_BUF_HOST_RELEASE       0x00000001u
 #define IRIS_HFI_BUF_HOST_CODEC_CONFIG  0x00000100u
-#define IRIS_HFI_BUF_HOST_CB_NON_SECURE 0x00000200u
+#define IRIS_HFI_BUF_HOST_CB_NON_SECURE       0x00000200u
+#define IRIS_HFI_BUF_HOST_CB_NON_SECURE_PIXEL 0x00002000u
 #define IRIS_HFI_BUF_FW_RELEASE_DONE    0x00000001u
 #define IRIS_HFI_BUF_FW_LAST            0x10000000u
 #define IRIS_HFI_BUF_FW_PSC_LAST        0x20000000u
@@ -412,6 +430,7 @@ struct nezha_iris_fw_header {
 /* HFI payload types (iris_hfi_common.h) */
 #define IRIS_HFI_PAYLOAD_NONE       0x00u
 #define IRIS_HFI_PAYLOAD_U32        0x01u
+#define IRIS_HFI_PAYLOAD_U64        0x03u
 #define IRIS_HFI_PAYLOAD_STRUCTURE  0x05u
 #define IRIS_HFI_PAYLOAD_BLOB       0x06u
 #define IRIS_HFI_PAYLOAD_STRING     0x07u

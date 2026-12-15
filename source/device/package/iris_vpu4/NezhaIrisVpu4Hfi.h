@@ -140,6 +140,10 @@ uint32_t nezha_iris_hfi_build_sys_init(NezhaIrisHfi *hfi, void *buf, uint32_t ca
 /* Build HFI_PROP_IMAGE_VERSION GET_PROPERTY message into buf (capacity >= 64 B). Returns bytes. */
 uint32_t nezha_iris_hfi_build_image_version(NezhaIrisHfi *hfi, void *buf, uint32_t cap);
 
+/* Build HFI_PROP_DEBUG_CONFIG + HFI_PROP_DEBUG_LOG_LEVEL (hfi_packet_sys_debug_config). */
+uint32_t nezha_iris_hfi_build_sys_debug_config(NezhaIrisHfi *hfi, uint32_t debug_config,
+                                               uint32_t debug_level, void *buf, uint32_t cap);
+
 /* Build HFI_PROP_INTRA_FRAME_POWER_COLLAPSE message into buf (capacity >= 68 B). Returns bytes. */
 uint32_t nezha_iris_hfi_build_intra_pc(NezhaIrisHfi *hfi, uint32_t enable, void *buf, uint32_t cap);
 

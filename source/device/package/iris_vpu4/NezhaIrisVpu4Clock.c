@@ -127,17 +127,31 @@ int nezha_iris_videocc_init_static(const NezhaIrisMmioIo *gcc, const NezhaIrisMm
     if ((rc = enable_cbcr(vcc, 14u, VIDEO_CC_XO_CBCR, true))) return rc;
     if ((rc = enable_cbcr(vcc, 15u, VIDEO_CC_TS_XO_CBCR, true))) return rc;
 
-    /* 3. Lock PLL0 (360 MHz for mvs0c) and PLL1/2/3 (480 MHz for mvs0/mvs0a/mvs0b) */
-    if ((rc = enable_taycan_pll(vcc, 20u, VIDEO_CC_PLL0_OFFS, 0x12u, 0xc000u))) return rc;
-    if ((rc = enable_taycan_pll(vcc, 21u, VIDEO_CC_PLL1_OFFS, 0x19u, 0x0u))) return rc;
-    if ((rc = enable_taycan_pll(vcc, 22u, VIDEO_CC_PLL2_OFFS, 0x19u, 0x0u))) return rc;
-    if ((rc = enable_taycan_pll(vcc, 23u, VIDEO_CC_PLL3_OFFS, 0x19u, 0x0u))) return rc;
+    /* 3. Lock SM8850 Nominal PLLs (videocc-kaanapali.c taycan_eko_t_vco [249.6..2500 MHz]):
+     *    PLL0 = 800 MHz (L=0x29, ALPHA=0xaaaa) -> MVS0C /1 = 800 MHz (Nominal; min valid is 360 MHz!)
+     *    PLL1/2/3 = 1066 MHz (L=0x37, ALPHA=0x8555) -> MVS0/MVS0B/MVS0A /2 = 533 MHz (Nominal).
+     *    If any Nominal PLL lock times out, fall back automatically to videocc-kaanapali.c LowSVS_D1
+     *    defaults: PLL0=360 MHz (L=0x12, ALPHA=0xc000) /1 = 360 MHz, PLL1/2/3=480 MHz /2 = 240 MHz. */
+    if (enable_taycan_pll(vcc, 20u, VIDEO_CC_PLL0_OFFS, 0x29u, 0xaaaau) != 0) {
+        if ((rc = enable_taycan_pll(vcc, 20u, VIDEO_CC_PLL0_OFFS, 0x12u, 0xc000u))) return rc;
+    }
+    if (enable_taycan_pll(vcc, 21u, VIDEO_CC_PLL1_OFFS, 0x37u, 0x8555u) != 0) {
+        if ((rc = enable_taycan_pll(vcc, 21u, VIDEO_CC_PLL1_OFFS, 0x19u, 0x0u))) return rc;
+    }
+    if (enable_taycan_pll(vcc, 22u, VIDEO_CC_PLL2_OFFS, 0x37u, 0x8555u) != 0) {
+        if ((rc = enable_taycan_pll(vcc, 22u, VIDEO_CC_PLL2_OFFS, 0x19u, 0x0u))) return rc;
+    }
+    if (enable_taycan_pll(vcc, 23u, VIDEO_CC_PLL3_OFFS, 0x37u, 0x8555u) != 0) {
+        if ((rc = enable_taycan_pll(vcc, 23u, VIDEO_CC_PLL3_OFFS, 0x19u, 0x0u))) return rc;
+    }
 
-    /* 4. Safe nominal RCG2 rates (hid_div = 3 => div = (3+1)/2 = 2) */
-    if ((rc = set_rcg2(vcc, 30u, VIDEO_CC_MVS0C_CMD_RCGR, 1u, 3u))) return rc; /* PLL0/2 = 180 MHz */
-    if ((rc = set_rcg2(vcc, 31u, VIDEO_CC_MVS0_CMD_RCGR,  1u, 3u))) return rc; /* PLL1/2 = 240 MHz */
-    if ((rc = set_rcg2(vcc, 32u, VIDEO_CC_MVS0A_CMD_RCGR, 1u, 3u))) return rc; /* PLL3/2 = 240 MHz */
-    if ((rc = set_rcg2(vcc, 33u, VIDEO_CC_MVS0B_CMD_RCGR, 1u, 3u))) return rc; /* PLL2/2 = 240 MHz */
+    /* 4. Exact videocc-kaanapali.c RCG2 dividers:
+     *    MVS0C uses hid_div = 1 (div = (1+1)/2 = 1 -> 800 MHz Nominal / 360 MHz LowSVS_D1; NEVER /2=180 MHz!)
+     *    MVS0 / MVS0A / MVS0B use hid_div = 3 (div = (3+1)/2 = 2 -> 533 MHz Nominal / 240 MHz LowSVS_D1). */
+    if ((rc = set_rcg2(vcc, 30u, VIDEO_CC_MVS0C_CMD_RCGR, 1u, 1u))) return rc; /* PLL0/1 = 800/360 MHz */
+    if ((rc = set_rcg2(vcc, 31u, VIDEO_CC_MVS0_CMD_RCGR,  1u, 3u))) return rc; /* PLL1/2 = 533/240 MHz */
+    if ((rc = set_rcg2(vcc, 32u, VIDEO_CC_MVS0A_CMD_RCGR, 1u, 3u))) return rc; /* PLL3/2 = 533/240 MHz */
+    if ((rc = set_rcg2(vcc, 33u, VIDEO_CC_MVS0B_CMD_RCGR, 1u, 3u))) return rc; /* PLL2/2 = 533/240 MHz */
     return 0;
 }
 
@@ -156,6 +170,11 @@ int nezha_iris_videocc_power_on_controller(const NezhaIrisMmioIo *gcc, const Nez
 int nezha_iris_videocc_power_on_hardware(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc, uint32_t efuse)
 {
     int rc;
+    /* Keep SM8850 HW_CTRL_TRIGGER GDSCs explicitly in SW-ON mode (matching msm_vidc_iris4.c gdsc_sw_ctrl) */
+    clr_bits(vcc, VIDEO_CC_MVS0_GDSCR, GDSCR_HW_CONTROL);
+    if (!(efuse & BIT(29))) clr_bits(vcc, VIDEO_CC_MVS0_VPP0_GDSCR, GDSCR_HW_CONTROL);
+    if (!(efuse & BIT(28))) clr_bits(vcc, VIDEO_CC_MVS0_VPP1_GDSCR, GDSCR_HW_CONTROL);
+    if (!(efuse & BIT(27))) clr_bits(vcc, VIDEO_CC_MVS0A_GDSCR, GDSCR_HW_CONTROL);
     if ((rc = enable_gdsc(vcc, 50u, VIDEO_CC_MVS0_GDSCR))) return rc;
     if (!(efuse & BIT(29))) { if ((rc = enable_gdsc(vcc, 51u, VIDEO_CC_MVS0_VPP0_GDSCR))) return rc; }
     if (!(efuse & BIT(28))) { if ((rc = enable_gdsc(vcc, 52u, VIDEO_CC_MVS0_VPP1_GDSCR))) return rc; }
@@ -254,12 +273,13 @@ int nezha_iris_boot_firmware_regs(const NezhaIrisMmioIo *vpu,
     vpu->write32(vpu->ctx, IRIS_UC_REGION_SIZE_REG, uc_region_size);
     vpu->write32(vpu->ctx, IRIS_QTBL_ADDR_REG, qtbl_iova);
     vpu->write32(vpu->ctx, IRIS_QTBL_INFO_REG, 1u);
-    /* Verified against Xiaomi 17 Ultra msm_video.ko __boot_firmware_iris4:
-     * SFR goes ONLY to 0xA0060 (0xA005C is debug/mmap config, NOT SFR),
-     * 0xB0078 = 1 for qcom,canoe-vidc-v2, and 0xA0048 = 1 triggers boot
-     * without touching 0xA0058. */
+    /* Verified against Xiaomi SM8850 msm_vidc_iris4.c:56-92, 304-345 & Linux iris_vpu_common.c:30,66:
+     *   0xA005C (HFI_SFR_ADDR_IRIS4 / SCIBCMD)      = sfr_iova | VIDEO_ARCH_LX(1)
+     *   0xA0060 (HFI_MMAP_ADDR_IRIS4 / SCIBCMDARG0) = 0 (never point at 4K SFR page!)
+     *   0xB0078 (WRAPPER_SPARE_0)                   = 1 for qcom,canoe-vidc-v2 WA. */
+    vpu->write32(vpu->ctx, IRIS_CPU_CS_MMAP_ADDR, 0u);
     if (sfr_iova) {
-        vpu->write32(vpu->ctx, IRIS_SFR_ADDR_V4_REG, sfr_iova);
+        vpu->write32(vpu->ctx, IRIS_SFR_ADDR_V4_REG, sfr_iova | 1u);
     }
     vpu->write32(vpu->ctx, IRIS_WRAPPER_VPU_SPARE0_REG, 1u);
 
@@ -336,6 +356,7 @@ static void vpu4_power_off_apv(const NezhaIrisMmioIo *vcc, const NezhaIrisMmioIo
     vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, IRIS_VPU4_APV_NOC_RESET_MASK);
     if (poll_bits(vpu, 91u, IRIS_AON_MVP_NOC_RESET_ACK,
                   IRIS_VPU4_APV_NOC_RESET_MASK, IRIS_VPU4_APV_NOC_RESET_MASK, 2000u) == 0) {
+        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_SYNCRST, IRIS_VPU4_APV_NOC_RESET_MASK);
         vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_SYNCRST, 0u);
         vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, 0u);
         (void)poll_bits(vpu, 92u, IRIS_AON_MVP_NOC_RESET_ACK, 0xFFFFFFFFu, 0u, 2000u);
@@ -349,11 +370,13 @@ static void vpu4_power_off_apv(const NezhaIrisMmioIo *vcc, const NezhaIrisMmioIo
 
 int nezha_iris_vpu4_set_hwmode_ready(const NezhaIrisMmioIo *vpu, const NezhaIrisMmioIo *vcc, uint32_t efuse)
 {
+    /* SM8850 MVS0/VPP0/VPP1/MVS0A are HW_CTRL_TRIGGER GDSCs (videocc-kaanapali.c:636-685).
+     * Per Xiaomi venus_hfi.c:606-627, switching GDSCR_HW_CONTROL without a HW trigger vote
+     * collapses the hardware domains (hanging VCODEC at idle=0x2fff -> 0x05000003).
+     * Likewise, AHB/APV bridge sync resets are power-off-only (msm_vidc_iris4.c:729).
+     * Keep all GDSCs firmly in SW-ON mode (INTRA_PC=0); idle power collapse handles power saving. */
     if (!vpu || !vcc) return -22;
-    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_APV))
-        vpu4_ahb_sync_reset(vpu, IRIS_CPU_CS_APV_BRIDGE_SYNCRST);
-    vpu4_ahb_sync_reset(vpu, IRIS_CPU_CS_AHB_BRIDGE_SYNCRST);
-    return nezha_iris_videocc_set_hwmode(vcc, true, efuse);
+    return nezha_iris_videocc_set_hwmode(vcc, false, efuse);
 }
 
 void nezha_iris_vpu4_power_off_hardware(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc,
@@ -378,6 +401,7 @@ void nezha_iris_vpu4_power_off_hardware(const NezhaIrisMmioIo *gcc, const NezhaI
         vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, IRIS_VPU4_MVP_NOC_RESET_MASK);
         if (poll_bits(vpu, 94u, IRIS_AON_MVP_NOC_RESET_ACK,
                       IRIS_VPU4_MVP_NOC_RESET_MASK, IRIS_VPU4_MVP_NOC_RESET_MASK, 2000u) == 0) {
+            vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_SYNCRST, IRIS_VPU4_MVP_NOC_RESET_MASK);
             vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_SYNCRST, 0u);
             vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, 0u);
             (void)poll_bits(vpu, 95u, IRIS_AON_MVP_NOC_RESET_ACK, 0xFFFFFFFFu, 0u, 2000u);

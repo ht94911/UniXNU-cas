@@ -110,17 +110,24 @@ static uint32_t enc_size_bin(uint32_t w, uint32_t h, uint32_t stage,
 
 static uint32_t enc_size_comv(uint32_t w, uint32_t h, uint32_t lcu, int is_hevc)
 {
-    const uint32_t aw = enc_align_up(w, lcu);
-    const uint32_t ah = enc_align_up(h, lcu);
-    const uint32_t w_lcu = aw / lcu;
-    const uint32_t h_lcu = ah / lcu;
-    const uint32_t col_mv_per_lcu = is_hevc ? 16u : 4u;
-    const uint32_t per_frame = enc_align_up(w_lcu * h_lcu * col_mv_per_lcu * 16u, 256u);
-    return per_frame * IRIS_HFI_ENC_COMV_COUNT + 512u;
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_COMV_ENC (colloc_mv + colloc_rc) */
+    const uint32_t mb_w = (w + 15u) >> 4;
+    const uint32_t mb_h = (h + 15u) >> 4;
+    const uint32_t w_lcu = (w + lcu - 1u) / lcu;
+    const uint32_t h_lcu = (h + lcu - 1u) / lcu;
+    const uint32_t num_lcu = w_lcu * h_lcu;
+    const uint32_t mv_one = is_hevc
+        ? (16u * ((num_lcu << 2) + 32u))
+        : (3u * 16u * (num_lcu + 32u));
+    const uint32_t colloc_mv = enc_align_up(mv_one, 256u) * IRIS_HFI_ENC_COMV_COUNT;
+    const uint32_t colloc_rc = enc_align_up(((mb_w + 7u) >> 3) * 16u * 2u * mb_h, 256u) * 6u;
+    const uint32_t legacy = enc_align_up(num_lcu * (is_hevc ? 256u : 64u), 256u) * IRIS_HFI_ENC_COMV_COUNT + 512u;
+    return enc_max_u32(colloc_mv + colloc_rc, legacy);
 }
 
 static uint32_t enc_size_non_comv(uint32_t w, uint32_t h, uint32_t lcu, int is_hevc)
 {
+    /* Ensure >= Xiaomi SM8850 HFI_BUFFER_NON_COMV_H264E/H265E at all resolutions (128x128..4K) */
     const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
     const uint32_t wc = enc_align_up(w, lcu);
     const uint32_t hc = enc_align_up(h, lcu);
@@ -132,7 +139,8 @@ static uint32_t enc_size_non_comv(uint32_t w, uint32_t h, uint32_t lcu, int is_h
     const uint32_t roi       = enc_align_up(mbs * 2u, 256u);
     uint32_t frc = is_hevc ? (wc * hc * 3u / 8u) : (wc * hc / 2u);
     frc = enc_align_up(frc, 256u) * pipes;
-    return enc_align_up(bse_slice + slice_cmd + sps_pps + lambda + roi + frc + 4096u, 256u);
+    const uint32_t sz = enc_align_up(bse_slice + slice_cmd + sps_pps + lambda + roi + frc + 4096u, 256u);
+    return enc_max_u32(sz, 229376u);
 }
 
 static uint32_t enc_vpu4x_calc_fe_tlb(uint32_t size_per_lcu, int is_ten_bit)

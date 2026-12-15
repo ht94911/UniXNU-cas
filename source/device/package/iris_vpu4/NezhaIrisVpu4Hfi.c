@@ -115,28 +115,44 @@ uint32_t nezha_iris_hfi_build_sys_init(NezhaIrisHfi *hfi, void *buf, uint32_t ca
     IrisHfiHeader *hdr = (IrisHfiHeader *)buf;
     hfi_hdr_begin(hdr, 0u, hfi->header_id++);
 
-    /* SM8850 (Canoe) UBWC parameters verified from Xiaomi 17 Ultra msm_video.ko ubwc_config_canoe
-     * plus FATAL|ERROR (0x3) firmware debug queue logging so DBGQ captures any reject reason. */
-    const struct { uint32_t type, flags, val; } pkts[9] = {
+    /* Exact Xiaomi SM8850 hfi_packet_sys_init (hfi_packet.c:410-527): HFI_CMD_INIT + 7 UBWC props.
+     * Debug config/level is sent separately via nezha_iris_hfi_build_sys_debug_config (PAYLOAD_U32_ENUM). */
+    const struct { uint32_t type, flags, val; } pkts[8] = {
         { IRIS_HFI_CMD_INIT,
           IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ | IRIS_HFI_HOST_NON_DISC,
           IRIS_VIDEO_ARCH_LX },
         { IRIS_HFI_PROP_UBWC_CHANNELS, 0u, 8u  }, /* macrotile_mode = true */
-        { IRIS_HFI_PROP_UBWC_MAL,      0u, 32u }, /* UBWC_5_0 -> 32B */
+        { IRIS_HFI_PROP_UBWC_MAL,      0u, 32u }, /* UBWC_5_0/6_0 -> 32B */
         { IRIS_HFI_PROP_UBWC_HBB,      0u, 16u }, /* highest_bank_bit = 16 */
         { IRIS_HFI_PROP_UBWC_SWZL_L1,  0u, 0u  }, /* swizzle = 6 (LVL2 | LVL3) */
         { IRIS_HFI_PROP_UBWC_SWZL_L2,  0u, 1u  },
         { IRIS_HFI_PROP_UBWC_SWZL_L3,  0u, 1u  },
         { IRIS_HFI_PROP_UBWC_SPREAD,   0u, 1u  }, /* bank_spread = true */
-        { IRIS_HFI_PROP_DEBUG_LOG_LEVEL, 0u, 0x18u }, /* ERROR (0x08) | FATAL (0x10) */
     };
-    for (unsigned i = 0; i < 9u; ++i) {
+    for (unsigned i = 0; i < 8u; ++i) {
         uint32_t v = pkts[i].val;
         if (hfi_pkt_append(hdr, cap, pkts[i].type, pkts[i].flags,
                            IRIS_HFI_PAYLOAD_U32, IRIS_HFI_PORT_NONE,
                            hfi->packet_id++, &v, sizeof(v)) != 0)
             return 0u;
     }
+    return hdr->size;
+}
+
+uint32_t nezha_iris_hfi_build_sys_debug_config(NezhaIrisHfi *hfi, uint32_t debug_config,
+                                               uint32_t debug_level, void *buf, uint32_t cap)
+{
+    if (!hfi || !buf || cap < 128u) return 0u;
+    IrisHfiHeader *hdr = (IrisHfiHeader *)buf;
+    hfi_hdr_begin(hdr, 0u, hfi->header_id++);
+    if (hfi_pkt_append(hdr, cap, IRIS_HFI_PROP_DEBUG_CONFIG, 0u,
+                       IRIS_HFI_PAYLOAD_U32_ENUM, IRIS_HFI_PORT_NONE,
+                       hfi->packet_id++, &debug_config, sizeof(debug_config)) != 0)
+        return 0u;
+    if (hfi_pkt_append(hdr, cap, IRIS_HFI_PROP_DEBUG_LOG_LEVEL, 0u,
+                       IRIS_HFI_PAYLOAD_U32_ENUM, IRIS_HFI_PORT_NONE,
+                       hfi->packet_id++, &debug_level, sizeof(debug_level)) != 0)
+        return 0u;
     return hdr->size;
 }
 
@@ -215,7 +231,8 @@ uint32_t nezha_iris_hfi_build_subscribe_psc(NezhaIrisHfi *hfi, uint32_t session_
     payload[n++] = IRIS_HFI_MODE_PSC;
     payload[n++] = IRIS_HFI_PROP_BITSTREAM_RES;
     payload[n++] = IRIS_HFI_PROP_CROP_OFFSETS;
-    payload[n++] = IRIS_HFI_PROP_BIT_DEPTH;
+    if (hfi_codec != IRIS_HFI_CODEC_DEC_AVC)
+        payload[n++] = IRIS_HFI_PROP_BIT_DEPTH;
     if (hfi_codec == IRIS_HFI_CODEC_DEC_AVC)
         payload[n++] = IRIS_HFI_PROP_CODED_FRAMES;
     payload[n++] = IRIS_HFI_PROP_BUF_FW_MIN_OUT_CNT;
@@ -555,18 +572,6 @@ static uint32_t iris_div_up(uint32_t v, uint32_t d)   { return (v + d - 1u) / d;
 static uint32_t iris_min_u32(uint32_t a, uint32_t b)  { return a < b ? a : b; }
 static uint32_t iris_max_u32(uint32_t a, uint32_t b)  { return a > b ? a : b; }
 
-static uint32_t iris_num_lcu(uint32_t w, uint32_t h, uint32_t lcu)
-{
-    return iris_div_up(w, lcu) * iris_div_up(h, lcu);
-}
-
-static uint32_t iris_comv_av1d(uint32_t w, uint32_t h, uint32_t comv_count)
-{
-    const uint32_t a = iris_num_lcu(w, h, 64u) * 512u;
-    const uint32_t b = iris_num_lcu(w, h, 128u) * 2816u;
-    return 2u * iris_align_up(iris_max_u32(a, b), 256u) * comv_count;
-}
-
 static uint32_t iris_persist_vp9d_vpu4x(void)
 {
     /* Exact Linux iris_vpu_buffer.c hfi_vpu4x_buffer_persist_vp9d():
@@ -595,16 +600,137 @@ static uint32_t iris_persist_h265d_vpu4x(uint32_t rpu_enabled)
         256u);
 }
 
+static uint32_t iris_comv_av1d_iris4(uint32_t w, uint32_t h, uint32_t comv_count)
+{
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_COMV_AV1D */
+    if (!w || !h || !comv_count) return 0u;
+    const uint32_t c64  = ((w + 63u) / 64u) * ((h + 63u) / 64u) * 512u;
+    const uint32_t c128 = ((w + 127u) / 128u) * ((h + 127u) / 128u) * 2816u;
+    return 2u * iris_align_up(iris_max_u32(c64, c128), 256u) * comv_count;
+}
+
+static uint32_t iris_persist_h264d_iris4(uint32_t rpu_enabled)
+{
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_PERSIST_H264D = 809,472 B (rpu=0) */
+    return iris_align_up(
+        512u * (256u + 32u) +
+        3328u * 66u +
+        32u * (4096u + 9728u) +
+        rpu_enabled * 32u * (41u * 1024u),
+        256u);
+}
+
 static uint32_t iris_persist_av1d(uint32_t max_w, uint32_t max_h, uint32_t ref_count)
 {
-    const uint32_t comv = iris_comv_av1d(max_w, max_h, ref_count);
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_PERSIST_AV1D = 2,021,376 B (non-DRAP) */
+    const uint32_t comv = iris_comv_av1d_iris4(max_w, max_h, ref_count);
     return iris_align_up(
-        16384u * 2u + 512u +
-        16u * (16384u + 3328u) +
-        32u * (1280u + 2u * 22784u) +
+        768u * 2u + 512u +
+        16u * (65536u + 3328u + 9728u) +
+        16u * (1280u + 2u * 22784u) +
         comv + 4096u +
         512u * 16u,
         256u);
+}
+
+static uint32_t iris4_res_bucket(uint32_t dim)
+{
+    if (dim <= 1280u) return 0u; /* RES_HD */
+    if (dim <= 1920u) return 1u; /* RES_FHD */
+    if (dim <= 4096u) return 2u; /* RES_4K */
+    return 3u;                   /* RES_8K */
+}
+
+static uint32_t iris_line_h264d_iris4(uint32_t w, uint32_t h)
+{
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_LINE_H264D_IRIS4 (pipes=2) */
+    static const uint32_t kLeftFe[4] = { 880640u, 1320960u, 2818048u, 5636096u };
+    static const uint32_t kDpbOpb[4] = { 494592u,  740352u, 1575936u, 3148800u };
+    static const uint32_t kLeftSe[4] = {   1280u,    1920u,    4096u,    8192u };
+    static const uint32_t kTopLb[4]  = { 310016u,  464384u,  988672u, 1975808u };
+    const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
+    const uint32_t rh = iris4_res_bucket(h);
+    const uint32_t rw = iris4_res_bucket(w);
+    const uint32_t qp = ((w + 63u) >> 6) * ((h + 63u) >> 6) * 128u;
+    return iris_align_up(kLeftFe[rh], 256u) +
+           (iris_align_up(kDpbOpb[rh], 256u) + iris_align_up(kLeftSe[rh], 256u)) * pipes +
+           iris_align_up(kTopLb[rw], 256u) +
+           iris_align_up(qp, 256u);
+}
+
+static uint32_t iris_line_h265d_iris4(uint32_t w, uint32_t h)
+{
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_LINE_H265D_IRIS4 (pipes=2) */
+    static const uint32_t kLeftFe[4]  = { 880640u, 1320960u, 2818048u, 5636096u };
+    static const uint32_t kDpbOpb[4]  = { 494592u,  740352u, 1575936u, 3148800u };
+    static const uint32_t kLeftSe[4]  = {   2672u,    3952u,    8304u,   16496u };
+    static const uint32_t kLeftVsp[4] = {   2560u,    3840u,    8192u,   16384u };
+    static const uint32_t kTopLb[4]   = { 280832u,  420352u,  894720u, 1787648u };
+    const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
+    const uint32_t rh = iris4_res_bucket(h);
+    const uint32_t rw = iris4_res_bucket(w);
+    const uint32_t qp = ((w + 63u) >> 6) * ((h + 63u) >> 6) * 128u;
+    return iris_align_up(kLeftFe[rh], 256u) +
+           (iris_align_up(kDpbOpb[rh], 256u) + iris_align_up(kLeftSe[rh], 256u) +
+            iris_align_up(kLeftVsp[rh], 256u)) * pipes +
+           iris_align_up(kTopLb[rw], 256u) +
+           iris_align_up(qp, 256u);
+}
+
+static uint32_t iris_line_vp9d_iris4(uint32_t w, uint32_t h, int is_opb)
+{
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_LINE_VP9D_IRIS4 (pipes=2) */
+    static const uint32_t kSide[2][4] = {
+        { 1280u, 1920u, 4096u, 8192u },
+        {  736u, 1088u, 2176u, 4352u },
+    };
+    static const uint32_t kTopLb[2][4] = {
+        { 243456u, 365056u, 778496u, 1556736u },
+        { 146176u, 207104u, 413696u,  827136u },
+    };
+    static const uint32_t kFeLeft[2][4] = {
+        { 377856u, 535296u, 1070592u, 2141184u },
+        { 629760u, 944640u, 2015232u, 4030464u },
+    };
+    static const uint32_t kSeLeft[2][4] = {
+        {  768u, 1280u, 2304u, 4352u },
+        { 1280u, 2048u, 4096u, 8192u },
+    };
+    static const uint32_t kDpbOpb[2][4] = {
+        { 148992u, 210432u, 419328u,  837120u },
+        { 247296u, 370176u, 787968u, 1574400u },
+    };
+    static const uint32_t kQp[4] = { 30720u, 65280u, 278528u, 1114112u };
+    const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
+    const uint32_t p = (h > w) ? 1u : 0u;
+    uint32_t wi = 3u, hi = 3u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (w <= kSide[p][i]) { wi = i; break; }
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (h <= kSide[1u - p][i]) { hi = i; break; }
+    }
+    const uint32_t ri = iris_max_u32(wi, hi);
+    uint32_t sz = kTopLb[p][wi] + kFeLeft[p][hi] +
+                  (kSeLeft[p][hi] + kDpbOpb[p][hi]) * pipes + kQp[ri];
+    if (is_opb) sz += kDpbOpb[p][hi] * pipes;
+    return iris_align_up(sz, 256u);
+}
+
+static uint32_t iris_line_av1d_iris4(uint32_t w, uint32_t h, int is_opb)
+{
+    /* Exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_LINE_AV1D_IRIS4 (pipes=2) */
+    static const uint32_t kLeft[4] = { 905472u, 1356800u, 2890752u, 5778432u };
+    static const uint32_t kTop[4][2] = {
+        {  307200u,  450048u },
+        {  499200u,  713472u },
+        { 1343488u, 1800192u },
+        { 3735552u, 4648960u },
+    };
+    const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
+    const uint32_t rh = iris4_res_bucket(h);
+    const uint32_t rw = iris4_res_bucket(w);
+    return kLeft[rh] * pipes + kTop[rw][is_opb ? 1u : 0u];
 }
 
 static uint32_t iris_ibc_av1d(uint32_t w, uint32_t h)
@@ -630,92 +756,6 @@ static uint32_t iris_ibc_av1d(uint32_t w, uint32_t h)
     const uint32_t tp10_ibc = iris_align_up(y_s10 * y_h10, 4096u) +
                               iris_align_up(y_s10 * uv_h10, 4096u) + ym10 + uvm10;
     return iris_max_u32(nv12_ibc, tp10_ibc);
-}
-
-static uint32_t iris_size_dpb_opb_vpu4x(uint32_t h, uint32_t lcu_size)
-{
-    const uint32_t max_tile_h = ((h + lcu_size - 1u) / lcu_size) * lcu_size + 8u;
-    const uint32_t dpb_opb = 3u * ((max_tile_h >> 3) * 256u);
-    return iris_align_up(dpb_opb, 256u) * 2u;
-}
-
-static uint32_t iris_line_vp9d_vpu4x(uint32_t w, uint32_t h, int is_opb)
-{
-    /* Exact Linux iris_vpu_buffer.c hfi_vpu4x_buffer_line_vp9d() with num_vpp_pipes = 2. */
-    const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
-    const uint32_t lcu_size = 64u;
-    const uint32_t vsp_top = ((iris_align_up(iris_align_up(w, 8u), 64u) >> 6) * 64u * 8u) + 256u;
-    const uint32_t se_top = ((w + 15u) >> 4) * 16u;
-    const uint32_t pe_top = iris_max_u32(
-        iris_div_up(w, 16u) * 96u,
-        iris_max_u32(iris_div_up(w, 32u) * 192u, iris_div_up(w, 64u) * 384u));
-    uint32_t vp9_top_lb = iris_align_up(vsp_top, 256u) + iris_align_up(se_top, 256u) + pe_top;
-    vp9_top_lb = iris_align_up(vp9_top_lb, 256u);
-    vp9_top_lb += iris_align_up(256u * iris_div_up(w, lcu_size), 256u) * 3u; /* FE_TOP_CTRL=3 */
-    vp9_top_lb += iris_align_up(256u * 8u * iris_div_up(w, lcu_size), 256u) * (2u + 3u); /* LUMA=2, CHROMA=3 */
-
-    const uint32_t lcu_h = iris_div_up(h, lcu_size);
-    const uint32_t num_lcu_per_pipe = (lcu_h / pipes) + (lcu_h % pipes);
-    uint32_t vp9_fe_left_lb = iris_align_up(256u * num_lcu_per_pipe, 256u) * 4u; /* FE_LFT_CTRL=4 */
-    vp9_fe_left_lb += (iris_align_up(256u * 8u * num_lcu_per_pipe, 256u) * 2u) + /* FE_LFT_DB_DATA=2 */
-                      iris_align_up(256u * 3u * num_lcu_per_pipe, 256u) +
-                      iris_align_up(256u * 4u * num_lcu_per_pipe, 256u) +
-                      (iris_align_up(256u * 24u * num_lcu_per_pipe, 256u) * 4u); /* FE_LFT_LR_DATA=4 */
-    vp9_fe_left_lb *= pipes;
-
-    const uint32_t se_left = iris_max_u32(
-        ((h + 15u) >> 4) * 16u,
-        iris_max_u32(((h + 31u) >> 5) * 16u, ((h + 63u) >> 6) * 16u));
-    const uint32_t vp9_se_left_lb = iris_align_up(se_left, 256u);
-    const uint32_t dpb_opb = iris_size_dpb_opb_vpu4x(h, lcu_size);
-    const uint32_t vp9d_qp = iris_align_up(iris_div_up(w, 64u) * iris_div_up(h, 64u) * 128u, 256u);
-
-    uint32_t lb = vp9_top_lb + vp9_fe_left_lb + (vp9_se_left_lb * pipes) +
-                  (dpb_opb * pipes) + vp9d_qp;
-    if (is_opb)
-        lb += dpb_opb * pipes;
-    return lb;
-}
-
-static uint32_t iris_line_av1d(uint32_t w, uint32_t h, uint32_t vpss_lb)
-{
-    const uint32_t pipes = NEZHA_IRIS_NUM_VPP_PIPES;
-    const uint32_t aw128 = iris_align_up(w, 128u);
-    const uint32_t ah128 = iris_align_up(h, 128u);
-    const uint32_t fe_top_data = aw128 * 20u + (aw128 / 2u) * 24u;
-    const uint32_t fe_top_ctrl = 10u * ((w + 63u) / 64u) * 16u;
-    const uint32_t blk_l = ah128 + (ah128 / 64u) * 16u;
-    const uint32_t blk_c8 = ah128 / 2u + (ah128 / 64u) * 8u;
-    const uint32_t blk_c12 = ah128 / 2u + (ah128 / 64u) * 12u;
-    const uint32_t fe_left_data = 32u * blk_l + 32u * blk_c8 + 24u * blk_l + 48u * blk_c12 +
-                                  24u * blk_l + 16u * blk_l + 32u * blk_c12;
-    const uint32_t fe_left_ctrl = 16u * (ah128 / 16u + ah128 / 64u) + 48u * (ah128 / 64u);
-    const uint32_t se_left_ctrl = iris_max_u32(((h + 15u) / 16u) * 16u,
-                                               iris_max_u32(((h + 31u) / 32u) * 16u, ((h + 63u) / 64u) * 16u));
-    const uint32_t se_top_ctrl = ((w + 7u) / 8u) * 16u;
-    const uint32_t pe_top_data = iris_max_u32(((w + 15u) / 16u) * 96u,
-                                              iris_max_u32(((w + 31u) / 32u) * 192u, ((w + 63u) / 64u) * 384u));
-    const uint32_t vsp_top = iris_max_u32(((w + 63u) / 64u) * 1280u, ((w + 127u) / 128u) * 2304u);
-    const uint32_t recon = (iris_align_up(h, 8u) / 2u) * 64u;
-    const uint32_t qp = iris_div_up(w, 64u) * iris_div_up(h, 64u) * 128u;
-    const uint32_t size =
-        iris_align_up(fe_top_data, 256u) +
-        iris_align_up(fe_top_ctrl, 256u) +
-        iris_align_up(fe_left_data, 256u) * pipes +
-        iris_align_up(fe_left_ctrl, 256u) * pipes +
-        iris_align_up(se_left_ctrl, 256u) * pipes +
-        iris_align_up(se_top_ctrl, 256u) +
-        iris_align_up(pe_top_data, 256u) +
-        iris_align_up(vsp_top, 256u) +
-        iris_align_up(recon, 256u) * 2u +
-        iris_align_up(qp, 256u);
-    const uint32_t opb8 = 256u * ((iris_align_up(h, 8u) + 7u) / 8u) +
-                          256u * ((iris_align_up(h, 16u) + 15u) / 16u);
-    const uint32_t opb10 = 256u * ((iris_align_up(h, 4u) + 3u) / 4u) +
-                           256u * ((iris_align_up(h, 8u) + 7u) / 8u);
-    const uint32_t opb = iris_max_u32(opb8, opb10);
-    const uint32_t fg = ((1920u * 1088u) / 256u) * 128u;
-    return iris_align_up(size + opb + vpss_lb + fg, 256u);
 }
 
 void nezha_iris_vpu40_buf_sizes_ex(uint32_t hfi_codec, uint32_t width, uint32_t height,
@@ -759,7 +799,9 @@ void nezha_iris_vpu40_buf_sizes_ex(uint32_t hfi_codec, uint32_t width, uint32_t 
     } else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9) {
         out->comv = 0u; /* VP9 stores COMV inside PERSIST on VPU4x */
     } else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
-        out->comv = drap_enabled ? 0u : iris_comv_av1d(width, height, fw_min_count);
+        const uint32_t av1_comv_cnt = (width > 4096u || height > 2176u)
+            ? (fw_min_count + 3u) : (fw_min_count + 7u);
+        out->comv = drap_enabled ? 0u : iris_comv_av1d_iris4(width, height, av1_comv_cnt);
     } else {
         const uint32_t mbw = iris_div_up(width, 16u);
         const uint32_t mbh = iris_div_up(height, 16u);
@@ -793,50 +835,20 @@ void nezha_iris_vpu40_buf_sizes_ex(uint32_t hfi_codec, uint32_t width, uint32_t 
             iris_align_up(bse, 256u) + iris_align_up(vpp, 256u) + 32u * 2048u, 256u);
     }
 
-    /* LINE (exact iris_vpu4x_dec_line_size with OPB split-mode enabled & num_vpp_pipes = 2) */
-    const uint32_t topY = iris_max_u32(
-        iris_align_up((iris_align_up(width, 32u) / 32u) * 256u, 256u) + 31u * 256u,
-        32u * iris_align_up(height, 8u));
-    const uint32_t llb = iris_align_up((iris_align_up(height, 8u) / 2u) * 64u, 32u);
-    const uint32_t vpss_lb = 2u * topY + 2u * llb;
+    /* LINE (exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_LINE_*_IRIS4 LUTs, pipes=2) */
     if (hfi_codec == IRIS_HFI_CODEC_DEC_HEVC) {
-        const uint32_t seL = iris_max_u32(
-            ((height + 15u) / 8u) * 16u,
-            iris_max_u32(((height + 31u) / 8u) * 16u, ((height + 63u) / 8u) * 16u));
-        const uint32_t w64 = iris_align_up(width, 64u);
-        const uint32_t h64 = iris_align_up(height, 64u);
-        out->line = iris_align_up(
-            iris_align_up(640u * (w64 + 8u) * 2u, 256u) +
-            iris_align_up(64u * (w64 / 16u), 256u) +
-            iris_align_up(64u * (h64 / 16u), 256u) * pipes +
-            iris_align_up(seL, 256u) * pipes +
-            iris_align_up(128u * ((width + 15u) >> 4), 256u) +
-            iris_align_up(384u * (aw16 / 16u), 256u) +
-            iris_align_up(((width + 63u) >> 6) * 128u, 256u) +
-            iris_align_up(32u * iris_align_up(height, 16u), 256u) * 2u +
-            iris_align_up(iris_div_up(width, 64u) * iris_div_up(height, 64u) * 128u, 256u) +
-            vpss_lb, 256u);
+        out->line = iris_line_h265d_iris4(width, height);
     } else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9) {
-        out->line = iris_line_vp9d_vpu4x(width, height, 1);
+        out->line = iris_line_vp9d_iris4(width, height, 1);
     } else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1) {
-        out->line = iris_line_av1d(width, height, vpss_lb);
+        out->line = iris_line_av1d_iris4(width, height, 1);
     } else {
-        out->line = iris_align_up(
-            iris_align_up(640u * aw16 * 3u, 256u) +
-            iris_align_up(64u * iris_div_up(width, 16u), 256u) +
-            iris_align_up(64u * iris_div_up(height, 16u), 256u) * pipes +
-            iris_align_up(16u * iris_div_up(width, 16u), 256u) +
-            iris_align_up(16u * iris_div_up(height, 16u), 256u) * pipes +
-            iris_align_up(384u * iris_div_up(width, 16u), 256u) +
-            iris_align_up(iris_div_up(width, 16u) << 7, 256u) +
-            iris_align_up(32u * ah16, 256u) * 2u +
-            iris_align_up(iris_div_up(width, 64u) * iris_div_up(height, 64u) * 128u, 256u) +
-            vpss_lb, 256u);
+        out->line = iris_line_h264d_iris4(width, height);
     }
 
-    /* PERSIST (exact iris_vpu4x_dec_persist_size) */
+    /* PERSIST (exact Xiaomi SM8850 hfi_buffer_iris4.h HFI_BUFFER_PERSIST_*) */
     if (hfi_codec == IRIS_HFI_CODEC_DEC_AVC)
-        out->persist = 397568u;
+        out->persist = iris_persist_h264d_iris4(0u);
     else if (hfi_codec == IRIS_HFI_CODEC_DEC_VP9)
         out->persist = iris_persist_vp9d_vpu4x();
     else if (hfi_codec == IRIS_HFI_CODEC_DEC_AV1)
