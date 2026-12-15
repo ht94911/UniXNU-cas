@@ -49,6 +49,27 @@ struct OpaqueVTPixelRotationSession;
 + (CGSize)maxUpscale {return up_limit;}
 + (CGSize)maxDownscale {return down_limit;}
 @end
+static int lossy_setter_value;
+static unsigned lossy_setter_calls;
+static unsigned int lossy_movie_pixel_format;
+@interface TestLossyTarget : NSObject
++ (int)previewMaxLossyCompressionLevel;
++ (int)stillImageMaxLossyCompressionLevel;
++ (int)videoDataMaxLossyCompressionLevel;
++ (int)movieFileMaxLossyCompressionLevelForPixelFormat:(unsigned int)fmt;
+- (void)setMaxLossyCompressionLevel:(int)level;
+- (void)setMaxOutputLossyCompressionLevel:(int)level;
+- (void)setMaxInputLossyCompressionLevel:(int)level;
+@end
+@implementation TestLossyTarget
++ (int)previewMaxLossyCompressionLevel {return 1;}
++ (int)stillImageMaxLossyCompressionLevel {return 1;}
++ (int)videoDataMaxLossyCompressionLevel {return 1;}
++ (int)movieFileMaxLossyCompressionLevelForPixelFormat:(unsigned int)fmt {lossy_movie_pixel_format=fmt;return 3;}
+- (void)setMaxLossyCompressionLevel:(int)level {++lossy_setter_calls;lossy_setter_value=level;}
+- (void)setMaxOutputLossyCompressionLevel:(int)level {++lossy_setter_calls;lossy_setter_value=level;}
+- (void)setMaxInputLossyCompressionLevel:(int)level {++lossy_setter_calls;lossy_setter_value=level;}
+@end
 @interface TestRenderer : NSObject
 + (bool)supportsAcceleratedBorderFill;
 - (id)initWithIntermediateBufferPool:(id)pool fractionalSourceRectEnabled:(bool)fractional compressedFormatEnabled:(bool)compressed;
@@ -552,5 +573,62 @@ int main(void) {@autoreleasepool {
  [out release];
  [stage release];
  CFRelease(source);CFRelease(destination);[renderer release];
+ /* Lossy-compression guard: clamp to 0 when FigM2MController has no usable
+  * native scaler limits, and forward original values unchanged when available. */
+ {
+   Class lt=[TestLossyTarget class];
+   TestLossyTarget *obj=[TestLossyTarget new];
+   original_preview_max_lossy=method_getImplementation(class_getClassMethod(lt,@selector(previewMaxLossyCompressionLevel)));
+   original_still_max_lossy=method_getImplementation(class_getClassMethod(lt,@selector(stillImageMaxLossyCompressionLevel)));
+   original_video_data_max_lossy=method_getImplementation(class_getClassMethod(lt,@selector(videoDataMaxLossyCompressionLevel)));
+   original_movie_file_max_lossy=method_getImplementation(class_getClassMethod(lt,@selector(movieFileMaxLossyCompressionLevelForPixelFormat:)));
+   original_sink_set_max_lossy=method_getImplementation(class_getInstanceMethod(lt,@selector(setMaxLossyCompressionLevel:)));
+   original_transfer_set_max_lossy=original_sink_set_max_lossy;
+   original_transfer_set_output_lossy=method_getImplementation(class_getInstanceMethod(lt,@selector(setMaxOutputLossyCompressionLevel:)));
+   original_transfer_set_input_lossy=method_getImplementation(class_getInstanceMethod(lt,@selector(setMaxInputLossyCompressionLevel:)));
+   original_stitcher_set_max_lossy=original_sink_set_max_lossy;
+
+   up_limit=CGSizeZero;down_limit=CGSizeZero;
+   assert(preview_max_lossy_level((id)lt,@selector(previewMaxLossyCompressionLevel))==0);
+   assert(still_max_lossy_level((id)lt,@selector(stillImageMaxLossyCompressionLevel))==0);
+   assert(video_data_max_lossy_level((id)lt,@selector(videoDataMaxLossyCompressionLevel))==0);
+   lossy_movie_pixel_format=0;
+   assert(movie_file_max_lossy_level((id)lt,@selector(movieFileMaxLossyCompressionLevelForPixelFormat:),0x34323066u)==0);
+   assert(lossy_movie_pixel_format==0x34323066u);
+   lossy_setter_calls=0;lossy_setter_value=-1;
+   sink_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),1);
+   assert(lossy_setter_calls==1&&lossy_setter_value==0);
+   lossy_setter_value=-1;
+   transfer_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),2);
+   assert(lossy_setter_calls==2&&lossy_setter_value==0);
+   lossy_setter_value=-1;
+   transfer_set_output_lossy_level(obj,@selector(setMaxOutputLossyCompressionLevel:),1);
+   assert(lossy_setter_calls==3&&lossy_setter_value==0);
+   lossy_setter_value=-1;
+   transfer_set_input_lossy_level(obj,@selector(setMaxInputLossyCompressionLevel:),1);
+   assert(lossy_setter_calls==4&&lossy_setter_value==0);
+   lossy_setter_value=-1;
+   stitcher_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),3);
+   assert(lossy_setter_calls==5&&lossy_setter_value==0);
+
+   up_limit=CGSizeMake(4,4);down_limit=CGSizeMake(4,4);
+   assert(preview_max_lossy_level((id)lt,@selector(previewMaxLossyCompressionLevel))==1);
+   assert(still_max_lossy_level((id)lt,@selector(stillImageMaxLossyCompressionLevel))==1);
+   assert(video_data_max_lossy_level((id)lt,@selector(videoDataMaxLossyCompressionLevel))==1);
+   lossy_movie_pixel_format=0;
+   assert(movie_file_max_lossy_level((id)lt,@selector(movieFileMaxLossyCompressionLevelForPixelFormat:),0x34323076u)==3);
+   assert(lossy_movie_pixel_format==0x34323076u);
+   sink_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),1);
+   assert(lossy_setter_calls==6&&lossy_setter_value==1);
+   transfer_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),2);
+   assert(lossy_setter_calls==7&&lossy_setter_value==2);
+   transfer_set_output_lossy_level(obj,@selector(setMaxOutputLossyCompressionLevel:),1);
+   assert(lossy_setter_calls==8&&lossy_setter_value==1);
+   transfer_set_input_lossy_level(obj,@selector(setMaxInputLossyCompressionLevel:),2);
+   assert(lossy_setter_calls==9&&lossy_setter_value==2);
+   stitcher_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),3);
+   assert(lossy_setter_calls==10&&lossy_setter_value==3);
+   [obj release];
+ }
  [pool release];printf("PASS %u production renderer forwarding cases: original results, pool, flags, capabilities and exact CGRect arguments\n",cases);
 }}

@@ -30,11 +30,17 @@ static IMP original_preview_stitcher;
 static IMP original_node_output;
 static IMP original_pool_pixel,original_dropped_output;
 static IMP original_drop_reason,original_drop_pts;
+static IMP original_preview_max_lossy,original_still_max_lossy;
+static IMP original_video_data_max_lossy,original_movie_file_max_lossy;
+static IMP original_sink_set_max_lossy,original_transfer_set_max_lossy;
+static IMP original_transfer_set_output_lossy,original_transfer_set_input_lossy;
+static IMP original_stitcher_set_max_lossy;
 static bool capture_seen,installed,preview_sink_installed,input_rect_installed;
 static bool pixel_transfer_node_installed;
 static bool preview_stitcher_installed;
 static bool node_output_installed;
 static bool pool_observer_installed,drop_observer_installed;
+static bool lossy_guard_installed;
 static Class pixel_transfer_node_class;
 static Class preview_sink_class,preview_stitcher_class;
 static Class camera_source_class;
@@ -473,6 +479,105 @@ static id initialize_renderer(id self,SEL selector,id pool,bool fractional,bool 
             (unsigned)(pool!=NULL),(unsigned)fractional,(unsigned)compressed,(unsigned)selected);
     return ((id (*)(id,SEL,id,bool,bool))original_initializer)(self,selector,pool,fractional,selected);
 }
+/* Without Apple M2M hardware compression, CoreVideo rejects Apple lossy-compressed
+ * IOSurface formats such as '|8f0' (0x7c386630) with -6680 (kCVReturnInvalidPixelFormat),
+ * causing third-party AVCaptureVideoPreviewLayer clients (e.g. WeChat QR) to drop every
+ * preview frame with PixelTransferFailure. Clamp maxLossyCompressionLevel to 0 both at
+ * FigCaptureCameraParameters and at the preview/transfer/stitcher node setters when no
+ * native M2M scaler is available. */
+static int clamp_lossy_query(const char *tag,id self,SEL selector,IMP original)
+{
+    const int value=((int (*)(id,SEL))original)(self,selector);
+    const bool available=scaler_available(objc_getClass("FigM2MController"));
+    const int selected=available ? value : 0;
+    static unsigned reports;
+    if (selected!=value && __atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16)
+        fprintf(stderr,"nezha-camera: lossy-guard %s original=%d selected=%d native_scaler=%u\n",
+            tag,value,selected,(unsigned)available);
+    return selected;
+}
+static int preview_max_lossy_level(id self,SEL selector)
+{ return clamp_lossy_query("previewMaxLossy",self,selector,original_preview_max_lossy); }
+static int still_max_lossy_level(id self,SEL selector)
+{ return clamp_lossy_query("stillMaxLossy",self,selector,original_still_max_lossy); }
+static int video_data_max_lossy_level(id self,SEL selector)
+{ return clamp_lossy_query("videoDataMaxLossy",self,selector,original_video_data_max_lossy); }
+static int movie_file_max_lossy_level(id self,SEL selector,unsigned int pixel_format)
+{
+    const int value=((int (*)(id,SEL,unsigned int))original_movie_file_max_lossy)(self,selector,pixel_format);
+    const bool available=scaler_available(objc_getClass("FigM2MController"));
+    const int selected=available ? value : 0;
+    static unsigned reports;
+    if (selected!=value && __atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16)
+        fprintf(stderr,"nezha-camera: lossy-guard movieFileMaxLossy fmt=0x%08x original=%d selected=%d native_scaler=%u\n",
+            pixel_format,value,selected,(unsigned)available);
+    return selected;
+}
+static void clamp_lossy_setter(const char *tag,id self,SEL selector,int level,IMP original)
+{
+    const bool available=scaler_available(objc_getClass("FigM2MController"));
+    const int selected=available ? level : 0;
+    static unsigned reports;
+    if (selected!=level && __atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16)
+        fprintf(stderr,"nezha-camera: lossy-guard %s requested=%d selected=%d native_scaler=%u\n",
+            tag,level,selected,(unsigned)available);
+    ((void (*)(id,SEL,int))original)(self,selector,selected);
+}
+static void sink_set_max_lossy_level(id self,SEL selector,int level)
+{ clamp_lossy_setter("sink.setMaxLossy",self,selector,level,original_sink_set_max_lossy); }
+static void transfer_set_max_lossy_level(id self,SEL selector,int level)
+{ clamp_lossy_setter("transfer.setMaxLossy",self,selector,level,original_transfer_set_max_lossy); }
+static void transfer_set_output_lossy_level(id self,SEL selector,int level)
+{ clamp_lossy_setter("transfer.setMaxOutputLossy",self,selector,level,original_transfer_set_output_lossy); }
+static void transfer_set_input_lossy_level(id self,SEL selector,int level)
+{ clamp_lossy_setter("transfer.setMaxInputLossy",self,selector,level,original_transfer_set_input_lossy); }
+static void stitcher_set_max_lossy_level(id self,SEL selector,int level)
+{ clamp_lossy_setter("stitcher.setMaxLossy",self,selector,level,original_stitcher_set_max_lossy); }
+static bool hook_exact_method(Class type,bool is_class,const char *name,const char *encoding,
+    uint64_t expected_va,IMP replacement,IMP *saved)
+{
+    if (!type || *saved) return false;
+    SEL sel=sel_registerName(name);
+    Method method=is_class ? class_getClassMethod(type,sel) : class_getInstanceMethod(type,sel);
+    IMP original=method ? method_getImplementation(method) : NULL;
+    if (!original || strcmp(method_getTypeEncoding(method),encoding) ||
+        (uintptr_t)ptrauth_strip(original,ptrauth_key_function_pointer)!=(uintptr_t)(expected_va+capture_slide))
+        return false;
+    *saved=original;
+    method_setImplementation(method,replacement);
+    return true;
+}
+static void install_lossy_compression_guard(void)
+{
+    if (lossy_guard_installed) return;
+    unsigned count=0;
+    Class params=objc_getClass("FigCaptureCameraParameters");
+    count+=(unsigned)hook_exact_method(params,true,"previewMaxLossyCompressionLevel","i16@0:8",
+        0x1b045bf64ULL,(IMP)preview_max_lossy_level,&original_preview_max_lossy);
+    count+=(unsigned)hook_exact_method(params,true,"stillImageMaxLossyCompressionLevel","i16@0:8",
+        0x1b0457820ULL,(IMP)still_max_lossy_level,&original_still_max_lossy);
+    count+=(unsigned)hook_exact_method(params,true,"videoDataMaxLossyCompressionLevel","i16@0:8",
+        0x1b045bfe0ULL,(IMP)video_data_max_lossy_level,&original_video_data_max_lossy);
+    count+=(unsigned)hook_exact_method(params,true,"movieFileMaxLossyCompressionLevelForPixelFormat:","i20@0:8I16",
+        0x1b045c00cULL,(IMP)movie_file_max_lossy_level,&original_movie_file_max_lossy);
+    Class sink=objc_getClass("BWImageQueueSinkNode");
+    count+=(unsigned)hook_exact_method(sink,false,"setMaxLossyCompressionLevel:","v20@0:8i16",
+        0x1b04d7090ULL,(IMP)sink_set_max_lossy_level,&original_sink_set_max_lossy);
+    Class transfer=objc_getClass("BWPixelTransferNode");
+    count+=(unsigned)hook_exact_method(transfer,false,"setMaxLossyCompressionLevel:","v20@0:8i16",
+        0x1b070ae0cULL,(IMP)transfer_set_max_lossy_level,&original_transfer_set_max_lossy);
+    count+=(unsigned)hook_exact_method(transfer,false,"setMaxOutputLossyCompressionLevel:","v20@0:8i16",
+        0x1b04bc3acULL,(IMP)transfer_set_output_lossy_level,&original_transfer_set_output_lossy);
+    count+=(unsigned)hook_exact_method(transfer,false,"setMaxInputLossyCompressionLevel:","v20@0:8i16",
+        0x1b04bc220ULL,(IMP)transfer_set_input_lossy_level,&original_transfer_set_input_lossy);
+    Class stitcher=objc_getClass("BWPreviewStitcherNode");
+    count+=(unsigned)hook_exact_method(stitcher,false,"setMaxLossyCompressionLevel:","v20@0:8i16",
+        0x1b04baf94ULL,(IMP)stitcher_set_max_lossy_level,&original_stitcher_set_max_lossy);
+    if (count) {
+        lossy_guard_installed=true;
+        fprintf(stderr,"nezha-camera: lossy compression guard installed hooks=%u/9\n",count);
+    }
+}
 /* The provider has already performed the sole implemented 1x RAW crop
  * into this graph buffer. An empty upstream rectangle cannot describe
  * any pixels in that completed output. Keep this repair scoped to the
@@ -780,6 +885,7 @@ bool nezha_camera_renderer_install(const struct mach_header *header,intptr_t sli
     install_input_rect();
     install_pixel_transfer_node();
     install_transfer_outputs();
+    install_lossy_compression_guard();
     if (installed) return true;
     Class type=objc_getClass("BWPixelBufferTransferRenderer");
     Method support=type ? class_getClassMethod(type,sel_registerName("supportsAcceleratedBorderFill")):NULL;
