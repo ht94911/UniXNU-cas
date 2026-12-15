@@ -31,7 +31,7 @@
 #include "NezhaIrisVpu4Hfi.h"
 
 extern "C" {
-void proc_selfname(void *buf, int size);
+void proc_selfname(char *buf, int size);
 OSObject *native_legacy_surface_lookup(OSObject *root, uint32_t surfaceID, task_t task);
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surf);
 uint32_t native_legacy_surface_planes(OSObject *surf);

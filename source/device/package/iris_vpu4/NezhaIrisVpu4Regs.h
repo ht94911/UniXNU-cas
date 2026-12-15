@@ -9,6 +9,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Physical MMIO bases on SM8850 */
 #define NEZHA_IRIS_VPU_PHYS             0x02000000ULL
 #define NEZHA_IRIS_VPU_SIZE             0x000F0000ULL

@@ -447,7 +447,6 @@ static int irisAllocIntBuf(IrisCtx *c, uint32_t bytes, IrisDmaBuf *out, bool nee
             rem -= cb;
         }
         if (mapOk) {
-            const uint64_t relPage = (iova - NEZHA_IRIS_DYN_IOVA_BASE) >> 12;
             nezha_iris_smmu_clean_ptes(iova, numPages);
             nezha_iris_smmu_sync_tlb();
         }
@@ -895,6 +894,33 @@ struct NezhaIrisDecSession {
 
 namespace {
 
+static void drainDebugQueue(IrisCtx *c, bool logAll)
+{
+    if (!c) return;
+    uint8_t dbgBuf[512];
+    for (unsigned n = 0; n < 16u; ++n) {
+        int got = nezha_iris_hfi_queue_pop(&c->hfi, IRIS_HFI_Q_DBG, dbgBuf, sizeof(dbgBuf));
+        if (got <= (int)sizeof(IrisHfiDebugHeader)) break;
+        IrisHfiDebugHeader hdr;
+        memcpy(&hdr, dbgBuf, sizeof(hdr));
+        const uint32_t msgLen = (uint32_t)got - (uint32_t)sizeof(IrisHfiDebugHeader);
+        if (msgLen == 0u) continue;
+        const bool isErr = (hdr.debug_level & 0x3u) != 0u;
+        if ((logAll || isErr) && c->dbgLogCount < 64u) {
+            char line[256];
+            uint32_t copyLen = msgLen < (sizeof(line) - 1u) ? msgLen : (sizeof(line) - 1u);
+            memcpy(line, dbgBuf + sizeof(IrisHfiDebugHeader), copyLen);
+            line[copyLen] = '\0';
+            while (copyLen > 0u && (line[copyLen - 1u] == '\n' || line[copyLen - 1u] == '\r'))
+                line[--copyLen] = '\0';
+            if (copyLen > 0u) {
+                c->dbgLogCount++;
+                printf("NEZHA IRIS VPU4 FW[lvl=%#x]: %s\n", hdr.debug_level, line);
+            }
+        }
+    }
+}
+
 static void irisDumpHwState(IrisCtx *c, const char *tag)
 {
     if (!c) return;
@@ -907,8 +933,7 @@ static void irisDumpHwState(IrisCtx *c, const char *tag)
     uint32_t cbFsr = nezha_iris_smmu_fault_status(&cbFar);
     char sfr[128] = {};
     nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
-    printf("NEZHA IRIS VPU4: DUMP[%s] ctrl=%#x intr=%#x mask=%#x tz=%#x irqs=%u fsr=%#x far=%#llx sfr='%s'
-",
+    printf("NEZHA IRIS VPU4: DUMP[%s] ctrl=%#x intr=%#x mask=%#x tz=%#x irqs=%u fsr=%#x far=%#llx sfr='%s'\n",
            tag ? tag : "?", ctrl, intrSt, intrMask, tzCpu, c->irqCount, cbFsr, (unsigned long long)cbFar, sfr);
 }
 
@@ -2269,13 +2294,16 @@ extern "C" void nezha_iris_core_get_info(struct nezha_iris_info *out)
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->abi_version = NEZHA_IRIS_ABI_VERSION;
-    out->vpu_gen = 40u;
+    out->codecs_mask = NEZHA_IRIS_CODEC_MASK_AVC | NEZHA_IRIS_CODEC_MASK_HEVC |
+                       NEZHA_IRIS_CODEC_MASK_VP9 | NEZHA_IRIS_CODEC_MASK_AV1;
+    out->max_width = 3840u;
+    out->max_height = 2160u;
     IrisCtx *c = __atomic_load_n(&gIrisCtx, __ATOMIC_ACQUIRE);
     if ((uintptr_t)c > 1u) {
         out->boot_stage = c->bootStage;
         out->boot_error = c->bootError;
         out->ready = __atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) ? 1u : 0u;
-        out->codec_mask = NEZHA_IRIS_CODEC_MASK_ALL;
+        out->irq_count = c->irqCount;
         strlcpy(out->fw_version, c->fwVersion, sizeof(out->fw_version));
     }
 }
