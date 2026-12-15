@@ -3768,6 +3768,7 @@ static int selftestAllocOut(void *ctx, uint64_t /*hint_frame_id*/, NezhaIrisOutp
 }
 
 static void selftestDiscardOut(void *, const uint8_t *, uint32_t, void **) {}
+static void selftestDrainDone(void *, uint64_t, int32_t) {}
 static void selftestEmitFrame(void *ctx, uint64_t, const uint8_t *, int32_t, uint32_t, void *)
 {
     auto *st = static_cast<SelftestDecState *>(ctx);
@@ -3828,6 +3829,7 @@ static bool runOneDecodeSelftest(IrisCtx *c, const char *tag, uint32_t fourcc,
     cbs.alloc_output = selftestAllocOut;
     cbs.discard_outputs = selftestDiscardOut;
     cbs.emit_frame = selftestEmitFrame;
+    cbs.drain_done = selftestDrainDone;
 
     NezhaIrisDecSession *s = nullptr;
     int rc = nezha_iris_dec_open(fourcc, 128u, 128u, annex, hdrLen, 4u, &cbs, &st, &s);
@@ -3851,6 +3853,7 @@ static bool runOneDecodeSelftest(IrisCtx *c, const char *tag, uint32_t fourcc,
     uint32_t infoFlags = 0u;
     rc = nezha_iris_dec_decode(s, 1ULL, 1u /* async */, avccBuf, sliceLen + 4u, &infoFlags);
     if (rc == 0) {
+        (void)nezha_iris_dec_drain(s, 1ULL);
         const uint64_t dl = nowUs() + 2500000ULL;
         IOLockLock(st.lock);
         while (!st.gotFrame && !s->failed && nowUs() < dl) {
@@ -3950,8 +3953,6 @@ static bool runOneEncodeSelftest(IrisCtx *c)
     return ok;
 }
 
-} /* namespace */
-
 static void irisBootSelftestThread(void *param, wait_result_t)
 {
     IrisCtx *c = static_cast<IrisCtx *>(param);
@@ -3979,3 +3980,5 @@ static void irisBootSelftestThread(void *param, wait_result_t)
     printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/4 avc=%u hevc=%u enc=%u pm_hevc=%u\n",
            passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, encOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
 }
+
+} /* namespace */
