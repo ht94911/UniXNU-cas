@@ -4581,6 +4581,89 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+@interface NMV2MockBitcodeInternalFn : NSObject
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic) MTLFunctionType functionType;
+@property (nonatomic, strong) NSData *bitcodeDataInternal;
+@end
+@implementation NMV2MockBitcodeInternalFn
+@end
+
+static void test_r16_gles_swizzle_key_yinvert_and_bitcode_internal(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Default texture swizzleKey must be identity RGBA (0x05040302), never 0.
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                      width:32
+                                                                                     height:32
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> tDefault = [dev newTextureWithDescriptor:td];
+        assert(tDefault != nil);
+        SEL swizKeySel = sel_registerName("swizzleKey");
+        assert([tDefault respondsToSelector:swizKeySel]);
+        const uint32_t defKey = ((uint32_t (*)(id, SEL))objc_msgSend)(tDefault, swizKeySel);
+        assert(defKey == 0x05040302u);
+
+        // 2. Private swizzleKey on MTLTextureDescriptor (GL_LUMINANCE = RRR1 = 0x01020202)
+        //    must propagate to tex.swizzle and tex.swizzleKey.
+        SEL setSwizKeySel = sel_registerName("setSwizzleKey:");
+        if ([td respondsToSelector:setSwizKeySel]) {
+            ((void (*)(id, SEL, uint32_t))objc_msgSend)(td, setSwizKeySel, 0x01020202u);
+            id<MTLTexture> tLum = [dev newTextureWithDescriptor:td];
+            assert(tLum != nil);
+            const uint32_t lumKey = ((uint32_t (*)(id, SEL))objc_msgSend)(tLum, swizKeySel);
+            assert(lumKey == 0x01020202u);
+            MTLTextureSwizzleChannels sw = tLum.swizzle;
+            assert(sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleRed &&
+                   sw.blue == MTLTextureSwizzleRed && sw.alpha == MTLTextureSwizzleOne);
+        }
+
+        // 3. _nmV2WrapAppleFunction must extract GLESIR from bitcodeDataInternal (iOS 27).
+        const uint32_t glesKind3[7] = { 3u, 0u, 0u, 0u, 0u, 0u, 0u };
+        NMV2MockBitcodeInternalFn *mockFn = [[NMV2MockBitcodeInternalFn alloc] init];
+        mockFn.name = @"#main";
+        mockFn.functionType = MTLFunctionTypeFragment;
+        mockFn.bitcodeDataInternal = [NSData dataWithBytes:glesKind3 length:sizeof(glesKind3)];
+        SEL wrapSel = sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:");
+        assert([dev respondsToSelector:wrapSel]);
+        id<MTLFunction> wrapped = ((id<MTLFunction> (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
+            dev, wrapSel, mockFn, MTLFunctionTypeFragment, "newFunctionWithGLESIR:");
+        assert(wrapped != nil);
+        assert([wrapped.name isEqualToString:@"#main"]);
+        assert(wrapped.functionType == MTLFunctionTypeFragment);
+
+        // 4. colorAttachment.yInvert must mirror viewport & scissor about renderHeight cleanly.
+        MTLTextureDescriptor *rtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:64
+                                                                                         height:64
+                                                                                      mipmapped:NO];
+        rtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:rtDesc];
+        assert(rt != nil);
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        SEL setYInvSel = sel_registerName("setYInvert:");
+        if ([rpd.colorAttachments[0] respondsToSelector:setYInvSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(rpd.colorAttachments[0], setYInvSel, YES);
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+        [enc setViewport:(MTLViewport){ 0.0, 10.0, 64.0, 40.0, 0.0, 1.0 }];
+        [enc setScissorRect:(MTLScissorRect){ 4, 8, 20, 12 }];
+        ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("_flushViewportsAndScissors"));
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+        printf("PASS: test_r16_gles_swizzle_key_yinvert_and_bitcode_internal\n");
+    }
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4636,6 +4719,7 @@ int main() {
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+        NMV2_RUN_TEST(test_r16_gles_swizzle_key_yinvert_and_bitcode_internal, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

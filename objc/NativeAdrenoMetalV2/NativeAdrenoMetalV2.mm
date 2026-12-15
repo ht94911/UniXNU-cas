@@ -1029,6 +1029,34 @@ static inline void nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannels ch
     out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
 }
 
+static inline MTLTextureSwizzleChannels nm_v2_desc_effective_swizzle(MTLTextureDescriptor *desc) {
+    if (!desc) return MTLTextureSwizzleChannelsDefault;
+    const MTLTextureSwizzleChannels pub = desc.swizzle;
+    const BOOL pubIsIdentity =
+        (pub.red == MTLTextureSwizzleRed && pub.green == MTLTextureSwizzleGreen &&
+         pub.blue == MTLTextureSwizzleBlue && pub.alpha == MTLTextureSwizzleAlpha);
+    if (!pubIsIdentity) {
+        return pub;
+    }
+    SEL swizKeySel = sel_registerName("swizzleKey");
+    if ([desc respondsToSelector:swizKeySel]) {
+        const uint32_t key = ((uint32_t (*)(id, SEL))objc_msgSend)(desc, swizKeySel);
+        if (key != 0u) {
+            const uint8_t r = (uint8_t)(key & 0xFFu);
+            const uint8_t g = (uint8_t)((key >> 8) & 0xFFu);
+            const uint8_t b = (uint8_t)((key >> 16) & 0xFFu);
+            const uint8_t a = (uint8_t)((key >> 24) & 0xFFu);
+            if (r <= MTLTextureSwizzleAlpha && g <= MTLTextureSwizzleAlpha &&
+                b <= MTLTextureSwizzleAlpha && a <= MTLTextureSwizzleAlpha) {
+                return MTLTextureSwizzleChannelsMake(
+                    (MTLTextureSwizzle)r, (MTLTextureSwizzle)g,
+                    (MTLTextureSwizzle)b, (MTLTextureSwizzle)a);
+            }
+        }
+    }
+    return pub;
+}
+
 static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
     if (!desc) return 1;
     const NSUInteger arr = desc.arrayLength ? desc.arrayLength : 1;
@@ -2117,15 +2145,29 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     });
     return sIsWs;
 }
+static inline BOOL nm_v2_is_webkit_gpu_proc(void) {
+    static BOOL sIsWk = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *prog = getprogname();
+        sIsWk = (prog != nullptr && strstr(prog, "WebKit.GPU") != nullptr);
+    });
+    return sIsWk;
+}
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
-    return 64ULL * 1024ULL * 1024ULL;
+    return nm_v2_is_webkit_gpu_proc()
+        ? (16ULL * 1024ULL * 1024ULL)
+        : (64ULL * 1024ULL * 1024ULL);
 }
 // Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
 // with 1.5s TTL so active Chrome/Minecraft staging and RT traffic stays warm without per-frame
 // BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
+// WebKit.GPU runs under a 300 MiB ActiveSoft jetsam limit on iOS 27, so bound its idle pools to 16 MiB.
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
-    return 64ULL * 1024ULL * 1024ULL;
+    return nm_v2_is_webkit_gpu_proc()
+        ? (16ULL * 1024ULL * 1024ULL)
+        : (64ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
@@ -11040,6 +11082,7 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _depthClipClamp;
     BOOL _depthBiasDirty;
     BOOL _passOpenGLModeEnabled;
+    BOOL _yInvert;
     BOOL _viewportTransformEnabled;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
@@ -11947,8 +11990,8 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
                 if (!cand) continue;
                 auto initFn = (void (*)(void))dlsym(cand, "oglCodeGenServiceInitialize");
                 auto gFn = (void *(*)(void *, const void *, size_t))dlsym(cand, "oglCodeGenServiceGenerateIR");
-                if (initFn && gFn) {
-                    initFn();
+                if (gFn) {
+                    if (initFn) initFn();
                     candGles = cand;
                     genGles = gFn;
                     break;
@@ -11978,6 +12021,57 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
             }
         }
 
+        // iOS / iPadOS direct fallback: libGLVMPlugin32023.dylib links GPUCompiler's libLLVM
+        // in the dyld shared cache, so dlsym on the plugin handle resolves both
+        // oglCodeGenServiceGenerateIR and LLVM-C symbols without needing macOS versioned paths.
+        if (!sApi.glesGen) {
+            static const char *kIosGlvmPaths[] = {
+                "/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin32023.dylib",
+                "/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib",
+                "/System/iOSSupport/System/Library/Frameworks/OpenGLES.framework/Libraries/libGLVMPlugin32023.dylib",
+            };
+            for (const char *glvmPath : kIosGlvmPaths) {
+                void *cand = dlopen(glvmPath, RTLD_NOW | RTLD_LOCAL);
+                if (!cand) continue;
+                auto initFn = (void (*)(void))dlsym(cand, "oglCodeGenServiceInitialize");
+                auto gFn = (void *(*)(void *, const void *, size_t))dlsym(cand, "oglCodeGenServiceGenerateIR");
+                if (!gFn) continue;
+                if (!sApi.llvmReady) {
+                    auto ctxC = (void *(*)(void))dlsym(cand, "LLVMContextCreate");
+                    auto wBC = (void *(*)(void *))dlsym(cand, "LLVMWriteBitcodeToMemoryBuffer");
+                    auto bStart = (const char *(*)(void *))dlsym(cand, "LLVMGetBufferStart");
+                    auto bSize = (size_t (*)(void *))dlsym(cand, "LLVMGetBufferSize");
+                    auto dMB = (void (*)(void *))dlsym(cand, "LLVMDisposeMemoryBuffer");
+                    auto dMod = (void (*)(void *))dlsym(cand, "LLVMDisposeModule");
+                    auto dCtx = (void (*)(void *))dlsym(cand, "LLVMContextDispose");
+                    if (!ctxC || !wBC || !bStart || !bSize || !dMB || !dMod || !dCtx) continue;
+                    sApi.llvmCtxCreate = ctxC;
+                    sApi.llvmWriteBC = wBC;
+                    sApi.llvmBufStart = bStart;
+                    sApi.llvmBufSize = bSize;
+                    sApi.llvmDispMB = dMB;
+                    sApi.llvmDispMod = dMod;
+                    sApi.llvmDispCtx = dCtx;
+                    sApi.llvmGetFirstFn = (void *(*)(void *))dlsym(cand, "LLVMGetFirstFunction");
+                    sApi.llvmGetNextFn = (void *(*)(void *))dlsym(cand, "LLVMGetNextFunction");
+                    sApi.llvmIsDecl = (int (*)(void *))dlsym(cand, "LLVMIsDeclaration");
+                    sApi.llvmGetName = (const char *(*)(void *))dlsym(cand, "LLVMGetValueName");
+                    sApi.llvmReady = YES;
+                    hLlvm = cand;
+                    matchedVer = "ios-glvm";
+                }
+                if (initFn) initFn();
+                hGles = cand;
+                sApi.glesGen = gFn;
+                break;
+            }
+        }
+
+        if (!sApi.llvmReady || (!sApi.gldGenPR && !sApi.glesGen)) {
+            nm_v2_oslog_err("GLIR codegen init incomplete: ready=%d ver=%s gldPR=%p gles=%p err=%s",
+                            (int)sApi.llvmReady, matchedVer.empty() ? "none" : matchedVer.c_str(),
+                            (void *)sApi.gldGenPR, (void *)sApi.glesGen, dlerror() ?: "none");
+        }
         nm_v2_diag_logf("GLIR codegen init ready=%d ver=%s llvm=%p gld=%p gldPR=%p glesLib=%p gles=%p",
                         (int)sApi.llvmReady, matchedVer.empty() ? "unversioned" : matchedVer.c_str(),
                         hLlvm, hGld, (void *)sApi.gldGenPR, hGles, (void *)sApi.glesGen);
@@ -12041,6 +12135,7 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
             validHeader = (glen >= 16u);
         } else if (kind == 3u) {
             // _glpGenerateLLVMIRModule header at gb+4 (24B): { int32 num_ops, c1, c2, c3, uint32 flags, reserved }.
+            // iOS OpenGL ES GLIR (bitcodeType == 3) may legitimately carry 0 in a table count.
             if (glen >= 28u) {
                 int32_t numOps = 0, c1 = 0, c2 = 0, c3 = 0;
                 memcpy(&numOps, gb + 4u, 4u);
@@ -12048,11 +12143,14 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
                 memcpy(&c2, gb + 12u, 4u);
                 memcpy(&c3, gb + 16u, 4u);
                 static constexpr int32_t kMaxGlCoreCount = 1 << 20;
+                const int32_t minCount = (bitcodeType == 3u) ? 0 : 1;
                 validHeader = (numOps >= 0 && numOps <= kMaxGlCoreCount &&
-                               c1 >= 1 && c1 <= kMaxGlCoreCount &&
-                               c2 >= 1 && c2 <= kMaxGlCoreCount &&
-                               c3 >= 1 && c3 <= kMaxGlCoreCount);
+                               c1 >= minCount && c1 <= kMaxGlCoreCount &&
+                               c2 >= minCount && c2 <= kMaxGlCoreCount &&
+                               c3 >= minCount && c3 <= kMaxGlCoreCount);
             }
+        } else if (bitcodeType == 3u && kind <= 16u) {
+            validHeader = (glen >= 4u);
         } else if (kind == 0x0b17c0deu) {
             validHeader = nm_v2_validate_llvm_bitcode(gb, glen);
         }
@@ -12713,7 +12811,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         tex->_bufShadowSlices = zOrLayers;
         tex->_bufShadowSrcSliceStride = sliceStride;
         tex->_bufShadowDstSliceStride = shadowSliceStride;
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
         nm_v2_sync_buffer_shadow_tex(tex);
         return tex;
     }
@@ -12748,7 +12846,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     tex->_nmPixelFormat = fmt;
     tex->_gpuReadOnly = _isGpuRo;
     tex->_isImmutableGpuRo = _isGpuRo;
-    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
     return tex;
 }
 - (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc
@@ -13054,7 +13152,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (NSUInteger)colorSpaceConversionMatrix { return 0; }
-- (uint32_t)swizzleKey { return 0; }
+- (uint32_t)swizzleKey {
+    const uint32_t r = (uint32_t)nm_v2_unmap_tex_swizzle(_swizzle[0], MTLTextureSwizzleRed);
+    const uint32_t g = (uint32_t)nm_v2_unmap_tex_swizzle(_swizzle[1], MTLTextureSwizzleGreen);
+    const uint32_t b = (uint32_t)nm_v2_unmap_tex_swizzle(_swizzle[2], MTLTextureSwizzleBlue);
+    const uint32_t a = (uint32_t)nm_v2_unmap_tex_swizzle(_swizzle[3], MTLTextureSwizzleAlpha);
+    return (r & 0xFFu) | ((g & 0xFFu) << 8) | ((b & 0xFFu) << 16) | ((a & 0xFFu) << 24);
+}
 - (NSInteger)writeAccessPattern { return 0; }
 - (IOSurfaceRef)_effectiveIoSurface {
     if (_iosurface) return _iosurface;
@@ -15286,7 +15390,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     tex->_nmPixelFormat = fmt;
     tex->_layout = layout;
     tex->_hwSampleCount = (uint32_t)sampleCount;
-    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
     if (!isDepthStencil && (layout == NM_LAYOUT_UBWC_4 || layout == NM_LAYOUT_TILED_6_3)) {
         static const BOOL sLogHeapUbwc = []() {
             const char *e = getenv("NATIVE_METAL_LOG_FAST_SYNC");
@@ -24233,12 +24337,29 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         } else {
             enc->_passOpenGLModeEnabled = NO;
         }
+        BOOL passYInvert = NO;
+        if (desc && derivedHeight > 0u) {
+            SEL yInvertSel = sel_registerName("yInvert");
+            for (NSUInteger ci = 0; ci < 8; ++ci) {
+                MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[ci];
+                if (!att || !att.texture) continue;
+                if ([att respondsToSelector:yInvertSel] &&
+                    ((BOOL (*)(id, SEL))objc_msgSend)(att, yInvertSel)) {
+                    passYInvert = YES;
+                    break;
+                }
+            }
+        }
+        enc->_yInvert = passYInvert;
     }
-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
+    // When pass-level openGLModeEnabled or yInvert is set, force emitting mirrored/GL dynamic state.
     if (enc->_passOpenGLModeEnabled) {
         enc->_viewportScissorDirty = YES;
         enc->_depthBiasDirty = YES;
     } else {
+        if (enc->_yInvert) {
+            enc->_viewportScissorDirty = YES;
+        }
         enc->_depthBiasDirty = NO;
     }
     enc->_pipelineStateDirty = NO;
@@ -28485,38 +28606,52 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 
-- (void)_flushViewportsAndScissors {
-    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
-    const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
-    const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
+static inline uint32_t nm_v2_fill_viewport_scissor_entries(
+    const NMV2RenderSlotTable *slots,
+    uint32_t viewportCount,
+    uint32_t scissorCount,
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    BOOL effectiveOpenGLMode,
+    BOOL yInvert,
+    NmV2ViewportScissorEntry entries[kNMV2MaxViewports]) {
+    const uint32_t vpCount = (viewportCount > 0u && viewportCount <= kNMV2MaxViewports) ? viewportCount : 1u;
+    const uint32_t scCount = (scissorCount > 0u && scissorCount <= kNMV2MaxViewports) ? scissorCount : 1u;
     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
-    NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
+    const BOOL doFlipY = (yInvert && renderHeight > 0u);
     for (uint32_t i = 0; i < count; ++i) {
-        const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
-        const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+        const MTLViewport &vp = slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+        const MTLScissorRect &sc = slots->scissors[(i < scCount) ? i : (scCount - 1u)];
         entries[i].origin_x = (float)vp.originX;
-        entries[i].origin_y = (float)vp.originY;
+        if (doFlipY && vp.width != 0.0 && vp.height != 0.0) {
+            entries[i].origin_y = (float)renderHeight - (float)vp.originY;
+            entries[i].height = -(float)vp.height;
+        } else {
+            entries[i].origin_y = (float)vp.originY;
+            entries[i].height = (float)vp.height;
+        }
         entries[i].width = (float)vp.width;
-        entries[i].height = (float)vp.height;
         entries[i].znear = (float)vp.znear;
         entries[i].zfar = (float)vp.zfar;
         uint64_t sx = (uint64_t)sc.x;
         uint64_t sy = (uint64_t)sc.y;
         uint64_t sw = (uint64_t)sc.width;
         uint64_t sh = (uint64_t)sc.height;
-        if (_renderWidth > 0u && _renderHeight > 0u) {
-            if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
+        if (renderWidth > 0u && renderHeight > 0u) {
+            if (sx >= (uint64_t)renderWidth || sy >= (uint64_t)renderHeight || sw == 0u || sh == 0u) {
                 sx = 0u;
                 sy = 0u;
                 sw = 0u;
                 sh = 0u;
             } else {
-                const uint64_t maxW = (uint64_t)_renderWidth - sx;
-                const uint64_t maxH = (uint64_t)_renderHeight - sy;
+                const uint64_t maxW = (uint64_t)renderWidth - sx;
+                const uint64_t maxH = (uint64_t)renderHeight - sy;
                 if (sw > maxW) sw = maxW;
                 if (sh > maxH) sh = maxH;
+                if (doFlipY) {
+                    sy = (uint64_t)renderHeight - (sy + sh);
+                }
             }
         }
         entries[i].scissor_x = (uint32_t)sx;
@@ -28526,6 +28661,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         entries[i].viewport_index = i;
         entries[i].flags = vpFlags;
     }
+    return count;
+}
+
+- (void)_flushViewportsAndScissors {
+    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
+    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+    NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
+    const uint32_t count = nm_v2_fill_viewport_scissor_entries(
+        _slots, _viewportCount, _scissorCount, _renderWidth, _renderHeight,
+        effectiveOpenGLMode, _yInvert, entries);
     if (![self _flushPendingIndexedDraws]) return;
     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
     if (rc != NM_V2_OK) {
@@ -29075,7 +29220,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_pipelineStateDirty) {
         pipeDesc = _pipeline->_descTemplate;
         pipeDesc.cull_mode = _cullMode;
-        pipeDesc.front_facing_cw = _frontFacingCw;
+        pipeDesc.front_facing_cw = _frontFacingCw ^ (_yInvert ? 1u : 0u);
         if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
         if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
         const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
@@ -29119,40 +29264,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     if (_viewportScissorDirty) {
-        const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
-        const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
-        const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
-        const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
-        for (uint32_t i = 0; i < count; ++i) {
-            const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
-            const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
-            vpEntries[i].origin_x = (float)vp.originX;
-            vpEntries[i].origin_y = (float)vp.originY;
-            vpEntries[i].width = (float)vp.width;
-            vpEntries[i].height = (float)vp.height;
-            vpEntries[i].znear = (float)vp.znear;
-            vpEntries[i].zfar = (float)vp.zfar;
-            uint64_t sx = (uint64_t)sc.x;
-            uint64_t sy = (uint64_t)sc.y;
-            uint64_t sw = (uint64_t)sc.width;
-            uint64_t sh = (uint64_t)sc.height;
-            if (_renderWidth > 0u && _renderHeight > 0u) {
-                if (sx >= (uint64_t)_renderWidth || sy >= (uint64_t)_renderHeight || sw == 0u || sh == 0u) {
-                    sx = 0u; sy = 0u; sw = 0u; sh = 0u;
-                } else {
-                    const uint64_t maxW = (uint64_t)_renderWidth - sx;
-                    const uint64_t maxH = (uint64_t)_renderHeight - sy;
-                    if (sw > maxW) sw = maxW;
-                    if (sh > maxH) sh = maxH;
-                }
-            }
-            vpEntries[i].scissor_x = (uint32_t)sx;
-            vpEntries[i].scissor_y = (uint32_t)sy;
-            vpEntries[i].scissor_w = (uint32_t)sw;
-            vpEntries[i].scissor_h = (uint32_t)sh;
-            vpEntries[i].viewport_index = i;
-            vpEntries[i].flags = vpFlags;
-        }
+        const uint32_t count = nm_v2_fill_viewport_scissor_entries(
+            _slots, _viewportCount, _scissorCount, _renderWidth, _renderHeight,
+            effectiveOpenGLMode, _yInvert, vpEntries);
         bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
         bnd.viewports = vpEntries;
         bnd.viewport_count = count;
@@ -30576,7 +30690,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _depthClipClamp = 0u;
     _viewportTransformEnabled = YES;
     _depthBiasDirty = YES;
-    if (_passOpenGLModeEnabled) {
+    if (_passOpenGLModeEnabled || _yInvert) {
         _viewportScissorDirty = YES;
     }
     _pipelineStateDirty = NO;
@@ -32461,7 +32575,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_nmPixelFormat = fmt;
         tex->_layout = NM_LAYOUT_LINEAR;
         tex->_hwSampleCount = (uint32_t)sampleCount;
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
         return tex;
     }
     const NSUInteger layers = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
@@ -32584,7 +32698,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_ownedPoolEpoch = poolEpoch;
                 tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
             }
-            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
             return tex;
         }
     }
@@ -32688,7 +32802,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             tex->_ownedPoolEpoch = poolEpoch;
             tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
         }
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
         return tex;
     }
 
@@ -32730,7 +32844,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_nmPixelFormat = fmt;
         tex->_layout = NM_LAYOUT_LINEAR;
         tex->_hwSampleCount = (uint32_t)sampleCount;
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
         return tex;
     }
 
@@ -32765,7 +32879,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_bufferOffset = 0;
                 tex->_nmPixelFormat = fmt;
                 tex->_layout = NM_LAYOUT_TILED_6_3;
-                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
                 return tex;
             }
         }
@@ -32870,7 +32984,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_nmPixelFormat = fmt;
                 tex->_layout = NM_LAYOUT_LINEAR;
                 tex->_hwSampleCount = 1u;
-                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
                 return tex;
             }
             if (vrc == NM_V2_OK && viewInfo.token_id != 0) {
@@ -32962,7 +33076,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_ownedPoolEpoch = poolEpoch;
         tex->_ownedPoolAllocBytes = totalBytes;
     }
-    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
     return tex;
 }
 
@@ -33362,7 +33476,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
         tex->_nmPixelFormat = fmt;
         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
         return tex;
     }
 
@@ -33562,7 +33676,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_bufferOffset = activeBufOffset;
     tex->_nmPixelFormat = fmt;
     tex->_gpuReadOnly = activeGpuRo;
-    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
     return tex;
 }
 
@@ -33690,7 +33804,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_bufferOffset = (NSUInteger)sliceOffsetFromPage;
         tex->_nmPixelFormat = fmt;
         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
         return tex;
     }
 
@@ -33735,7 +33849,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_bufferOffset = 0;
     tex->_nmPixelFormat = fmt;
     tex->_gpuReadOnly = NO;
-    nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    nm_v2_init_swizzle_from_channels(nm_v2_desc_effective_swizzle(desc), tex->_swizzle);
     return tex;
 }
 
@@ -35206,6 +35320,12 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         bcData = ((id (*)(id, SEL))objc_msgSend)(appleFn, selBitcode);
     }
     if (![bcData isKindOfClass:[NSData class]] || bcData.length < 4) {
+        SEL selBitcodeInternal = NSSelectorFromString(@"bitcodeDataInternal");
+        if ([appleFn respondsToSelector:selBitcodeInternal]) {
+            bcData = ((id (*)(id, SEL))objc_msgSend)(appleFn, selBitcodeInternal);
+        }
+    }
+    if (![bcData isKindOfClass:[NSData class]] || bcData.length < 4) {
         SEL selLibData = NSSelectorFromString(@"libraryData");
         if ([appleFn respondsToSelector:selLibData]) {
             id libData = ((id (*)(id, SEL))objc_msgSend)(appleFn, selLibData);
@@ -35282,6 +35402,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     }
     if (fn->_metallibData.length > 0u && fn->_metallibData.length <= kNMV2MaxAirBitcodeBytes) {
         CC_SHA256(fn->_metallibData.bytes, (CC_LONG)fn->_metallibData.length, fn->_bitCodeHash);
+    } else if (fn->_glirData.length > 0u && fn->_glirData.length <= kNMV2MaxAirBitcodeBytes) {
+        CC_SHA256(fn->_glirData.bytes, (CC_LONG)fn->_glirData.length, fn->_bitCodeHash);
     }
     return fn;
 }
