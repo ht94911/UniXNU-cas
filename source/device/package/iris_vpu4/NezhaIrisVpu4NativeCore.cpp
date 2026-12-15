@@ -765,7 +765,7 @@ static int irisRuntimeResumeLocked(IrisCtx *c)
     IOLockLock(c->cmdLock);
     uint32_t dbgLen = nezha_iris_hfi_build_sys_debug_config(
         &c->hfi, 0u,
-        IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL | IRIS_HFI_DEBUG_LOG_HIGH,
+        IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL,
         c->cmdPktBuf, sizeof(c->cmdPktBuf));
     if (dbgLen) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, dbgLen);
     uint32_t pcLen = nezha_iris_hfi_build_intra_pc(&c->hfi, 0u, c->cmdPktBuf, sizeof(c->cmdPktBuf));
@@ -968,7 +968,7 @@ static void drainDebugQueue(IrisCtx *c, bool logAll)
 {
     if (!c) return;
     uint8_t dbgBuf[512];
-    const uint32_t limit = logAll ? 256u : 96u;
+    uint32_t dumped = 0u;
     for (unsigned n = 0; n < 32u; ++n) {
         int got = nezha_iris_hfi_queue_pop(&c->hfi, IRIS_HFI_Q_DBG, dbgBuf, sizeof(dbgBuf));
         if (got <= (int)sizeof(IrisHfiDebugHeader)) break;
@@ -977,7 +977,9 @@ static void drainDebugQueue(IrisCtx *c, bool logAll)
         uint32_t msgLen = (uint32_t)got - (uint32_t)sizeof(IrisHfiDebugHeader);
         if (msgLen == 0u) continue;
         const bool isErr = (hdr.debug_level & (IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL)) != 0u;
-        if ((logAll || isErr) && c->dbgLogCount < limit) {
+        const bool allow = isErr ? (c->dbgLogCount < 256u) : (logAll && dumped < 24u);
+        if (allow) {
+            dumped++;
             const uint8_t *src = dbgBuf + sizeof(IrisHfiDebugHeader);
             while (msgLen > 0u && (*src == '\n' || *src == '\r')) {
                 src++;
@@ -1027,8 +1029,12 @@ static void irisDumpHwState(IrisCtx *c, const char *tag)
     nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
     printf("NEZHA IRIS VPU4: DUMP[%s] ctrl=%#x idle=%#x pwr=%#x intr=%#x mask=%#x tz=%#x irqs=%u fsr=%#x far=%#llx sfr='%s'\n",
            tag ? tag : "?", ctrl, vidle, pwrSt, intrSt, intrMask, tzCpu, c->irqCount, cbFsr, (unsigned long long)cbFar, sfr);
-    printf("NEZHA IRIS VPU4: DUMP[%s] gdsc(mvs0c=%#x mvs0=%#x vpp0=%#x vpp1=%#x) noc(vld=%#x e0=%#x/%#x e1=%#x/%#x e2=%#x/%#x)\n",
-           tag ? tag : "?", gMvs0c, gMvs0, gVpp0, gVpp1, nocVld, nl0, nh0, nl1, nh1, nl2, nh2);
+    uint32_t lpiMvp = 0u, lpiCpu = 0u, lpiCtl = 0u;
+    (void)c->iris.rd32(IRIS_AON_MVP_NOC_LPI_CONTROL, &lpiMvp);
+    (void)c->iris.rd32(IRIS_WRAPPER_CPU_NOC_LPI_CTL, &lpiCpu);
+    (void)c->iris.rd32(IRIS_AON_MVP_CTL_NOC_LPI_CTL, &lpiCtl);
+    printf("NEZHA IRIS VPU4: DUMP[%s] gdsc(mvs0c=%#x mvs0=%#x vpp0=%#x vpp1=%#x) lpi(mvp=%#x cpu=%#x ctl=%#x) noc(vld=%#x e0=%#x/%#x e1=%#x/%#x e2=%#x/%#x)\n",
+           tag ? tag : "?", gMvs0c, gMvs0, gVpp0, gVpp1, lpiMvp, lpiCpu, lpiCtl, nocVld, nl0, nh0, nl1, nh1, nl2, nh2);
 }
 
 static bool waitFlag(NezhaIrisDecSession *s, const bool *flag, uint32_t timeoutMs)
@@ -2212,7 +2218,7 @@ static void irisThreadEntry(void *param, wait_result_t)
         if (len) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
         len = nezha_iris_hfi_build_sys_debug_config(
             &c->hfi, 0u,
-            IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL | IRIS_HFI_DEBUG_LOG_HIGH,
+            IRIS_HFI_DEBUG_LOG_ERROR | IRIS_HFI_DEBUG_LOG_FATAL,
             c->cmdPktBuf, sizeof(c->cmdPktBuf));
         if (len) (void)nezha_iris_hfi_cmd_send(&c->hfi, c->cmdPktBuf, len);
         len = nezha_iris_hfi_build_intra_pc(&c->hfi, 0u, c->cmdPktBuf, sizeof(c->cmdPktBuf));

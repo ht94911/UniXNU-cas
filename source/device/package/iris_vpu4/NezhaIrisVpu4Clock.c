@@ -4,6 +4,7 @@
 
 #define BIT(n)                  (1u << (n))
 #define CBCR_ENABLE             BIT(0)
+#define CBCR_ARES               BIT(2)
 #define CBCR_CLK_OFF            BIT(31)
 #define GDSCR_SW_COLLAPSE       BIT(0)
 #define GDSCR_HW_CONTROL        BIT(1)
@@ -332,17 +333,28 @@ static void vpu4_ahb_sync_reset(const NezhaIrisMmioIo *vpu, uint32_t reg)
     vpu->write32(vpu->ctx, reg, 0u);
 }
 
+static void vpu4_lpi_handshake(const NezhaIrisMmioIo *vpu, uint32_t step,
+                               uint32_t ctl_reg, uint32_t st_reg, uint32_t retry_mask)
+{
+    /* Exact match to Xiaomi SM8850 msm_vidc_iris4.c:486-527, 647-688, 814-898:
+     * MUST unconditionally clear ctl_reg back to 0 at exit! AON_WRAPPER LPI controls
+     * sit in the Always-On domain; leaving bit 0 set isolates MVP_NOC across PM resume! */
+    vpu->write32(vpu->ctx, ctl_reg, IRIS_LPI_REQ_POWER_DOWN_PREP);
+    uint32_t val = vpu->read32(vpu->ctx, st_reg);
+    for (uint32_t count = 0u; count < 1000u && !(val & IRIS_LPI_STATUS_DONE) && (val & retry_mask); ++count) {
+        vpu->write32(vpu->ctx, ctl_reg, 0u);
+        vpu->delay_us(vpu->ctx, 15u);
+        vpu->write32(vpu->ctx, ctl_reg, IRIS_LPI_REQ_POWER_DOWN_PREP);
+        val = vpu->read32(vpu->ctx, st_reg);
+    }
+    (void)poll_bits(vpu, step, st_reg, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u);
+    vpu->write32(vpu->ctx, ctl_reg, 0u);
+}
+
 static void vpu4_mvp_noc_lpi_handshake(const NezhaIrisMmioIo *vpu)
 {
-    for (uint32_t count = 0u; count < 1000u; ++count) {
-        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_LPI_CONTROL, IRIS_LPI_REQ_POWER_DOWN_PREP);
-        vpu->delay_us(vpu->ctx, 15u);
-        uint32_t val = vpu->read32(vpu->ctx, IRIS_AON_MVP_NOC_LPI_STATUS);
-        if ((val & IRIS_LPI_STATUS_DONE) || !(val & (IRIS_LPI_STATUS_DENY | IRIS_LPI_STATUS_ACTIVE)))
-            break;
-        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_LPI_CONTROL, 0u);
-        vpu->delay_us(vpu->ctx, 15u);
-    }
+    vpu4_lpi_handshake(vpu, 901u, IRIS_AON_MVP_NOC_LPI_CONTROL, IRIS_AON_MVP_NOC_LPI_STATUS,
+                       IRIS_LPI_STATUS_DENY | IRIS_LPI_STATUS_ACTIVE);
 }
 
 static void vpu4_power_off_apv(const NezhaIrisMmioIo *vcc, const NezhaIrisMmioIo *vpu)
@@ -409,55 +421,66 @@ void nezha_iris_vpu4_power_off_hardware(const NezhaIrisMmioIo *gcc, const NezhaI
         }
     }
 
+    /* Exact Xiaomi SM8850 msm_vidc_iris4.c:746-795 order:
+     * collapse VPP1/VPP0/MVS0 GDSCs before disabling branch clocks, and keep
+     * GCC_VIDEO_AXI0 + MVS0_FREERUN alive until power_off_controller finishes LPI + MVS0C off! */
+    (void)gcc;
     if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP1)) {
+        disable_gdsc(vcc, VIDEO_CC_MVS0_VPP1_GDSCR);
         disable_cbcr(vcc, VIDEO_CC_MVS0_VPP1_CBCR);
         disable_cbcr(vcc, VIDEO_CC_MVS0_VPP1_FREERUN_CBCR);
     }
     if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP0)) {
+        disable_gdsc(vcc, VIDEO_CC_MVS0_VPP0_GDSCR);
         disable_cbcr(vcc, VIDEO_CC_MVS0_VPP0_CBCR);
         disable_cbcr(vcc, VIDEO_CC_MVS0_VPP0_FREERUN_CBCR);
     }
+    disable_gdsc(vcc, VIDEO_CC_MVS0_GDSCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0_CBCR);
     disable_cbcr(vcc, VIDEO_CC_MVS0B_CBCR);
     disable_cbcr(vcc, VIDEO_CC_MVS0B_FREERUN_CBCR);
-    disable_cbcr(vcc, VIDEO_CC_MVS0_CBCR);
-    disable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_CBCR);
-    disable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_MEM_CBCR);
-    if (gcc) disable_cbcr(gcc, GCC_VIDEO_AXI0_CBCR);
-
-    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP1))
-        disable_gdsc(vcc, VIDEO_CC_MVS0_VPP1_GDSCR);
-    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP0))
-        disable_gdsc(vcc, VIDEO_CC_MVS0_VPP0_GDSCR);
-    disable_gdsc(vcc, VIDEO_CC_MVS0_GDSCR);
 }
 
 void nezha_iris_vpu4_power_off_controller(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc,
                                           const NezhaIrisMmioIo *vpu)
 {
     if (!vcc || !vpu) return;
-    /* Upstream Linux iris_vpu35_vpu4x_power_off_controller exact LPI sequence */
+    /* Exact Xiaomi SM8850 msm_vidc_iris4.c:809-988 controller power-off sequence */
     vpu->write32(vpu->ctx, IRIS_CPU_CS_X2RPMH, 0x3u);
-    vpu->write32(vpu->ctx, IRIS_WRAPPER_CPU_NOC_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
-    if (poll_bits(vpu, 96u, IRIS_WRAPPER_CPU_NOC_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u) == 0) {
-        vpu->write32(vpu->ctx, IRIS_WRAPPER_CPU_NOC_LPI_CTL, 0u);
-        for (uint32_t count = 0u; count < 1000u; ++count) {
-            vpu->write32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
-            vpu->delay_us(vpu->ctx, 15u);
-            uint32_t val = vpu->read32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_ST);
-            if ((val & IRIS_LPI_STATUS_DONE) || !(val & (IRIS_LPI_STATUS_DENY | IRIS_LPI_STATUS_ACTIVE)))
-                break;
-            vpu->write32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_CTL, 0u);
-            vpu->delay_us(vpu->ctx, 15u);
-        }
-        if (poll_bits(vpu, 97u, IRIS_AON_MVP_CTL_NOC_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u) == 0) {
-            vpu->write32(vpu->ctx, IRIS_AON_MVP_CTL_NOC_LPI_CTL, 0u);
-            vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, 0u);
-            (void)poll_bits(vpu, 98u, IRIS_WRAPPER_DBG_BRIDGE_LPI_ST, 0xFFFFFFFFu, 0u, 2000u);
-        }
-    }
 
-    disable_cbcr(vcc, VIDEO_CC_MVS0C_CBCR);
-    disable_cbcr(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR);
-    if (gcc) disable_cbcr(gcc, GCC_VIDEO_AXI1_CBCR);
+    vpu4_lpi_handshake(vpu, 96u, IRIS_WRAPPER_CPU_NOC_LPI_CTL, IRIS_WRAPPER_CPU_NOC_LPI_ST,
+                       IRIS_LPI_STATUS_DENY);
+    vpu4_lpi_handshake(vpu, 97u, IRIS_AON_MVP_CTL_NOC_LPI_CTL, IRIS_AON_MVP_CTL_NOC_LPI_ST,
+                       IRIS_LPI_STATUS_DENY | IRIS_LPI_STATUS_ACTIVE);
+
+    vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, 0u);
+    (void)poll_bits(vpu, 98u, IRIS_WRAPPER_DBG_BRIDGE_LPI_ST, 0xFFFFFFFFu, 0u, 2000u);
+
     disable_gdsc(vcc, VIDEO_CC_MVS0C_GDSCR);
+    set_bits(vpu, IRIS_AON_MVP_NOC_ARCG_CONTROL, BIT(0));
+
+    if (gcc) {
+        disable_cbcr(gcc, GCC_VIDEO_AXI1_CBCR);
+        disable_cbcr(gcc, GCC_VIDEO_AXI0_CBCR);
+    }
+    disable_cbcr(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_MEM_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0C_CBCR);
+
+    /* Exact SM8850 2-pipe ARES reset pulse (msm_vidc_iris4.c:955-987,
+     * verified bit 2 in mainline gcc-kaanapali.c & videocc-kaanapali.c). */
+    if (gcc) {
+        set_bits(gcc, GCC_VIDEO_AXI1_CBCR, CBCR_ARES);
+        set_bits(gcc, GCC_VIDEO_AXI0_CBCR, CBCR_ARES);
+    }
+    set_bits(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR, CBCR_ARES);
+    set_bits(vcc, VIDEO_CC_MVS0_FREERUN_CBCR, CBCR_ARES);
+    vpu->delay_us(vpu->ctx, 450u);
+    clr_bits(vcc, VIDEO_CC_MVS0_FREERUN_CBCR, CBCR_ARES);
+    clr_bits(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR, CBCR_ARES);
+    if (gcc) {
+        clr_bits(gcc, GCC_VIDEO_AXI0_CBCR, CBCR_ARES);
+        clr_bits(gcc, GCC_VIDEO_AXI1_CBCR, CBCR_ARES);
+    }
 }
