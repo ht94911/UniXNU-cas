@@ -55,12 +55,14 @@ def main():
 
     sources = [
         kit / "NezhaIrisVpu4Clock.c",
-        kit / "NezhaIrisHfiGen2.c",
+        kit / "NezhaIrisVpu4Hfi.c",
+        kit / "NezhaIrisVpu4EncHfi.c",
     ]
     if staged:
         sources.extend([
             kit / "NezhaIrisVpu4NativeSmmu.cpp",
             kit / "NezhaIrisVpu4NativeCore.cpp",
+            kit / "NezhaVideoToolboxPV.cpp",
             kit / "NezhaIrisVpu4Device.c",
         ])
 

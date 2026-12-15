@@ -1,15 +1,22 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* SM8850 Apps SMMU Bank 11 native owner for Qualcomm Iris VPU 4.0.
- * Follows the validated NezhaCameraNativeSmmu.cpp / Sm8850Resources / ArmSmmu4K pattern. */
+/* SM8850 Apps SMMU Bank 11 native dynamic owner for Qualcomm Iris VPU 4.0.
+ * Preserves verified Sm8850Resources lease, Bank 11, ASID 0xFE03, 4 Iris SIDs
+ * (0x1940/0x1A20/0x1944/0x1943), and ArmSmmu4K root setup, while adding dynamic
+ * pre-wired L1[1] (1 GiB multi-session internal/DPB/enc) + L1[2] (32x32 MiB zero-copy
+ * guest IOSurface slots) with ArmSmmu4KSyncContextTlb invalidation. */
 #include "NezhaIrisVpu4NativeSmmu.h"
 #include "NezhaIrisVpu4Regs.h"
 #include "NezhaJointResources.h"
 #include "ArmSmmu4K.h"
 #include "ArmSmmu4KMmio.h"
+#include "ArmSmmu4KProgram.h"
 #include "ArmSmmu4KStreams.h"
 #include "Sm8850ResourcesNative.h"
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/libkern.h>
 #include <string.h>
 #include <sys/systm.h>
@@ -27,27 +34,24 @@ extern "C" ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 namespace {
 
-constexpr unsigned IrisOwner = NezhaIrisVpuOwner;
+constexpr unsigned IrisOwner    = NezhaIrisVpuOwner;
 constexpr unsigned IrisResource = NezhaIrisVpuResource;
-constexpr unsigned IrisBank = NezhaIrisVpuSmmuBank;
-constexpr unsigned IrisAsid = NezhaIrisVpuSmmuAsid;
-constexpr size_t   PageBytes = 4096;
-constexpr size_t   ChunkBytes = 2 * 1024 * 1024;  /* 2 MiB contiguous allocations */
-constexpr size_t   TablePages = 96;               /* 384 KiB page table pool (plenty for 71 MiB 4K leaves) */
-constexpr uint32_t FaultMask = 0xc00001feu;
+constexpr unsigned IrisBank     = NezhaIrisVpuSmmuBank;
+constexpr unsigned IrisAsid     = NezhaIrisVpuSmmuAsid;
+constexpr size_t   PageBytes    = 4096u;
+constexpr size_t   RootPtPages  = 8u; /* 32 KiB contiguous root table pool (L1 + L2_0 + 2xL3_0 for 3 MiB UC) */
+constexpr uint32_t FaultMask    = 0xc00001feu;
 constexpr uint32_t FaultInterrupt = 1u << 6;
 
-/* Total chunks: UC=3M (1x3M), BITSTREAM=4M (2x2M), INTERNAL=32M (16x2M), OUTPUT=32M (16x2M) = 35 ranges */
-constexpr unsigned MaxRanges = 48;
-
-struct DmaChunk {
-    vm_offset_t va;
-    uint64_t    pa;
-    uint32_t    iova;
-    uint32_t    bytes;
-};
+/* Exact ArmSmmu4K.c leaf PTE encoding:
+ *   MAIR = 0xff44 (AttrIdx 0 = Normal NC, AttrIdx 1 = Normal WB/WA)
+ *   PXN|UXN (3<<53) | nG (1<<11) | AF (1<<10) | ISH (3<<8) | AP[1]=1 unpriv RW (1<<6) | AttrIdx=1 WB (1<<2) | Page (3)
+ * Matches SM8850 qcom,canoe-vidc-v2 hardware dma-coherent WB/WA ISH & CPU/A840 IOSurface attributes. */
+constexpr uint64_t IrisLeafPteWb =
+    (3ULL << 53) | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | (1ULL << 2) | 3ULL;
 
 struct IrisSmmuState {
+    IOLock                 *lock{};
     Sm8850Resources        *common{};
     uint64_t                lease{};
     Sm8850SmmuAssignment    assignment{};
@@ -63,8 +67,11 @@ struct IrisSmmuState {
     uint64_t                irq_route{};
     vm_offset_t             table_va{};
     uint64_t                table_pa{};
-    DmaChunk                chunks[MaxRanges]{};
-    unsigned                chunk_count{};
+    vm_offset_t             uc_va{};
+    uint64_t                uc_pa{};
+    IOBufferMemoryDescriptor *dyn_pt_buf{};
+    uint64_t               *dyn_l3_va{};
+    uint32_t                num_out_slots{};
     uint32_t                fault{};
     uint32_t                syndrome{};
     uint64_t                fault_addr{};
@@ -112,80 +119,133 @@ static bool alloc_contig_block(uint32_t bytes, vm_offset_t *out_va, uint64_t *ou
     return true;
 }
 
-static bool alloc_region(uint32_t base_iova, uint32_t total_bytes, uint32_t chunk_bytes,
-                         void **first_va_out)
+static uint64_t max_dyn_pages(void)
 {
-    uint32_t off = 0;
-    while (off < total_bytes) {
-        if (g_smmu.chunk_count >= MaxRanges) {
+    return ((uint64_t)NEZHA_IRIS_INT_IOVA_SIZE +
+            (uint64_t)g_smmu.num_out_slots * NEZHA_IRIS_OUT_SLOT_SIZE) >> 12;
+}
+
+static void sync_tlb_locked(void)
+{
+    ArmSmmu4KProgramResult pres{};
+    (void)ArmSmmu4KSyncContextTlb(&g_smmu.io, g_smmu.bank_base, IrisAsid, 0u, 1000u, &pres);
+}
+
+static bool setup_dynamic_l2_l3(void)
+{
+    constexpr uint32_t kIntL3Pages   = static_cast<uint32_t>(NEZHA_IRIS_INT_IOVA_SIZE >> 21); /* 512 */
+    constexpr uint32_t kOutL3PerSlot = static_cast<uint32_t>(NEZHA_IRIS_OUT_SLOT_SIZE >> 21); /* 16 */
+    uint32_t out_slots = NEZHA_IRIS_OUT_SLOTS_MAX;
+    uint32_t dyn_pages = 2u + kIntL3Pages + out_slots * kOutL3PerSlot; /* 2 L2 + 512 + 512 = 1026 pages (4.0 MiB) */
+
+    g_smmu.dyn_pt_buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), dyn_pages * PageBytes, PageBytes);
+    if (!g_smmu.dyn_pt_buf || g_smmu.dyn_pt_buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        if (g_smmu.dyn_pt_buf) { g_smmu.dyn_pt_buf->release(); g_smmu.dyn_pt_buf = nullptr; }
+        out_slots = NEZHA_IRIS_OUT_SLOTS_FALLBACK;
+        dyn_pages = 2u + kIntL3Pages + out_slots * kOutL3PerSlot;
+        g_smmu.dyn_pt_buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), dyn_pages * PageBytes, PageBytes);
+        if (!g_smmu.dyn_pt_buf || g_smmu.dyn_pt_buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            if (g_smmu.dyn_pt_buf) { g_smmu.dyn_pt_buf->release(); g_smmu.dyn_pt_buf = nullptr; }
             return false;
         }
-        uint32_t sz = (total_bytes - off) < chunk_bytes ? (total_bytes - off) : chunk_bytes;
-        vm_offset_t va = 0;
-        uint64_t pa = 0;
-        if (!alloc_contig_block(sz, &va, &pa)) {
-            return false;
-        }
-        if (off == 0 && first_va_out) {
-            *first_va_out = (void *)va;
-        }
-        DmaChunk &c = g_smmu.chunks[g_smmu.chunk_count++];
-        c.va = va;
-        c.pa = pa;
-        c.iova = base_iova + off;
-        c.bytes = sz;
-        off += sz;
     }
+
+    auto *dyn_va = static_cast<uint64_t *>(g_smmu.dyn_pt_buf->getBytesNoCopy());
+    if (!dyn_va) return false;
+    memset(dyn_va, 0, dyn_pages * PageBytes);
+
+    /* Helper to retrieve physical address of page idx inside dyn_pt_buf */
+    auto page_pa = [&](uint32_t idx) -> uint64_t {
+        IOByteCount seg_len = 0;
+        addr64_t pa = g_smmu.dyn_pt_buf->getPhysicalSegment((uint64_t)idx << 12, &seg_len, kIOMemoryMapperNone);
+        return (pa && seg_len >= PageBytes && !(pa & 4095ULL)) ? pa : 0ULL;
+    };
+
+    uint64_t l2_int_pa = page_pa(0u);
+    uint64_t l2_out_pa = page_pa(1u);
+    if (!l2_int_pa || !l2_out_pa) return false;
+
+    uint64_t *l2_int = dyn_va + 0u * 512u;
+    uint64_t *l2_out = dyn_va + 1u * 512u;
+    for (uint32_t i = 0u; i < kIntL3Pages; ++i) {
+        uint64_t pa = page_pa(2u + i);
+        if (!pa) return false;
+        l2_int[i] = pa | 3ULL;
+    }
+    const uint32_t out_l3_pages = out_slots * kOutL3PerSlot;
+    for (uint32_t i = 0u; i < out_l3_pages; ++i) {
+        uint64_t pa = page_pa(2u + kIntL3Pages + i);
+        if (!pa) return false;
+        l2_out[i] = pa | 3ULL;
+    }
+    CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(dyn_va), dyn_pages * PageBytes);
+
+    /* Wire L1[1] (0x40000000..0x7FFFFFFF) and L1[2] (0x80000000..0xBFFFFFFF) in root L1 table */
+    auto *l1 = reinterpret_cast<uint64_t *>(g_smmu.table_va);
+    l1[1] = l2_int_pa | 3ULL;
+    l1[2] = l2_out_pa | 3ULL;
+    CleanPoC_DcacheRegion(g_smmu.table_va, PageBytes);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    g_smmu.dyn_l3_va = dyn_va + 2u * 512u;
+    g_smmu.num_out_slots = out_slots;
+    sync_tlb_locked();
     return true;
 }
 
 } /* namespace */
 
-extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
+extern "C" int nezha_iris_smmu_setup_dyn(struct nezha_iris_smmu_dyn_info *out)
 {
-    if (!out) {
-        return -22;
+    if (!out) return -22;
+    memset(out, 0, sizeof(*out));
+    if (!g_smmu.lock) {
+        g_smmu.lock = IOLockAlloc();
+        if (!g_smmu.lock) return -12;
     }
     if (g_smmu.ready) {
+        out->uc_va = reinterpret_cast<void *>(g_smmu.uc_va);
+        out->uc_iova = static_cast<uint32_t>(NEZHA_IRIS_IOVA_UC_REGION);
+        out->uc_bytes = NEZHA_IRIS_UC_REGION_SIZE;
+        out->num_out_slots = g_smmu.num_out_slots;
         return 0;
     }
-    if (!sm8850_usb_domain_ready()) {
-        return -11;
-    }
-    Sm8850Resources *common = sm8850_native_resources();
+
+    Sm8850Resources *common = Sm8850Resources::shared();
     if (!common) {
+        printf("NEZHA IRIS SMMU: Sm8850Resources::shared() null\n");
         return -19;
     }
-    if (sm8850_resource_acquire(common, IrisResource, IrisOwner, &g_smmu.lease) != Sm8850Okay) {
-        printf("NEZHA IRIS SMMU: resource %u acquire failed\n", IrisResource);
-        return -16;
-    }
     g_smmu.common = common;
-    g_smmu.assignment = {
-        IrisBank, IrisAsid,
-        { NezhaIrisVpuFirstSlot + 0u, NezhaIrisVpuFirstSlot + 1u,
-          NezhaIrisVpuFirstSlot + 2u, NezhaIrisVpuFirstSlot + 3u },
-        { NEZHA_IRIS_SID_NS0, NEZHA_IRIS_SID_NS1,
-          NEZHA_IRIS_SID_NS2, NEZHA_IRIS_SID_NS_PXL },
-        4u
-    };
 
-    g_smmu.map = {
-        reinterpret_cast<volatile unsigned char *>(ml_io_map(NEZHA_IRIS_SMMU_PA, NEZHA_IRIS_SMMU_SIZE)),
-        NEZHA_IRIS_SMMU_SIZE
-    };
-    if (!g_smmu.map.mapping || ArmSmmu4KBindMmio(&g_smmu.map, &g_smmu.io) != ArmSmmu4KSuccess) {
-        printf("NEZHA IRIS SMMU: MMIO bind failed\n");
-        return -5;
-    }
-
-    /* Check assignment and discover bank geometry under the shared configuration lock */
-    if (sm8850_resource_enter(common, IrisResource, IrisOwner, g_smmu.lease) != Sm8850Okay) {
+    uint64_t lease = 0;
+    Sm8850ResourceStatus rrc = sm8850_resource_lease(common, IrisResource, IrisOwner, &lease);
+    if (rrc != Sm8850Okay) {
+        printf("NEZHA IRIS SMMU: lease failed rc=%d\n", (int)rrc);
         return -16;
     }
+    g_smmu.lease = lease;
+
+    vm_offset_t mmio_va = ml_io_map(NEZHA_IRIS_SMMU_PA, NEZHA_IRIS_SMMU_SIZE);
+    if (!mmio_va) {
+        printf("NEZHA IRIS SMMU: ml_io_map failed\n");
+        return -12;
+    }
+    g_smmu.map.mapping = reinterpret_cast<volatile unsigned char *>(mmio_va);
+    g_smmu.map.bytes = NEZHA_IRIS_SMMU_SIZE;
+    if (ArmSmmu4KBindMmio(&g_smmu.map, &g_smmu.io) != ArmSmmu4KSuccess) {
+        return -22;
+    }
+
+    if (sm8850_resource_enter(common, IrisResource, IrisOwner, lease) != Sm8850Okay) {
+        return -16;
+    }
+    int assign_rc = sm8850_resource_smmu_assignment(common, IrisResource, IrisOwner, lease, &g_smmu.assignment);
     uint32_t id1 = 0, id2 = 0;
-    int assign_rc = sm8850_smmu_check_assignment(common, &g_smmu.assignment);
     bool geo_ok = (assign_rc == Sm8850Okay) &&
+                  (g_smmu.assignment.bank == IrisBank) &&
                   !g_smmu.io.read32(g_smmu.io.cookie, 0x24, &id1) &&
                   !g_smmu.io.read32(g_smmu.io.cookie, 0x28, &id2);
     sm8850_resource_leave(common);
@@ -193,6 +253,7 @@ extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
         printf("NEZHA IRIS SMMU: assignment check failed rc=%d bank=%u\n", assign_rc, IrisBank);
         return -16;
     }
+
     g_smmu.bank_base = (size_t(2u << ((id1 >> 28) & 7u)) + IrisBank) * PageBytes;
     const unsigned code = (id2 >> 4) & 15u;
     g_smmu.physical_bits = (code == 1u) ? 36u : (code == 2u ? 40u : 0u);
@@ -201,55 +262,33 @@ extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
         return -22;
     }
 
-    /* Allocate page tables + DMA pools outside the SMMU lock */
-    if (!alloc_contig_block(TablePages * PageBytes, &g_smmu.table_va, &g_smmu.table_pa)) {
-        printf("NEZHA IRIS SMMU: page table alloc failed\n");
+    if (!alloc_contig_block(RootPtPages * PageBytes, &g_smmu.table_va, &g_smmu.table_pa)) {
+        printf("NEZHA IRIS SMMU: root PT alloc failed\n");
         return -12;
     }
-
-    void *uc_va = nullptr, *bs_va = nullptr, *int_va = nullptr, *out_va = nullptr;
-    /* UC_REGION must be a single contiguous VA mapping for HFI queue table + rings */
-    if (!alloc_region((uint32_t)NEZHA_IRIS_IOVA_UC_REGION, NEZHA_IRIS_UC_REGION_SIZE,
-                      NEZHA_IRIS_UC_REGION_SIZE, &uc_va)) {
+    if (!alloc_contig_block(NEZHA_IRIS_UC_REGION_SIZE, &g_smmu.uc_va, &g_smmu.uc_pa)) {
         printf("NEZHA IRIS SMMU: UC_REGION 3MiB alloc failed\n");
         return -12;
     }
-    if (!alloc_region((uint32_t)NEZHA_IRIS_IOVA_BITSTREAM, (uint32_t)NEZHA_IRIS_BITSTREAM_SIZE,
-                      ChunkBytes, &bs_va)) {
-        printf("NEZHA IRIS SMMU: BITSTREAM 4MiB alloc failed\n");
-        return -12;
-    }
-    if (!alloc_region((uint32_t)NEZHA_IRIS_IOVA_INTERNAL, (uint32_t)NEZHA_IRIS_INTERNAL_SIZE,
-                      ChunkBytes, &int_va)) {
-        printf("NEZHA IRIS SMMU: INTERNAL 16MiB alloc failed\n");
-        return -12;
-    }
-    if (!alloc_region((uint32_t)NEZHA_IRIS_IOVA_OUTPUT, (uint32_t)NEZHA_IRIS_OUTPUT_SIZE,
-                      ChunkBytes, &out_va)) {
-        printf("NEZHA IRIS SMMU: OUTPUT 32MiB alloc failed\n");
-        return -12;
-    }
 
-    /* Build sorted 4K LPAE stage-1 page tables */
-    ArmSmmu4KRange ranges[MaxRanges]{};
-    for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-        ranges[i].iova = g_smmu.chunks[i].iova;
-        ranges[i].physical = g_smmu.chunks[i].pa;
-        ranges[i].bytes = g_smmu.chunks[i].bytes;
-        ranges[i].permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
-        ranges[i].writeback = 1u;     /* dma-coherent WB/WA */
-        ranges[i].shareability = 3u;  /* inner shareable */
-    }
+    ArmSmmu4KRange uc_range{};
+    uc_range.iova = NEZHA_IRIS_IOVA_UC_REGION;
+    uc_range.physical = g_smmu.uc_pa;
+    uc_range.bytes = NEZHA_IRIS_UC_REGION_SIZE;
+    uc_range.permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
+    uc_range.writeback = 1u;     /* SM8850 dma-coherent WB/WA */
+    uc_range.shareability = 3u;  /* inner shareable */
+
     g_smmu.cfg = {};
     g_smmu.cfg.input_bits = 32u;
     g_smmu.cfg.output_bits = g_smmu.physical_bits;
     g_smmu.cfg.table_physical = g_smmu.table_pa;
-    g_smmu.cfg.leaf_budget = 32768u;  /* 71 MiB = 18176 4K pages; 32768 covers up to 128 MiB */
+    g_smmu.cfg.leaf_budget = 2048u; /* 3 MiB = 768 4K leaves */
 
-    ArmSmmu4KStatus st = ArmSmmu4KBuild(&g_smmu.cfg, ranges, g_smmu.chunk_count,
-        reinterpret_cast<uint64_t *>(g_smmu.table_va), TablePages, &g_smmu.tables);
+    ArmSmmu4KStatus st = ArmSmmu4KBuild(&g_smmu.cfg, &uc_range, 1u,
+        reinterpret_cast<uint64_t *>(g_smmu.table_va), RootPtPages, &g_smmu.tables);
     if (st != ArmSmmu4KSuccess) {
-        printf("NEZHA IRIS SMMU: ArmSmmu4KBuild failed st=%d chunks=%u\n", (int)st, g_smmu.chunk_count);
+        printf("NEZHA IRIS SMMU: ArmSmmu4KBuild failed st=%d\n", (int)st);
         return -22;
     }
     CleanPoC_DcacheRegion(g_smmu.table_va, g_smmu.tables.table_pages * PageBytes);
@@ -262,14 +301,12 @@ extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
     g_smmu.context.stall_on_fault = 0u;
     g_smmu.context.continue_after_fault = 1u;
 
-    /* Attach bank fault SPI (129 + bank) */
     if (armcpu_spi_attach(129u + IrisBank, false, iris_smmu_fault_irq, &g_smmu,
                           &g_smmu.irq_readback, &g_smmu.irq_route) != kIOReturnSuccess) {
         printf("NEZHA IRIS SMMU: fault SPI %u attach failed\n", 129u + IrisBank);
         return -5;
     }
 
-    /* Program Bank 11 and attach all 4 Iris SIDs under the shared SMMU lock */
     const ArmSmmu4KStream streams[4] = {
         { NezhaIrisVpuFirstSlot + 0u, (uint16_t)NEZHA_IRIS_SID_NS0 },
         { NezhaIrisVpuFirstSlot + 1u, (uint16_t)NEZHA_IRIS_SID_NS1 },
@@ -292,193 +329,182 @@ extern "C" int nezha_iris_smmu_setup(struct nezha_iris_smmu_pool *out)
     sm8850_resource_leave(common);
 
     if (st != ArmSmmu4KSuccess) {
-        printf("NEZHA IRIS SMMU: program/attach failed st=%d chk_ph=%u prog_ph=%u att_ph=%u\n",
+        printf("NEZHA IRIS SMMU: program/attach failed st=%d chk=%u prog=%u att=%u\n",
             (int)st, chk_res.phase, prog_res.phase, att_res.phase);
         return -5;
     }
 
-    g_smmu.ready = true;
-    out->uc_va = uc_va;
-    out->uc_iova = (uint32_t)NEZHA_IRIS_IOVA_UC_REGION;
-    out->uc_bytes = NEZHA_IRIS_UC_REGION_SIZE;
-    out->bitstream_va = bs_va;
-    out->bitstream_iova = (uint32_t)NEZHA_IRIS_IOVA_BITSTREAM;
-    out->bitstream_bytes = (uint32_t)NEZHA_IRIS_BITSTREAM_SIZE;
-    out->internal_va = int_va;
-    out->internal_iova = (uint32_t)NEZHA_IRIS_IOVA_INTERNAL;
-    out->internal_bytes = (uint32_t)NEZHA_IRIS_INTERNAL_SIZE;
-    out->output_va = out_va;
-    out->output_iova = (uint32_t)NEZHA_IRIS_IOVA_OUTPUT;
-    out->output_bytes = (uint32_t)NEZHA_IRIS_OUTPUT_SIZE;
-    out->fault_status = 0u;
-    out->fault_addr = 0u;
+    IOLockLock(g_smmu.lock);
+    bool dyn_ok = setup_dynamic_l2_l3();
+    IOLockUnlock(g_smmu.lock);
+    if (!dyn_ok) {
+        printf("NEZHA IRIS SMMU: dynamic L2/L3 setup failed\n");
+        return -12;
+    }
 
-    printf("NEZHA IRIS SMMU: bank=%u asid=%#x sids=0x1940/0x1a20/0x1944/0x1943 tables=%zu pages leaves=%zu READY\n",
-        IrisBank, IrisAsid, g_smmu.tables.table_pages, g_smmu.tables.leaf_pages);
+    g_smmu.ready = true;
+    out->uc_va = reinterpret_cast<void *>(g_smmu.uc_va);
+    out->uc_iova = static_cast<uint32_t>(NEZHA_IRIS_IOVA_UC_REGION);
+    out->uc_bytes = NEZHA_IRIS_UC_REGION_SIZE;
+    out->num_out_slots = g_smmu.num_out_slots;
+    printf("NEZHA IRIS SMMU: bank=%u asid=%#x sids=%#x/%#x/%#x/%#x dyn_int=1GiB dyn_out=%ux32MiB WB-ISH\n",
+        IrisBank, IrisAsid, NEZHA_IRIS_SID_NS0, NEZHA_IRIS_SID_NS1,
+        NEZHA_IRIS_SID_NS2, NEZHA_IRIS_SID_NS_PXL, g_smmu.num_out_slots);
     return 0;
 }
 
-extern "C" void *nezha_iris_smmu_va(uint32_t iova, uint32_t bytes)
+bool nezha_iris_smmu_prepare_ptes(IOMemoryDescriptor *desc, uint64_t bytes, uint64_t *ptes)
 {
-    for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-        const DmaChunk &c = g_smmu.chunks[i];
-        if (iova >= c.iova && (iova - c.iova) <= c.bytes && bytes <= (c.bytes - (iova - c.iova))) {
-            return reinterpret_cast<void *>(c.va + (iova - c.iova));
-        }
-    }
-    return nullptr;
-}
+    if (!desc || !ptes || !bytes || bytes > desc->getLength() ||
+        bytes > NEZHA_IRIS_OUT_SLOT_SIZE)
+        return false;
 
-extern "C" void nezha_iris_smmu_sync_for_device(uint32_t iova, uint32_t bytes)
-{
-    uint32_t cur = iova;
-    uint32_t rem = bytes;
-    while (rem > 0u) {
-        bool found = false;
-        for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-            const DmaChunk &c = g_smmu.chunks[i];
-            if (cur >= c.iova && cur < c.iova + c.bytes) {
-                uint32_t off = cur - c.iova;
-                uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                CleanPoC_DcacheRegion(c.va + off, step);
-                cur += step;
-                rem -= step;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
+    const uint32_t num_pages = static_cast<uint32_t>((bytes + 4095ULL) >> 12);
+    uint32_t mapped = 0u;
+    while (mapped < num_pages) {
+        const uint64_t offset = static_cast<uint64_t>(mapped) << 12;
+        IOByteCount length = 0u;
+        const addr64_t pa = desc->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095ULL) || length < 4096u || (length < bytes - offset && (length & 4095ULL)))
             break;
-        }
+        const uint64_t seg_pages = static_cast<uint64_t>(length) >> 12;
+        for (uint64_t p = 0u; p < seg_pages && mapped < num_pages; ++p, ++mapped)
+            ptes[mapped] = (pa + (p << 12)) | IrisLeafPteWb;
     }
     __asm__ volatile("dsb sy" ::: "memory");
+    return mapped == num_pages;
 }
 
-extern "C" void nezha_iris_smmu_sync_for_cpu(uint32_t iova, uint32_t bytes)
+bool nezha_iris_smmu_fill_ptes(uint64_t iova, IOMemoryDescriptor *desc, uint32_t num_pages)
 {
-    uint32_t cur = iova;
-    uint32_t rem = bytes;
-    while (rem > 0u) {
-        bool found = false;
-        for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-            const DmaChunk &c = g_smmu.chunks[i];
-            if (cur >= c.iova && cur < c.iova + c.bytes) {
-                uint32_t off = cur - c.iova;
-                uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                FlushPoC_DcacheRegion(c.va + off, step);
-                cur += step;
-                rem -= step;
-                found = true;
-                break;
-            }
+    if (!g_smmu.ready || !g_smmu.dyn_l3_va || !desc || !num_pages || iova < NEZHA_IRIS_DYN_IOVA_BASE)
+        return false;
+    const uint64_t rel = (iova - NEZHA_IRIS_DYN_IOVA_BASE) >> 12;
+    if (rel + num_pages > max_dyn_pages()) return false;
+
+    IOLockLock(g_smmu.lock);
+    uint64_t *pte = &g_smmu.dyn_l3_va[rel];
+    uint32_t mapped = 0u;
+    uint64_t off = 0u;
+    while (mapped < num_pages) {
+        IOByteCount seg_len = 0;
+        const addr64_t pa = desc->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
+        if (!pa || !seg_len || (pa & 4095ULL) || (seg_len < 4096u)) {
+            memset(pte, 0, (size_t)mapped * sizeof(uint64_t));
+            CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(pte), (size_t)mapped * sizeof(uint64_t));
+            IOLockUnlock(g_smmu.lock);
+            return false;
         }
-        if (!found) {
-            break;
-        }
+        uint64_t seg_pages = (uint64_t)seg_len >> 12;
+        for (uint64_t p = 0; p < seg_pages && mapped < num_pages; ++p, ++mapped)
+            pte[mapped] = (pa + (p << 12)) | IrisLeafPteWb;
+        off += seg_pages << 12;
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    IOLockUnlock(g_smmu.lock);
+    return true;
+}
+
+bool nezha_iris_smmu_map_pages(uint64_t iova, IOMemoryDescriptor *desc,
+                               uint32_t num_pages, const uint64_t *prepared_ptes)
+{
+    if (!g_smmu.ready || !g_smmu.dyn_l3_va || !desc || !num_pages || iova < NEZHA_IRIS_DYN_IOVA_BASE)
+        return false;
+    const uint64_t rel = (iova - NEZHA_IRIS_DYN_IOVA_BASE) >> 12;
+    if (rel + num_pages > max_dyn_pages()) return false;
+
+    IOLockLock(g_smmu.lock);
+    uint64_t *pte = &g_smmu.dyn_l3_va[rel];
+    if (prepared_ptes) {
+        memcpy(pte, prepared_ptes, (size_t)num_pages * sizeof(uint64_t));
+        CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(pte), (size_t)num_pages * sizeof(uint64_t));
+        sync_tlb_locked();
+        IOLockUnlock(g_smmu.lock);
+        return true;
+    }
+    uint32_t mapped = 0u;
+    uint64_t off = 0u;
+    while (mapped < num_pages) {
+        IOByteCount seg_len = 0;
+        const addr64_t pa = desc->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
+        if (!pa || !seg_len || (pa & 4095ULL) || (seg_len < 4096u)) {
+            memset(pte, 0, (size_t)mapped * sizeof(uint64_t));
+            CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(pte), (size_t)mapped * sizeof(uint64_t));
+            IOLockUnlock(g_smmu.lock);
+            return false;
+        }
+        uint64_t seg_pages = (uint64_t)seg_len >> 12;
+        for (uint64_t p = 0; p < seg_pages && mapped < num_pages; ++p, ++mapped)
+            pte[mapped] = (pa + (p << 12)) | IrisLeafPteWb;
+        off += seg_pages << 12;
+    }
+    CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(pte), (size_t)num_pages * sizeof(uint64_t));
+    sync_tlb_locked();
+    IOLockUnlock(g_smmu.lock);
+    return true;
+}
+
+extern "C" void nezha_iris_smmu_clean_ptes(uint64_t iova, uint32_t num_pages)
+{
+    if (!g_smmu.ready || !g_smmu.dyn_l3_va || !num_pages || iova < NEZHA_IRIS_DYN_IOVA_BASE) return;
+    const uint64_t rel = (iova - NEZHA_IRIS_DYN_IOVA_BASE) >> 12;
+    if (rel + num_pages > max_dyn_pages()) return;
+    IOLockLock(g_smmu.lock);
+    CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(&g_smmu.dyn_l3_va[rel]),
+                          (size_t)num_pages * sizeof(uint64_t));
+    IOLockUnlock(g_smmu.lock);
+}
+
+extern "C" void nezha_iris_smmu_sync_tlb(void)
+{
+    if (!g_smmu.ready) return;
+    IOLockLock(g_smmu.lock);
+    sync_tlb_locked();
+    IOLockUnlock(g_smmu.lock);
+}
+
+extern "C" void nezha_iris_smmu_unmap_pages(uint64_t iova, uint32_t num_pages)
+{
+    if (!g_smmu.ready || !g_smmu.dyn_l3_va || !num_pages || iova < NEZHA_IRIS_DYN_IOVA_BASE) return;
+    const uint64_t rel = (iova - NEZHA_IRIS_DYN_IOVA_BASE) >> 12;
+    if (rel + num_pages > max_dyn_pages()) return;
+    IOLockLock(g_smmu.lock);
+    uint64_t *pte = &g_smmu.dyn_l3_va[rel];
+    memset(pte, 0, (size_t)num_pages * sizeof(uint64_t));
+    CleanPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(pte), (size_t)num_pages * sizeof(uint64_t));
+    sync_tlb_locked();
+    IOLockUnlock(g_smmu.lock);
 }
 
 extern "C" uint32_t nezha_iris_smmu_fault_status(uint64_t *out_far)
 {
-    uint32_t f = __atomic_load_n(&g_smmu.fault, __ATOMIC_ACQUIRE);
-    if (out_far) {
-        *out_far = g_smmu.fault_addr;
-    }
-    return f;
-}
-
-
-extern "C" int nezha_iris_smmu_copy_from_user(uint32_t iova, uint64_t user_addr, uint32_t bytes)
-{
-    uint32_t cur = iova;
-    uint64_t ucur = user_addr;
-    uint32_t rem = bytes;
-    while (rem > 0u) {
-        bool found = false;
-        for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-            const DmaChunk &c = g_smmu.chunks[i];
-            if (cur >= c.iova && cur < c.iova + c.bytes) {
-                uint32_t off = cur - c.iova;
-                uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                int err = copyin((user_addr_t)ucur, reinterpret_cast<void *>(c.va + off), step);
-                if (err) return err;
-                cur += step;
-                ucur += step;
-                rem -= step;
-                found = true;
-                break;
-            }
+    uint32_t fsr = __atomic_load_n(&g_smmu.fault, __ATOMIC_ACQUIRE);
+    if (!fsr && g_smmu.ready) {
+        (void)g_smmu.io.read32(g_smmu.io.cookie, g_smmu.bank_base + 0x58, &fsr);
+        if (fsr & FaultMask) {
+            uint64_t far = 0;
+            (void)g_smmu.io.read64(g_smmu.io.cookie, g_smmu.bank_base + 0x60, &far);
+            if (out_far) *out_far = far;
+            return fsr;
         }
-        if (!found) return 14;
+        fsr = 0;
     }
-    return 0;
-}
-
-extern "C" int nezha_iris_smmu_copy_to_user(uint32_t iova, uint64_t user_addr, uint32_t bytes)
-{
-    uint32_t cur = iova;
-    uint64_t ucur = user_addr;
-    uint32_t rem = bytes;
-    while (rem > 0u) {
-        bool found = false;
-        for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-            const DmaChunk &c = g_smmu.chunks[i];
-            if (cur >= c.iova && cur < c.iova + c.bytes) {
-                uint32_t off = cur - c.iova;
-                uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                int err = copyout(reinterpret_cast<const void *>(c.va + off), (user_addr_t)ucur, step);
-                if (err) return err;
-                cur += step;
-                ucur += step;
-                rem -= step;
-                found = true;
-                break;
-            }
-        }
-        if (!found) return 14;
-    }
-    return 0;
+    if (out_far) *out_far = g_smmu.fault_addr;
+    return fsr;
 }
 
 extern "C" void nezha_iris_smmu_quiesce(void)
 {
-    if (!g_smmu.io.read32 || !g_smmu.io.write32 || !g_smmu.bank_base) {
-        return;
-    }
-    uint32_t sctlr = 0;
-    if (!g_smmu.io.read32(g_smmu.io.cookie, g_smmu.bank_base, &sctlr)) {
-        (void)g_smmu.io.write32(g_smmu.io.cookie, g_smmu.bank_base, sctlr & ~(1u | FaultInterrupt));
-        (void)g_smmu.io.barrier(g_smmu.io.cookie);
-    }
-    uint32_t fsr = 0;
-    if (!g_smmu.io.read32(g_smmu.io.cookie, g_smmu.bank_base + 0x58, &fsr) && (fsr & FaultMask)) {
-        (void)g_smmu.io.write32(g_smmu.io.cookie, g_smmu.bank_base + 0x58, fsr);
-        (void)g_smmu.io.barrier(g_smmu.io.cookie);
+    if (!g_smmu.ready || !g_smmu.common) return;
+    const ArmSmmu4KStream streams[4] = {
+        { NezhaIrisVpuFirstSlot + 0u, (uint16_t)NEZHA_IRIS_SID_NS0 },
+        { NezhaIrisVpuFirstSlot + 1u, (uint16_t)NEZHA_IRIS_SID_NS1 },
+        { NezhaIrisVpuFirstSlot + 2u, (uint16_t)NEZHA_IRIS_SID_NS2 },
+        { NezhaIrisVpuFirstSlot + 3u, (uint16_t)NEZHA_IRIS_SID_NS_PXL },
+    };
+    ArmSmmu4KStreamResult qres{};
+    if (sm8850_resource_enter(g_smmu.common, IrisResource, IrisOwner, g_smmu.lease) == Sm8850Okay) {
+        (void)ArmSmmu4KQuiesceStreams(&g_smmu.io, &g_smmu.stream_state, streams, 4u, IrisBank, &g_smmu.context, &qres);
+        sm8850_resource_leave(g_smmu.common);
     }
     g_smmu.ready = false;
-    printf("NEZHA IRIS SMMU: bank=%u quiesced after boot error (fsr=%#x)\n", IrisBank, fsr);
-}
-
-extern "C" int nezha_iris_smmu_zero(uint32_t iova, uint32_t bytes)
-{
-    uint32_t cur = iova;
-    uint32_t rem = bytes;
-    while (rem > 0u) {
-        bool found = false;
-        for (unsigned i = 0; i < g_smmu.chunk_count; ++i) {
-            const DmaChunk &c = g_smmu.chunks[i];
-            if (cur >= c.iova && cur < c.iova + c.bytes) {
-                uint32_t off = cur - c.iova;
-                uint32_t step = (c.bytes - off) < rem ? (c.bytes - off) : rem;
-                bzero(reinterpret_cast<void *>(c.va + off), step);
-                cur += step;
-                rem -= step;
-                found = true;
-                break;
-            }
-        }
-        if (!found) return 14;
-    }
-    return 0;
 }

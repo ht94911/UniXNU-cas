@@ -1,0 +1,34 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4411,13 +4411,15 @@
+ 	return false;
+ }
+ 
+-/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */
++/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): native GPU and VTPV user clients only. */
+ extern "C" boolean_t native_adreno_connect_granted(io_object_t obj);
+ extern "C" boolean_t
+ native_adreno_connect_granted(io_object_t obj)
+ {
+ 	IOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);
+-	return client && 0 == strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient");
++	const char * cls = client ? client->getMetaClass()->getClassName() : nullptr;
++	return cls && (0 == strcmp(cls, "AGXDeviceUserClient") ||
++	    0 == strcmp(cls, "AppleVideoToolboxParavirtualizationUserClient"));
+ }
+ 
+ kern_return_t
+diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -133,7 +133,8 @@
+ boolean_t
+ native_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id)
+ {
+-	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
++	if ((msgh_id != 2863 && msgh_id != 2864 && msgh_id != 2819 && msgh_id != 2853) ||
++	    !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
+ 		return FALSE;
+ 	}
+ 	io_object_t obj = iokit_lookup_connect_port(port);

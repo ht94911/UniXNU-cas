@@ -1565,7 +1565,10 @@
     "_native_legacy_vsync_notify": "0xfffffff009a95e54",
     "_native_legacy_set_refresh_properties": "0xfffffff009a9a028",
     "_native_legacy_surface_create": "0xfffffff009c141d8",
-    "_native_legacy_surface_handle": "0xfffffff009c0290c"
+    "_native_legacy_surface_handle": "0xfffffff009c0290c",
+    "_native_legacy_surface_lookup": "0xfffffff009c13e40",
+    "_native_legacy_surface_lock": "0xfffffff009c05cf8",
+    "_native_legacy_surface_unlock": "0xfffffff009c05d58"
   },
   "checks": [
     [
@@ -1607,6 +1610,18 @@
     [
       "0xfffffff009a902e4",
       "00ac4df9"
+    ],
+    [
+      "0xfffffff009c13e40",
+      "5f2403d57f2303d5f657bda9"
+    ],
+    [
+      "0xfffffff009c05cf8",
+      "5f2403d57f2303d5f44fbea9"
+    ],
+    [
+      "0xfffffff009c05d58",
+      "5f2403d57f2303d5f44fbea9"
     ]
   ],
   "display": {

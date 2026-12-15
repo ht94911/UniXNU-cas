@@ -15,6 +15,7 @@
 #include <miscfs/devfs/devfs.h>
 
 extern void thread_terminate_self(void);
+extern bool nezha_vtpv_publish(void);
 
 static int g_iris_major = -1;
 static void *g_iris_devnode = NULL;
@@ -138,6 +139,8 @@ static void iris_boot_thread(void *param, wait_result_t wr)
 {
     (void)param; (void)wr;
     (void)nezha_iris_core_boot();
+    bool vtpv_ok = nezha_vtpv_publish();
+    printf("NEZHA IRIS VPU4: vtpv publish=%u\n", vtpv_ok ? 1u : 0u);
     thread_terminate_self();
 }
 

@@ -36,6 +36,15 @@ int nezha_iris_boot_firmware_regs(const NezhaIrisMmioIo *vpu,
                                   uint32_t qtbl_iova, uint32_t sfr_iova,
                                   uint32_t *out_ctrl_status);
 
+/* Perform VPU 4.0 AHB/APV bridge sync reset + enable HW_CONTROL on GDSCs (iris_vpu4x_set_hwmode) */
+int nezha_iris_vpu4_set_hwmode_ready(const NezhaIrisMmioIo *vpu, const NezhaIrisMmioIo *vcc, uint32_t efuse);
+/* Power off VPU 4.0 hardware domains (APV + VCODEC + VPP0/1 LPI/NOC reset + clocks + GDSCs) */
+void nezha_iris_vpu4_power_off_hardware(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc,
+                                        const NezhaIrisMmioIo *vpu, uint32_t efuse);
+/* Power off VPU 4.0 controller domain (CPU NOC LPI + MVS0C clocks + GDSC) */
+void nezha_iris_vpu4_power_off_controller(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc,
+                                          const NezhaIrisMmioIo *vpu);
+
 #ifdef __cplusplus
 }
 #endif

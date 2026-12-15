@@ -540,6 +540,16 @@ nezha_iris_pas_load_auth(const uint8_t *elf, size_t elf_len, unsigned pas,
 	return pas_auth(pas);
 }
 
+int nezha_iris_pas_set_remote_state(uint32_t state, uint32_t subsys);
+int
+nezha_iris_pas_set_remote_state(uint32_t state, uint32_t subsys)
+{
+	struct scm_res r = {0, 0, 0, 0};
+	/* QCOM_SCM_SVC_PIL = 2, QCOM_SCM_PAS_SET_REMOTE_STATE = 0x0a */
+	scm_smc(SCM_FN(2, 0x0a), SCM_ARGS(2), state, subsys, 0, 0, &r);
+	return (r.a0 || r.a1) ? EIO : 0;
+}
+
 int nezha_iris_pas_shutdown(unsigned pas);
 int
 nezha_iris_pas_shutdown(unsigned pas)

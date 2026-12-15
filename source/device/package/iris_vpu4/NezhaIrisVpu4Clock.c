@@ -288,3 +288,138 @@ int nezha_iris_boot_firmware_regs(const NezhaIrisMmioIo *vpu,
     vpu->write32(vpu->ctx, IRIS_WRAPPER_INTR_MASK_REG, mask_val);
     return 0;
 }
+
+static void disable_cbcr(const NezhaIrisMmioIo *io, uint32_t reg)
+{
+    if (!io) return;
+    clr_bits(io, reg, CBCR_ENABLE);
+}
+
+static void disable_gdsc(const NezhaIrisMmioIo *vcc, uint32_t gdscr)
+{
+    if (!vcc) return;
+    clr_bits(vcc, gdscr, GDSCR_HW_CONTROL);
+    set_bits(vcc, gdscr, GDSCR_SW_COLLAPSE);
+    (void)poll_bits(vcc, 90u, gdscr + 4u, CFG_GDSCR_PWR_UP, 0u, 20000u);
+}
+
+static void vpu4_ahb_sync_reset(const NezhaIrisMmioIo *vpu, uint32_t reg)
+{
+    vpu->write32(vpu->ctx, reg, IRIS_BRIDGE_SW_RESET | IRIS_BRIDGE_HW_RESET_DISABLE);
+    vpu->write32(vpu->ctx, reg, IRIS_BRIDGE_HW_RESET_DISABLE);
+    vpu->write32(vpu->ctx, reg, 0u);
+}
+
+static void vpu4_mvp_noc_lpi_handshake(const NezhaIrisMmioIo *vpu)
+{
+    for (uint32_t count = 0u; count < 1000u; ++count) {
+        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_LPI_CONTROL, IRIS_LPI_REQ_POWER_DOWN_PREP);
+        vpu->delay_us(vpu->ctx, 15u);
+        uint32_t val = vpu->read32(vpu->ctx, IRIS_AON_MVP_NOC_LPI_STATUS);
+        if ((val & IRIS_LPI_STATUS_DONE) || !(val & (IRIS_LPI_STATUS_DENY | IRIS_LPI_STATUS_ACTIVE)))
+            break;
+        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_LPI_CONTROL, 0u);
+        vpu->delay_us(vpu->ctx, 15u);
+    }
+}
+
+static void vpu4_power_off_apv(const NezhaIrisMmioIo *vcc, const NezhaIrisMmioIo *vpu)
+{
+    uint32_t clk_cfg = vpu->read32(vpu->ctx, IRIS_WRAPPER_CORE_CLK_CONFIG);
+    if (clk_cfg & IRIS_VPU4_APV_CLK_HALT)
+        vpu->write32(vpu->ctx, IRIS_WRAPPER_CORE_CLK_CONFIG, 0u);
+
+    vpu4_mvp_noc_lpi_handshake(vpu);
+
+    vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, IRIS_VPU4_APV_NOC_RESET_MASK);
+    if (poll_bits(vpu, 91u, IRIS_AON_MVP_NOC_RESET_ACK,
+                  IRIS_VPU4_APV_NOC_RESET_MASK, IRIS_VPU4_APV_NOC_RESET_MASK, 2000u) == 0) {
+        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_SYNCRST, 0u);
+        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, 0u);
+        (void)poll_bits(vpu, 92u, IRIS_AON_MVP_NOC_RESET_ACK, 0xFFFFFFFFu, 0u, 2000u);
+        vpu4_ahb_sync_reset(vpu, IRIS_CPU_CS_APV_BRIDGE_SYNCRST);
+    }
+
+    disable_cbcr(vcc, VIDEO_CC_MVS0A_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0A_FREERUN_CBCR);
+    disable_gdsc(vcc, VIDEO_CC_MVS0A_GDSCR);
+}
+
+int nezha_iris_vpu4_set_hwmode_ready(const NezhaIrisMmioIo *vpu, const NezhaIrisMmioIo *vcc, uint32_t efuse)
+{
+    if (!vpu || !vcc) return -22;
+    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_APV))
+        vpu4_ahb_sync_reset(vpu, IRIS_CPU_CS_APV_BRIDGE_SYNCRST);
+    vpu4_ahb_sync_reset(vpu, IRIS_CPU_CS_AHB_BRIDGE_SYNCRST);
+    return nezha_iris_videocc_set_hwmode(vcc, true, efuse);
+}
+
+void nezha_iris_vpu4_power_off_hardware(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc,
+                                        const NezhaIrisMmioIo *vpu, uint32_t efuse)
+{
+    if (!vcc || !vpu) return;
+    (void)nezha_iris_videocc_set_hwmode(vcc, false, efuse);
+
+    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_APV))
+        vpu4_power_off_apv(vcc, vpu);
+
+    uint32_t pwr = vpu->read32(vpu->ctx, IRIS_WRAPPER_CORE_PWR_STATUS);
+    if (pwr & IRIS_VPU4_CORE_PWR_ON) {
+        uint32_t clk_cfg = vpu->read32(vpu->ctx, IRIS_WRAPPER_CORE_CLK_CONFIG);
+        if (clk_cfg & IRIS_VPU4_CORE_CLK_HALT)
+            vpu->write32(vpu->ctx, IRIS_WRAPPER_CORE_CLK_CONFIG, 0u);
+
+        (void)poll_bits(vpu, 93u, IRIS_VCODEC_SS_IDLE_STATUSN,
+                        IRIS_VPU4_IDLE_BITS, IRIS_VPU4_IDLE_BITS, 20000u);
+        vpu4_mvp_noc_lpi_handshake(vpu);
+
+        vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, IRIS_VPU4_MVP_NOC_RESET_MASK);
+        if (poll_bits(vpu, 94u, IRIS_AON_MVP_NOC_RESET_ACK,
+                      IRIS_VPU4_MVP_NOC_RESET_MASK, IRIS_VPU4_MVP_NOC_RESET_MASK, 2000u) == 0) {
+            vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_SYNCRST, 0u);
+            vpu->write32(vpu->ctx, IRIS_AON_MVP_NOC_RESET_REQ, 0u);
+            (void)poll_bits(vpu, 95u, IRIS_AON_MVP_NOC_RESET_ACK, 0xFFFFFFFFu, 0u, 2000u);
+            vpu4_ahb_sync_reset(vpu, IRIS_CPU_CS_AHB_BRIDGE_SYNCRST);
+        }
+    }
+
+    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP1)) {
+        disable_cbcr(vcc, VIDEO_CC_MVS0_VPP1_CBCR);
+        disable_cbcr(vcc, VIDEO_CC_MVS0_VPP1_FREERUN_CBCR);
+    }
+    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP0)) {
+        disable_cbcr(vcc, VIDEO_CC_MVS0_VPP0_CBCR);
+        disable_cbcr(vcc, VIDEO_CC_MVS0_VPP0_FREERUN_CBCR);
+    }
+    disable_cbcr(vcc, VIDEO_CC_MVS0B_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0B_FREERUN_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0_FREERUN_MEM_CBCR);
+    if (gcc) disable_cbcr(gcc, GCC_VIDEO_AXI0_CBCR);
+
+    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP1))
+        disable_gdsc(vcc, VIDEO_CC_MVS0_VPP1_GDSCR);
+    if (!(efuse & IRIS_VPU4_EFUSE_DISABLE_VPP0))
+        disable_gdsc(vcc, VIDEO_CC_MVS0_VPP0_GDSCR);
+    disable_gdsc(vcc, VIDEO_CC_MVS0_GDSCR);
+}
+
+void nezha_iris_vpu4_power_off_controller(const NezhaIrisMmioIo *gcc, const NezhaIrisMmioIo *vcc,
+                                          const NezhaIrisMmioIo *vpu)
+{
+    if (!vcc || !vpu) return;
+    vpu->write32(vpu->ctx, IRIS_CPU_CS_X2RPMH, 0x3u);
+    vpu->write32(vpu->ctx, IRIS_WRAPPER_CPU_NOC_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
+    if (poll_bits(vpu, 96u, IRIS_WRAPPER_CPU_NOC_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u) == 0) {
+        vpu->write32(vpu->ctx, IRIS_WRAPPER_CPU_NOC_LPI_CTL, 0u);
+    }
+    vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, IRIS_LPI_REQ_POWER_DOWN_PREP);
+    (void)poll_bits(vpu, 97u, IRIS_WRAPPER_DBG_BRIDGE_LPI_ST, IRIS_LPI_STATUS_DONE, IRIS_LPI_STATUS_DONE, 2000u);
+    vpu->write32(vpu->ctx, IRIS_WRAPPER_DBG_BRIDGE_LPI_CTL, 0u);
+
+    disable_cbcr(vcc, VIDEO_CC_MVS0C_CBCR);
+    disable_cbcr(vcc, VIDEO_CC_MVS0C_FREERUN_CBCR);
+    if (gcc) disable_cbcr(gcc, GCC_VIDEO_AXI1_CBCR);
+    disable_gdsc(vcc, VIDEO_CC_MVS0C_GDSCR);
+}
