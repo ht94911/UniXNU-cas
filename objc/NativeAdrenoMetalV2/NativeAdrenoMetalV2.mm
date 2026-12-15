@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "NativeMetalV2FFI.h"
+#include "NMV2YCbCrComputeAir.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -2796,6 +2797,21 @@ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
 }
+
+@interface NMV2DeviceState (YCbCrGpu)
+- (BOOL)_ensureYcbcrGpuPipeline:(id<MTLDevice>)device
+                         outPso:(id<MTLComputePipelineState> __strong *)outPso
+                       outQueue:(id<MTLCommandQueue> __strong *)outQueue;
+- (BOOL)_runYcbcrGpuConvertForRoot:(NMV2IoSurfaceShadowRoot *)r
+                          surfBase:(void *)surfBase
+                         allocSize:(size_t)allocSize
+                              yOff:(uint32_t)yOff
+                              yBpr:(uint32_t)yBpr
+                                yH:(uint32_t)yH
+                             uvOff:(uint32_t)uvOff
+                             uvBpr:(uint32_t)uvBpr
+                               uvH:(uint32_t)uvH;
+@end
 
 @implementation NMV2DeviceState
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -7765,163 +7781,6 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
 }
 
 
-// V1: Zero-copy A840 GPU compute converter for bi-planar YCbCr (420v/420f/P010) -> RGBA8 shadow BO.
-// Uses embedded standard AIR MTLB (`kNMV2YCbCrToRgba8Mtlb`, zero MTLCompilerService XPC / sandbox calls)
-// and safely falls back to u043 ARM64 NEON CPU conversion on any failure or small thumbnail (<256x256).
-- (BOOL)_ensureYcbcrGpuPipeline:(id<MTLDevice>)device
-                         outPso:(id<MTLComputePipelineState> __strong *)outPso
-                       outQueue:(id<MTLCommandQueue> __strong *)outQueue {
-    if (outPso) *outPso = nil;
-    if (outQueue) *outQueue = nil;
-#if !NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
-    (void)device;
-    return NO;
-#else
-    if (!device || nm_v2_ycbcr_force_cpu()) return NO;
-    id<MTLComputePipelineState> pso = nil;
-    id<MTLCommandQueue> queue = nil;
-    BOOL needInit = NO;
-    NMV2_LOCK_RAW(_ycbcrGpuLock) {
-        if (_ycbcrGpuInitAttempted) {
-            pso = _ycbcrGpuPso;
-            queue = _ycbcrGpuQueue;
-        } else {
-            _ycbcrGpuInitAttempted = YES;
-            needInit = YES;
-        }
-    }
-    if (needInit) {
-        dispatch_data_t mtlbData = dispatch_data_create(
-            kNMV2YCbCrToRgba8Mtlb, kNMV2YCbCrToRgba8MtlbSize,
-            nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *libErr = nil;
-        id<MTLLibrary> lib = mtlbData ? [device newLibraryWithData:mtlbData error:&libErr] : nil;
-        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"nm_ycbcr_to_rgba8"] : nil;
-        NSError *psoErr = nil;
-        id<MTLComputePipelineState> builtPso = fn ? [device newComputePipelineStateWithFunction:fn error:&psoErr] : nil;
-        id<MTLCommandQueue> builtQueue = builtPso ? [device newCommandQueue] : nil;
-        if (!builtPso || !builtQueue) {
-            nm_v2_oslog_err("YCBCR_GPU init fallback to CPU NEON: lib=%d fn=%d pso=%d err=%s",
-                            lib != nil, fn != nil, builtPso != nil,
-                            (psoErr ? psoErr.localizedDescription.UTF8String :
-                             (libErr ? libErr.localizedDescription.UTF8String : "none")));
-            builtPso = nil;
-            builtQueue = nil;
-        }
-        NMV2_LOCK_RAW(_ycbcrGpuLock) {
-            _ycbcrGpuPso = builtPso;
-            _ycbcrGpuQueue = builtQueue;
-            pso = builtPso;
-            queue = builtQueue;
-        }
-    }
-    if (!pso || !queue) return NO;
-    if (outPso) *outPso = pso;
-    if (outQueue) *outQueue = queue;
-    return YES;
-#endif
-}
-
-- (BOOL)_runYcbcrGpuConvertForRoot:(NMV2IoSurfaceShadowRoot *)r
-                          surfBase:(void *)surfBase
-                         allocSize:(size_t)allocSize
-                              yOff:(uint32_t)yOff
-                              yBpr:(uint32_t)yBpr
-                                yH:(uint32_t)yH
-                             uvOff:(uint32_t)uvOff
-                             uvBpr:(uint32_t)uvBpr
-                               uvH:(uint32_t)uvH {
-#if !NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
-    (void)r; (void)surfBase; (void)allocSize; (void)yOff; (void)yBpr; (void)yH; (void)uvOff; (void)uvBpr; (void)uvH;
-    return NO;
-#else
-    id<MTLDevice> device = r->_device ? r->_device : _deviceWrapper;
-    if (!device || !surfBase || allocSize < 4096u || r->_res.token_id == 0) return NO;
-    if (((uintptr_t)surfBase & 4095u) != 0u) return NO;
-    if ((r->_shadowBpr & 3u) != 0u || r->_rotLogicalW == 0u || r->_rotLogicalH == 0u) return NO;
-
-    id<MTLComputePipelineState> pso = nil;
-    id<MTLCommandQueue> queue = nil;
-    if (![self _ensureYcbcrGpuPipeline:device outPso:&pso outQueue:&queue]) return NO;
-
-    const size_t alignedAlloc = (allocSize + 4095u) & ~(size_t)4095u;
-    if (!r->_ycbcrSrcBuf || r->_ycbcrSrcBase != surfBase || r->_ycbcrSrcBytes != alignedAlloc) {
-        id<MTLBuffer> sb = [device newBufferWithBytesNoCopy:surfBase
-                                                     length:alignedAlloc
-                                                    options:MTLResourceStorageModeShared
-                                                deallocator:nil];
-        if (!sb) return NO;
-        if ([sb isKindOfClass:[NMV2Buffer class]]) {
-            ((NMV2Buffer *)sb)->_skipShadowInvalidate = YES;
-        }
-        r->_ycbcrSrcBuf = sb;
-        r->_ycbcrSrcBase = surfBase;
-        r->_ycbcrSrcBytes = alignedAlloc;
-    }
-    if (!r->_ycbcrDstBuf) {
-        NMV2Buffer *db = [[NMV2Buffer alloc] init];
-        db->_device = device;
-        db->_backendBox = _backendBox;
-        db->_res = r->_res;
-        db->_length = (NSUInteger)r->_shadowAllocBytes;
-        db->_options = MTLResourceStorageModeShared;
-        db->_nonOwningExternalRes = YES;
-        db->_skipShadowInvalidate = YES;
-        r->_ycbcrDstBuf = db;
-    }
-
-    int32_t cY = 256, yBias = 0, cRv = 359, cGu = 88, cGv = 183, cBu = 454;
-    nm_v2_ycbcr_coeffs(r->_ycbcrMatrix, r->_ycbcrFullRange, cY, yBias, cRv, cGu, cGv, cBu);
-    const uint32_t params[16] = {
-        r->_rotLogicalW,
-        r->_rotLogicalH,
-        yOff,
-        yBpr,
-        uvOff,
-        uvBpr,
-        (uint32_t)r->_shadowBpr,
-        (r->_ycbcrFmt == NM_FMT_YCBCR_P010) ? 1u : 0u,
-        (uint32_t)cY,
-        (uint32_t)yBias,
-        (uint32_t)cRv,
-        (uint32_t)cGu,
-        (uint32_t)cGv,
-        (uint32_t)cBu,
-        yH,
-        uvH,
-    };
-
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
-    if (!enc) return NO;
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:r->_ycbcrSrcBuf offset:0 atIndex:0];
-    [enc setBuffer:r->_ycbcrDstBuf offset:0 atIndex:1];
-    [enc setBytes:params length:sizeof(params) atIndex:2];
-    const NSUInteger tgW = 16u, tgH = 16u;
-    const NSUInteger gW = ((NSUInteger)r->_rotLogicalW + tgW - 1u) / tgW;
-    const NSUInteger gH = ((NSUInteger)r->_rotLogicalH + tgH - 1u) / tgH;
-    [enc dispatchThreadgroups:MTLSizeMake(gW, gH, 1u) threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
-    [enc endEncoding];
-    [cb commit];
-    if (!nm_v2_ycbcr_gpu_async()) {
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
-            return NO;
-        }
-    }
-    static std::atomic<uint32_t> sYcbcrGpuLogs{0u};
-    const uint32_t gi = sYcbcrGpuLogs.fetch_add(1u, std::memory_order_relaxed);
-    if (gi < 8u) {
-        nm_v2_oslog_err("YCBCR_GPU#%u %ux%u fmt=%u mat=%u fr=%u yoff=%u uvoff=%u ybpr=%u uvbpr=%u sbpr=%u",
-                        gi, r->_rotLogicalW, r->_rotLogicalH, (unsigned)r->_ycbcrFmt,
-                        (unsigned)r->_ycbcrMatrix, (unsigned)r->_ycbcrFullRange,
-                        yOff, uvOff, yBpr, uvBpr, (unsigned)r->_shadowBpr);
-    }
-    return YES;
-#endif
-}
-
 - (BOOL)_prepareShadowEntriesForSubmit:(NSArray<NMV2ShadowSyncEntry *> *)entries
                      selfDirectLeaseId:(uint64_t)selfDirectLeaseId
                               outError:(NSError **)outErr {
@@ -9252,6 +9111,167 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _skipShadowInvalidate;   // V1: internal GPU helper buffer; never invalidates shadow roots
 }
 @property(copy, nullable) NSString *label;
+@end
+
+@implementation NMV2DeviceState (YCbCrGpu)
+
+// V1: Zero-copy A840 GPU compute converter for bi-planar YCbCr (420v/420f/P010) -> RGBA8 shadow BO.
+// Uses embedded standard AIR MTLB (`kNMV2YCbCrToRgba8Mtlb`, zero MTLCompilerService XPC / sandbox calls)
+// and safely falls back to u043 ARM64 NEON CPU conversion on any failure or small thumbnail (<256x256).
+- (BOOL)_ensureYcbcrGpuPipeline:(id<MTLDevice>)device
+                         outPso:(id<MTLComputePipelineState> __strong *)outPso
+                       outQueue:(id<MTLCommandQueue> __strong *)outQueue {
+    if (outPso) *outPso = nil;
+    if (outQueue) *outQueue = nil;
+#if !NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+    (void)device;
+    return NO;
+#else
+    if (!device || nm_v2_ycbcr_force_cpu()) return NO;
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLCommandQueue> queue = nil;
+    BOOL needInit = NO;
+    NMV2_LOCK_RAW(_ycbcrGpuLock) {
+        if (_ycbcrGpuInitAttempted) {
+            pso = _ycbcrGpuPso;
+            queue = _ycbcrGpuQueue;
+        } else {
+            _ycbcrGpuInitAttempted = YES;
+            needInit = YES;
+        }
+    }
+    if (needInit) {
+        dispatch_data_t mtlbData = dispatch_data_create(
+            kNMV2YCbCrToRgba8Mtlb, kNMV2YCbCrToRgba8MtlbSize,
+            nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *libErr = nil;
+        id<MTLLibrary> lib = mtlbData ? [device newLibraryWithData:mtlbData error:&libErr] : nil;
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"nm_ycbcr_to_rgba8"] : nil;
+        NSError *psoErr = nil;
+        id<MTLComputePipelineState> builtPso = fn ? [device newComputePipelineStateWithFunction:fn error:&psoErr] : nil;
+        id<MTLCommandQueue> builtQueue = builtPso ? [device newCommandQueue] : nil;
+        if (!builtPso || !builtQueue) {
+            nm_v2_oslog_err("YCBCR_GPU init fallback to CPU NEON: lib=%d fn=%d pso=%d err=%s",
+                            lib != nil, fn != nil, builtPso != nil,
+                            (psoErr ? psoErr.localizedDescription.UTF8String :
+                             (libErr ? libErr.localizedDescription.UTF8String : "none")));
+            builtPso = nil;
+            builtQueue = nil;
+        }
+        NMV2_LOCK_RAW(_ycbcrGpuLock) {
+            _ycbcrGpuPso = builtPso;
+            _ycbcrGpuQueue = builtQueue;
+            pso = builtPso;
+            queue = builtQueue;
+        }
+    }
+    if (!pso || !queue) return NO;
+    if (outPso) *outPso = pso;
+    if (outQueue) *outQueue = queue;
+    return YES;
+#endif
+}
+
+- (BOOL)_runYcbcrGpuConvertForRoot:(NMV2IoSurfaceShadowRoot *)r
+                          surfBase:(void *)surfBase
+                         allocSize:(size_t)allocSize
+                              yOff:(uint32_t)yOff
+                              yBpr:(uint32_t)yBpr
+                                yH:(uint32_t)yH
+                             uvOff:(uint32_t)uvOff
+                             uvBpr:(uint32_t)uvBpr
+                               uvH:(uint32_t)uvH {
+#if !NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+    (void)r; (void)surfBase; (void)allocSize; (void)yOff; (void)yBpr; (void)yH; (void)uvOff; (void)uvBpr; (void)uvH;
+    return NO;
+#else
+    id<MTLDevice> device = r->_device ? r->_device : _deviceWrapper;
+    if (!device || !surfBase || allocSize < 4096u || r->_res.token_id == 0) return NO;
+    if (((uintptr_t)surfBase & 4095u) != 0u) return NO;
+    if ((r->_shadowBpr & 3u) != 0u || r->_rotLogicalW == 0u || r->_rotLogicalH == 0u) return NO;
+
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLCommandQueue> queue = nil;
+    if (![self _ensureYcbcrGpuPipeline:device outPso:&pso outQueue:&queue]) return NO;
+
+    const size_t alignedAlloc = (allocSize + 4095u) & ~(size_t)4095u;
+    if (!r->_ycbcrSrcBuf || r->_ycbcrSrcBase != surfBase || r->_ycbcrSrcBytes != alignedAlloc) {
+        id<MTLBuffer> sb = [device newBufferWithBytesNoCopy:surfBase
+                                                     length:alignedAlloc
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+        if (!sb) return NO;
+        if ([sb isKindOfClass:[NMV2Buffer class]]) {
+            ((NMV2Buffer *)sb)->_skipShadowInvalidate = YES;
+        }
+        r->_ycbcrSrcBuf = sb;
+        r->_ycbcrSrcBase = surfBase;
+        r->_ycbcrSrcBytes = alignedAlloc;
+    }
+    if (!r->_ycbcrDstBuf) {
+        NMV2Buffer *db = [[NMV2Buffer alloc] init];
+        db->_device = device;
+        db->_backendBox = _backendBox;
+        db->_res = r->_res;
+        db->_length = (NSUInteger)r->_shadowAllocBytes;
+        db->_options = MTLResourceStorageModeShared;
+        db->_nonOwningExternalRes = YES;
+        db->_skipShadowInvalidate = YES;
+        r->_ycbcrDstBuf = db;
+    }
+
+    int32_t cY = 256, yBias = 0, cRv = 359, cGu = 88, cGv = 183, cBu = 454;
+    nm_v2_ycbcr_coeffs(r->_ycbcrMatrix, r->_ycbcrFullRange, cY, yBias, cRv, cGu, cGv, cBu);
+    const uint32_t params[16] = {
+        r->_rotLogicalW,
+        r->_rotLogicalH,
+        yOff,
+        yBpr,
+        uvOff,
+        uvBpr,
+        (uint32_t)r->_shadowBpr,
+        (r->_ycbcrFmt == NM_FMT_YCBCR_P010) ? 1u : 0u,
+        (uint32_t)cY,
+        (uint32_t)yBias,
+        (uint32_t)cRv,
+        (uint32_t)cGu,
+        (uint32_t)cGv,
+        (uint32_t)cBu,
+        yH,
+        uvH,
+    };
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+    if (!enc) return NO;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:r->_ycbcrSrcBuf offset:0 atIndex:0];
+    [enc setBuffer:r->_ycbcrDstBuf offset:0 atIndex:1];
+    [enc setBytes:params length:sizeof(params) atIndex:2];
+    const NSUInteger tgW = 16u, tgH = 16u;
+    const NSUInteger gW = ((NSUInteger)r->_rotLogicalW + tgW - 1u) / tgW;
+    const NSUInteger gH = ((NSUInteger)r->_rotLogicalH + tgH - 1u) / tgH;
+    [enc dispatchThreadgroups:MTLSizeMake(gW, gH, 1u) threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
+    [enc endEncoding];
+    [cb commit];
+    if (!nm_v2_ycbcr_gpu_async()) {
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            return NO;
+        }
+    }
+    static std::atomic<uint32_t> sYcbcrGpuLogs{0u};
+    const uint32_t gi = sYcbcrGpuLogs.fetch_add(1u, std::memory_order_relaxed);
+    if (gi < 8u) {
+        nm_v2_oslog_err("YCBCR_GPU#%u %ux%u fmt=%u mat=%u fr=%u yoff=%u uvoff=%u ybpr=%u uvbpr=%u sbpr=%u",
+                        gi, r->_rotLogicalW, r->_rotLogicalH, (unsigned)r->_ycbcrFmt,
+                        (unsigned)r->_ycbcrMatrix, (unsigned)r->_ycbcrFullRange,
+                        yOff, uvOff, yBpr, uvBpr, (unsigned)r->_shadowBpr);
+    }
+    return YES;
+#endif
+}
+
 @end
 
 @interface NMV2Texture : NMV2Object <MTLTexture> {
@@ -37992,7 +38012,6 @@ static Class nm_v2_metal_device_class(void) {
 
 #if defined(__APPLE__) && !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
 #include "NMV2GopScanoutClient.h"
-#include "NMV2YCbCrComputeAir.h"
 #endif
 
 @implementation NativeAdrenoMetalDevice
