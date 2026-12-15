@@ -28571,7 +28571,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         int32_t rc = NM_V2_OK;
         if (fbFetchOnly) {
             rc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
-        } else if ((scope & MTLBarrierScopeRenderTargets) == 0 &&
+        } else if ((scope & kNMV2BarrierScopeRenderTargets) == 0 &&
                    (scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) != 0) {
             uint32_t src = 0u;
             if (after & MTLRenderStageVertex) src |= NM_V2_STAGE_VERTEX;
