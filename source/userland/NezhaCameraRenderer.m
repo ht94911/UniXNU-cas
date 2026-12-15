@@ -35,6 +35,8 @@ static IMP original_video_data_max_lossy,original_movie_file_max_lossy;
 static IMP original_sink_set_max_lossy,original_transfer_set_max_lossy;
 static IMP original_transfer_set_output_lossy,original_transfer_set_input_lossy;
 static IMP original_stitcher_set_max_lossy;
+static IMP original_req_set_supported_formats,original_req_set_preferred_formats;
+static IMP original_transfer_set_preferred_formats;
 static bool capture_seen,installed,preview_sink_installed,input_rect_installed;
 static bool pixel_transfer_node_installed;
 static bool preview_stitcher_installed;
@@ -533,6 +535,73 @@ static void transfer_set_input_lossy_level(id self,SEL selector,int level)
 { clamp_lossy_setter("transfer.setMaxInputLossy",self,selector,level,original_transfer_set_input_lossy); }
 static void stitcher_set_max_lossy_level(id self,SEL selector,int level)
 { clamp_lossy_setter("stitcher.setMaxLossy",self,selector,level,original_stitcher_set_max_lossy); }
+/* Without Apple M2M hardware compression, CoreVideo lacks pixelFormatDesc not only for
+ * lossy-compressed formats ('|8f0') but also for Apple lossless universal-compressed
+ * formats ('&8f0', 0x26386630), causing CVPixelBufferPool::createPixelBuffer to fail
+ * with -6680 (kCVReturnInvalidPixelFormat). Filter unallocatable pixel formats out of
+ * BWVideoFormatRequirements / BWPixelTransferNode format lists whenever FigM2MController
+ * has no native scaler limits so graph negotiation selects uncompressed '420f'/'420v'. */
+static bool pixel_format_allocatable(uint32_t fmt)
+{
+    CFDictionaryRef desc=CVPixelFormatDescriptionCreateWithPixelFormatType(kCFAllocatorDefault,(OSType)fmt);
+    if (!desc) return false;
+    CFRelease(desc);
+    return true;
+}
+static void filter_pixel_formats_setter(const char *tag,id self,SEL selector,id formats,
+    bool allow_empty_to_nil,IMP original)
+{
+    if (!formats || scaler_available(objc_getClass("FigM2MController")) ||
+        CFGetTypeID((CFTypeRef)formats)!=CFArrayGetTypeID()) {
+        ((void (*)(id,SEL,id))original)(self,selector,formats);
+        return;
+    }
+    CFArrayRef array=(CFArrayRef)formats;
+    const CFIndex count=CFArrayGetCount(array);
+    if (count<=0) {
+        ((void (*)(id,SEL,id))original)(self,selector,formats);
+        return;
+    }
+    CFMutableArrayRef kept=CFArrayCreateMutable(kCFAllocatorDefault,count,&kCFTypeArrayCallBacks);
+    if (!kept) {
+        ((void (*)(id,SEL,id))original)(self,selector,formats);
+        return;
+    }
+    CFIndex dropped=0;
+    uint32_t first_dropped=0;
+    for (CFIndex i=0;i<count;++i) {
+        CFTypeRef item=CFArrayGetValueAtIndex(array,i);
+        int64_t raw=0;
+        if (item && CFGetTypeID(item)==CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)item,kCFNumberSInt64Type,&raw)) {
+            const uint32_t fmt=(uint32_t)raw;
+            if (!pixel_format_allocatable(fmt)) {
+                if (!dropped) first_dropped=fmt;
+                ++dropped;
+                continue;
+            }
+        }
+        CFArrayAppendValue(kept,item);
+    }
+    const CFIndex kept_count=CFArrayGetCount(kept);
+    if (dropped>0 && (kept_count>0 || allow_empty_to_nil)) {
+        static unsigned reports;
+        if (__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<24)
+            fprintf(stderr,"nezha-camera: format-guard %s total=%ld kept=%ld dropped=%ld first_dropped=0x%08x\n",
+                tag,(long)count,(long)kept_count,(long)dropped,first_dropped);
+        id replacement=kept_count>0 ? (id)kept : nil;
+        ((void (*)(id,SEL,id))original)(self,selector,replacement);
+    } else {
+        ((void (*)(id,SEL,id))original)(self,selector,formats);
+    }
+    CFRelease(kept);
+}
+static void req_set_supported_pixel_formats(id self,SEL selector,id formats)
+{ filter_pixel_formats_setter("req.supported",self,selector,formats,false,original_req_set_supported_formats); }
+static void req_set_preferred_pixel_formats(id self,SEL selector,id formats)
+{ filter_pixel_formats_setter("req.preferred",self,selector,formats,true,original_req_set_preferred_formats); }
+static void transfer_set_preferred_output_formats(id self,SEL selector,id formats)
+{ filter_pixel_formats_setter("transfer.preferred",self,selector,formats,true,original_transfer_set_preferred_formats); }
 static bool hook_exact_method(Class type,bool is_class,const char *name,const char *encoding,
     uint64_t expected_va,IMP replacement,IMP *saved)
 {
@@ -573,9 +642,16 @@ static void install_lossy_compression_guard(void)
     Class stitcher=objc_getClass("BWPreviewStitcherNode");
     count+=(unsigned)hook_exact_method(stitcher,false,"setMaxLossyCompressionLevel:","v20@0:8i16",
         0x1b04baf94ULL,(IMP)stitcher_set_max_lossy_level,&original_stitcher_set_max_lossy);
+    Class req=objc_getClass("BWVideoFormatRequirements");
+    count+=(unsigned)hook_exact_method(req,false,"setSupportedPixelFormats:","v24@0:8@16",
+        0x1b054e144ULL,(IMP)req_set_supported_pixel_formats,&original_req_set_supported_formats);
+    count+=(unsigned)hook_exact_method(req,false,"setPreferredPixelFormats:","v24@0:8@16",
+        0x1b085d88cULL,(IMP)req_set_preferred_pixel_formats,&original_req_set_preferred_formats);
+    count+=(unsigned)hook_exact_method(transfer,false,"setPreferredOutputPixelFormats:","v24@0:8@16",
+        0x1b04bc160ULL,(IMP)transfer_set_preferred_output_formats,&original_transfer_set_preferred_formats);
     if (count) {
         lossy_guard_installed=true;
-        fprintf(stderr,"nezha-camera: lossy compression guard installed hooks=%u/9\n",count);
+        fprintf(stderr,"nezha-camera: lossy+format compression guard installed hooks=%u/12\n",count);
     }
 }
 /* The provider has already performed the sole implemented 1x RAW crop

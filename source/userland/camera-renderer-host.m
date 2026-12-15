@@ -52,6 +52,9 @@ struct OpaqueVTPixelRotationSession;
 static int lossy_setter_value;
 static unsigned lossy_setter_calls;
 static unsigned int lossy_movie_pixel_format;
+static unsigned received_formats_count;
+static bool received_formats_nil;
+static uint32_t received_first_format;
 @interface TestLossyTarget : NSObject
 + (int)previewMaxLossyCompressionLevel;
 + (int)stillImageMaxLossyCompressionLevel;
@@ -60,6 +63,9 @@ static unsigned int lossy_movie_pixel_format;
 - (void)setMaxLossyCompressionLevel:(int)level;
 - (void)setMaxOutputLossyCompressionLevel:(int)level;
 - (void)setMaxInputLossyCompressionLevel:(int)level;
+- (void)setSupportedPixelFormats:(NSArray *)formats;
+- (void)setPreferredPixelFormats:(NSArray *)formats;
+- (void)setPreferredOutputPixelFormats:(NSArray *)formats;
 @end
 @implementation TestLossyTarget
 + (int)previewMaxLossyCompressionLevel {return 1;}
@@ -69,6 +75,9 @@ static unsigned int lossy_movie_pixel_format;
 - (void)setMaxLossyCompressionLevel:(int)level {++lossy_setter_calls;lossy_setter_value=level;}
 - (void)setMaxOutputLossyCompressionLevel:(int)level {++lossy_setter_calls;lossy_setter_value=level;}
 - (void)setMaxInputLossyCompressionLevel:(int)level {++lossy_setter_calls;lossy_setter_value=level;}
+- (void)setSupportedPixelFormats:(NSArray *)formats {++lossy_setter_calls;received_formats_count=formats?(unsigned)[formats count]:0u;received_formats_nil=(formats==nil);received_first_format=(formats&&[formats count])?[formats[0] unsignedIntValue]:0u;}
+- (void)setPreferredPixelFormats:(NSArray *)formats {[self setSupportedPixelFormats:formats];}
+- (void)setPreferredOutputPixelFormats:(NSArray *)formats {[self setSupportedPixelFormats:formats];}
 @end
 @interface TestRenderer : NSObject
 + (bool)supportsAcceleratedBorderFill;
@@ -628,6 +637,31 @@ int main(void) {@autoreleasepool {
    assert(lossy_setter_calls==9&&lossy_setter_value==2);
    stitcher_set_max_lossy_level(obj,@selector(setMaxLossyCompressionLevel:),3);
    assert(lossy_setter_calls==10&&lossy_setter_value==3);
+   /* Pixel-format allocatability guard: strips unallocatable FourCCs like 'ZZZZ'
+    * when FigM2MController is unavailable, keeps valid '420f'/'420v', preserves
+    * all-unallocatable supported lists, clears all-unallocatable preferred lists
+    * to nil, and passes through unchanged when native scaler is available. */
+   original_req_set_supported_formats=method_getImplementation(class_getInstanceMethod(lt,@selector(setSupportedPixelFormats:)));
+   original_req_set_preferred_formats=method_getImplementation(class_getInstanceMethod(lt,@selector(setPreferredPixelFormats:)));
+   original_transfer_set_preferred_formats=method_getImplementation(class_getInstanceMethod(lt,@selector(setPreferredOutputPixelFormats:)));
+   NSArray *mixed=@[@(0x5a5a5a5au),@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)];
+   NSArray *only_bad=@[@(0x5a5a5a5au)];
+   up_limit=CGSizeZero;down_limit=CGSizeZero;
+   req_set_supported_pixel_formats(obj,@selector(setSupportedPixelFormats:),mixed);
+   assert(received_formats_count==2&&!received_formats_nil&&received_first_format==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+   req_set_supported_pixel_formats(obj,@selector(setSupportedPixelFormats:),only_bad);
+   assert(received_formats_count==1&&!received_formats_nil&&received_first_format==0x5a5a5a5au);
+   req_set_preferred_pixel_formats(obj,@selector(setPreferredPixelFormats:),mixed);
+   assert(received_formats_count==2&&!received_formats_nil&&received_first_format==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+   req_set_preferred_pixel_formats(obj,@selector(setPreferredPixelFormats:),only_bad);
+   assert(received_formats_count==0&&received_formats_nil);
+   transfer_set_preferred_output_formats(obj,@selector(setPreferredOutputPixelFormats:),only_bad);
+   assert(received_formats_count==0&&received_formats_nil);
+   up_limit=CGSizeMake(4,4);down_limit=CGSizeMake(4,4);
+   req_set_supported_pixel_formats(obj,@selector(setSupportedPixelFormats:),mixed);
+   assert(received_formats_count==3&&!received_formats_nil&&received_first_format==0x5a5a5a5au);
+   req_set_preferred_pixel_formats(obj,@selector(setPreferredPixelFormats:),only_bad);
+   assert(received_formats_count==1&&!received_formats_nil&&received_first_format==0x5a5a5a5au);
    [obj release];
  }
  [pool release];printf("PASS %u production renderer forwarding cases: original results, pool, flags, capabilities and exact CGRect arguments\n",cases);
