@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { Array=1, Dictionary=2, String=3, Number=4, BooleanKind=5, Fig=6, Clock=7, Pool=8, Pixel=9, Callback=10, Format=11 };
+enum { Array=1, Dictionary=2, String=3, Number=4, BooleanKind=5, Fig=6, Clock=7, Pool=8, Pixel=9, Callback=10, Format=11, NullKind=12 };
 struct Obj { CFTypeID type; unsigned refs; };
 struct __CFString { struct Obj h; char text[128]; };
 struct __CFNumber { struct Obj h; double value; };
@@ -30,6 +30,9 @@ const CFDictionaryKeyCallBacks kCFTypeDictionaryKeyCallBacks={0};
 const CFDictionaryValueCallBacks kCFTypeDictionaryValueCallBacks={0};
 static const struct __CFBoolean false_object={{BooleanKind,UINT32_MAX},false}, true_object={{BooleanKind,UINT32_MAX},true};
 CFBooleanRef kCFBooleanFalse=&false_object, kCFBooleanTrue=&true_object;
+struct __CFNull { struct Obj h; };
+static const struct __CFNull null_object={{NullKind,UINT32_MAX}};
+const CFNullRef kCFNull=&null_object;
 static struct Obj clock_object={Clock,UINT32_MAX};
 static struct __CFString literals[256];
 static unsigned literal_count;
@@ -575,6 +578,16 @@ int main(int argc,char **argv)
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==0 && stills==1 && secondary==3);
     assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),metadata)==0);
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==0 && stills==2 && secondary==4);
+    /* Stock 24A446 BWMultiStreamCameraSourceNode clears output handlers with
+     * kCFNull during live graph teardown/reconfigure (e.g. Weibo QR scanner).
+     * Clearing StillImage with kCFNull must return 0 (not -6662) and leave
+     * PrimaryScaler streaming cleanly across reconfiguration. */
+    inner=nest("StillImage","PixelBufferHandler",kCFNull);
+    assert(st->base->set_property(stream,CFSTR("VideoOutputHandlers"),inner)==0);CFRelease(inner);
+    assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),NULL)==-12783);
+    assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==0 && stills==2 && secondary==5);
+    inner=nest("StillImage","PixelBufferHandler",still_handler);
+    assert(st->base->set_property(stream,CFSTR("VideoOutputHandlers"),inner)==0);CFRelease(inner);
 
     struct QueuedRelease released={.completed=dispatch_semaphore_create(0)};
     struct QueuedRelease *release_context=&released;

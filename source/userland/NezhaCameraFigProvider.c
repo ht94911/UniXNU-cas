@@ -178,15 +178,20 @@ static void mark_entry(const void *key,const void *value,void *context)
     (void)key;(void)value;*(bool *)context=true;
 }
 
+static bool is_null_value(CFTypeRef value)
+{
+    return !value || value==(CFTypeRef)kCFNull;
+}
+
 static void update_output(const void *key,const void *value,void *context)
 {
     struct OutputUpdate *update=context;
     if (update->failed) return;
     CFTypeRef current=CFDictionaryGetValue(update->merged,key);
     bool nonempty=false;
-    if (update->nested && CFGetTypeID(value)==CFDictionaryGetTypeID())
+    if (update->nested && !is_null_value(value) && CFGetTypeID(value)==CFDictionaryGetTypeID())
         CFDictionaryApplyFunction(value,mark_entry,&nonempty);
-    if (nonempty && current && CFGetTypeID(current)==CFDictionaryGetTypeID()) {
+    if (nonempty && !is_null_value(current) && CFGetTypeID(current)==CFDictionaryGetTypeID()) {
         CFMutableDictionaryRef fields=CFDictionaryCreateMutableCopy(NULL,0,current);
         if (!fields) { update->failed=true;return; }
         CFDictionaryApplyFunction(value,update_entry,fields);
@@ -229,12 +234,12 @@ static NezhaFigStatus validate_outputs(CFDictionaryRef configurations,
         CFTypeRef callbacks=CFDictionaryGetValue(handlers,name);
         CFTypeRef on=CFDictionaryGetValue(enabled,name);
         CFRelease(name);
-        if ((configuration && CFGetTypeID(configuration)!=CFDictionaryGetTypeID()) ||
-            (callbacks && CFGetTypeID(callbacks)!=CFDictionaryGetTypeID()) ||
-            (on && CFGetTypeID(on)!=CFBooleanGetTypeID() && CFGetTypeID(on)!=CFNumberGetTypeID()))
+        if ((!is_null_value(configuration) && CFGetTypeID(configuration)!=CFDictionaryGetTypeID()) ||
+            (!is_null_value(callbacks) && CFGetTypeID(callbacks)!=CFDictionaryGetTypeID()) ||
+            (!is_null_value(on) && CFGetTypeID(on)!=CFBooleanGetTypeID() && CFGetTypeID(on)!=CFNumberGetTypeID()))
             return Invalid;
-        CFTypeRef pool=configuration ? CFDictionaryGetValue(configuration,CFSTR("BufferPool")) : NULL;
-        if (pool && CFGetTypeID(pool)!=CVPixelBufferPoolGetTypeID()) return Invalid;
+        CFTypeRef pool=!is_null_value(configuration) ? CFDictionaryGetValue(configuration,CFSTR("BufferPool")) : NULL;
+        if (!is_null_value(pool) && CFGetTypeID(pool)!=CVPixelBufferPoolGetTypeID()) return Invalid;
     }
     return 0;
 }
@@ -248,20 +253,20 @@ static NezhaFigStatus refresh_outputs(struct Stream *stream)
         CFTypeRef handlers=CFDictionaryGetValue(stream->handlers,name);
         CFTypeRef enabled=CFDictionaryGetValue(stream->enabled,name);
         CFRelease(name);
-        if (!configuration || !handlers) { nezha_camera_graph_output_reset(&stream->output[i]); continue; }
+        if (is_null_value(configuration) || is_null_value(handlers)) { nezha_camera_graph_output_reset(&stream->output[i]); continue; }
         if (CFGetTypeID(configuration)!=CFDictionaryGetTypeID() ||
             CFGetTypeID(handlers)!=CFDictionaryGetTypeID()) return Invalid;
         CFTypeRef pool=CFDictionaryGetValue(configuration,CFSTR("BufferPool"));
         CFTypeRef handler=CFDictionaryGetValue(handlers,CFSTR("PixelBufferHandler"));
-        if (!pool || !handler) { nezha_camera_graph_output_reset(&stream->output[i]); continue; }
+        if (is_null_value(pool) || is_null_value(handler)) { nezha_camera_graph_output_reset(&stream->output[i]); continue; }
         if (stream->output[i].pool!=(CVPixelBufferPoolRef)pool ||
             stream->output[i].handler!=(NezhaCameraPixelHandler)handler) {
             CVReturn status=nezha_camera_graph_output_configure(&stream->output[i],
                 (CVPixelBufferPoolRef)pool,(NezhaCameraPixelHandler)handler,i!=2);
             if (status) return status;
         }
-        bool on=enabled && CFGetTypeID(enabled)==CFBooleanGetTypeID() && CFBooleanGetValue(enabled);
-        if (enabled && CFGetTypeID(enabled)==CFNumberGetTypeID()) {
+        bool on=!is_null_value(enabled) && CFGetTypeID(enabled)==CFBooleanGetTypeID() && CFBooleanGetValue(enabled);
+        if (!is_null_value(enabled) && CFGetTypeID(enabled)==CFNumberGetTypeID()) {
             double n=0;
             on=CFNumberGetValue(enabled,kCFNumberDoubleType,&n) && n>0;
         }
