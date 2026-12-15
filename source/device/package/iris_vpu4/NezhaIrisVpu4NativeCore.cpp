@@ -1002,8 +1002,15 @@ static void dispatchSessionMsg(IrisCtx *c, const void *msgBuf, uint32_t msgBytes
         if (sysResp.sys_error) {
             char sfr[160];
             nezha_iris_hfi_read_sfr(&c->hfi, sfr, sizeof(sfr));
-            printf("NEZHA IRIS VPU4: runtime SYS_ERROR type=0x%08x flags=0x%x sfr='%s'\n",
-                   sysResp.err_type, sysResp.err_flags, sfr);
+            {
+                        uint64_t far = 0u;
+                        uint32_t fsr = nezha_iris_smmu_fault_status(&far);
+                        uint32_t cst = 0u, vidle = 0u;
+                        (void)c->iris.rd32(IRIS_CTRL_STATUS_REG, &cst);
+                        (void)c->iris.rd32(IRIS_VCODEC_SS_IDLE_STATUSN, &vidle);
+                        printf("NEZHA IRIS VPU4: runtime SYS_ERROR type=0x%08x flags=0x%x ctrl=%#x idle=%#x fsr=%#x far=%#llx sfr='%s'\n",
+                               pkt->type, pkt->flags, cst, vidle, fsr, (unsigned long long)far, sfr);
+                    }
         }
         return;
     }
@@ -1243,7 +1250,7 @@ static int ensureInputInternalBufs(NezhaIrisDecSession *s, uint32_t w, uint32_t 
                              IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, stage);
         if (!rc)
             rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_PIPE,
-                                 IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, 4u);
+                                 IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, NEZHA_IRIS_NUM_VPP_PIPES);
         if (rc) return rc;
     }
 
@@ -1303,7 +1310,7 @@ static int ensureInputInternalBufs(NezhaIrisDecSession *s, uint32_t w, uint32_t 
                              IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, stage);
         if (!rc)
             rc = irisSendPropU32(s->ctx, s->sessionId, IRIS_HFI_PROP_PIPE,
-                                 IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, 4u);
+                                 IRIS_HFI_PORT_NONE, IRIS_HFI_PAYLOAD_U32, NEZHA_IRIS_NUM_VPP_PIPES);
     }
     return rc;
 }

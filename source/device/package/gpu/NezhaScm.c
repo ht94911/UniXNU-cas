@@ -545,8 +545,8 @@ int
 nezha_iris_pas_set_remote_state(uint32_t state, uint32_t subsys)
 {
 	struct scm_res r = {0, 0, 0, 0};
-	/* QCOM_SCM_SVC_PIL = 2, QCOM_SCM_PAS_SET_REMOTE_STATE = 0x0a */
-	scm_smc(SCM_FN(2, 0x0a), SCM_ARGS(2), state, subsys, 0, 0, &r);
+	/* QCOM_SCM_SVC_BOOT = 1, QCOM_SCM_BOOT_SET_REMOTE_STATE = 0x0a (FID 0x4200010a) */
+	scm_smc(SCM_FN(1, 0x0a), SCM_ARGS(2), state, subsys, 0, 0, &r);
 	return (r.a0 || r.a1) ? EIO : 0;
 }
 
