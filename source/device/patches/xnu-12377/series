@@ -50,3 +50,4 @@ zzzzzz-nezha-store27-injection.patch
 zzzzzz-nezha-app-model-spoof.patch
 zzzzzz-nezha-4k-trampoline-fixup.patch
 zzzzzz-nezha-vtpv-kobj-map-grant.patch
+zzzzzz-nezha-strip-dev-overhead.patch

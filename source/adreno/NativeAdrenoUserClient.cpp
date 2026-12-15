@@ -43,6 +43,7 @@ static void noteImportState(uint64_t handle,uint64_t state)
 extern "C" volatile uint32_t native_adreno_io_coherent;
 /* Per kernel method: [method][0] calls, [1] calls that returned non-zero, [2] last status, [3] total time (us, 32-bit). Method numbers are the ABI's (1..16). */
 extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);volatile uint32_t native_adreno_method_stats[20][4];volatile uint32_t native_adreno_map_fail[7][2];
+uint32_t native_adreno_submit_count(void) {return native_adreno_method_stats[NativeAdrenoMethodSubmit][0]+native_adreno_method_stats[NativeAdrenoMethodSubmitManifest][0];}
 /* The last failed map: the bytes asked, and the mapping it met (address, bytes, handle, jobs, kind | imported 0x100 | upper 0x1000). */
 volatile uint64_t native_adreno_map_met[7];}
 static void noteImport(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t address)
@@ -226,7 +227,8 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         NativeAdrenoParamsSubmitManifest | NativeAdrenoParamsSubmitManifestSeed |
         NativeAdrenoParamsSubmitManifestFlex |
         (statusPageEnabled()?NativeAdrenoParamsStatusPage:0u) |
-        (ownedCoherent() && importRwCoherentEnabled() && !render_server_?NativeAdrenoParamsImportRwCoherent:0u);
+        (ownedCoherent() && importRwCoherentEnabled() && !render_server_?NativeAdrenoParamsImportRwCoherent:0u)|
+        NativeAdrenoParamsImportUncachedProbe;
     params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
@@ -330,8 +332,10 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
 {
     if(!request || !reply)return kIOReturnBadArgument;reply->iova=0;
     if(!open_)return kIOReturnNotReady;
+    const bool require_uncached=(request->reserved==NativeAdrenoMapFlagRequireUncached);
     if(!(request->permissions&1) || (request->permissions&~3u) || request->writeback>1 ||
-        (request->shareability!=2 && request->shareability!=3) || request->reserved ||
+        (request->shareability!=2 && request->shareability!=3) ||
+        (request->reserved && !require_uncached) ||
         (request->iova&4095))return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
@@ -350,6 +354,12 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     uint64_t handle=0;
     /* Memory the owner maps read-only could only be pinned for reading: the GPU gets the read half of what was asked. */
     const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
+    if(require_uncached) {
+        if(!entry->memory.imported() || !(permissions&2u) || request->writeback || request->shareability!=2u)
+            return kIOReturnBadArgument;
+        if(!entry->memory.ownerUncached())
+            return kIOReturnUnsupported;
+    }
     /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
      * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
      * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
@@ -359,7 +369,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
      * reject if IO coherence is off, disabled via boot-arg, caller is render server (scanout stays
      * non-coherent), backing pages are uncached/WC (ownerUncached), or shareability != inner (3). */
     if(entry->memory.imported() && (permissions&2u) && request->writeback) {
-        if(!native_adreno_io_coherent || !importRwCoherentEnabled() || render_server_ ||
+        if(!ownedCoherent() || !importRwCoherentEnabled() || render_server_ ||
             entry->memory.ownerUncached() || request->shareability!=3u)
             return kIOReturnBadArgument;
     }
