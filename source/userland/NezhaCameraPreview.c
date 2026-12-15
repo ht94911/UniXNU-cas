@@ -120,7 +120,13 @@ static bool render(const struct NezhaCameraPreview *preview,
         isp_render_bgra(&preview->processing, &input, raw, output->plane[0], output->stride[0],
             output->width, output->height, first_row, end_row);
     } else if (still) {
-        return isp_render_still_nv12(&preview->processing, &input, raw, output->plane[0], output->stride[0],
+        /* Apple's downstream BWStillImageScalerNode always applies the full requested
+         * digital zoom crop to StillImage buffers (writing DigitalZoomRatio). Deliver
+         * full 1.0x uncropped sensor framing on StillImage so zoomed photos match the
+         * viewfinder (1x zoom by BWStillImageScalerNode) instead of zooming twice (zoom^2). */
+        struct isp unzoomed = preview->processing;
+        unzoomed.zoom = 1.0f;
+        return isp_render_still_nv12(&unzoomed, &input, raw, output->plane[0], output->stride[0],
             output->plane[1], output->stride[1], output->width, output->height, first_row, end_row,
             output->format == NezhaCameraPreviewNv12Video);
     } else {

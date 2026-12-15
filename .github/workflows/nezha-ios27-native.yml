@@ -1,7 +1,7 @@
 name: nezha iPhone27 Camera155 software HEVC registration and photo delivery
 on:
   push:
-    branches: [codex/ios27-camera161-phase1-filter-unallocatable-formats-20261215]
+    branches: [codex/ios27-camera162-phase1-still-single-zoom-20261215]
 permissions:
   contents: read
 concurrency:

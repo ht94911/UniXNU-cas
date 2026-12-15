@@ -101,6 +101,22 @@ static void still_detail(struct NezhaCameraPreview *processor)
     }
     for (unsigned y=0;y<4;++y) for (unsigned x=16;x<22;++x) assert(still_uv[y*22+x]==0xcd);
     assert(differences>32);
+    /* StillImage must remain 1.0x uncropped when preview zoom > 1 so downstream
+     * BWStillImageScalerNode does not apply digital zoom a second time (zoom^2). */
+    uint8_t still_zoomed_y[176], still_zoomed_uv[88], preview_zoomed_y[176], preview_zoomed_uv[88];
+    const float saved_zoom=processor->processing.zoom;
+    processor->processing.zoom=2.0f;
+    memset(still_zoomed_y,0xcd,sizeof(still_zoomed_y));memset(still_zoomed_uv,0xcd,sizeof(still_zoomed_uv));
+    output.plane[0]=still_zoomed_y;output.plane[1]=still_zoomed_uv;
+    assert(nezha_camera_still_render(processor,&frame,raw,sizeof(raw),&output));
+    assert(memcmp(still_y,still_zoomed_y,sizeof(still_y))==0);
+    assert(memcmp(still_uv,still_zoomed_uv,sizeof(still_uv))==0);
+    memset(preview_zoomed_y,0xcd,sizeof(preview_zoomed_y));memset(preview_zoomed_uv,0xcd,sizeof(preview_zoomed_uv));
+    output.plane[0]=preview_zoomed_y;output.plane[1]=preview_zoomed_uv;
+    assert(nezha_camera_preview_render(processor,&frame,raw,sizeof(raw),&output));
+    assert(memcmp(preview_y,preview_zoomed_y,sizeof(preview_y))!=0);
+    processor->processing.zoom=saved_zoom;
+    output.plane[0]=still_y;output.plane[1]=still_uv;
     memset(still_y,0xcd,sizeof(still_y));
     assert(!nezha_camera_still_render(processor,&frame,raw,190,&output) && still_y[0]==0xcd);
 }
