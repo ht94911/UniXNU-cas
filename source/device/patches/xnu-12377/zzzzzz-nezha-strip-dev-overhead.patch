@@ -43,3 +43,34 @@ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
  #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
  #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
  #  SCHED_RELEASE =  [ SCHED_BASE ]
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10319,6 +10319,7 @@ zone_early_mem_init(vm_size_t size)
+  */
+ static bool any_zone_test_running = FALSE;
+ 
++#if IOTRACKING
+ static uintptr_t *
+ zone_copy_allocations(zone_t z, uintptr_t *elems, zone_pva_t page_index)
+ {
+@@ -10438,6 +10439,7 @@ zone_leaks(const char * zoneName, uint32_t nameLen, leak_site_proc proc)
+ 	kfree_type(vm_offset_t, maxElems, array);
+ 	return KERN_SUCCESS;
+ }
++#endif /* IOTRACKING */
+ 
+ static int
+ zone_ro_basic_test_run(__unused int64_t in, int64_t *out)
+diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -85,7 +85,7 @@
+ 
+ #if KASAN
+ #define ZALLOC_ENABLE_LOGGING           0
+-#elif DEBUG || DEVELOPMENT
++#elif CONFIG_ZLEAKS && (DEBUG || DEVELOPMENT)
+ #define ZALLOC_ENABLE_LOGGING           1
+ #else
+ #define ZALLOC_ENABLE_LOGGING           0
