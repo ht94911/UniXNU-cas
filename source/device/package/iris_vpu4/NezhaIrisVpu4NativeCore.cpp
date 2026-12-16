@@ -4077,6 +4077,76 @@ static bool runOneEncodeSelftest(IrisCtx *c)
     return ok;
 }
 
+static bool runOneHevcPortraitEncodeSelftest(IrisCtx *c)
+{
+    if (!nezha_iris_encode_available()) return false;
+    const uint64_t t0 = nowUs();
+    NezhaIrisEncConfig cfg = {};
+    cfg.codec = NEZHA_IRIS_ENC_CODEC_HEVC;
+    cfg.width = 1200u;
+    cfg.height = 2608u;
+    cfg.fpsNum = 60u;
+    cfg.fpsDen = 1u;
+    cfg.bitrate = 8000000u;
+    cfg.gopFrames = 60u;
+    cfg.rcMode = NEZHA_IRIS_ENC_RC_VBR_CFR;
+    cfg.profile = NEZHA_IRIS_ENC_HEVC_PROF_MAIN;
+    cfg.level = 0u; /* auto-select */
+
+    NezhaIrisEncSession *es = nullptr;
+    int rc = nezha_iris_encode_open(&cfg, &es);
+    if (rc != 0 || !es) {
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC 1200x2608 FAIL open rc=%d\n", rc);
+        irisDumpHwState(c, "selftest_enc_hevc_open");
+        return false;
+    }
+
+    const uint32_t yBytes = 1200u * 2608u;
+    const uint32_t uvBytes = 1200u * 1304u;
+    const uint32_t bsCap = 262144u;
+    uint8_t *yuv = static_cast<uint8_t *>(IOMallocData(yBytes + uvBytes));
+    uint8_t *bs  = static_cast<uint8_t *>(IOMallocData(bsCap));
+    uint8_t cfgBox[256] = {};
+    bool ok = false;
+    uint32_t outBytes = 0u, cfgBytes = 0u;
+    if (yuv && bs) {
+        memset(yuv, 0x64, yBytes);
+        memset(yuv + yBytes, 0x80, uvBytes);
+        NezhaIrisEncFrameIn fin = {};
+        fin.yBuf = yuv;
+        fin.uvBuf = yuv + yBytes;
+        fin.strideY = 1200u;
+        fin.strideUV = 1200u;
+        fin.scanlineY = 2608u;
+        fin.ptsNs = 16666667ULL;
+        fin.forceKeyframe = 1u;
+
+        NezhaIrisEncFrameOut fout = {};
+        fout.outBuf = bs;
+        fout.outCap = bsCap;
+        fout.configBuf = cfgBox;
+        fout.configCap = sizeof(cfgBox);
+        fout.outAnnexB = 0u; /* verify HVCC + hvcC conversion path too! */
+        rc = nezha_iris_encode_frame(es, &fin, &fout);
+        outBytes = fout.outLen;
+        cfgBytes = fout.configLen;
+        ok = (rc == 0 && outBytes >= 16u && cfgBytes >= 23u && fout.isKeyframe != 0u);
+    }
+    const uint64_t dtMs = (nowUs() - t0) / 1000ULL;
+    if (ok) {
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC 1200x2608 PASS (bytes=%u hvcC=%u dt=%llu ms)\n",
+               outBytes, cfgBytes, (unsigned long long)dtMs);
+    } else {
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC 1200x2608 FAIL rc=%d bytes=%u hvcC=%u dt=%llu ms\n",
+               rc, outBytes, cfgBytes, (unsigned long long)dtMs);
+        irisDumpHwState(c, "selftest_enc_hevc_frame");
+    }
+    if (yuv) IOFreeData(yuv, yBytes + uvBytes);
+    if (bs)  IOFreeData(bs, bsCap);
+    nezha_iris_encode_close(es);
+    return ok;
+}
+
 static void irisBootSelftestThread(void *param, wait_result_t)
 {
     IrisCtx *c = static_cast<IrisCtx *>(param);
@@ -4094,6 +4164,7 @@ static void irisBootSelftestThread(void *param, wait_result_t)
                         runOneDecodeSelftest(c, "ZC_HEVC_256", 0x68766331u /* 'hvc1' */,
                                              kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u, true);
     const bool encOk  = nezha_iris_decode_ready() && runOneEncodeSelftest(c);
+    const bool encHevcOk = nezha_iris_decode_ready() && runOneHevcPortraitEncodeSelftest(c);
 
     bool pmHevcOk = false;
     if (hevcOk && c->pmEnabled && nezha_iris_decode_ready()) {
@@ -4104,9 +4175,10 @@ static void irisBootSelftestThread(void *param, wait_result_t)
     }
 
     const uint32_t passed = (avcOk ? 1u : 0u) + (hevcOk ? 1u : 0u) + (zcOk ? 1u : 0u) +
-                            (encOk ? 1u : 0u) + (pmHevcOk ? 1u : 0u);
-    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/5 avc=%u hevc=%u zc256=%u enc=%u pm_hevc=%u\n",
-           passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, zcOk ? 1u : 0u, encOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
+                            (encOk ? 1u : 0u) + (encHevcOk ? 1u : 0u) + (pmHevcOk ? 1u : 0u);
+    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/6 avc=%u hevc=%u zc256=%u enc=%u enc_hevc=%u pm_hevc=%u\n",
+           passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, zcOk ? 1u : 0u,
+           encOk ? 1u : 0u, encHevcOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
 }
 
 } /* namespace */

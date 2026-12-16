@@ -94,7 +94,9 @@ PROTOTYPES = {
     # Slot 366: swap_wait_gated calls it (this only, result logged) after a swap waited 5 s, then cancels its own queue (slot 367).
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     # Slot 316 initializes optional family state and returns void; x0 is not an IOSurface result.
-    'create_default_fb_surface': 'void create_default_fb_surface()'}
+    'create_default_fb_surface': 'void create_default_fb_surface()',
+    'setColorRemapMode': 'IOReturn setColorRemapMode(uint32_t)',
+    'getColorRemapMode': 'IOReturn getColorRemapMode(uint32_t *)'}
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 pure = {i for i, (t, _) in enumerate(slots) if t == slots[214][0]}
 renames = []
@@ -236,6 +238,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
     IOLock *cpuCopyLock=nullptr, *cpuFenceLock=nullptr;
     uint32_t cpuFenceWakeSeq=0;
     bool bootMappingWc=false;
+    uint32_t colorRemapMode=0;
     bool cpuCopyWorkerStarted=false, cpuCopyWorkerAlive=false, cpuCopyStop=false, cpuCopyPending=false;
     static void cpuFenceWakeCb(void *cookie) {
         auto *self=static_cast<NativeLegacyDisplay *>(cookie);
@@ -487,6 +490,15 @@ require(free_anchor in text, 'NativeLegacyDisplay.cpp free anchor')
 text = text.replace(free_anchor, 'void free() override {stopCpuCopyWorker();dropCpuMaps();stopVsync();', 1)
 text, n_stop = re.subn(r'(void stop\(IOService \*provider\) override \{\s*)stopVsync\(\);', r'\1stopCpuCopyWorker();dropCpuMaps();stopVsync();', text, count=1)
 require(n_stop == 1, 'NativeLegacyDisplay.cpp stop anchor')
+
+dot_pitch_anchor = '    IOReturn getDotPitch(uint32_t *pitch) override {'
+require(dot_pitch_anchor in text, 'NativeLegacyDisplay.cpp getDotPitch anchor')
+color_remap_methods = '''    // kIOMFBColorRemapModeNormal (0): returning base sentinel 6 / unsupported disables
+    // QuartzCore GPU clone copy (Screen Recording) on virtual displays.
+    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
+    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
+'''
+text = text.replace(dot_pitch_anchor, color_remap_methods + dot_pitch_anchor, 1)
 
 copy_anchor = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
 require(copy_anchor in text, 'NativeLegacyDisplay.cpp CPU copy anchor')

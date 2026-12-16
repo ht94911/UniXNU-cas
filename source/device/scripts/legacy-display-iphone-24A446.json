@@ -1534,7 +1534,9 @@
     "collectCompletionReports": 358,
     "applyStateRequest": 375,
     "create_default_fb_surface": 316,
-    "cancelSwapsAfterTimeout": 366
+    "cancelSwapsAfterTimeout": 366,
+    "setColorRemapMode": 208,
+    "getColorRemapMode": 209
   },
   "leaves": [
     214,
@@ -1803,14 +1805,6 @@
     ],
     "opaque207": [
       "opaque207_106009",
-      "Ev"
-    ],
-    "opaque208": [
-      "opaque208_155571",
-      "Ev"
-    ],
-    "opaque209": [
-      "opaque209_129156",
       "Ev"
     ],
     "opaque210": [
@@ -2488,6 +2482,14 @@
     "create_default_fb_surface": [
       "create_default_fb_surface",
       "Ev"
+    ],
+    "setColorRemapMode": [
+      "setColorRemapMode_74839",
+      "Ej"
+    ],
+    "getColorRemapMode": [
+      "getColorRemapMode_84537",
+      "EPj"
     ]
   },
   "caller_diversity": {

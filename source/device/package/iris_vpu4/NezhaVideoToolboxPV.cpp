@@ -37,6 +37,7 @@ IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surf);
 uint32_t native_legacy_surface_planes(OSObject *surf);
 uint64_t native_legacy_surface_plane_offset(OSObject *surf, uint32_t plane);
 uint64_t native_legacy_surface_plane_stride(OSObject *surf, uint32_t plane);
+bool native_adreno_ring0_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 }
 
 namespace {
@@ -1730,7 +1731,27 @@ void AppleVideoToolboxParavirtualizationUserClient::encWorkerLoop(VtpvEncSession
             int erc = -19;
             NezhaIrisEncFrameOut fout = {};
             if (iris && avccBuf && sbufBuf) {
-                /* Surface write sync is completed by Metal queue commit before encode */
+                /* Wait for any already-submitted Adreno 840 GPU render/compute work
+                 * (e.g. QuartzCore MetalContext::copy_surface rgb_to_420f) to retire
+                 * before SM8850 Iris VPU 4.0 DMA-reads the input IOSurface. */
+                if (item.fin.surfaceId && &native_adreno_ring0_fences) {
+                    uint32_t targetSub = 0u, curRet = 0u;
+                    if (native_adreno_ring0_fences(&targetSub, &curRet) &&
+                        targetSub != 0u && static_cast<int32_t>(targetSub - curRet) > 0) {
+                        const uint64_t t0 = mach_absolute_time();
+                        uint64_t limitTicks = 0u, spinTicks = 0u;
+                        nanoseconds_to_absolutetime(200000000ULL, &limitTicks);
+                        nanoseconds_to_absolutetime(2000000ULL, &spinTicks);
+                        while (static_cast<int32_t>(targetSub - curRet) > 0) {
+                            const uint64_t elapsed = mach_absolute_time() - t0;
+                            if (elapsed >= limitTicks) break;
+                            if (elapsed < spinTicks) IODelay(50u);
+                            else IOSleep(1u);
+                            uint32_t curSub = 0u;
+                            if (!native_adreno_ring0_fences(&curSub, &curRet)) break;
+                        }
+                    }
+                }
                 fout.outBuf = avccBuf;
                 fout.outCap = avccCap;
                 fout.configBuf = cfgBox;
