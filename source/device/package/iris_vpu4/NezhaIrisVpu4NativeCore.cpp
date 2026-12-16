@@ -865,6 +865,7 @@ struct IrisEncState {
     bool rawPortStarted = false;
     bool bsPortStarted = false;
     IOLock *opLock = nullptr;
+    uint32_t pixLogCount = 0u;
 };
 
 
@@ -3151,7 +3152,8 @@ static int encCopyNv12ToStaging(IrisEncState *es, const NezhaIrisEncFrameIn *in)
             if (sOff + w <= total)
                 memcpy(dstUv + (size_t)y * dstStride, src + sOff, w);
         }
-        if (es->encodedFrames < 2u) {
+        if (es->pixLogCount < 2u) {
+            const uint32_t pixIdx = ++es->pixLogCount;
             const uint32_t midY = h >> 1;
             const uint32_t midX = w >> 1;
             const uint8_t *rowY = dstY + (size_t)midY * dstStride;
@@ -3162,7 +3164,7 @@ static int encCopyNv12ToStaging(IrisEncState *es, const NezhaIrisEncFrameIn *in)
                 if (rowY[xi] > mxY) mxY = rowY[xi];
             }
             printf("NEZHA IRIS VPU4: enc_in PIX#%u %ux%u str=%llu/%llu off=%llu/%llu Y=[%02x,%02x,%02x] mm=%02x..%02x UV=(%02x,%02x)\n",
-                   es->encodedFrames + 1u, w, h,
+                   pixIdx, w, h,
                    (unsigned long long)in->p0Stride, (unsigned long long)in->p1Stride,
                    (unsigned long long)in->p0Offset, (unsigned long long)in->p1Offset,
                    rowY[0], rowY[midX], rowY[w > 4u ? w - 4u : 0u], mnY, mxY,
