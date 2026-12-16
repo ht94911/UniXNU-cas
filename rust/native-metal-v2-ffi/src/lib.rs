@@ -7714,6 +7714,7 @@ fn batch_commit_impl(
             }
             if !disable_empty_batch_elide
                 && taken_plan.is_empty()
+                && import_seeds.is_empty()
                 && g.last_submitted_fence > 0
                 && g.backend.poll_status().is_ok()
             {
