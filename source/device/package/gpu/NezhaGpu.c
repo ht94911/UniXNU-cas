@@ -3938,6 +3938,7 @@ nezha_gpu_platform_render_state(void)
 #include "NezhaGpuPerfPolicy.h"
 #include "NezhaGpuPerfVotePolicy.h"
 extern uint64_t native_adreno_perf_jobs[14];
+extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern uint32_t system_inshutdown;
 /* Shared equivalent of the existing18A thermal interface. The old
  * definitions are inside the excluded legacy backend, so CPU caps otherwise
@@ -3955,7 +3956,7 @@ uint32_t pandora_gpu_level_at_most(uint32_t mhz)
 extern bool nezha_cpu27_snapshot_at(int32_t out[20],uint64_t *temperature_us);
 static uint32_t shared_perf_seq,shared_perf_started,shared_perf_mode,shared_perf_failed;
 static uint64_t shared_perf_until,shared_perf_words[16];
-static const uint8_t shared_opp_bw[] = {1,1,1,2,2,2,3,3,3,3,5,5,7,7,9,9,11,11};
+static const uint8_t shared_opp_bw[] = {1,1,1,2,2,2,3,3,4,5,6,7,7,8,9,10,11,11};
 _Static_assert(sizeof(shared_opp_bw)==NGPU-1,"one bandwidth per firmware GPU level");
 static uint32_t shared_level_for(uint64_t hz)
 {
@@ -3993,18 +3994,23 @@ static void shared_perf_thread(void *arg,wait_result_t result)
 {
     (void)arg;(void)result;
     uint32_t cur=shared_boot_perf,bw=shared_boot_bw,changes=0,failures=0;uint64_t last=perf_now_us(),prev=0;
-    uint64_t bandwidth_hold=0;struct nezha_gpu_vote_recovery recovery={0};
+    uint64_t bandwidth_hold=0,touch_hold=0;struct nezha_gpu_vote_recovery recovery={0};
     struct nezha_gpu_perf_dynamic_state dynamic={0};
+    uint32_t last_touches=&native_hid_input_events?native_hid_input_events[6]:0;
     nezha_gpu_dcvs_mhz=gpu_opps[cur-1].hz/1000000;
     gmu_wr(0x23b0eu,0xff000000u);
     gmu_wr(0x1fc40u,(gmu_rd(0x1fc40u)&~0xffu)|(1u<<5));
     gmu_wr(0x1fc10u,1);
     bool prev_valid=shared_busy_read(&prev);
-    printf("NEZHA GPU PERF: shared DCVS on; firmware levels1..%u highest%uMHz; idle222 active floor578, load scaling; leased726/902 require fresh cool sensors; thermal/HFI recovery retained; 19.2MHz counter\n",(unsigned)NGPU-1,gpu_opps[NGPU-2].hz/1000000);
+    printf("NEZHA GPU PERF: shared DCVS on (highhz001); firmware levels1..%u highest%uMHz; touch floor646/bw6; GPU-temp cool<80C; thermal/HFI recovery retained; 19.2MHz counter\n",(unsigned)NGPU-1,gpu_opps[NGPU-2].hz/1000000);
     for(;;) {
         gpu_sleep(16);
         if(__atomic_load_n(&system_inshutdown,__ATOMIC_ACQUIRE))break;
         const uint64_t now=perf_now_us(),dt=now-last;uint64_t busy=0;
+        if(&native_hid_input_events && native_hid_input_events[6]!=last_touches) {
+            last_touches=native_hid_input_events[6];
+            touch_hold=now+350000ull;
+        }
         const bool sampled=shared_busy_read(&busy);
         const uint64_t delta=busy-prev;
         const bool valid=sampled && prev_valid && dt && dt<=1000000 && delta<=(dt*192/10)+64;
@@ -4025,14 +4031,15 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const uint32_t thermal=__atomic_load_n(&pandora_gpu_thermal_top,__ATOMIC_RELAXED);
         int32_t cpu[20];uint64_t temperature_us=0;
         const bool sampled_cpu=nezha_cpu27_snapshot_at(cpu,&temperature_us);
-        const bool cool=sampled_cpu && cpu[2]>=2 &&
-            cpu[8]>=0 && cpu[8]<700 && cpu[9]>=0 && cpu[9]<700 && cpu[10]>=0 && cpu[10]<700;
+        /* highhz001: DDR bandwidth boost checks GPU sensor (<80.0 C) instead of blocking on CPU<70 C. */
+        const bool cool=sampled_cpu && cpu[2]>=2 && cpu[10]>=0 && cpu[10]<800;
         const bool probe=sampled_cpu && !recovery.latched &&
             nezha_gpu_perf_probe_allowed(mode,now,temperature_us,cpu,valid,pending,stalled,thermal);
         const uint64_t needed_hz=(uint64_t)gpu_opps[cur-1].hz*permille*2/1000;
-        const uint32_t dynamic_level=nezha_gpu_perf_dynamic_level(&dynamic,cur,NGPU-1,
+        uint32_t dynamic_level=nezha_gpu_perf_dynamic_level(&dynamic,cur,NGPU-1,
             shared_level_for(needed_hz*11/10),needed_hz,cur>1?gpu_opps[cur-2].hz:0,
             permille,dt,valid,since_submit,pending);
+        if(now<touch_hold && !stalled && dynamic_level<11u)dynamic_level=11u;
         const uint32_t wanted=nezha_gpu_perf_thermal_cap(
             nezha_gpu_perf_level(mode,permille,since_submit,pending,stalled,dynamic_level),
             thermal,mode,NGPU-1,probe);

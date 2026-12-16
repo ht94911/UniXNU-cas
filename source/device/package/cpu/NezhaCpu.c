@@ -582,18 +582,23 @@ static uint32_t cpu_tcap[2] = { ~0u, ~0u };
  * both CPU domains and the GPU (MHz below; the last row is the hard cap). The thermal round runs every 96 ms, so a cap is in force
  * within about 0.1 s. The pandora 0213 limits (105/114/118 C per core, 95 C GPU) stay as the last line. */
 #define TH_STAGES 6
+/* highhz001: Decoupled SM8850 CPU & GPU thermal tables (3nm Oryon + A840).
+ * CPU soft 88 C / hard 96 C (domain sensors 0..15 only); GPU soft 82 C / hard 90 C (sensors 16..27 only).
+ * Battery safety ladder (45.0 / 47.5 / 49.0 C) and hard die cutoffs (105/114/118 C CPU, 95 C GPU) remain active on both domains. */
 static const uint32_t th_mhz[3][TH_STAGES] = {
-	{ 0, 3033, 2496, 2112, 1785, 1555 },   /* domain 0, cpus 0-5 */
-	{ 0, 3398, 2880, 2438, 2112, 1747 },   /* domain 1, cpus 6-7 */
-	{ 0, 826, 726, 646, 578, 500 },        /* GPU */
+	{ 0, 3187, 2899, 2611, 2361, 2112 },   /* domain 0, cpus 0-5 */
+	{ 0, 3840, 3398, 3033, 2745, 2438 },   /* domain 1, cpus 6-7 */
+	{ 0, 902, 826, 726, 646, 578 },        /* GPU */
 };
 extern volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
 extern volatile uint64_t nezha_power_battery_updated_ms __attribute__((weak_import));
-static uint32_t th_stage, th_soc_stage, th_bat_stage, th_hot_rounds, th_cool_rounds, th_steps, th_soft = 800, th_hard = 900;
+static uint32_t th_stage, th_gpu_stage, th_soc_stage, th_gpu_soc_stage, th_bat_stage;
+static uint32_t th_hot_rounds, th_cool_rounds, th_gpu_hot_rounds, th_gpu_cool_rounds, th_steps;
+static uint32_t th_soft = 880, th_hard = 960, th_gpu_soft = 820, th_gpu_hard = 900;
 static bool th_bat_enabled = true;
 static int32_t th_bat_last_centi_c = INT32_MIN;
 static int32_t th_max = INT32_MIN, th_win_max = INT32_MIN;
-static uint32_t th_max_at, th_win_max_at, th_win_stage_max;
+static uint32_t th_max_at, th_win_max_at, th_win_stage_max, th_win_gpu_stage_max;
 static uint32_t cpu_scap[2] = { ~0u, ~0u }, gpu_scap, gpu_tcap95;
 static uint64_t cpu_t_out;
 static int32_t cpu_t_test;
@@ -731,7 +736,7 @@ cpu_thermal(void)
 	nz_t_hot[0] = hot[0];
 	nz_t_hot[1] = hot[1];
 	{
-		int32_t tmax = INT32_MIN;
+		int32_t tmax = INT32_MIN, cpu_tmax = INT32_MIN, gpu_tmax = INT32_MIN;
 		uint32_t at = 0;
 		for (uint32_t i = 0; i < T_NSENS; i++) {
 			int32_t t = cpu_tsens_raw(i);
@@ -743,6 +748,11 @@ cpu_thermal(void)
 				tmax = t;
 				at = i;
 			}
+			if (i < 16u) {
+				if (t > cpu_tmax) cpu_tmax = t;
+			} else {
+				if (t > gpu_tmax) gpu_tmax = t;
+			}
 		}
 		th_max = tmax;
 		th_max_at = at;
@@ -750,14 +760,15 @@ cpu_thermal(void)
 			th_win_max = tmax;
 			th_win_max_at = at;
 		}
+		/* CPU thermal stage (only CPU cluster sensors 0..15). */
 		uint32_t soc_stage = th_soc_stage;
-		if (tmax != INT32_MIN && (int32_t)th_hard > 0 && tmax >= (int32_t)th_hard) {
+		if (cpu_tmax != INT32_MIN && (int32_t)th_hard > 0 && cpu_tmax >= (int32_t)th_hard) {
 			th_cool_rounds = 0;
 			if (++th_hot_rounds >= 2) {
 				soc_stage = TH_STAGES - 1;
 				th_hot_rounds = 0;
 			}
-		} else if (tmax != INT32_MIN && (int32_t)th_soft > 0 && tmax >= (int32_t)th_soft) {
+		} else if (cpu_tmax != INT32_MIN && (int32_t)th_soft > 0 && cpu_tmax >= (int32_t)th_soft) {
 			th_cool_rounds = 0;
 			if (++th_hot_rounds == 2 && soc_stage < TH_STAGES - 1) {
 				soc_stage++;
@@ -765,7 +776,7 @@ cpu_thermal(void)
 			if (th_hot_rounds >= 6) {
 				th_hot_rounds = 1;
 			}
-		} else if (tmax != INT32_MIN && tmax < (int32_t)th_soft - 30) {
+		} else if (cpu_tmax != INT32_MIN && cpu_tmax < (int32_t)th_soft - 40) {
 			th_hot_rounds = 0;
 			if (soc_stage && ++th_cool_rounds >= 5) {
 				th_cool_rounds = 0;
@@ -775,6 +786,32 @@ cpu_thermal(void)
 			th_hot_rounds = th_cool_rounds = 0;
 		}
 		th_soc_stage = soc_stage;
+		/* GPU thermal stage (independent GPU + DDR sensors 16..27 so a brief CPU spike does not throttle a 58 C GPU). */
+		uint32_t g_soc_stage = th_gpu_soc_stage;
+		if (gpu_tmax != INT32_MIN && (int32_t)th_gpu_hard > 0 && gpu_tmax >= (int32_t)th_gpu_hard) {
+			th_gpu_cool_rounds = 0;
+			if (++th_gpu_hot_rounds >= 2) {
+				g_soc_stage = TH_STAGES - 1;
+				th_gpu_hot_rounds = 0;
+			}
+		} else if (gpu_tmax != INT32_MIN && (int32_t)th_gpu_soft > 0 && gpu_tmax >= (int32_t)th_gpu_soft) {
+			th_gpu_cool_rounds = 0;
+			if (++th_gpu_hot_rounds == 2 && g_soc_stage < TH_STAGES - 1) {
+				g_soc_stage++;
+			}
+			if (th_gpu_hot_rounds >= 6) {
+				th_gpu_hot_rounds = 1;
+			}
+		} else if (gpu_tmax != INT32_MIN && gpu_tmax < (int32_t)th_gpu_soft - 40) {
+			th_gpu_hot_rounds = 0;
+			if (g_soc_stage && ++th_gpu_cool_rounds >= 5) {
+				th_gpu_cool_rounds = 0;
+				g_soc_stage--;
+			}
+		} else {
+			th_gpu_hot_rounds = th_gpu_cool_rounds = 0;
+		}
+		th_gpu_soc_stage = g_soc_stage;
 		/* T11.3: Battery-temperature safety ladder (45.0/47.5/49.0 C with 1.5 C hysteresis).
 		 * Prevents sustained >50 C battery heating during combined gaming + Wi-Fi/UFS/low-SOC load. */
 		uint32_t bat_stage = th_bat_stage;
@@ -812,21 +849,30 @@ cpu_thermal(void)
 		}
 		th_bat_stage = bat_stage;
 		th_bat_last_centi_c = bat_cc;
-		uint32_t stage = soc_stage > bat_stage ? soc_stage : bat_stage;
-		if (stage > th_win_stage_max) {
-			th_win_stage_max = stage;
+		const uint32_t cpu_stage = soc_stage > bat_stage ? soc_stage : bat_stage;
+		const uint32_t gpu_stage = g_soc_stage > bat_stage ? g_soc_stage : bat_stage;
+		if (cpu_stage > th_win_stage_max) {
+			th_win_stage_max = cpu_stage;
 		}
-		if (stage != th_stage) {
-			th_stage = stage;
+		if (gpu_stage > th_win_gpu_stage_max) {
+			th_win_gpu_stage_max = gpu_stage;
+		}
+		if (cpu_stage != th_stage) {
+			th_stage = cpu_stage;
 			th_steps++;
 			for (uint32_t d = 0; d < 2; d++) {
 				uint32_t l = 0;
-				while (stage && l + 1 < cpu_dom[d].levels && cpu_dom[d].khz[l + 1] <= th_mhz[d][stage] * 1000u) {
+				while (cpu_stage && l + 1 < cpu_dom[d].levels && cpu_dom[d].khz[l + 1] <= th_mhz[d][cpu_stage] * 1000u) {
 					l++;
 				}
-				cpu_scap[d] = stage ? l : ~0u;
+				cpu_scap[d] = cpu_stage ? l : ~0u;
 			}
-			gpu_scap = stage && &pandora_gpu_level_at_most ? pandora_gpu_level_at_most(th_mhz[2][stage]) : 0;
+			changed = true;
+		}
+		if (gpu_stage != th_gpu_stage) {
+			th_gpu_stage = gpu_stage;
+			th_steps++;
+			gpu_scap = gpu_stage && &pandora_gpu_level_at_most ? pandora_gpu_level_at_most(th_mhz[2][gpu_stage]) : 0;
 			changed = true;
 		}
 	}
@@ -1058,11 +1104,13 @@ cpu_loop(void)
 	/* n5-metal-018: the touch boost is a floor at nezha-cpufreq-boost-mhz0/1 (default 1996 / 2227 MHz, the scaling_max_freq Android's
 	 * thermal engine keeps on policy0 / policy6 of this phone in normal use), not the top level; the frame floor default drops to 35 %.
 	 * 017 held 3.6 / 4.3 GHz through every interaction and reached 105 C. */
-	uint32_t boost_ms = 500, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 1996, 2227 };
+	uint32_t boost_ms = 500, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 2496, 2880 };
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz0", &boost_mhz[0], sizeof(boost_mhz[0]));
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz1", &boost_mhz[1], sizeof(boost_mhz[1]));
 	(void)PE_parse_boot_argn("nezha-th-soft", &th_soft, sizeof(th_soft));
 	(void)PE_parse_boot_argn("nezha-th-hard", &th_hard, sizeof(th_hard));
+	(void)PE_parse_boot_argn("nezha-th-gpu-soft", &th_gpu_soft, sizeof(th_gpu_soft));
+	(void)PE_parse_boot_argn("nezha-th-gpu-hard", &th_gpu_hard, sizeof(th_gpu_hard));
 	uint32_t boost_floor[2] = { 0, 0 };
 	for (uint32_t d = 0; d < 2; d++) {
 		while (boost_floor[d] + 1 < cpu_dom[d].levels && cpu_dom[d].khz[boost_floor[d] + 1] <= boost_mhz[d] * 1000u) {
@@ -1148,12 +1196,12 @@ cpu_loop(void)
 			const int32_t tm = th_win_max == INT32_MIN ? 0 : th_win_max;
 			const uint32_t c0 = cpu_scap[0] != ~0u ? cpu_dom[0].khz[lv(0, cpu_scap[0])] / 1000 : 0;
 			const uint32_t c1 = cpu_scap[1] != ~0u ? cpu_dom[1].khz[lv(1, cpu_scap[1])] / 1000 : 0;
-			const uint32_t gc = th_stage ? th_mhz[2][th_stage] : 0;
+			const uint32_t gc = th_gpu_stage ? th_mhz[2][th_gpu_stage] : 0;
 			uint64_t secs = 0;
 			absolutetime_to_nanoseconds(now, &secs);
 			snprintf(native_thermal_row, sizeof(native_thermal_row),
-			    "TH %llus max %d.%dC %c%u st%u/%u cap %u/%u/%u top%% %u/%u/%u avg %llu/%llu/%llu tb%u ff%u",
-			    secs / 1000000000ull, tm / 10, (tm < 0 ? -tm : tm) % 10, grp[g], gi, th_stage, th_win_stage_max, c0, c1, gc,
+			    "TH %llus max %d.%dC %c%u st%u/%u g%u/%u cap %u/%u/%u top%% %u/%u/%u avg %llu/%llu/%llu tb%u ff%u",
+			    secs / 1000000000ull, tm / 10, (tm < 0 ? -tm : tm) % 10, grp[g], gi, th_stage, th_win_stage_max, th_gpu_stage, th_win_gpu_stage_max, c0, c1, gc,
 			    win_top[0] * 100 / win_rounds, win_top[1] * 100 / win_rounds, win_gtop * 100 / win_rounds,
 			    win_khz[0] / win_rounds / 1000, win_khz[1] / win_rounds / 1000, win_gmhz / win_rounds,
 			    nezha_cpufreq_boost[0], nezha_cpufreq_boost[1]);
@@ -1167,6 +1215,7 @@ cpu_loop(void)
 			win_khz[0] = win_khz[1] = win_gmhz = 0;
 			th_win_max = INT32_MIN;
 			th_win_stage_max = th_stage;
+			th_win_gpu_stage_max = th_gpu_stage;
 		}
 		for (uint32_t d = 0; d < 2; d++) {
 			struct cpu_domain *dm = &cpu_dom[d];

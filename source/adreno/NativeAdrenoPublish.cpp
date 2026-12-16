@@ -887,13 +887,12 @@ void AGXDeviceUserClient::dropViews(uint32_t token)
         if(view)NativeAdrenoNoteHolder(native_adreno_view_owners,pid_,-int64_t(bytes));
         IOLockUnlock(g.lock);
         if(!view)return;
-        /* The returned reference is the last one outside the descriptor's own list: dropping it frees the map, which unmaps the user range. */
-        /* A pool view's mappings are dropped here for certain: a mapping left behind would keep the view, and with it the grant's
-         * pages, out of the pool for as long as the connection lives. */
-        const bool pool=OSDynamicCast(NativeAdrenoPoolView,view)!=nullptr;
+        /* Adreno740 PR #35: IOUserClient::removeMappingForDescriptor() always retains the removed IOMemoryMap
+         * before returning it. Releasing every returned map (not just NativeAdrenoPoolView) prevents leaking the
+         * IOMemoryMap, its user PTE mapping, and the underlying BO pages for non-pool Metal views. */
         while(IOMemoryMap *map=removeMappingForDescriptor(view)) {
             native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;
-            if(pool)map->release();
+            map->release();
         }
         view->release();
     }
