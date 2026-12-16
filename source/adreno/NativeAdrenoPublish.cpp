@@ -2123,6 +2123,11 @@ extern "C" bool native_adreno_preempt_irq()
     IOLockUnlock(g.lock);
     return done;
 }
+extern "C" void (*native_adreno_preempt_trace_hook)(const char *,uint32_t,uint64_t)=nullptr;
+static inline void preemptTrace(const char *step,uint32_t a,uint64_t b)
+{
+    if(native_adreno_preempt_trace_hook)native_adreno_preempt_trace_hook(step,a,b);
+}
 extern "C" IOReturn native_adreno_enable_preemption(NativeAdrenoRing *low,const NativeAdrenoSubmit::PreemptSetup *setup)
 {
     if(!g.published || !g.submit || !g.ring || !low || !setup)return kIOReturnBadArgument;
@@ -2152,27 +2157,46 @@ extern "C" IOReturn native_adreno_check_preempt_roundtrip(uint32_t timeout_us)
     NativeAdrenoSubmitBuffer ib{};
     if(!status)status=g.context->probeBuffer(space,&ib.handle,&ib.iova,&ib.bytes);
     uint32_t fence0=0,fence1=0,fence2=0;
+    preemptTrace("RT_VM_READY",unsigned(status),ib.iova);
     /* Step 0: prime RB0 with 1 framed NOP so SQE latches CP_SET_PSEUDO_REG + CP_SET_AMBLE + YIELD before first switch out. */
     if(!status) {
+        preemptTrace("STEP0_RB0_SUBMIT_BEGIN",0,ib.iova);
         g.submit->nextPriority(0);
         status=g.submit->submit(space->vm(),&ib,1,0,&fence0,&g.clock);
         g.submit->nextPriority(-1);
+        preemptTrace("STEP0_RB0_SUBMIT_DONE",unsigned(status),fence0);
     }
-    if(!status)status=g.submit->waitAll(&g.clock,timeout_us);
+    if(!status) {
+        preemptTrace("STEP0_RB0_WAIT_BEGIN",fence0,timeout_us);
+        status=g.submit->waitAll(&g.clock,timeout_us);
+        preemptTrace("STEP0_RB0_WAIT_DONE",unsigned(status),fence0);
+    }
     /* Step 1: submit 1 NOP on RB1 (priority 2) -> forces RB0 -> RB1 hardware context switch. */
     if(!status) {
+        preemptTrace("STEP1_RB1_SUBMIT_BEGIN",2,ib.iova);
         g.submit->nextPriority(2);
         status=g.submit->submit(space->vm(),&ib,1,0,&fence1,&g.clock);
         g.submit->nextPriority(-1);
+        preemptTrace("STEP1_RB1_SUBMIT_DONE",unsigned(status),fence1);
     }
-    if(!status)status=g.submit->waitAll(&g.clock,timeout_us);
+    if(!status) {
+        preemptTrace("STEP1_RB1_WAIT_BEGIN",fence1,timeout_us);
+        status=g.submit->waitAll(&g.clock,timeout_us);
+        preemptTrace("STEP1_RB1_WAIT_DONE",unsigned(status),fence1);
+    }
     /* Step 2: submit 1 NOP on RB0 (priority 0) -> forces RB1 -> RB0 hardware context switch back. */
     if(!status) {
+        preemptTrace("STEP2_RB0_SUBMIT_BEGIN",0,ib.iova);
         g.submit->nextPriority(0);
         status=g.submit->submit(space->vm(),&ib,1,0,&fence2,&g.clock);
         g.submit->nextPriority(-1);
+        preemptTrace("STEP2_RB0_SUBMIT_DONE",unsigned(status),fence2);
     }
-    if(!status)status=g.submit->waitAll(&g.clock,timeout_us);
+    if(!status) {
+        preemptTrace("STEP2_RB0_WAIT_BEGIN",fence2,timeout_us);
+        status=g.submit->waitAll(&g.clock,timeout_us);
+        preemptTrace("STEP2_RB0_WAIT_DONE",unsigned(status),fence2);
+    }
     NativeAdrenoPreemptStats st{};uint32_t loaded=0,cntl=0,dead=0,rescues=0;bool flight=false;
     (void)g.submit->preemptStats(&st,&loaded,&flight,&cntl,&dead,&rescues);
     if(!status && (dead || st.completed<2 || loaded!=0))status=kIOReturnIOError;

@@ -26,6 +26,9 @@ extern "C" void nezha_cpu_start(void);
 #include <string.h>
 #include "NezhaGpuPerfUsb.h"
 #include "NezhaGpuBoPhases.h"
+#include <machine/machine_routines.h>
+#include <QcomXnuUsbDebug.h>
+extern "C" void (*native_adreno_preempt_trace_hook)(const char *,uint32_t,uint64_t);
 
 extern "C" int proc_selfpid(void);
 static void nezhaGpuBoPhases(const NativeAdrenoBoTrace *trace)
@@ -110,11 +113,62 @@ uint64_t nowUs(void *)
 }
 int idle(void *) {IOSleep(1);return 0;}
 const NativeAdrenoRingClock clock{nullptr,nowUs,idle};
+thread_t g_preempt_xpu_thread=nullptr;
+bool gpuPreemptWaitUsbActive(unsigned max_ms)
+{
+    struct qcom_usb_debug_status st={};
+    for(unsigned ms=0;ms<max_ms;ms+=10) {
+        qcom_usb_debug_get_status(&st);
+        if(st.phase==QCOM_USB_DEBUG_ACTIVE)return true;
+        IOSleep(10);
+    }
+    return false;
+}
+void gpuPreemptUsbSyncLog(const char *tag,uint32_t a,uint64_t b)
+{
+    if(!ml_get_interrupts_enabled())return;
+    struct qcom_usb_debug_status st={};
+    qcom_usb_debug_get_status(&st);
+    if(st.phase!=QCOM_USB_DEBUG_ACTIVE)return;
+    char rec[256];
+    const int n=snprintf(rec,sizeof rec,
+        "
+NEZHA A840 PREEMPT_XPU: %s a=%#x b=%#llx t=%llu
+",
+        tag,a,(unsigned long long)b,(unsigned long long)nowUs(nullptr));
+    if(n<=0 || size_t(n)>=sizeof rec)return;
+    size_t enq=qcom_usb_debug_try_record(rec,size_t(n));
+    uint64_t acc_t=0,tx_t=0;
+    bool have_acc=false,have_tx=false;
+    for(unsigned attempt=0;attempt<1500;++attempt) {
+        qcom_usb_debug_get_status(&st);
+        if(st.phase!=QCOM_USB_DEBUG_ACTIVE)return;
+        if(st.error==QCOM_USB_DEBUG_STATUS_BUSY) {IOSleep(1);continue;}
+        if(st.error || st.buffer_replayed>st.buffer_accepted ||
+           st.tx_queued_total<st.buffer_replayed || st.tx_completed>st.tx_queued_total)return;
+        if(!enq) {
+            enq=qcom_usb_debug_try_record(rec,size_t(n));
+            IOSleep(1);continue;
+        }
+        if(!have_acc && st.buffer_accepted>=(uint64_t)n) {acc_t=st.buffer_accepted;have_acc=true;}
+        if(have_acc && !have_tx && st.buffer_replayed>=acc_t) {tx_t=st.tx_queued_total;have_tx=true;}
+        if(have_tx && st.tx_completed>=tx_t)return;
+        IOSleep(1);
+    }
+}
+bool gpuPreemptTraceActive()
+{
+    return g_preempt_xpu_thread!=nullptr && g_preempt_xpu_thread==current_thread() && ml_get_interrupts_enabled();
+}
 int read32(void *,uint32_t reg,uint32_t *value)
 {
     if(!value || !platform.gpu || reg>=platform.gpu_bytes/4)return -1;
+    const bool tr=gpuPreemptTraceActive();
+    if(tr)gpuPreemptUsbSyncLog("BEFORE_GPU_R32",reg,0x03d00000ull+uint64_t(reg)*4ull);
     *value=reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg];
-    __asm__ volatile("dmb oshld":::"memory");return 0;
+    __asm__ volatile("dmb oshld":::"memory");
+    if(tr)gpuPreemptUsbSyncLog("AFTER_GPU_R32",reg,*value);
+    return 0;
 }
 int write32(void *,uint32_t reg,uint32_t value)
 {
@@ -122,15 +176,21 @@ int write32(void *,uint32_t reg,uint32_t value)
     const bool fenced=(reg==0x807u) || (reg>=0x8c0u && reg<=0x8c8u);
     const size_t fence_offset=0x23b13u*4u-0x37000u;
     if(fenced && (!platform.gmu || fence_offset+4>platform.gmu_bytes))return -1;
+    const bool tr=gpuPreemptTraceActive();
+    if(tr)gpuPreemptUsbSyncLog(fenced?"BEFORE_GPU_FW32":"BEFORE_GPU_W32",reg,value);
     for(unsigned attempt=0;attempt<=200;++attempt) {
         __asm__ volatile("dmb oshst":::"memory");
         reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg]=value;
         __asm__ volatile("dsb sy":::"memory");
-        if(!fenced || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&3u))return 0;
+        if(!fenced || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&3u)) {
+            if(tr)gpuPreemptUsbSyncLog("AFTER_GPU_W32",reg,attempt);
+            return 0;
+        }
         // f5b0fdd/mainline fenced write: wait and retry WPTR and Gen8 preemption registers (msm_kgsl.ko gen8_fenced_write).
         native_adreno840_wptr_retries=native_adreno840_wptr_retries+1;
         IODelay(10);
     }
+    if(tr)gpuPreemptUsbSyncLog("FAIL_GPU_W32",reg,value);
     return -1; // Ring poisons and retains all outstanding resources.
 }
 int gmuWrite32(void *,uint32_t dword_offset,uint32_t value)
@@ -139,9 +199,12 @@ int gmuWrite32(void *,uint32_t dword_offset,uint32_t value)
     const uint64_t phys=0x03d00000ull+(uint64_t)dword_offset*4ull;
     if(phys<0x03d37000ull || phys+4ull>0x03d37000ull+platform.gmu_bytes)return -1;
     const size_t off=size_t(phys-0x03d37000ull);
+    const bool tr=gpuPreemptTraceActive();
+    if(tr)gpuPreemptUsbSyncLog("BEFORE_GMU_W32",dword_offset,value);
     __asm__ volatile("dmb oshst":::"memory");
     *reinterpret_cast<volatile uint32_t *>(platform.gmu+off)=value;
     __asm__ volatile("dsb sy":::"memory");
+    if(tr)gpuPreemptUsbSyncLog("AFTER_GMU_W32",dword_offset,phys);
     return 0;
 }
 int barrier(void *) {__asm__ volatile("dsb sy":::"memory");return 0;}
@@ -443,10 +506,17 @@ IOReturn bringUp()
             setup.now=nowUs;
             setup.clock=nullptr;
             setup.mode=preempt_mode;
-            IOLog("NEZHA A840: PREEMPT attaching Gen8 L%u non-secure (rec0=%#llx rec1=%#llx smmu=%#llx/%#llx)\n",
-                  setup.io.level,(unsigned long long)setup.pages.record[0],(unsigned long long)setup.pages.record[1],
+            const bool usb_ok=gpuPreemptWaitUsbActive(15000);
+            IOLog("NEZHA A840: PREEMPT attaching Gen8 L%u non-secure usb_active=%u (rec0=%#llx rec1=%#llx smmu=%#llx/%#llx)\n",
+                  setup.io.level,usb_ok?1u:0u,(unsigned long long)setup.pages.record[0],(unsigned long long)setup.pages.record[1],
                   (unsigned long long)setup.pages.smmu_info[0],(unsigned long long)setup.pages.smmu_info[1]);
+            if(usb_ok) {
+                native_adreno_preempt_trace_hook=gpuPreemptUsbSyncLog;
+                g_preempt_xpu_thread=current_thread();
+                gpuPreemptUsbSyncLog("ATTACH_BEGIN",setup.io.level,setup.pages.smmu_info[0]);
+            }
             pstat=native_adreno_enable_preemption(&ring1,&setup);
+            if(usb_ok)gpuPreemptUsbSyncLog("ATTACH_DONE",unsigned(pstat),setup.pages.record[0]);
         }
         if(!pstat) {
             IOLog("NEZHA A840: PREEMPT attached; running RB0->RB1->RB0 roundtrip\n");
@@ -454,6 +524,8 @@ IOReturn bringUp()
         } else {
             IOLog("NEZHA A840: PREEMPT setup skipped/failed rc=%#x; staying in table_mode=2 single-ring\n",unsigned(pstat));
         }
+        g_preempt_xpu_thread=nullptr;
+        native_adreno_preempt_trace_hook=nullptr;
     }
     if(native_gpu_trace_enabled() && !native_adreno_bo_hook) {
         native_adreno_bo_hook=nezhaGpuBoPhases;
