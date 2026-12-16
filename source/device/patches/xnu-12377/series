@@ -51,3 +51,4 @@ zzzzzz-nezha-app-model-spoof.patch
 zzzzzz-nezha-4k-trampoline-fixup.patch
 zzzzzz-nezha-vtpv-kobj-map-grant.patch
 zzzzzz-nezha-19p2mhz-rt-quantum-clamp.patch
+zzzzzz-nezha-strip-dev-overhead.patch
