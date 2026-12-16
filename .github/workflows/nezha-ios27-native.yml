@@ -1,7 +1,7 @@
 name: nezha Unified Main001 (All Subsystems) native
 on:
   push:
-    branches: [codex/ios27-a840-highhz-t2b-kernel-20261217]
+    branches: [codex/ios27-a840-highhz-t2c-xputrace-20261217]
   workflow_dispatch:
 permissions:
   contents: read
