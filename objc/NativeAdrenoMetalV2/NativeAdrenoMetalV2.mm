@@ -2906,6 +2906,24 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
                                uvH:(uint32_t)uvH;
 @end
 
+@protocol NMV2GpuPriorityQueue <NSObject>
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+@end
+
+static inline void nm_v2_elevate_compositor_queue_if_needed(id<MTLCommandQueue> q) {
+    if (!q) return;
+    const char *prog = getprogname();
+    if (!prog || (strcmp(prog, "WindowServer") != 0 && strcmp(prog, "backboardd") != 0)) return;
+    id<NMV2GpuPriorityQueue> pq = (id<NMV2GpuPriorityQueue>)q;
+    if ([pq respondsToSelector:@selector(setGPUPriority:)]) {
+        [pq setGPUPriority:0];
+    }
+    if ([pq respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
+        [pq setBackgroundGPUPriority:0];
+    }
+}
+
 @implementation NMV2DeviceState
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     self = [super init];
@@ -5334,24 +5352,6 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         }
     }
     return earliestDeadline;
-}
-
-@protocol NMV2GpuPriorityQueue <NSObject>
-- (BOOL)setGPUPriority:(NSUInteger)priority;
-- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
-@end
-
-static inline void nm_v2_elevate_compositor_queue_if_needed(id<MTLCommandQueue> q) {
-    if (!q) return;
-    const char *prog = getprogname();
-    if (!prog || (strcmp(prog, "WindowServer") != 0 && strcmp(prog, "backboardd") != 0)) return;
-    id<NMV2GpuPriorityQueue> pq = (id<NMV2GpuPriorityQueue>)q;
-    if ([pq respondsToSelector:@selector(setGPUPriority:)]) {
-        [pq setGPUPriority:0];
-    }
-    if ([pq respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
-        [pq setBackgroundGPUPriority:0];
-    }
 }
 
 - (id<MTLCommandQueue>)_internalUploadQueueForDevice:(id<MTLDevice>)device {
