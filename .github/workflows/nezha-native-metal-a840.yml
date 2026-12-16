@@ -1,7 +1,7 @@
 name: nezha iOS27 Pure-Native Metal V2 Adreno840 arm64e Build
 on:
   push:
-    branches: [codex/ios27-a840-metal-phase2-20261216]
+    branches: [codex/ios27-a840-highhz-t2-umd-20261217]
   workflow_dispatch:
 permissions:
   contents: read
