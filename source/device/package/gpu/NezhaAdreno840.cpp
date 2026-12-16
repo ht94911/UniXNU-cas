@@ -132,9 +132,7 @@ void gpuPreemptUsbSyncLog(const char *tag,uint32_t a,uint64_t b)
     if(st.phase!=QCOM_USB_DEBUG_ACTIVE)return;
     char rec[256];
     const int n=snprintf(rec,sizeof rec,
-        "
-NEZHA A840 PREEMPT_XPU: %s a=%#x b=%#llx t=%llu
-",
+        "\nNEZHA A840 PREEMPT_XPU: %s a=%#x b=%#llx t=%llu\n",
         tag,a,(unsigned long long)b,(unsigned long long)nowUs(nullptr));
     if(n<=0 || size_t(n)>=sizeof rec)return;
     size_t enq=qcom_usb_debug_try_record(rec,size_t(n));
