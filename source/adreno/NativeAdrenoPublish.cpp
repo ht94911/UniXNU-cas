@@ -2379,7 +2379,9 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                     const uint32_t hw_avg=hw_cnt?uint32_t(hw_sum/hw_cnt):0u;
                     uint32_t pstats[26]={};
                     const bool pon=native_adreno_preempt_stats(pstats);
-                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus(m%u) glat=%u/%uus gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u\n",
+                    /* Keep each IOLog encoded arg payload well below XNU _log_encode_fmt_arg's 250 B
+                     * limit (off+sz+4 <= ctx_content_sz=250; T3 39-arg call landed at 250/252 -> brk #0xbffc). */
+                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus(m%u) glat=%u/%uus\n",
                         d.opens,d.closes,d.busy,d.bad,d.name_reads,d.calls,d.last_selector,d.last_status,
                         d.inflight,d.marks_total,(unsigned long long)jsub,(unsigned long long)jret,
                         native_adreno_mount_fail[0],native_adreno_mount_fail[1],native_adreno_mount_fail[3],
@@ -2388,8 +2390,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                         (unsigned long long)native_adreno_import_diag[2],(unsigned long long)native_adreno_import_diag[3],
                         native_adreno_cp_aperture[3],native_adreno_table_switches[0],native_adreno_table_switches[1],
                         pon?pstats[0]:0u,pon?pstats[1]:0u,pon?pstats[3]:0u,pon?pstats[16]:0u,
-                        lw_max,lh_max,lh_m,l0_max,l1_max,hw_avg,hw_max,
-                        native_adreno_ws_swapchain_promoted,(unsigned long long)native_adreno_retire_unlocked[0],
+                        lw_max,lh_max,lh_m,l0_max,l1_max);
+                    IOLog("NEZHA GPU T3: gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u\n",
+                        hw_avg,hw_max,native_adreno_ws_swapchain_promoted,
+                        (unsigned long long)native_adreno_retire_unlocked[0],
                         native_adreno_freed_outside_imp,native_adreno_map_impw_skips);
                 }
             }
