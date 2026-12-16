@@ -1652,7 +1652,7 @@
     "source/device/patches/xnu-12377/zzzzzz-nezha-4k-trampoline-fixup.patch": "cc4370b6e1f4771a724708d650de0f23998db03ab89f39e834d0d9727be9209b",
     "source/device/patches/xnu-12377/zzzzzz-nezha-adreno840-start.patch": "d32bb0d5e678e5773786dcce90467e0258d844550b418b438e1548fb32392f79",
     "source/device/patches/xnu-12377/zzzzzz-nezha-app-model-spoof.patch": "f1bed7c4f426415a1b147809f1413279341b99dca7c1a0eaac37cb762d8b7e7a",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-arm64-range-tlbi.patch": "cc1e933c53f2fa40c6bb60b7ac60747642865d7e1d1e009ad1a2d61166a347a8",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-arm64-range-tlbi.patch": "a161cf036b5b8fc70c7168aeb0d6d0c685dd90f863cedbac7044e8d65257c0a4",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-client-observer.patch": "619b5005bc0ea1bdbcfe15f8ff91c4c103362cad9001cec73340e4b568578f4b",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-dyld-policy.patch": "f8d0d761fd5601aa0b0f7ab0059ff81f8657b5a5fc9917a3af11447a80043ae6",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-exit-reason.patch": "90ae81b9f1fd9236ffdc03ba6128ec908ec5a225c58075a28097f8ead056060c",
