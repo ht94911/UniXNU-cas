@@ -7672,7 +7672,7 @@ fn batch_commit_impl(
             return NM_V2_ERR_INVALID_ARG;
         }
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        let mut replacement = CommandPlan::new(
+        let mut replacement = CommandPlan::new_empty_shell(
             next_id,
             BackendKind::XnuAdreno,
             0,

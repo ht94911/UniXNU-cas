@@ -33096,9 +33096,17 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 fmt, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr, &viewInfo);
             if (vrc == NM_V2_OK && viewInfo.token_id != 0 && viewInfo.cpu_ptr) {
                 if (!isFresh) {
-                    memset(viewInfo.cpu_ptr, 0, (size_t)totalBytes);
-                    nm_v2_resource_mark_cpu_written(st->_dev, viewInfo.token_id, viewInfo.token_generation,
-                                                    viewInfo.token_kind, viewInfo.token_flags);
+                    // PR #73 skipSlabZero: Private/Memoryless RenderTargets are GPU-written via Clear/RenderPass
+                    // and never read by CPU before rendering; skipping CPU memset(0) + mark_cpu_written avoids
+                    // multi-MB CPU zeroing and subsequent dc civac stalls in CoreAnimation/RenderBox precreate.
+                    const BOOL skipSlabZero =
+                        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                        ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+                    if (!skipSlabZero) {
+                        memset(viewInfo.cpu_ptr, 0, (size_t)totalBytes);
+                        nm_v2_resource_mark_cpu_written(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                                                        viewInfo.token_kind, viewInfo.token_flags);
+                    }
                 }
                 NMV2Texture *tex = [[NMV2Texture alloc] init];
                 tex->_device = (id<MTLDevice>)self;
