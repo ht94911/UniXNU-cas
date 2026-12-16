@@ -18,7 +18,7 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
 extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
 extern "C" {volatile uint64_t native_adreno_maint_kind[8][3];volatile uint64_t native_adreno_maint_walk[8];
-    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint32_t native_adreno_ws_swapchain_wc=~0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
+    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint32_t native_adreno_ws_swapchain_wc=~0u;volatile uint32_t native_adreno_ws_swapchain_promoted=0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 /* Whether the kernel's cacheable physical aperture covers a page. It does not for memory outside the kernel's DRAM (pool BOs, the
  * firmware framebuffer): no CPU cache line of such a page is the kernel's to compare or maintain, and only the board's uncached
@@ -57,8 +57,10 @@ static bool wsSwapchainWcEnabled()
     if(native_adreno_ws_swapchain_wc==~0u) {
         static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-ws-swapchain-wc";
         static const char kDpuArg[] __attribute__((section("__DATA_CONST,__const")))="sheng-dpu-scanout";
+        static const char kFbGpuArg[] __attribute__((section("__DATA_CONST,__const")))="sheng-fb-gpu";
         uint32_t dpu=0;PE_parse_boot_argn(kDpuArg,&dpu,sizeof dpu);
-        uint32_t on=(dpu==1u)?1u:0u;
+        uint32_t fbgpu=1;PE_parse_boot_argn(kFbGpuArg,&fbgpu,sizeof fbgpu);
+        uint32_t on=(dpu==1u || fbgpu==1u)?1u:0u;
         PE_parse_boot_argn(kArg,&on,sizeof on);
         native_adreno_ws_swapchain_wc=on?1u:0u;
     }
@@ -786,24 +788,31 @@ IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *r
         const size_t sub_bytes=(size_t)(max_hi-min_lo);
         const uint32_t lo_p=(uint32_t)(min_lo>>12);
         const uint32_t hi_p=(uint32_t)((max_hi+4095)>>12);
+        /* Promote backboardd >=8 MiB display swapchain IOSurfaces to VM_WIMG_WCOMB on their
+         * FIRST GPU-write submit (before GOPSCAN/NMV2GopScanoutClient imports the same physical
+         * pages as srcBuf and sets m.alias_peers=1). promoteImportedWriteCombined() updates all
+         * PTEs to WCOMB and flushes any existing CPU dcache lines in one batched pmap call, so
+         * both backboardd retire (acquireDeviceWrites) and GOPSCAN A2D submit (publishForDevice)
+         * see owner_uncached_=true and skip 12.5 MiB dc civac/cvac on every frame. */
+        if(is_ws && gpu_writes && m.gpu_write_jobs==0 && m.memory->imported() && !m.memory->ownerUncached() &&
+           m.memory->bytes()>=(8ULL<<20) && m.alias_peers==0 &&
+           !(m.alias_flags&(AliasSelf|AliasOwned)) && wsSwapchainWcEnabled()) {
+            if(m.memory->promoteImportedWriteCombined()==kIOReturnSuccess) {
+                const uint32_t slot=care_[i];
+                delist(&mappings_[slot]);
+                enlist(&mappings_[slot]);
+                native_adreno_ws_swapchain_promoted=native_adreno_ws_swapchain_promoted+1;
+                ++seed_skip_calls;
+                seed_skip_bytes+=sub_bytes;
+                native_adreno_maint_kind[mappings_[slot].kind][2]=native_adreno_maint_kind[mappings_[slot].kind][2]+1;
+                --i; /* delist swapped last care_[] element into index i */
+                continue;
+            }
+        }
         const bool seed_eligible=(seed_mode>=2u) || (seed_mode==1u && !gpu_writes);
         const bool range_covered=(cpu_tag!=0 && cpu_tag==m.last_cleaned_cpu_tag &&
                                   lo_p>=m.cleaned_lo_page && hi_p<=m.cleaned_hi_page);
         if(seed_eligible && range_covered) {
-            if(is_ws && gpu_writes && m.gpu_write_jobs==0 && m.memory->imported() && !m.memory->ownerUncached() &&
-               m.memory->bytes()>=(8ULL<<20) && m.alias_peers==0 &&
-               !(m.alias_flags&(AliasSelf|AliasOwned)) && wsSwapchainWcEnabled()) {
-                if(m.memory->promoteImportedWriteCombined()==kIOReturnSuccess) {
-                    const uint32_t slot=care_[i];
-                    delist(&mappings_[slot]);
-                    enlist(&mappings_[slot]);
-                    ++seed_skip_calls;
-                    seed_skip_bytes+=sub_bytes;
-                    native_adreno_maint_kind[mappings_[slot].kind][2]=native_adreno_maint_kind[mappings_[slot].kind][2]+1;
-                    --i; /* delist swapped last care_[] element into index i */
-                    continue;
-                }
-            }
             if(gpu_writes && (m.work&WorkComplete))++m.gpu_write_jobs;
             ++seed_skip_calls;
             seed_skip_bytes+=sub_bytes;

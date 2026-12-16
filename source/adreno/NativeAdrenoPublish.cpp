@@ -1077,11 +1077,22 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
  * taken outside the connection lock, [3] the longest wait in us, [4] polls answered without the lock. */
 extern "C" {volatile uint64_t native_adreno_wait_outer[5];}
 extern "C" volatile uint32_t native_adreno_snap_ring_lat_us[2];
-static volatile uint32_t gSnapMaxLockWaitUs=0, gSnapMaxLockHoldUs=0;
+extern "C" volatile uint32_t native_adreno_ws_swapchain_promoted;
+static volatile uint32_t gSnapMaxLockWaitUs=0, gSnapMaxLockHoldUs=0, gSnapMaxLockHoldMethod=0;
 static void publishSnapMax(volatile uint32_t *slot,uint32_t value)
 {
     uint32_t cur=__atomic_load_n(slot,__ATOMIC_RELAXED);
     while(value>cur && !__atomic_compare_exchange_n(slot,&cur,value,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
+}
+static void publishSnapHold(uint32_t value,uint32_t method)
+{
+    uint32_t cur=__atomic_load_n(&gSnapMaxLockHoldUs,__ATOMIC_RELAXED);
+    while(value>cur) {
+        if(__atomic_compare_exchange_n(&gSnapMaxLockHoldUs,&cur,value,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {
+            __atomic_store_n(&gSnapMaxLockHoldMethod,method,__ATOMIC_RELAXED);
+            break;
+        }
+    }
 }
 static void lockTimed(uint64_t *clock)
 {
@@ -1350,7 +1361,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
     const uint64_t entered=mach_absolute_time();
     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
     publishSnapMax(&gSnapMaxLockWaitUs,microseconds(0,lockClock[LockWaited]));
-    publishSnapMax(&gSnapMaxLockHoldUs,microseconds(0,lockClock[LockHeld]));
+    publishSnapHold(microseconds(0,lockClock[LockHeld]),method);
     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
         const uint32_t n=__atomic_fetch_add(&native_adreno_call_count,1,__ATOMIC_RELAXED);
@@ -2355,11 +2366,12 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                     lastCalls=d.calls; lastOpens=d.opens; lastJobs=jsub;
                     const uint32_t lw_max=__atomic_exchange_n(&gSnapMaxLockWaitUs,0u,__ATOMIC_RELAXED);
                     const uint32_t lh_max=__atomic_exchange_n(&gSnapMaxLockHoldUs,0u,__ATOMIC_RELAXED);
+                    const uint32_t lh_m=__atomic_exchange_n(&gSnapMaxLockHoldMethod,0u,__ATOMIC_RELAXED);
                     const uint32_t l0_max=__atomic_exchange_n(&native_adreno_snap_ring_lat_us[0],0u,__ATOMIC_RELAXED);
                     const uint32_t l1_max=__atomic_exchange_n(&native_adreno_snap_ring_lat_us[1],0u,__ATOMIC_RELAXED);
                     uint32_t pstats[26]={};
                     const bool pon=native_adreno_preempt_stats(pstats);
-                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus glat=%u/%uus\n",
+                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus(m%u) glat=%u/%uus wswc=%u ret=%llu\n",
                         d.opens,d.closes,d.busy,d.bad,d.name_reads,d.calls,d.last_selector,d.last_status,
                         d.inflight,d.marks_total,(unsigned long long)jsub,(unsigned long long)jret,
                         native_adreno_mount_fail[0],native_adreno_mount_fail[1],native_adreno_mount_fail[3],
@@ -2368,7 +2380,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                         (unsigned long long)native_adreno_import_diag[2],(unsigned long long)native_adreno_import_diag[3],
                         native_adreno_cp_aperture[3],native_adreno_table_switches[0],native_adreno_table_switches[1],
                         pon?pstats[0]:0u,pon?pstats[1]:0u,pon?pstats[3]:0u,pon?pstats[16]:0u,
-                        lw_max,lh_max,l0_max,l1_max);
+                        lw_max,lh_max,lh_m,l0_max,l1_max,
+                        native_adreno_ws_swapchain_promoted,(unsigned long long)native_adreno_retire_unlocked[0]);
                 }
             }
         };

@@ -188,12 +188,14 @@ int acquire(void *,volatile uint32_t *words,size_t bytes)
 int publishPreemptSlice(void *,const void *ptr,size_t bytes)
 {
     if(!context || !ptr || !bytes)return -1;
+    const size_t aligned=(bytes+4095u)&~size_t(4095u);
+    if(!aligned)return -1;
     static const unsigned kIndices[4]={5,6,7,8};
     for(unsigned idx:kIndices) {
         if(idx>=context->bufferCount())continue;
         auto &memory=const_cast<NativeAdrenoMemory &>(context->buffer(idx));
-        if(ptr==memory.mapping() && bytes<=memory.bytes())
-            return memory.publishForDevice(0,bytes,true,true);
+        if(ptr==memory.mapping() && aligned<=memory.bytes())
+            return memory.publishForDevice(0,aligned,true,true);
     }
     return -1;
 }
