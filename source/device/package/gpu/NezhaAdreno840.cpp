@@ -306,7 +306,9 @@ IOReturn bringUp()
     IOReturn status=checkpoint(2,ioResult(nezha_gpu_platform_prepare(&platform)),"board GMU/HFI/GX");
     if(status)return status;
     if((status=checkpoint(3,ioResult(nezha_gpu_platform_prepare_context()),"owned GPU bank and stream")))return status;
-    unsigned preempt_arg=1;
+    /* T3: Default Gen8 host preemption OFF on production SM8850 TZ.XF.5.33 (T2c sync USB
+     * trace proved write32(0x08c0, 0x1) triggers tz_others). Keep explicit ngp=1 override. */
+    unsigned preempt_arg=0;
     PE_parse_boot_argn("nezha-gpu-preempt",&preempt_arg,sizeof preempt_arg);
     PE_parse_boot_argn("ngp",&preempt_arg,sizeof preempt_arg);
     NativeAdrenoGpuContextPlan plan;

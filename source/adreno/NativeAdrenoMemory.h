@@ -9,11 +9,13 @@ struct NativeAdrenoPoolGrant;
 /* System memory prepared outside the driver's lock (NativeAdrenoMemory::prepareSystem): a wired descriptor of the VM's pages, or a
  * grant of zero-filled pool pages (NativeAdrenoPool.h), never both. */
 /* made, wired: when the descriptor was made and when its pages were wired (mach units), for the allocation trace. */
-struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0;bool write_combined=false,cleaned=false;
-    uint64_t made=0,wired=0;size_t backing_bytes=0;NativeAdrenoPoolGrant *grant=nullptr;
-    bool held() const {return descriptor || grant;}};
 class IOMemoryDescriptor;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
+struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0;bool write_combined=false,cleaned=false;
+    uint64_t made=0,wired=0;size_t backing_bytes=0;NativeAdrenoPoolGrant *grant=nullptr;
+    IOMemoryDescriptor *imported=nullptr;NativeAdrenoPhysicalSpan *imported_spans=nullptr;
+    size_t imported_span_count=0,imported_span_capacity=0;bool imported_wc_promoted=false;
+    bool held() const {return descriptor || grant || imported;}};
 struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
     uint64_t kernel_page_bytes,kernel_map_page_bytes;

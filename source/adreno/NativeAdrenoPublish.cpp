@@ -222,7 +222,7 @@ struct NativeAdrenoBoTrace {uint64_t entered;uint32_t kib,flags,limit_us,create_
 static_assert(sizeof(NativeAdrenoBoTrace)==56,"bo trace");
 extern "C" {void (*native_adreno_bo_hook)(const NativeAdrenoBoTrace *);}
 /* BoFrees whose pages were unwired and freed after the lock (the BoFree row of the boot log). */
-extern "C" {volatile uint32_t native_adreno_freed_outside;}
+extern "C" {volatile uint32_t native_adreno_freed_outside;volatile uint32_t native_adreno_freed_outside_imp;}
 extern "C" volatile uint32_t native_adreno_bo_memory[8];   /* NativeAdrenoMemory.cpp: [1] counts the spans of system BOs */
 
 /* The two sandbox gates IOServiceOpen applies after newUserClient (XNU IOUserClient.cpp is_io_service_open_extended): the MACF open check on
@@ -1078,6 +1078,10 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 extern "C" {volatile uint64_t native_adreno_wait_outer[5];}
 extern "C" volatile uint32_t native_adreno_snap_ring_lat_us[2];
 extern "C" volatile uint32_t native_adreno_ws_swapchain_promoted;
+extern "C" volatile uint32_t native_adreno_map_impw_skips;
+extern "C" volatile uint64_t native_adreno_snap_hw_dur_sum_us;
+extern "C" volatile uint32_t native_adreno_snap_hw_dur_cnt;
+extern "C" volatile uint32_t native_adreno_snap_hw_dur_max_us;
 static volatile uint32_t gSnapMaxLockWaitUs=0, gSnapMaxLockHoldUs=0, gSnapMaxLockHoldMethod=0;
 static void publishSnapMax(volatile uint32_t *slot,uint32_t value)
 {
@@ -1334,7 +1338,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         unlockTimed(lockWait);
         const bool taken=offered && !pages.held();
         NativeAdrenoMemory::discardSystem(&pages);
-        if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}
+        if(freed.held()) {native_adreno_freed_outside=native_adreno_freed_outside+1;if(freed.imported)native_adreno_freed_outside_imp=native_adreno_freed_outside_imp+1;NativeAdrenoMemory::discardSystem(&freed);}
         if(alloc && request.bytes>=(UINT64_C(256)<<10))
             if(void (*hook)(const NativeAdrenoBoTrace *)=native_adreno_bo_hook) {
                 NativeAdrenoBoTrace trace{};
@@ -2369,9 +2373,13 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                     const uint32_t lh_m=__atomic_exchange_n(&gSnapMaxLockHoldMethod,0u,__ATOMIC_RELAXED);
                     const uint32_t l0_max=__atomic_exchange_n(&native_adreno_snap_ring_lat_us[0],0u,__ATOMIC_RELAXED);
                     const uint32_t l1_max=__atomic_exchange_n(&native_adreno_snap_ring_lat_us[1],0u,__ATOMIC_RELAXED);
+                    const uint64_t hw_sum=__atomic_exchange_n(&native_adreno_snap_hw_dur_sum_us,0ull,__ATOMIC_RELAXED);
+                    const uint32_t hw_cnt=__atomic_exchange_n(&native_adreno_snap_hw_dur_cnt,0u,__ATOMIC_RELAXED);
+                    const uint32_t hw_max=__atomic_exchange_n(&native_adreno_snap_hw_dur_max_us,0u,__ATOMIC_RELAXED);
+                    const uint32_t hw_avg=hw_cnt?uint32_t(hw_sum/hw_cnt):0u;
                     uint32_t pstats[26]={};
                     const bool pon=native_adreno_preempt_stats(pstats);
-                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus(m%u) glat=%u/%uus wswc=%u ret=%llu\n",
+                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus(m%u) glat=%u/%uus gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u\n",
                         d.opens,d.closes,d.busy,d.bad,d.name_reads,d.calls,d.last_selector,d.last_status,
                         d.inflight,d.marks_total,(unsigned long long)jsub,(unsigned long long)jret,
                         native_adreno_mount_fail[0],native_adreno_mount_fail[1],native_adreno_mount_fail[3],
@@ -2380,8 +2388,9 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                         (unsigned long long)native_adreno_import_diag[2],(unsigned long long)native_adreno_import_diag[3],
                         native_adreno_cp_aperture[3],native_adreno_table_switches[0],native_adreno_table_switches[1],
                         pon?pstats[0]:0u,pon?pstats[1]:0u,pon?pstats[3]:0u,pon?pstats[16]:0u,
-                        lw_max,lh_max,lh_m,l0_max,l1_max,
-                        native_adreno_ws_swapchain_promoted,(unsigned long long)native_adreno_retire_unlocked[0]);
+                        lw_max,lh_max,lh_m,l0_max,l1_max,hw_avg,hw_max,
+                        native_adreno_ws_swapchain_promoted,(unsigned long long)native_adreno_retire_unlocked[0],
+                        native_adreno_freed_outside_imp,native_adreno_map_impw_skips);
                 }
             }
         };

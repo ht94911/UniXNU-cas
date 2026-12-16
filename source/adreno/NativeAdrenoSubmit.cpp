@@ -2,7 +2,9 @@
 #include "NativeGpuTrace.h"
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
-extern "C" {uint64_t native_adreno_perf_jobs[14]; volatile uint32_t native_adreno_snap_ring_lat_us[2];}
+extern "C" {uint64_t native_adreno_perf_jobs[14]; volatile uint32_t native_adreno_snap_ring_lat_us[2];
+volatile uint64_t native_adreno_snap_hw_dur_sum_us=0;
+volatile uint32_t native_adreno_snap_hw_dur_cnt=0, native_adreno_snap_hw_dur_max_us=0;}
 static void snapMaxU32(volatile uint32_t *slot,uint32_t value)
 {
     uint32_t cur=__atomic_load_n(slot,__ATOMIC_RELAXED);
@@ -903,6 +905,12 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
             __atomic_fetch_add(&native_adreno_perf_jobs[4],end-start,__ATOMIC_RELAXED);
             __atomic_fetch_add(&native_adreno_perf_jobs[5],1ull,__ATOMIC_RELAXED);
             nezhaPerfMax(6,end-start);
+            if(stamped==31u && end>start && end-start<UINT64_C(19200000)*60) {
+                const uint64_t hw_us=(end-start)*10/192;
+                __atomic_fetch_add(&native_adreno_snap_hw_dur_sum_us,hw_us,__ATOMIC_RELAXED);
+                __atomic_fetch_add(&native_adreno_snap_hw_dur_cnt,1u,__ATOMIC_RELAXED);
+                snapMaxU32(&native_adreno_snap_hw_dur_max_us,uint32_t(hw_us>UINT32_MAX?UINT32_MAX:hw_us));
+            }
         }
         if(retired_us>=job.submit_us && job.submit_us) {
             const uint64_t lat_us=retired_us-job.submit_us;

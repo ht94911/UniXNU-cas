@@ -18,7 +18,7 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
 extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
 extern "C" {volatile uint64_t native_adreno_maint_kind[8][3];volatile uint64_t native_adreno_maint_walk[8];
-    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint32_t native_adreno_ws_swapchain_wc=~0u;volatile uint32_t native_adreno_ws_swapchain_promoted=0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
+    volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint32_t native_adreno_ws_swapchain_wc=~0u;volatile uint32_t native_adreno_ws_swapchain_promoted=0u;volatile uint32_t native_adreno_map_impw_skips=0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 /* Whether the kernel's cacheable physical aperture covers a page. It does not for memory outside the kernel's DRAM (pool BOs, the
  * firmware framebuffer): no CPU cache line of such a page is the kernel's to compare or maintain, and only the board's uncached
@@ -466,9 +466,15 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     }
     if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
     *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper};++objects_;
+    /* T3 (symmetric to M4.8 R1-2 skip_unmap_acquire): non-coherent writable imported BOs (impw)
+     * are enlisted with WorkSubmit and last_cleaned_cpu_tag=0, so publishMappedScoped()/publishMapped()
+     * (or Frame-1 promoteImportedWriteCombined()) cleans the exact referenced pages before GPU execution.
+     * Skipping the redundant whole-BO dc civac at BoMap eliminates 2-6 ms g.lock stalls. */
+    const bool skip_map_publish=memory->imported() && (permissions&ArmSmmu4KWrite) && !memory->ownerUncached() && !maintainAll();
     if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
     /* A synchronized buffer was cleaned by whoever stored into it: one more table that maps it finds no line to write back. */
     else if(memory->synchronized() && synchronizedTrusted())native_adreno_sync_skips[0]=native_adreno_sync_skips[0]+1;
+    else if(skip_map_publish)native_adreno_map_impw_skips=native_adreno_map_impw_skips+1;
     else {
         checked=memory->publishForDevice(0,memory->bytes(),permissions&ArmSmmu4KWrite,distrust_write_combined_);
         if(checked)return fail(ArmSmmu4KIoError);

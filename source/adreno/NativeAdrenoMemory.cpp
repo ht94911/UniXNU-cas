@@ -324,6 +324,15 @@ void NativeAdrenoMemory::discardSystem(NativeAdrenoSystemPages *pages)
     if(pages->descriptor) {pages->descriptor->complete();pages->descriptor->release();}
     /* The BO's reference to its pool pages: they go back once no client view holds them either. */
     if(pages->grant)NativeAdrenoPoolRelease(pages->grant);
+    /* T3: Deferred imported IOSurface teardown outside g.lock (WCOMB revert while wired + unwire + release). */
+    if(pages->imported) {
+        if(pages->imported_wc_promoted && pages->imported_spans && pages->imported_span_count)
+            (void)NativeAdrenoSetPagesCacheMode(pages->imported_spans,pages->imported_span_count,false);
+        if(pages->imported_spans)
+            IODeleteData(pages->imported_spans,NativeAdrenoPhysicalSpan,pages->imported_span_capacity);
+        pages->imported->complete();
+        pages->imported->release();
+    }
     *pages=NativeAdrenoSystemPages{};
 }
 IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t budget,bool write_combined,NativeAdrenoSystemPages *prepared,bool coherent,size_t cpu_backing_budget)
@@ -338,7 +347,7 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t bu
     IOReturn status=NativeAdrenoQueryCpuPages(&cpu);if(status!=kIOReturnSuccess)return status;
     /* Pages prepared outside the lock for this very request are taken over; any other request makes its own. */
     bool cleaned=false;
-    if(prepared && prepared->held() && prepared->bytes==bytes && prepared->backing_bytes==backing && prepared->write_combined==write_combined) {
+    if(prepared && (prepared->descriptor || prepared->grant) && !prepared->imported && prepared->bytes==bytes && prepared->backing_bytes==backing && prepared->write_combined==write_combined) {
         descriptor_=prepared->descriptor;grant_=prepared->grant;cleaned=prepared->cleaned;*prepared=NativeAdrenoSystemPages{};
     } else if(prepared || NativeAdrenoPoolAllocate(bytes,UINT64_C(1)<<bits,write_combined,&grant_)!=kIOReturnSuccess) {
         /* A caller that offers prepared pages holds the driver's lock: the pool's zero fill maps its run in the kernel map and is not
@@ -646,11 +655,25 @@ IOReturn NativeAdrenoMemory::release()
 }
 IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
 {
-    if(!out || out->held() || !system_ || !(descriptor_ || grant_) || !prepared_ || imported_ || device_references_ || quarantined_)return release();
-    /* The GPU no longer maps the pages (the free unmapped them first) and every client view holds the descriptor itself, or its own
-     * reference to the pool grant. */
-    out->descriptor=descriptor_;out->grant=grant_;out->bytes=bytes_;out->backing_bytes=backing_bytes_;out->write_combined=write_combined_;out->cleaned=false;
-    descriptor_=nullptr;grant_=nullptr;prepared_=false;
+    if(!out || out->held() || !prepared_ || device_references_ || quarantined_)return release();
+    if(system_ && (descriptor_ || grant_) && !imported_) {
+        /* The GPU no longer maps the pages (the free unmapped them first) and every client view holds the descriptor itself, or its own
+         * reference to the pool grant. */
+        out->descriptor=descriptor_;out->grant=grant_;out->bytes=bytes_;out->backing_bytes=backing_bytes_;out->write_combined=write_combined_;out->cleaned=false;
+        descriptor_=nullptr;grant_=nullptr;prepared_=false;
+        return release();
+    }
+    if(imported_ && !system_ && !descriptor_ && !grant_) {
+        /* T3: Defer imported IOSurface unwire/release (and WCOMB revert while pages remain wired) to discardSystem()
+         * outside g.lock. release() below updates noteImport(-bytes_, owner_pid_) under g.lock and clears fields. */
+        out->imported=imported_;out->bytes=bytes_;out->imported_wc_promoted=imported_wc_promoted_;
+        if(imported_wc_promoted_) {
+            out->imported_spans=spans_;out->imported_span_count=span_count_;out->imported_span_capacity=span_capacity_;
+            spans_=nullptr;span_count_=span_capacity_=0;
+        }
+        imported_=nullptr;prepared_=false;imported_wc_promoted_=false;owner_uncached_=false;
+        return release();
+    }
     return release();
 }
 IOReturn NativeAdrenoMemory::holdForDevice()
