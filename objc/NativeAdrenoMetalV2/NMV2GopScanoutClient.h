@@ -228,6 +228,14 @@ static void *scanoutThreadMain(void *rawArg) {
                                      options:MTLResourceStorageModeShared
                                  deallocator:nil];
         id<MTLCommandQueue> queue = targetBuf ? [device newCommandQueue] : nil;
+        if (queue) {
+            if ([(id)queue respondsToSelector:@selector(setGPUPriority:)]) {
+                [(id)queue setGPUPriority:0];
+            }
+            if ([(id)queue respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
+                [(id)queue setBackgroundGPUPriority:0];
+            }
+        }
         if (!targetBuf || !queue) {
             snprintf(msg, sizeof(msg), "GOPSCAN mtl init fail tb=%d q=%d",
                      targetBuf != nil ? 1 : 0, queue != nil ? 1 : 0);

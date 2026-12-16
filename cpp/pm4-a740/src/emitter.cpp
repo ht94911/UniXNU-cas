@@ -5442,9 +5442,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }();
                 static const uint64_t a2d_copy_min_bytes = []() -> uint64_t {
                     const char *v = getenv("NATIVE_METAL_A2D_COPY_MIN_BYTES");
-                    if (!v || !v[0]) return 65536ULL;
+                    if (!v || !v[0]) return 16384ULL;
                     long long x = strtoll(v, nullptr, 10);
-                    return (x >= 4096LL) ? static_cast<uint64_t>(x) : 65536ULL;
+                    return (x >= 4096LL) ? static_cast<uint64_t>(x) : 16384ULL;
                 }();
                 static const bool log_blit_stats = []() {
                     const char *v = getenv("NATIVE_METAL_LOG_BLIT_STATS");
@@ -5452,7 +5452,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }();
                 static std::atomic<uint64_t> g_cb_a2d_n{0}, g_cb_a2d_b{0}, g_cb_cp_n{0}, g_cb_cp_b{0}, g_cb_unaligned_b{0};
                 auto is_a2d_copy_buf_cmd = [&](const NmCommandRecord &c) -> bool {
-                    if (writer.is_a8xx() || disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
+                    if (disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
                     const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
                     if (s == 0 || d == 0 || sz < a2d_copy_min_bytes || ((s | d | sz) & 3u) != 0u) return false;
                     if (((s & 63u) != (d & 63u))) return false;
@@ -5535,8 +5535,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         st = writer.emit_disable_all_draw_states();
                         if (st != NM_EMIT_OK) return st;
 
-                        const uint32_t marker = pack_set_marker(RM6_BLIT2DSCALE);
-                        st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+                        st = writer.emit_set_marker(RM6_BLIT2DSCALE, false);
                         if (st != NM_EMIT_OK) return st;
 
                         const auto pcntl = A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED);

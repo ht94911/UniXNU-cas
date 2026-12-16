@@ -5343,6 +5343,14 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     }
     id<MTLCommandQueue> created = [device newCommandQueueWithMaxCommandBufferCount:8];
     if (!created) return nil;
+    if (_isCompositor) {
+        if ([(id)created respondsToSelector:@selector(setGPUPriority:)]) {
+            [(id)created setGPUPriority:0];
+        }
+        if ([(id)created respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
+            [(id)created setBackgroundGPUPriority:0];
+        }
+    }
     NMV2_LOCK(self) {
         if (!_internalUploadQueue) {
             _internalUploadQueue = created;
@@ -9270,6 +9278,14 @@ static void nm_v2_register_spi_protocols(void);
         NSError *psoErr = nil;
         id<MTLComputePipelineState> builtPso = fn ? [device newComputePipelineStateWithFunction:fn error:&psoErr] : nil;
         id<MTLCommandQueue> builtQueue = builtPso ? [device newCommandQueue] : nil;
+        if (builtQueue && _isCompositor) {
+            if ([(id)builtQueue respondsToSelector:@selector(setGPUPriority:)]) {
+                [(id)builtQueue setGPUPriority:0];
+            }
+            if ([(id)builtQueue respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
+                [(id)builtQueue setBackgroundGPUPriority:0];
+            }
+        }
         if (!builtPso || !builtQueue) {
             nm_v2_oslog_err("YCBCR_GPU init fallback to CPU NEON: lib=%d fn=%d pso=%d err=%s",
                             lib != nil, fn != nil, builtPso != nil,
