@@ -3151,6 +3151,23 @@ static int encCopyNv12ToStaging(IrisEncState *es, const NezhaIrisEncFrameIn *in)
             if (sOff + w <= total)
                 memcpy(dstUv + (size_t)y * dstStride, src + sOff, w);
         }
+        if (es->encodedFrames < 2u) {
+            const uint32_t midY = h >> 1;
+            const uint32_t midX = w >> 1;
+            const uint8_t *rowY = dstY + (size_t)midY * dstStride;
+            const uint8_t *rowUv = dstUv + (size_t)(midY >> 1) * dstStride;
+            uint8_t mnY = 0xffu, mxY = 0u;
+            for (uint32_t xi = 0u; xi < w; xi += 8u) {
+                if (rowY[xi] < mnY) mnY = rowY[xi];
+                if (rowY[xi] > mxY) mxY = rowY[xi];
+            }
+            printf("NEZHA IRIS VPU4: enc_in PIX#%u %ux%u str=%llu/%llu off=%llu/%llu Y=[%02x,%02x,%02x] mm=%02x..%02x UV=(%02x,%02x)\n",
+                   es->encodedFrames + 1u, w, h,
+                   (unsigned long long)in->p0Stride, (unsigned long long)in->p1Stride,
+                   (unsigned long long)in->p0Offset, (unsigned long long)in->p1Offset,
+                   rowY[0], rowY[midX], rowY[w > 4u ? w - 4u : 0u], mnY, mxY,
+                   rowUv[midX & ~1u], rowUv[(midX & ~1u) + 1u]);
+        }
         map->release();
         mem->complete(kIODirectionInOut);
         if (in->surface)
@@ -4077,14 +4094,14 @@ static bool runOneEncodeSelftest(IrisCtx *c)
     return ok;
 }
 
-static bool runOneHevcPortraitEncodeSelftest(IrisCtx *c)
+static bool runOneHevcEncodeSelftest(IrisCtx *c, uint32_t width, uint32_t height)
 {
     if (!nezha_iris_encode_available()) return false;
     const uint64_t t0 = nowUs();
     NezhaIrisEncConfig cfg = {};
     cfg.codec = NEZHA_IRIS_ENC_CODEC_HEVC;
-    cfg.width = 1200u;
-    cfg.height = 2608u;
+    cfg.width = width;
+    cfg.height = height;
     cfg.fpsNum = 60u;
     cfg.fpsDen = 1u;
     cfg.bitrate = 8000000u;
@@ -4096,13 +4113,13 @@ static bool runOneHevcPortraitEncodeSelftest(IrisCtx *c)
     NezhaIrisEncSession *es = nullptr;
     int rc = nezha_iris_encode_open(&cfg, &es);
     if (rc != 0 || !es) {
-        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC 1200x2608 FAIL open rc=%d\n", rc);
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC %ux%u FAIL open rc=%d\n", width, height, rc);
         irisDumpHwState(c, "selftest_enc_hevc_open");
         return false;
     }
 
-    const uint32_t yBytes = 1200u * 2608u;
-    const uint32_t uvBytes = 1200u * 1304u;
+    const uint32_t yBytes = width * height;
+    const uint32_t uvBytes = width * (height >> 1);
     const uint32_t bsCap = 262144u;
     uint8_t *yuv = static_cast<uint8_t *>(IOMallocData(yBytes + uvBytes));
     uint8_t *bs  = static_cast<uint8_t *>(IOMallocData(bsCap));
@@ -4115,9 +4132,9 @@ static bool runOneHevcPortraitEncodeSelftest(IrisCtx *c)
         NezhaIrisEncFrameIn fin = {};
         fin.yBuf = yuv;
         fin.uvBuf = yuv + yBytes;
-        fin.strideY = 1200u;
-        fin.strideUV = 1200u;
-        fin.scanlineY = 2608u;
+        fin.strideY = width;
+        fin.strideUV = width;
+        fin.scanlineY = height;
         fin.ptsNs = 16666667ULL;
         fin.forceKeyframe = 1u;
 
@@ -4134,11 +4151,11 @@ static bool runOneHevcPortraitEncodeSelftest(IrisCtx *c)
     }
     const uint64_t dtMs = (nowUs() - t0) / 1000ULL;
     if (ok) {
-        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC 1200x2608 PASS (bytes=%u hvcC=%u dt=%llu ms)\n",
-               outBytes, cfgBytes, (unsigned long long)dtMs);
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC %ux%u PASS (bytes=%u hvcC=%u dt=%llu ms)\n",
+               width, height, outBytes, cfgBytes, (unsigned long long)dtMs);
     } else {
-        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC 1200x2608 FAIL rc=%d bytes=%u hvcC=%u dt=%llu ms\n",
-               rc, outBytes, cfgBytes, (unsigned long long)dtMs);
+        printf("NEZHA IRIS VPU4: SELFTEST ENC_HEVC %ux%u FAIL rc=%d bytes=%u hvcC=%u dt=%llu ms\n",
+               width, height, rc, outBytes, cfgBytes, (unsigned long long)dtMs);
         irisDumpHwState(c, "selftest_enc_hevc_frame");
     }
     if (yuv) IOFreeData(yuv, yBytes + uvBytes);
@@ -4164,7 +4181,8 @@ static void irisBootSelftestThread(void *param, wait_result_t)
                         runOneDecodeSelftest(c, "ZC_HEVC_256", 0x68766331u /* 'hvc1' */,
                                              kSelftestHevcIdr128x128, (uint32_t)sizeof(kSelftestHevcIdr128x128), 84u, true);
     const bool encOk  = nezha_iris_decode_ready() && runOneEncodeSelftest(c);
-    const bool encHevcOk = nezha_iris_decode_ready() && runOneHevcPortraitEncodeSelftest(c);
+    const bool encHevcPOk = nezha_iris_decode_ready() && runOneHevcEncodeSelftest(c, 1200u, 2608u);
+    const bool encHevcLOk = nezha_iris_decode_ready() && runOneHevcEncodeSelftest(c, 2608u, 1200u);
 
     bool pmHevcOk = false;
     if (hevcOk && c->pmEnabled && nezha_iris_decode_ready()) {
@@ -4175,10 +4193,11 @@ static void irisBootSelftestThread(void *param, wait_result_t)
     }
 
     const uint32_t passed = (avcOk ? 1u : 0u) + (hevcOk ? 1u : 0u) + (zcOk ? 1u : 0u) +
-                            (encOk ? 1u : 0u) + (encHevcOk ? 1u : 0u) + (pmHevcOk ? 1u : 0u);
-    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/6 avc=%u hevc=%u zc256=%u enc=%u enc_hevc=%u pm_hevc=%u\n",
+                            (encOk ? 1u : 0u) + (encHevcPOk ? 1u : 0u) + (encHevcLOk ? 1u : 0u) +
+                            (pmHevcOk ? 1u : 0u);
+    printf("NEZHA IRIS VPU4: SILICON_SELFTEST_SUMMARY pass=%u/7 avc=%u hevc=%u zc256=%u enc=%u enc_hevc_p=%u enc_hevc_l=%u pm_hevc=%u\n",
            passed, avcOk ? 1u : 0u, hevcOk ? 1u : 0u, zcOk ? 1u : 0u,
-           encOk ? 1u : 0u, encHevcOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
+           encOk ? 1u : 0u, encHevcPOk ? 1u : 0u, encHevcLOk ? 1u : 0u, pmHevcOk ? 1u : 0u);
 }
 
 } /* namespace */

@@ -230,15 +230,19 @@ static uint32_t enc_size_line_vpu4x(uint32_t wc, uint32_t hc, uint32_t lcu, int 
     /* 6. dse_lb_size */
     const uint32_t dse_lb = enc_align_up(256u + 16u * (wc >> 4), 256u);
 
-    /* 7. size_vpss_line_buf_vpu33(pipes, wc, hc) — matches Linux L2354 call order */
+    /* 7. SIZE_VPSS_LB_ENC(pipes, hc, wc) — official Xiaomi SM8850 hfi_buffer_iris4.h L2246/L2675:
+     * vpss_top_lb = (wc + 1) << 3; vpss_left_lb = (hc << 3) * pipes.
+     * Take max with swapped (hc/wc) so both portrait (h > w, e.g. 1200x2608 where Linux's swapped
+     * call order undershot vpu40_2v.mbn golden size by 11,264 B) and landscape are always >= FW. */
     const uint32_t m = enc_max_u32(wc, hc);
     const uint32_t t4  = ((((m * 2u) + 3u) >> 2) << 4) + 256u;
     const uint32_t l4  = (((8192u + 3u) >> 2) << 5) + 64u;
     const uint32_t td2 = (((m + 3u) >> 2) << 4) + 256u;
     const uint32_t ld2 = ((((m * 2u) + 3u) >> 2) << 5) + 64u;
-    const uint32_t tlb = (hc + 1u) << 3;
-    const uint32_t llb = (wc << 3) * pipes;
-    const uint32_t vpss = enc_align_up((l4 + ld2) * 2u * pipes + (t4 + td2) * 2u + tlb + llb, 256u);
+    const uint32_t vpss_lb_a = ((wc + 1u) << 3) + ((hc << 3) * pipes);
+    const uint32_t vpss_lb_b = ((hc + 1u) << 3) + ((wc << 3) * pipes);
+    const uint32_t vpss = enc_align_up((l4 + ld2) * 2u * pipes + (t4 + td2) * 2u +
+                                       enc_max_u32(vpss_lb_a, vpss_lb_b), 256u);
 
     return se_lb + te_lb + fe_lb + md_lb + dma_opb_lb + dse_lb + vpss;
 }
@@ -548,6 +552,10 @@ uint32_t nezha_iris_enc_hfi_build_port_bitstream(NezhaIrisHfi *hfi, uint32_t ses
                         IRIS_HFI_PAYLOAD_U32_ENUM, prof) != 0) return 0u;
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_LEVEL, IRIS_HFI_PORT_BITSTREAM,
                         IRIS_HFI_PAYLOAD_U32_ENUM, lvl) != 0) return 0u;
+    if (is_hevc) {
+        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TIER, IRIS_HFI_PORT_BITSTREAM,
+                            IRIS_HFI_PAYLOAD_U32_ENUM, 0u /* HFI_H265_TIER_MAIN */) != 0) return 0u;
+    }
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_RATE_CONTROL, IRIS_HFI_PORT_BITSTREAM,
                         IRIS_HFI_PAYLOAD_U32_ENUM, cfg->rcMode) != 0) return 0u;
     /* CRITICAL: disable time-delta RC so variable PTS intervals never wedge VPU40 RC! */
@@ -627,6 +635,10 @@ uint32_t nezha_iris_enc_hfi_build_rc_caps(NezhaIrisHfi *hfi, uint32_t session_id
                         IRIS_HFI_PAYLOAD_U32_ENUM, prof) != 0) return 0u;
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_LEVEL, IRIS_HFI_PORT_BITSTREAM,
                         IRIS_HFI_PAYLOAD_U32_ENUM, lvl) != 0) return 0u;
+    if (is_hevc) {
+        if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TIER, IRIS_HFI_PORT_BITSTREAM,
+                            IRIS_HFI_PAYLOAD_U32_ENUM, 0u /* HFI_H265_TIER_MAIN */) != 0) return 0u;
+    }
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_SEQ_HEADER_MODE, IRIS_HFI_PORT_BITSTREAM,
                         IRIS_HFI_PAYLOAD_U32_ENUM, IRIS_HFI_SEQ_HDR_PREFIX_WITH_SYNC) != 0) return 0u;
     if (enc_hfi_add_u32(hfi, hdr, cap, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_PORT_RAW,
