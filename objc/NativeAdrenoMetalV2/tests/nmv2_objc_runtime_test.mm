@@ -4664,6 +4664,73 @@ static void test_r16_gles_swizzle_key_yinvert_and_bitcode_internal(id<MTLDevice>
     }
 }
 
+
+static void test_r17_screen_recording_ycbcr_dest_wrapper(id<MTLDevice> dev) {
+    // Portrait 64x128 '420f' IOSurface (64B-aligned plane 0 & plane 1)
+    NSDictionary *p0 = @{
+        (id)kIOSurfacePlaneWidth: @(64),
+        (id)kIOSurfacePlaneHeight: @(128),
+        (id)kIOSurfacePlaneBytesPerElement: @(1),
+        (id)kIOSurfacePlaneBytesPerRow: @(64),
+        (id)kIOSurfacePlaneOffset: @(0),
+        (id)kIOSurfacePlaneSize: @(64 * 128),
+    };
+    NSDictionary *p1 = @{
+        (id)kIOSurfacePlaneWidth: @(32),
+        (id)kIOSurfacePlaneHeight: @(64),
+        (id)kIOSurfacePlaneBytesPerElement: @(2),
+        (id)kIOSurfacePlaneBytesPerRow: @(64),
+        (id)kIOSurfacePlaneOffset: @(64 * 128),
+        (id)kIOSurfacePlaneSize: @(64 * 64),
+    };
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(64),
+        (id)kIOSurfaceHeight: @(128),
+        (id)kIOSurfacePixelFormat: @(0x34323066u /* '420f' */),
+        (id)kIOSurfacePlaneInfo: @[p0, p1],
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!surf) return;
+
+    // Case 1: Portrait wrapper (rotation=0, pixelFormat=500, framebufferOnly=YES, RenderTarget)
+    MTLTextureDescriptor *dPort = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+                                                                                     width:64
+                                                                                    height:128
+                                                                                 mipmapped:NO];
+    dPort.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    SEL setFbSel = NSSelectorFromString(@"setFramebufferOnly:");
+    if ([dPort respondsToSelector:setFbSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(dPort, setFbSel, YES);
+    }
+    id<MTLTexture> tPort = [dev newTextureWithDescriptor:dPort iosurface:surf plane:0];
+    assert(tPort != nil);
+    assert(tPort.width == 64 && tPort.height == 128);
+    assert(tPort.iosurface == surf);
+    assert(tPort.iosurfacePlane == 0);
+
+    // Case 2: Landscape wrapper (rotation=3, swapped 128x64 against 64x128 physical IOSurface)
+    SEL setRotSel = NSSelectorFromString(@"setRotation:");
+    if ([dPort respondsToSelector:setFbSel] && [dPort respondsToSelector:setRotSel]) {
+        MTLTextureDescriptor *dLand = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+                                                                                         width:128
+                                                                                        height:64
+                                                                                     mipmapped:NO];
+        dLand.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(dLand, setFbSel, YES);
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(dLand, setRotSel, 3u);
+        id<MTLTexture> tLand = [dev newTextureWithDescriptor:dLand iosurface:surf plane:0];
+        assert(tLand != nil);
+        assert(tLand.width == 128 && tLand.height == 64);
+        assert(tLand.iosurface == surf);
+        SEL rotSel = NSSelectorFromString(@"rotation");
+        if ([tLand respondsToSelector:rotSel]) {
+            assert(((NSUInteger (*)(id, SEL))objc_msgSend)(tLand, rotSel) == 3u);
+        }
+    }
+    CFRelease(surf);
+    printf("PASS: test_r17_screen_recording_ycbcr_dest_wrapper\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4720,6 +4787,7 @@ int main() {
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(test_r16_gles_swizzle_key_yinvert_and_bitcode_internal, dev);
+        NMV2_RUN_TEST(test_r17_screen_recording_ycbcr_dest_wrapper, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
