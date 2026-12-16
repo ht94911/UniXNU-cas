@@ -15,6 +15,7 @@ struct NezhaGpuPlatform {
 };
 int nezha_gpu_platform_prepare(struct NezhaGpuPlatform *);
 int nezha_gpu_platform_prepare_context(void);
+int nezha_gpu_platform_set_smmu_aperture(void);
 int nezha_gpu_platform_program_cp(uint64_t sqe_iova, uint64_t memptrs_iova);
 int nezha_gpu_platform_start_sqe(void);
 int nezha_gpu_platform_authenticate_zap(void);

@@ -307,7 +307,7 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
     if(n && stamps_)n=stamp(words,n,fence_iova_,number,false,chip_->cp_always_on_counter);
     if(n && preempt_) {
         const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
-            RingPseudoNonPrivSave,0,0,RingPseudoCounter,0,0};
+            RingPseudoNonPrivSave,(uint32_t)nonpriv_record_iova_,(uint32_t)(nonpriv_record_iova_>>32),RingPseudoCounter,0,0};
         if(n)n=packet(words,n,RingSetPseudoReg,pseudo,12);
         const uint64_t address=fence_iova_+RingPostambleOffset;
         const uint32_t amble[3]={(uint32_t)address,(uint32_t)(address>>32),RingPostambleWords|(3u<<20)};
@@ -399,7 +399,7 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
 IOReturn NativeAdrenoRing::attachSecondary(const NativeAdrenoRingIo *io,const NativeAdrenoRingCache *cache,
     void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,size_t fence_bytes,uint64_t fence_iova)
 {
-    if(chip_->generation!=7)return kIOReturnUnsupported;
+    if(chip_->generation!=7 && chip_->generation!=8)return kIOReturnUnsupported;
     if(attached_ || poisoned_ || ring_ || fence_)return kIOReturnBusy;
     if(!io || !io->write32 || !io->read32 || !io->barrier || !cache || !cache->publish || !cache->acquire || !ring || !fence || ring_bytes<8192 || ring_bytes>(1u<<20) || (ring_bytes&(ring_bytes-1)) ||
         ((ring_iova|ring_bytes)&(ring_bytes-1)) || (ring_iova&4095) ||
@@ -414,26 +414,36 @@ IOReturn NativeAdrenoRing::attachSecondary(const NativeAdrenoRingIo *io,const Na
     secondary_=true;current_=false;attached_=true;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoRing::setPreempt(uint64_t record,uint64_t smmu_info,uint64_t bv_rptr_addr)
+IOReturn NativeAdrenoRing::setPreempt(uint64_t record,uint64_t smmu_info,uint64_t bv_rptr_addr,uint64_t nonpriv_record)
 {
-    if(chip_->generation!=7)return kIOReturnUnsupported;
+    if(chip_->generation!=7 && chip_->generation!=8)return kIOReturnUnsupported;
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(!record || !smmu_info || fence_bytes_<RingTableSnapshotOffset+12)return kIOReturnBadArgument;
-    record_iova_=record;smmu_iova_=smmu_info;bv_rptr_iova_=bv_rptr_addr;
+    record_iova_=record;smmu_iova_=smmu_info;bv_rptr_iova_=bv_rptr_addr;nonpriv_record_iova_=nonpriv_record;
     preempt_=true;
     initPreemptPage();
     if(cache_.publish(cache_.cookie,fence_,fence_bytes_))return poison();
     return kIOReturnSuccess;
 }
 /* The KMD postamble initializes performance-counter SRAM after saving a context.
- * Hardware packet fields: adreno_pm4.xml CP_REG_RMW, CP_WAIT_REG_MEM and CP_SET_AMBLE. */
+ * A7xx: CP_REG_RMW (4 dw) + CP_WAIT_REG_MEM (7 dw) = 11 dw.
+ * A8xx (SM8850 msm_kgsl.ko gen8_preemption_prepare_postamble): TYPE4(0x0449=1, 2 dw) + TYPE4(0x05e8=1, 2 dw) +
+ * CP_WAIT_REG_MEM(0x019f==1, 7 dw) = 11 dw. */
 void NativeAdrenoRing::initPreemptPage()
 {
     uint32_t words[RingPostambleWords]={};
-    const uint32_t init[3]={chip_->perfctr_sram_init_cmd,0,1};
-    const uint32_t wait[6]={RingWaitWriteEq,chip_->perfctr_sram_init_status,0,1,1,0};
-    size_t n=packet(words,0,RingRegRmw,init,3);
-    n=packet(words,n,RingWaitRegMem,wait,6);
+    size_t n=0;
+    if(chip_->generation==8 && chip_->slice_perfctr_sram_init_cmd) {
+        if(AdrenoPM4Type4(chip_->perfctr_sram_init_cmd,1,&words[n])==AdrenoPM4Success) {words[n+1]=1;n+=2;}
+        if(AdrenoPM4Type4(chip_->slice_perfctr_sram_init_cmd,1,&words[n])==AdrenoPM4Success) {words[n+1]=1;n+=2;}
+        const uint32_t wait[6]={RingWaitWriteEq,chip_->perfctr_sram_init_status,0,1,1,0};
+        if(n==4)n=packet(words,n,RingWaitRegMem,wait,6);
+    } else {
+        const uint32_t init[3]={chip_->perfctr_sram_init_cmd,0,1};
+        const uint32_t wait[6]={RingWaitWriteEq,chip_->perfctr_sram_init_status,0,1,1,0};
+        n=packet(words,0,RingRegRmw,init,3);
+        n=packet(words,n,RingWaitRegMem,wait,6);
+    }
     for(size_t i=0;i<n;++i)fence_[RingPostambleOffset/4+i]=words[i];
 }
 IOReturn NativeAdrenoRing::resetExecutedTable(uint64_t ttbr0)
@@ -645,7 +655,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
     const bool reset=framed && reset_pending_,table=reset && table_pending_;
-    if(table && chip_->generation!=7)return kIOReturnUnsupported;
+    if(table && chip_->generation!=7 && chip_->generation!=8)return kIOReturnUnsupported;
     /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
     const uint32_t extra=framed?RingPrologueWords+(reset?resetWords():0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+RingFramedFenceWords+
         (stamps_?2*RingStampWords:0)+(preempt_?RingPseudoWords+RingYieldWords:0):RingFenceWords;

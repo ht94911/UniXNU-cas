@@ -20,7 +20,11 @@ enum : uint64_t {
      * writes its save area into; msm's PREEMPT_RECORD_SIZE) and the a7xx_cp_smmu_info page its switch reads, then the second
      * ring and its memptrs. */
     GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x418000,
-    GpuPreemptSmmuIova=0x20000000, GpuPreemptSmmu1Iova=0x20001000,
+    /* Gen8 SM8850 A840 preemption records: RB0=1276 KiB (0x13f000), RB1=19708 KiB (0x133f000, 1276 KiB + 18 MiB GMEM),
+     * plus matching non-priv restore records (msm_kgsl.ko gen8_preemption_init) and 4 KiB scratch page. */
+    GpuGen8PreemptRecord1Iova=0x11000000,
+    GpuGen8PreemptNonPriv0Iova=0x14000000, GpuGen8PreemptNonPriv1Iova=0x15000000,
+    GpuPreemptSmmuIova=0x20000000, GpuPreemptSmmu1Iova=0x20001000, GpuGen8PreemptScratchIova=0x20002000,
     GpuRing1Iova=0x30000000, GpuMemptrs1Iova=0x30008000,
     /* Where every process's own buffers start, as msm's per-process VM (adreno_gpu.h ADRENO_VM_START), above the kernel buffers and
      * the GMEM window; the window ends at 2^ias (adreno_private_vm_size: BIT(ias) - ADRENO_VM_START). */
@@ -31,20 +35,44 @@ enum : size_t {
     /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
      * its save area in it, so the size is the firmware's, not ours. */
     GpuPreemptRecordBytes=4192*1024,
-    GpuBufferCount=11
+    /* SM8850 A840 (gen8_2_0) exact record sizes from Xiaomi 17 Ultra msm_kgsl.ko adreno_gpu_core_gen8_2_0. */
+    GpuGen8PreemptRecord0Bytes=0x0013f000,
+    GpuGen8PreemptRecord1Bytes=0x0133f000,
+    GpuBufferCountA740=11,
+    GpuBufferCountGen8=14,
+    GpuBufferCount=GpuBufferCountGen8
 };
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;};
-/* Board-owned resource selection. Defaults preserve A740. A840 selects a
- * 128-KiB SQE, the five single-ring buffers and one verified graphics stream.
- * No preemption record of another generation is allocated or published. */
+/* Board-owned resource selection. Defaults preserve A740 (11 buffers, 4192 KiB contiguous records).
+ * A840 selects a 128-KiB SQE, one verified graphics stream, and either 5 single-ring buffers or
+ * 14 Gen8 dual-ring preemption buffers with exact SM8850 record sizes (scattered SMMU pages). */
 struct NativeAdrenoGpuContextPlan {
     size_t sqe_bytes=GpuSqeBytes;
-    unsigned buffer_count=GpuBufferCount;
+    unsigned buffer_count=GpuBufferCountA740;
     unsigned stream_count=2;
     bool coherent_walk=true;
+    size_t preempt0_bytes=GpuPreemptRecordBytes;
+    size_t preempt1_bytes=GpuPreemptRecordBytes;
+    bool contiguous_preempt=true;
+    bool gen8_preempt_layout=false;
     bool valid() const {
-        return sqe_bytes && !(sqe_bytes&4095) && sqe_bytes<=GpuRingIova-GpuSqeIova &&
-            (buffer_count==5 || buffer_count==GpuBufferCount) && stream_count && stream_count<=2;
+        if(!sqe_bytes || (sqe_bytes&4095) || sqe_bytes>GpuRingIova-GpuSqeIova || !stream_count || stream_count>2)
+            return false;
+        if(buffer_count!=5 && buffer_count!=GpuBufferCountA740 && buffer_count!=GpuBufferCountGen8)return false;
+        if(buffer_count>5) {
+            if(!preempt0_bytes || (preempt0_bytes&4095) || !preempt1_bytes || (preempt1_bytes&4095))return false;
+            if(gen8_preempt_layout) {
+                if(preempt0_bytes>GpuGen8PreemptRecord1Iova-GpuPreemptRecordIova)return false;
+                if(preempt1_bytes>GpuGen8PreemptNonPriv0Iova-GpuGen8PreemptRecord1Iova)return false;
+                if(preempt0_bytes>GpuGen8PreemptNonPriv1Iova-GpuGen8PreemptNonPriv0Iova)return false;
+                if(preempt1_bytes>GpuPreemptSmmuIova-GpuGen8PreemptNonPriv1Iova)return false;
+            } else {
+                if(buffer_count==GpuBufferCountGen8)return false;
+                if(preempt0_bytes>GpuPreemptRecord1Iova-GpuPreemptRecordIova)return false;
+                if(preempt1_bytes>GpuPreemptSmmuIova-GpuPreemptRecord1Iova)return false;
+            }
+        }
+        return true;
     }
 };
 /* One GPU process's own address space: a table of the kernel table's shape (the same 0..2^ias aperture and attributes) under its
@@ -89,6 +117,7 @@ public:
     /* The GPU address size of every table of this bank (ias). */
     unsigned inputBits() const {return input_bits_;}
     unsigned bufferCount() const {return plan_.buffer_count;}
+    uint64_t bufferIova(unsigned index) const;
     const NativeAdrenoMemory &buffer(unsigned index) const {return buffers_[index];}
     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
     /* From now on the bank's TTBR0 may hold a process table: the kernel table's updates stop comparing the bank's TTBR0 with it. */

@@ -1076,6 +1076,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
  * taken outside the connection lock, [3] the longest wait in us, [4] polls answered without the lock. */
 extern "C" {volatile uint64_t native_adreno_wait_outer[5];}
+extern "C" volatile uint32_t native_adreno_snap_ring_lat_us[2];
+static volatile uint32_t gSnapMaxLockWaitUs=0, gSnapMaxLockHoldUs=0;
+static void publishSnapMax(volatile uint32_t *slot,uint32_t value)
+{
+    uint32_t cur=__atomic_load_n(slot,__ATOMIC_RELAXED);
+    while(value>cur && !__atomic_compare_exchange_n(slot,&cur,value,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
+}
 static void lockTimed(uint64_t *clock)
 {
     if(!clock) {IOLockLock(g.lock);return;}
@@ -1342,6 +1349,8 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
     uint64_t lockClock[LockClockWords]={};
     const uint64_t entered=mach_absolute_time();
     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
+    publishSnapMax(&gSnapMaxLockWaitUs,microseconds(0,lockClock[LockWaited]));
+    publishSnapMax(&gSnapMaxLockHoldUs,microseconds(0,lockClock[LockHeld]));
     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
         const uint32_t n=__atomic_fetch_add(&native_adreno_call_count,1,__ATOMIC_RELAXED);
@@ -2103,6 +2112,74 @@ extern "C" bool native_adreno_preempt_irq()
     IOLockUnlock(g.lock);
     return done;
 }
+extern "C" IOReturn native_adreno_enable_preemption(NativeAdrenoRing *low,const NativeAdrenoSubmit::PreemptSetup *setup)
+{
+    if(!g.published || !g.submit || !g.ring || !low || !setup)return kIOReturnBadArgument;
+    IOLockLock(g.lock);
+    IOReturn status=kIOReturnUnsupported;
+    if(g.submit->tableMode()==2) {
+        status=g.submit->setPreemption(g.ring,low,*setup,true);
+        if(!status) {
+            __atomic_store_n(&native_adreno_ring1_memptrs_fence,low->fenceValuePointer(),__ATOMIC_RELEASE);
+            __atomic_store_n(&native_adreno_ring1_submitted,low->lastSubmitted(),__ATOMIC_RELEASE);
+            publishSharedStatus();
+        }
+    }
+    IOLockUnlock(g.lock);
+    return status;
+}
+/* Boot-time hardware RB0 -> RB1 -> RB0 NOP round-trip proof (runs after GPU IRQ attach and before Metal publication).
+ * Automatically falls back to fast table_mode=2 single-ring on any failure so desktop boot is never blocked. */
+extern "C" IOReturn native_adreno_check_preempt_roundtrip(uint32_t timeout_us)
+{
+    if(!g.published || !g.submit || !g.ring || !g.context)return kIOReturnNotReady;
+    if(!timeout_us)timeout_us=50000;
+    IOLockLock(g.lock);
+    if(!g.submit->preemption() || g.submit->tableMode()!=2) {IOLockUnlock(g.lock);return kIOReturnUnsupported;}
+    NativeAdrenoProcessVm *space=nullptr;
+    IOReturn status=g.context->createVm(&space);
+    NativeAdrenoSubmitBuffer ib{};
+    if(!status)status=g.context->probeBuffer(space,&ib.handle,&ib.iova,&ib.bytes);
+    uint32_t fence0=0,fence1=0,fence2=0;
+    /* Step 0: prime RB0 with 1 framed NOP so SQE latches CP_SET_PSEUDO_REG + CP_SET_AMBLE + YIELD before first switch out. */
+    if(!status) {
+        g.submit->nextPriority(0);
+        status=g.submit->submit(space->vm(),&ib,1,0,&fence0,&g.clock);
+        g.submit->nextPriority(-1);
+    }
+    if(!status)status=g.submit->waitAll(&g.clock,timeout_us);
+    /* Step 1: submit 1 NOP on RB1 (priority 2) -> forces RB0 -> RB1 hardware context switch. */
+    if(!status) {
+        g.submit->nextPriority(2);
+        status=g.submit->submit(space->vm(),&ib,1,0,&fence1,&g.clock);
+        g.submit->nextPriority(-1);
+    }
+    if(!status)status=g.submit->waitAll(&g.clock,timeout_us);
+    /* Step 2: submit 1 NOP on RB0 (priority 0) -> forces RB1 -> RB0 hardware context switch back. */
+    if(!status) {
+        g.submit->nextPriority(0);
+        status=g.submit->submit(space->vm(),&ib,1,0,&fence2,&g.clock);
+        g.submit->nextPriority(-1);
+    }
+    if(!status)status=g.submit->waitAll(&g.clock,timeout_us);
+    NativeAdrenoPreemptStats st{};uint32_t loaded=0,cntl=0,dead=0,rescues=0;bool flight=false;
+    (void)g.submit->preemptStats(&st,&loaded,&flight,&cntl,&dead,&rescues);
+    if(!status && (dead || st.completed<2 || loaded!=0))status=kIOReturnIOError;
+    if(space) {
+        (void)g.submit->forgetVm(space->vm(),&g.clock,timeout_us);
+        (void)g.context->destroyVm(space);
+    }
+    if(status) {
+        (void)g.submit->setPreemption(g.ring,nullptr,NativeAdrenoSubmit::PreemptSetup{},false);
+        __atomic_store_n(&native_adreno_ring1_memptrs_fence,nullptr,__ATOMIC_RELEASE);
+        __atomic_store_n(&native_adreno_ring1_submitted,0u,__ATOMIC_RELEASE);
+        publishSharedStatus();
+    }
+    IOLockUnlock(g.lock);
+    IOLog("NEZHA A840: PREEMPT roundtrip status=%#x f=%u/%u/%u trig=%u comp=%u fault=%u dead=%u loaded=%u cntl=%#x\n",
+          unsigned(status),fence0,fence1,fence2,st.triggers,st.completed,st.faulted,dead,loaded,cntl);
+    return status;
+}
 /* For the display's direct scanout (NativeLegacyDisplay): the newest fence handed out and the newest one the CP has written. The compositor
  * submits a frame's swap when its command buffer is scheduled, not when the GPU finished it; a display that reads the surface itself waits
  * for the fences handed out before the swap arrived. False before the GPU is published. */
@@ -2210,7 +2287,15 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
     g.context=NativeAdrenoGpuContextObject();
     IOReturn switching=g.context?g.context->enableSwitching():kIOReturnNotReady;
-    if(!switching)switching=submit->setTableSwitching(ring->chip()->generation==8?1:tableMode(),
+    unsigned req_tmode=tableMode();
+    {
+        unsigned arg_tmode=0;
+        if(PE_parse_boot_argn("nezha-gpu-table-mode",&arg_tmode,sizeof arg_tmode)) {
+            if(arg_tmode==1)req_tmode=1;
+            else if(arg_tmode==2 && tableMode()==2)req_tmode=2;
+        }
+    }
+    if(!switching)switching=submit->setTableSwitching(req_tmode,
         [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
     native_adreno_table_switches[6]=uint32_t(switching);
     if(switching)g.context=nullptr;
@@ -2268,13 +2353,22 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                 const uint64_t jret=__atomic_load_n(&native_adreno_perf_jobs[1],__ATOMIC_RELAXED);
                 if(tick<15u || d.calls!=lastCalls || d.opens!=lastOpens || jsub!=lastJobs || (tick%5u)==0u) {
                     lastCalls=d.calls; lastOpens=d.opens; lastJobs=jsub;
-                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu\n",
+                    const uint32_t lw_max=__atomic_exchange_n(&gSnapMaxLockWaitUs,0u,__ATOMIC_RELAXED);
+                    const uint32_t lh_max=__atomic_exchange_n(&gSnapMaxLockHoldUs,0u,__ATOMIC_RELAXED);
+                    const uint32_t l0_max=__atomic_exchange_n(&native_adreno_snap_ring_lat_us[0],0u,__ATOMIC_RELAXED);
+                    const uint32_t l1_max=__atomic_exchange_n(&native_adreno_snap_ring_lat_us[1],0u,__ATOMIC_RELAXED);
+                    uint32_t pstats[26]={};
+                    const bool pon=native_adreno_preempt_stats(pstats);
+                    IOLog("NEZHA GPU SNAP: opens=%u closes=%u busy=%u bad=%u reads=%u calls=%u method=%u st=%#x inf=%u marks=%u jobs=%llu/%llu mfail=%u/%#x/%u mapf=%#x/%u imp=%llu/%llu/%#llx/%llu tm=%u tsw=%u/%u pre=%u/%u/%u/%u lw=%u/%uus glat=%u/%uus\n",
                         d.opens,d.closes,d.busy,d.bad,d.name_reads,d.calls,d.last_selector,d.last_status,
                         d.inflight,d.marks_total,(unsigned long long)jsub,(unsigned long long)jret,
                         native_adreno_mount_fail[0],native_adreno_mount_fail[1],native_adreno_mount_fail[3],
                         native_adreno_map_fail[0][0],native_adreno_map_fail[0][1],
                         (unsigned long long)native_adreno_import_diag[0],(unsigned long long)native_adreno_import_diag[1],
-                        (unsigned long long)native_adreno_import_diag[2],(unsigned long long)native_adreno_import_diag[3]);
+                        (unsigned long long)native_adreno_import_diag[2],(unsigned long long)native_adreno_import_diag[3],
+                        native_adreno_cp_aperture[3],native_adreno_table_switches[0],native_adreno_table_switches[1],
+                        pon?pstats[0]:0u,pon?pstats[1]:0u,pon?pstats[3]:0u,pon?pstats[16]:0u,
+                        lw_max,lh_max,l0_max,l1_max);
                 }
             }
         };

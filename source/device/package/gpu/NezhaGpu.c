@@ -197,7 +197,10 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern int pandora_fw_read(uint64_t off, void *dst, uint64_t len);   /* bsd/dev/sweet_ufs.c */
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void pandora_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3,
-    uint64_t *a0, uint64_t *a1);  /* bsd/dev/pandora_adsp.c */
+    uint64_t *a0, uint64_t *a1);
+extern void nezha_scm_call4(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3,
+    uint64_t x4, uint64_t x5, uint64_t *a0, uint64_t *a1);
+extern volatile uint32_t native_adreno_cp_aperture[4];  /* bsd/dev/pandora_adsp.c */
 
 #define SCM_FN(svc, cmd)  ((1ULL << 30) | (2ULL << 24) | (((uint64_t)(svc) & 0xff) << 8) | ((cmd) & 0xff))
 #define SCM_ARGS(n)       ((uint64_t)(n) & 0xf)
@@ -3879,6 +3882,34 @@ nezha_gpu_platform_prepare_context(void)
     if (gpu_rd(gpu_smmu_va, (uint32_t)cb + 4) != GMU_ACTLR ||
         gpu_rd(gpu_smmu_va, SMMU_S2CR(GPU_SLOT)) != (2u << 16)) return EIO;
     return 0;
+}
+
+int
+nezha_gpu_platform_set_smmu_aperture(void)
+{
+    if (!shared_prepared) return ENXIO;
+    /* QCOM_SCM_SVC_MP = 0x0c, QCOM_SCM_MP_CP_SMMU_APERTURE_ID = 0x1b (Linux qcom_scm.c / SM8850 msm_kgsl.ko). */
+    const uint64_t id = (2ULL << 24) | (0x0cULL << 8) | 0x1bULL;
+    uint64_t avail0 = ~0ULL, avail1 = 0;
+    pandora_scm_call(SCM_FN(6, 1), SCM_ARGS(1), id, 0, &avail0, &avail1);
+    const uint32_t avail = (avail0 == 0 && avail1 != 0) ? (uint32_t)avail1 : 0u;
+    native_adreno_cp_aperture[0] = avail;
+    if (!avail) {
+        native_adreno_cp_aperture[1] = 0xffffffffu;
+        printf("NEZHA A840: SCM CP_SMMU_APERTURE unavailable (a0=%#llx a1=%#llx)\n", avail0, avail1);
+        return ENOTSUP;
+    }
+    uint64_t r0 = ~0ULL, r1 = 0;
+    const uint64_t cb_arg = 0xffff0000ULL | (uint64_t)(GPU_BANK & 0xffu);
+    nezha_scm_call4(SCM_FN(0x0c, 0x1b), SCM_ARGS(4), cb_arg, 0xffffffffULL, 0xffffffffULL, 0xffffffffULL, &r0, &r1);
+    if ((int64_t)r0 == -16) {
+        /* Matches SM8850 msm_kgsl.ko kgsl_set_smmu_aperture single retry on -EBUSY. */
+        nezha_scm_call4(SCM_FN(0x0c, 0x1b), SCM_ARGS(4), cb_arg, 0xffffffffULL, 0xffffffffULL, 0xffffffffULL, &r0, &r1);
+    }
+    native_adreno_cp_aperture[1] = (uint32_t)r0;
+    printf("NEZHA A840: SCM CP_SMMU_APERTURE(bank=%u) avail=%u rc=%#llx r1=%#llx\n",
+           GPU_BANK, avail, r0, r1);
+    return r0 == 0 ? 0 : EIO;
 }
 
 int

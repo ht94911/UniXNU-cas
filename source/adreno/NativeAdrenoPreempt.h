@@ -24,22 +24,31 @@ enum : uint32_t {NativeAdrenoPreemptRingCount = 2};
 
 /* The GPU addresses of the per-ring state. */
 struct NativeAdrenoPreemptRings {
-    uint64_t record[NativeAdrenoPreemptRingCount];      /* the preemption record of each ring */
-    uint64_t smmu_info[NativeAdrenoPreemptRingCount];   /* the a7xx_cp_smmu_info page of each ring */
+    uint64_t record[NativeAdrenoPreemptRingCount]{};      /* the preemption record of each ring */
+    uint64_t smmu_info[NativeAdrenoPreemptRingCount]{};   /* the a7xx/gen8 cp_smmu_info page of each ring */
     /* The CPU's own mappings of both, which the caller fills before each switch. */
-    uint8_t *record_cpu[NativeAdrenoPreemptRingCount];
-    uint8_t *smmu_cpu[NativeAdrenoPreemptRingCount];
+    uint8_t *record_cpu[NativeAdrenoPreemptRingCount]{};
+    uint8_t *smmu_cpu[NativeAdrenoPreemptRingCount]{};
+    /* Gen8 (SM8850 msm_kgsl.ko): non-priv restore record (0x08c5/0x08c6) and per-ring scratch/user restore (0x08c7/0x08c8). */
+    uint64_t nonpriv_record[NativeAdrenoPreemptRingCount]{};
+    uint64_t scratch_val[NativeAdrenoPreemptRingCount]{};
 };
 
 struct NativeAdrenoPreemptIo {
-    void *cookie;
-    int (*write32)(void *, uint32_t reg, uint32_t value);
-    int (*read32)(void *, uint32_t reg, uint32_t *value);
-    int (*barrier)(void *);
-    /* The GMU's window: the preemption keepalive vote lives there, not in the GPU's register window. Its register is a dword index,
-     * as a6xx_gmu.xml writes it (0x1f8c4). */
-    void *gmu_cookie;
-    int (*gmu_write32)(void *, uint32_t dword_offset, uint32_t value);
+    void *cookie=nullptr;
+    int (*write32)(void *, uint32_t reg, uint32_t value)=nullptr;
+    int (*read32)(void *, uint32_t reg, uint32_t *value)=nullptr;
+    int (*barrier)(void *)=nullptr;
+    /* The GMU's window: the preemption keepalive vote lives there, not in the GPU's register window. Its register is a dword index
+     * (0x1f8c4 on A7xx, 0x1f7e5 on A8xx). */
+    void *gmu_cookie=nullptr;
+    int (*gmu_write32)(void *, uint32_t dword_offset, uint32_t value)=nullptr;
+    /* Optional chip generation (7=A7xx default, 8=A8xx SM8850) and preemption level (1=A7xx default, 0=Gen8 Level-0). */
+    uint32_t generation=7;
+    uint32_t level=1;
+    /* Optional CPU->device cache clean for record_cpu / smmu_cpu slices before triggering a switch. */
+    void *cache_cookie=nullptr;
+    int (*cache_publish)(void *, const void *ptr, size_t bytes)=nullptr;
 };
 
 struct NativeAdrenoPreemptStats {
@@ -73,6 +82,17 @@ class NativeAdrenoPreempt final {
     uint64_t trigger_us_=0;
     NativeAdrenoPreemptStats stats_{};
     volatile uint32_t *event_=nullptr;   /* the log row of the switch in flight */
+    uint32_t cntlReg() const;
+    uint32_t smmuReg() const;
+    uint32_t restoreReg() const;
+    uint32_t nonprivReg() const;
+    uint32_t scratchReg() const;
+    uint32_t levelStatusReg() const;
+    uint32_t gmuKeepaliveReg() const;
+    uint32_t rbbmStatusReg() const;
+    uint32_t rbbmInt0Reg() const;
+    uint32_t cpIntReg() const;
+    uint32_t triggerCntl(bool uses_gmem) const;
     void snapshot(volatile uint32_t *row,unsigned first) const;
     volatile uint32_t *openEvent(uint32_t to);
     void closeEvent(uint32_t outcome);
@@ -87,6 +107,8 @@ public:
     IOReturn attach(const NativeAdrenoPreemptIo *,const NativeAdrenoPreemptRings &,uint32_t loaded,uint64_t (*now)(void *),void *clock);
     IOReturn detach();
     bool attached() const {return attached_;}
+    uint32_t generation() const {return io_.generation==8?8u:7u;}
+    uint32_t level() const {return io_.level;}
     /* The CPU-aware fields of a record (a6xx_preempt_record, first 56 bytes): the magic the CP checks, the ring's address, its
      * read-pointer shadow and BV read-pointer shadow, its CP_RB_CNTL value and the write pointer the CP resumes at. */
     static bool writeRecord(uint8_t *record,uint64_t rbase,uint64_t rptr_addr,uint64_t bv_rptr_addr,uint32_t cntl,uint32_t wptr);

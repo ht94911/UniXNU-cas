@@ -1,0 +1,16 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -20,6 +20,13 @@
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ #define HAS_16BIT_ASID            1
++/* SM8850 Oryon Gen 5 (ARMv9.4) implements ARMv8.4 FEAT_TLBIRANGE, and XNU's
++ * RTLBI_TG(12) natively encodes the 4 KiB granule (0b01 << 46). Without this,
++ * 4 KiB XNU falls back to ARM64_FULL_TLB_FLUSH_THRESHOLD=256 pages (1 MiB),
++ * flushing the entire ASID TLB across all 8 cores on every >1 MiB unmap. */
++#if !__ARM_KERNEL_PROTECT__
++#define __ARM_RANGE_TLBI__        1
++#endif
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN

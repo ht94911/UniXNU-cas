@@ -2,7 +2,12 @@
 #include "NativeGpuTrace.h"
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
-extern "C" {uint64_t native_adreno_perf_jobs[14];}
+extern "C" {uint64_t native_adreno_perf_jobs[14]; volatile uint32_t native_adreno_snap_ring_lat_us[2];}
+static void snapMaxU32(volatile uint32_t *slot,uint32_t value)
+{
+    uint32_t cur=__atomic_load_n(slot,__ATOMIC_RELAXED);
+    while(value>cur && !__atomic_compare_exchange_n(slot,&cur,value,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
+}
 static inline void nezhaPerfMax(unsigned slot,uint64_t value)
 {
     uint64_t old=__atomic_load_n(&native_adreno_perf_jobs[slot],__ATOMIC_RELAXED);
@@ -606,7 +611,9 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
                     NativeAdrenoRing *const loaded=ring(preempt_.loaded());
                     const uint32_t attempt=preempt_nudges_;
                     ++preempt_nudges_;
-                    static const uint32_t kRearmCntl[4]={0x341u,0x101u,0x001u,0x341u};
+                    static const uint32_t kRearmCntlA7[4]={0x341u,0x101u,0x001u,0x341u};
+                    static const uint32_t kRearmCntlGen8L0[4]={0x001u,0x001u,0x001u,0x001u};
+                    const uint32_t *const kRearmCntl=(preempt_.generation()==8 && preempt_.level()==0)?kRearmCntlGen8L0:kRearmCntlA7;
                     const bool rearmed=preempt_.rearm(kRearmCntl[attempt&3u]);
                     const IOReturn nudged=loaded?loaded->nudgePreemptYield(hw_wptr):kIOReturnNotReady;
                     const uint32_t postCntl=preempt_.readCntl();
@@ -651,7 +658,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
         (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
-        if(preempt_.trigger(i,true)) {
+        if(preempt_.trigger(i,preempt_.level()>0)) {
             incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;
             ring(0)->setCurrent(false);ring(1)->setCurrent(false);
             return;
@@ -815,7 +822,12 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(outstanding())return kIOReturnBusy;
-    if(!on) {preempt_on_=false;ring_count_=1;rings_[1]=nullptr;preempt_nudges_=0;return kIOReturnSuccess;}
+    if(!on) {
+        preempt_on_=false;ring_count_=1;rings_[1]=nullptr;preempt_nudges_=0;
+        if(preempt_.attached()) {preempt_.restart(0);(void)preempt_.detach();}
+        if(rings_[0]) {rings_[0]->setCurrent(true);rings_[0]->clearRestoreWptr();}
+        return kIOReturnSuccess;
+    }
     if(!high || !low || high==low)return kIOReturnBadArgument;
     if(!high->preemption() || !low->preemption())return kIOReturnBadArgument;
     for(unsigned i=0;i<NativeAdrenoPreemptRingCount;++i)
@@ -828,9 +840,14 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
     for(unsigned i=0;i<NativeAdrenoPreemptRingCount;++i) {
         NativeAdrenoRing *const r=i==0?high:low;
         const uint64_t ttbr0=table_vm_->ttbr0();
+        if(i==1 && table_mode_==2)r->tableInstalled(ttbr0);
         if(!NativeAdrenoPreempt::writeSmmuInfo(setup.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0))return kIOReturnBadArgument;
         if(r->resetExecutedTable(ttbr0))return kIOReturnIOError;
         (void)r->writePreemptRecord(setup.pages.record_cpu[i]);
+        if(setup.io.cache_publish) {
+            if(setup.io.cache_publish(setup.io.cache_cookie,setup.pages.record_cpu[i],64) ||
+                setup.io.cache_publish(setup.io.cache_cookie,setup.pages.smmu_cpu[i],64))return kIOReturnIOError;
+        }
     }
     uint32_t aging=PreemptAgingDefaultUs;
     if(PE_parse_boot_argn("gpu-preempt-aging-us",&aging,sizeof aging)) {
@@ -886,8 +903,10 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
             nezhaPerfMax(6,end-start);
         }
         if(retired_us>=job.submit_us && job.submit_us) {
-            __atomic_fetch_add(&native_adreno_perf_jobs[9],retired_us-job.submit_us,__ATOMIC_RELAXED);
-            nezhaPerfMax(10,retired_us-job.submit_us);
+            const uint64_t lat_us=retired_us-job.submit_us;
+            __atomic_fetch_add(&native_adreno_perf_jobs[9],lat_us,__ATOMIC_RELAXED);
+            nezhaPerfMax(10,lat_us);
+            snapMaxU32(&native_adreno_snap_ring_lat_us[job.ring&1u],uint32_t(lat_us>UINT32_MAX?UINT32_MAX:lat_us));
         }
         if(native_adreno_tl_cap) {
             const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];

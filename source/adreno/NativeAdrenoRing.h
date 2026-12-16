@@ -75,7 +75,7 @@ class NativeAdrenoRing final {
      * a6xx_flush writes CP_RB_WPTR only for cur_ring, and not while a6xx_in_preempt). The first ring starts as the one the CP runs. A
      * ring that is not current appends its words and leaves restore_wptr_ for the switch's arrival. */
     bool current_=true;
-    uint64_t record_iova_=0,smmu_iova_=0,bv_rptr_iova_=0;
+    uint64_t record_iova_=0,smmu_iova_=0,bv_rptr_iova_=0,nonpriv_record_iova_=0;
     void initPreemptPage();
     uint32_t control_=0;
     IOReturn poison();
@@ -122,7 +122,7 @@ public:
     /* CP preemption for this ring: the GPU addresses of its preemption record (NativeAdrenoPreempt::writeRecord) and of the
      * a7xx_cp_smmu_info page its switch reads, and the read-pointer shadow of the BV thread. A ring without it never yields and
      * never carries the record packet, as before. */
-    IOReturn setPreempt(uint64_t record,uint64_t smmu_info,uint64_t bv_rptr_addr);
+    IOReturn setPreempt(uint64_t record,uint64_t smmu_info,uint64_t bv_rptr_addr,uint64_t nonpriv_record=0);
     bool preemption() const {return preempt_;}
     /* Initialize while idle, or read the TTBR0 the CP last installed, not the last queued table. */
     IOReturn resetExecutedTable(uint64_t ttbr0);

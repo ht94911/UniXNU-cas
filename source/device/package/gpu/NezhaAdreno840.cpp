@@ -39,6 +39,8 @@ extern "C" IOReturn armcpu_spi_mask(uint32_t,bool);
 extern "C" void native_adreno_gpu_interrupt(uint32_t status);
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *,NativeAdrenoRing *,
     const NativeAdrenoRingClock *,const NativeAdrenoTimer *,const NativeAdrenoAbiDeviceInfo *,uint32_t,uint32_t);
+extern "C" IOReturn native_adreno_enable_preemption(NativeAdrenoRing *,const NativeAdrenoSubmit::PreemptSetup *);
+extern "C" IOReturn native_adreno_check_preempt_roundtrip(uint32_t timeout_us);
 extern "C" IOService *native_adreno_accelerator_allocate(void);
 extern "C" unsigned native_adreno_accelerator_instance_size(void);
 extern "C" void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
@@ -93,6 +95,7 @@ NezhaGpuPublicationMode publicationMode = NezhaGpuPublicationMode::Off;
 // NEZHA_GPU_DIAGNOSTIC_PUBLICATION_END
 NezhaGpuPlatform platform;
 NativeAdrenoRing ring;
+NativeAdrenoRing ring1;
 NativeAdrenoCpInit cp;
 NativeAdrenoSubmit submit;
 NativeAdrenoTimer timer;
@@ -116,19 +119,30 @@ int read32(void *,uint32_t reg,uint32_t *value)
 int write32(void *,uint32_t reg,uint32_t value)
 {
     if(!platform.gpu || reg>=platform.gpu_bytes/4)return -1;
+    const bool fenced=(reg==0x807u) || (reg>=0x8c0u && reg<=0x8c8u);
     const size_t fence_offset=0x23b13u*4u-0x37000u;
-    if(reg==0x807 && (!platform.gmu || fence_offset+4>platform.gmu_bytes))return -1;
+    if(fenced && (!platform.gmu || fence_offset+4>platform.gmu_bytes))return -1;
     for(unsigned attempt=0;attempt<=200;++attempt) {
         __asm__ volatile("dmb oshst":::"memory");
         reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg]=value;
         __asm__ volatile("dsb sy":::"memory");
-        if(reg!=0x807 || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&1u))return 0;
-        // f5b0fdd/mainline fenced write: wait and retry WPTR. The status word
-        // is not treated as a write-one-to-clear register.
+        if(!fenced || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&1u))return 0;
+        // f5b0fdd/mainline fenced write: wait and retry WPTR and Gen8 preemption registers (msm_kgsl.ko gen8_fenced_write).
         native_adreno840_wptr_retries=native_adreno840_wptr_retries+1;
         IODelay(10);
     }
     return -1; // Ring poisons and retains all outstanding resources.
+}
+int gmuWrite32(void *,uint32_t dword_offset,uint32_t value)
+{
+    if(!platform.gmu)return -1;
+    const uint64_t phys=0x03d00000ull+(uint64_t)dword_offset*4ull;
+    if(phys<0x03d37000ull || phys+4ull>0x03d37000ull+platform.gmu_bytes)return -1;
+    const size_t off=size_t(phys-0x03d37000ull);
+    __asm__ volatile("dmb oshst":::"memory");
+    *reinterpret_cast<volatile uint32_t *>(platform.gmu+off)=value;
+    __asm__ volatile("dsb sy":::"memory");
+    return 0;
 }
 int barrier(void *) {__asm__ volatile("dsb sy":::"memory");return 0;}
 uint32_t gpuIrqEmptyRun=0;
@@ -150,17 +164,38 @@ void gpuIrqHandler(void *)
 int publish(void *,const volatile uint32_t *words,size_t bytes)
 {
     if(!context)return -1;
-    for(unsigned i=1;i<=2;++i) {
-        auto &memory=const_cast<NativeAdrenoMemory &>(context->buffer(i));
-        if(words==memory.mapping() && bytes==memory.bytes())return memory.publishForDevice(0,bytes,i==2,true);
+    static const unsigned kIndices[4]={1,2,9,10};
+    for(unsigned idx:kIndices) {
+        if(idx>=context->bufferCount())continue;
+        auto &memory=const_cast<NativeAdrenoMemory &>(context->buffer(idx));
+        if(words==memory.mapping() && bytes==memory.bytes())
+            return memory.publishForDevice(0,bytes,idx==2 || idx==10,true);
     }
     return -1;
 }
 int acquire(void *,volatile uint32_t *words,size_t bytes)
 {
     if(!context)return -1;
-    auto &memory=const_cast<NativeAdrenoMemory &>(context->buffer(2));
-    return words==memory.mapping() && bytes==memory.bytes()?memory.acquireDeviceWrites(0,bytes):-1;
+    static const unsigned kIndices[2]={2,10};
+    for(unsigned idx:kIndices) {
+        if(idx>=context->bufferCount())continue;
+        auto &memory=const_cast<NativeAdrenoMemory &>(context->buffer(idx));
+        if(words==memory.mapping() && bytes==memory.bytes())
+            return memory.acquireDeviceWrites(0,bytes);
+    }
+    return -1;
+}
+int publishPreemptSlice(void *,const void *ptr,size_t bytes)
+{
+    if(!context || !ptr || !bytes)return -1;
+    static const unsigned kIndices[4]={5,6,7,8};
+    for(unsigned idx:kIndices) {
+        if(idx>=context->bufferCount())continue;
+        auto &memory=const_cast<NativeAdrenoMemory &>(context->buffer(idx));
+        if(ptr==memory.mapping() && bytes<=memory.bytes())
+            return memory.publishForDevice(0,bytes,true,true);
+    }
+    return -1;
 }
 IOReturn checkpoint(unsigned stage,IOReturn status,const char *what)
 {
@@ -269,16 +304,42 @@ IOReturn bringUp()
     IOReturn status=checkpoint(2,ioResult(nezha_gpu_platform_prepare(&platform)),"board GMU/HFI/GX");
     if(status)return status;
     if((status=checkpoint(3,ioResult(nezha_gpu_platform_prepare_context()),"owned GPU bank and stream")))return status;
-    NativeAdrenoGpuContextPlan plan;plan.sqe_bytes=0x20000;plan.buffer_count=5;plan.stream_count=1;plan.coherent_walk=false;
+    unsigned preempt_arg=1;
+    PE_parse_boot_argn("nezha-gpu-preempt",&preempt_arg,sizeof preempt_arg);
+    NativeAdrenoGpuContextPlan plan;
+    plan.sqe_bytes=0x20000;
+    plan.stream_count=1;
+    plan.coherent_walk=false;
+    if(preempt_arg!=0) {
+        plan.buffer_count=GpuBufferCountGen8;
+        plan.preempt0_bytes=GpuGen8PreemptRecord0Bytes;
+        plan.preempt1_bytes=GpuGen8PreemptRecord1Bytes;
+        plan.contiguous_preempt=false;
+        plan.gen8_preempt_layout=true;
+    } else {
+        plan.buffer_count=5;
+    }
     NativeAdrenoGmuContextReport report{};
     status=NativeAdrenoGpuContextBringupWithPlan(platform.smmu,platform.smmu_bytes,platform.gpu_bank,platform.gpu_asid,
         platform.gpu_slot,platform.gpu_sid,0,0,nullptr,&report,&plan);
-    IOLog("NEZHA A840: GPU context step %u status %#x routes %u IAS %u OAS %u\n",report.step,unsigned(status),
-        report.routes_verified,NativeAdrenoGpuContextInputBits(),report.output_bits);
+    IOLog("NEZHA A840: GPU context step %u status %#x routes %u bufs %u IAS %u OAS %u\n",report.step,unsigned(status),
+        report.routes_verified,plan.buffer_count,NativeAdrenoGpuContextInputBits(),report.output_bits);
     if(checkpoint(4,status,"native4K context"))return status;
     context=NativeAdrenoGpuContextObject();
-    if(!context || context->bufferCount()!=5 || firmware.bytes[1]<=4 || firmware.bytes[1]-4>plan.sqe_bytes)
+    if(!context || context->bufferCount()!=plan.buffer_count || firmware.bytes[1]<=4 || firmware.bytes[1]-4>plan.sqe_bytes)
         return checkpoint(5,kIOReturnBadArgument,"SQE bounds");
+    if(context->bufferCount()==GpuBufferCountGen8) {
+        /* Zero and publish Gen8 non-priv restore records and scratch page before SQE starts. */
+        for(unsigned idx=11;idx<GpuBufferCountGen8;++idx) {
+            auto &buf=const_cast<NativeAdrenoMemory &>(context->buffer(idx));
+            if(buf.mapping()) {
+                memset(buf.mapping(),0,buf.bytes());
+                (void)buf.publishForDevice(0,buf.bytes(),true,true);
+            }
+        }
+    }
+    /* Open CP SMMU aperture via SM8850 SCM 0x42000c1b before native_adreno_publish() runs tableMode()/checkCpSwitch(). */
+    (void)nezha_gpu_platform_set_smmu_aperture();
     auto &sqe=const_cast<NativeAdrenoMemory &>(context->buffer(0));
     memcpy(sqe.mapping(),firmware.data[1]+4,firmware.bytes[1]-4);
     if((status=sqe.publishForDevice(0,sqe.bytes(),false,true)))return checkpoint(5,status,"SQE publication");
@@ -337,11 +398,58 @@ IOReturn bringUp()
                   unsigned(irc),rb,(unsigned long long)rt,stale);
         }
     }
+    ring.setTimeline(true); // existing A8xx CP_ALWAYS_ON timestamps around each real job
+    if(preempt_arg!=0 && context->bufferCount()==GpuBufferCountGen8 && submit.tableMode()==2) {
+        unsigned preempt_mode=2;
+        PE_parse_boot_argn("nezha-gpu-preempt-mode",&preempt_mode,sizeof preempt_mode);
+        if(preempt_mode<1 || preempt_mode>2)preempt_mode=2;
+        IOReturn pstat=ring1.useChip(&NativeAdrenoChipA8xx);
+        if(!pstat)pstat=ring1.attachSecondary(&io,&cache,context->buffer(9).mapping(),context->buffer(9).bytes(),GpuRing1Iova,
+            context->buffer(10).mapping(),context->buffer(10).bytes(),GpuMemptrs1Iova);
+        if(!pstat) {
+            ring1.setTimeline(true);
+            pstat=ring.setPreempt(context->bufferIova(5),context->bufferIova(7),GpuMemptrsIova+8,context->bufferIova(11));
+        }
+        if(!pstat)pstat=ring1.setPreempt(context->bufferIova(6),context->bufferIova(8),GpuMemptrs1Iova+8,context->bufferIova(12));
+        if(!pstat) {
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io.cookie=nullptr;
+            setup.io.write32=write32;
+            setup.io.read32=read32;
+            setup.io.barrier=barrier;
+            setup.io.gmu_cookie=nullptr;
+            setup.io.gmu_write32=gmuWrite32;
+            setup.io.generation=8;
+            setup.io.level=(preempt_arg==2)?1u:0u;
+            setup.io.cache_cookie=nullptr;
+            setup.io.cache_publish=publishPreemptSlice;
+            setup.pages.record[0]=context->bufferIova(5);
+            setup.pages.record[1]=context->bufferIova(6);
+            setup.pages.smmu_info[0]=context->bufferIova(7);
+            setup.pages.smmu_info[1]=context->bufferIova(8);
+            setup.pages.record_cpu[0]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(5).mapping()));
+            setup.pages.record_cpu[1]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(6).mapping()));
+            setup.pages.smmu_cpu[0]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(7).mapping()));
+            setup.pages.smmu_cpu[1]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(8).mapping()));
+            setup.pages.nonpriv_record[0]=context->bufferIova(11);
+            setup.pages.nonpriv_record[1]=context->bufferIova(12);
+            setup.pages.scratch_val[0]=0;
+            setup.pages.scratch_val[1]=0;
+            setup.now=nowUs;
+            setup.clock=nullptr;
+            setup.mode=preempt_mode;
+            pstat=native_adreno_enable_preemption(&ring1,&setup);
+        }
+        if(!pstat) {
+            (void)native_adreno_check_preempt_roundtrip(50000);
+        } else {
+            IOLog("NEZHA A840: PREEMPT setup skipped/failed rc=%#x; staying in table_mode=2 single-ring\n",unsigned(pstat));
+        }
+    }
     if(native_gpu_trace_enabled() && !native_adreno_bo_hook) {
         native_adreno_bo_hook=nezhaGpuBoPhases;
         IOLog("NEZHA GPU BO: existing phase hook installed; >=256KiB and >=10ms on event65\n");
     }
-    ring.setTimeline(true); // existing A8xx CP_ALWAYS_ON timestamps around each real job
     if(nezha_gpu_platform_perf_start())return checkpoint(13,kIOReturnIOError,"GPU performance owner");
     nezha_cpu_start(); // SCMI/thermal owner using the27 processor API
     const int perf_registered=qcom_usb_diag_register(&nezhaPerfProvider);

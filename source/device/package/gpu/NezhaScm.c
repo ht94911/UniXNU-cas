@@ -141,6 +141,18 @@ pandora_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64
 	*a1 = r.a1;
 }
 
+void nezha_scm_call4(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4,
+    uint64_t x5, uint64_t *a0, uint64_t *a1);
+void
+nezha_scm_call4(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4,
+    uint64_t x5, uint64_t *a0, uint64_t *a1)
+{
+	struct scm_res r;
+	scm_smc(fn, arginfo, x2, x3, x4, x5, &r);
+	*a0 = r.a0;
+	*a1 = r.a1;
+}
+
 /* Audio PAS operations use the same global SCM/WAITQ serialization as GPU.
  * Only the ADSP/ADSP-DTB PAS identifiers and required PIL commands are exposed.
  * No independent SMC implementation or second lock is introduced. */
