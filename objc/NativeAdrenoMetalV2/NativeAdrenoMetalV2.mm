@@ -5336,6 +5336,24 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     return earliestDeadline;
 }
 
+@protocol NMV2GpuPriorityQueue <NSObject>
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+@end
+
+static inline void nm_v2_elevate_compositor_queue_if_needed(id<MTLCommandQueue> q) {
+    if (!q) return;
+    const char *prog = getprogname();
+    if (!prog || (strcmp(prog, "WindowServer") != 0 && strcmp(prog, "backboardd") != 0)) return;
+    id<NMV2GpuPriorityQueue> pq = (id<NMV2GpuPriorityQueue>)q;
+    if ([pq respondsToSelector:@selector(setGPUPriority:)]) {
+        [pq setGPUPriority:0];
+    }
+    if ([pq respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
+        [pq setBackgroundGPUPriority:0];
+    }
+}
+
 - (id<MTLCommandQueue>)_internalUploadQueueForDevice:(id<MTLDevice>)device {
     if (!device) return nil;
     NMV2_LOCK(self) {
@@ -5343,14 +5361,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
     }
     id<MTLCommandQueue> created = [device newCommandQueueWithMaxCommandBufferCount:8];
     if (!created) return nil;
-    if (_isCompositor) {
-        if ([(id)created respondsToSelector:@selector(setGPUPriority:)]) {
-            [(id)created setGPUPriority:0];
-        }
-        if ([(id)created respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
-            [(id)created setBackgroundGPUPriority:0];
-        }
-    }
+    nm_v2_elevate_compositor_queue_if_needed(created);
     NMV2_LOCK(self) {
         if (!_internalUploadQueue) {
             _internalUploadQueue = created;
@@ -9278,14 +9289,7 @@ static void nm_v2_register_spi_protocols(void);
         NSError *psoErr = nil;
         id<MTLComputePipelineState> builtPso = fn ? [device newComputePipelineStateWithFunction:fn error:&psoErr] : nil;
         id<MTLCommandQueue> builtQueue = builtPso ? [device newCommandQueue] : nil;
-        if (builtQueue && _isCompositor) {
-            if ([(id)builtQueue respondsToSelector:@selector(setGPUPriority:)]) {
-                [(id)builtQueue setGPUPriority:0];
-            }
-            if ([(id)builtQueue respondsToSelector:@selector(setBackgroundGPUPriority:)]) {
-                [(id)builtQueue setBackgroundGPUPriority:0];
-            }
-        }
+        nm_v2_elevate_compositor_queue_if_needed(builtQueue);
         if (!builtPso || !builtQueue) {
             nm_v2_oslog_err("YCBCR_GPU init fallback to CPU NEON: lib=%d fn=%d pso=%d err=%s",
                             lib != nil, fn != nil, builtPso != nil,
