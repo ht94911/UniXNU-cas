@@ -657,7 +657,8 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         /* Restore the table at the saved CP position. Queued work may name a later VM. */
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
-        (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
+        const uint32_t smmu_w4=preempt_.generation()==8?0xdecafbadu:uint32_t(ttbr0>>48);
+        (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,smmu_w4,0);
         if(preempt_.trigger(i,preempt_.level()>0)) {
             incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;
             ring(0)->setCurrent(false);ring(1)->setCurrent(false);
@@ -841,7 +842,8 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
         NativeAdrenoRing *const r=i==0?high:low;
         const uint64_t ttbr0=table_vm_->ttbr0();
         if(i==1 && table_mode_==2)r->tableInstalled(ttbr0);
-        if(!NativeAdrenoPreempt::writeSmmuInfo(setup.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0))return kIOReturnBadArgument;
+        const uint32_t smmu_w4=setup.io.generation==8?0xdecafbadu:uint32_t(ttbr0>>48);
+        if(!NativeAdrenoPreempt::writeSmmuInfo(setup.pages.smmu_cpu[i],ttbr0,smmu_w4,0))return kIOReturnBadArgument;
         if(r->resetExecutedTable(ttbr0))return kIOReturnIOError;
         (void)r->writePreemptRecord(setup.pages.record_cpu[i]);
         if(setup.io.cache_publish) {

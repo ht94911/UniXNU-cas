@@ -29,7 +29,8 @@ struct NativeAdrenoPreemptRings {
     /* The CPU's own mappings of both, which the caller fills before each switch. */
     uint8_t *record_cpu[NativeAdrenoPreemptRingCount]{};
     uint8_t *smmu_cpu[NativeAdrenoPreemptRingCount]{};
-    /* Gen8 (SM8850 msm_kgsl.ko): non-priv restore record (0x08c5/0x08c6) and per-ring scratch/user restore (0x08c7/0x08c8). */
+    /* Gen8 (SM8850 msm_kgsl.ko): per-ring non-priv userctxt restore (0x08c7/0x08c8, 0 when unused).
+     * 0x08c5/0x08c6 is CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_ADDR (KGSL_MEMFLAGS_SECURE) and MUST NEVER be written here. */
     uint64_t nonpriv_record[NativeAdrenoPreemptRingCount]{};
     uint64_t scratch_val[NativeAdrenoPreemptRingCount]{};
 };
@@ -85,7 +86,6 @@ class NativeAdrenoPreempt final {
     uint32_t cntlReg() const;
     uint32_t smmuReg() const;
     uint32_t restoreReg() const;
-    uint32_t nonprivReg() const;
     uint32_t scratchReg() const;
     uint32_t levelStatusReg() const;
     uint32_t gmuKeepaliveReg() const;

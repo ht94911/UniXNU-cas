@@ -126,7 +126,7 @@ int write32(void *,uint32_t reg,uint32_t value)
         __asm__ volatile("dmb oshst":::"memory");
         reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg]=value;
         __asm__ volatile("dsb sy":::"memory");
-        if(!fenced || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&1u))return 0;
+        if(!fenced || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&3u))return 0;
         // f5b0fdd/mainline fenced write: wait and retry WPTR and Gen8 preemption registers (msm_kgsl.ko gen8_fenced_write).
         native_adreno840_wptr_retries=native_adreno840_wptr_retries+1;
         IODelay(10);
@@ -308,12 +308,15 @@ IOReturn bringUp()
     if((status=checkpoint(3,ioResult(nezha_gpu_platform_prepare_context()),"owned GPU bank and stream")))return status;
     unsigned preempt_arg=1;
     PE_parse_boot_argn("nezha-gpu-preempt",&preempt_arg,sizeof preempt_arg);
+    PE_parse_boot_argn("ngp",&preempt_arg,sizeof preempt_arg);
     NativeAdrenoGpuContextPlan plan;
     plan.sqe_bytes=0x20000;
     plan.stream_count=1;
     plan.coherent_walk=false;
     if(preempt_arg!=0) {
-        plan.buffer_count=GpuBufferCountGen8;
+        /* 11 buffers (exact SM8850 RB0=1276 KiB / RB1=19708 KiB non-secure preemption_desc;
+         * never allocate or touch TZ-secure secure_preemption_desc / 0x08c5..0x08c6). */
+        plan.buffer_count=GpuBufferCountA740;
         plan.preempt0_bytes=GpuGen8PreemptRecord0Bytes;
         plan.preempt1_bytes=GpuGen8PreemptRecord1Bytes;
         plan.contiguous_preempt=false;
@@ -330,9 +333,9 @@ IOReturn bringUp()
     context=NativeAdrenoGpuContextObject();
     if(!context || context->bufferCount()!=plan.buffer_count || firmware.bytes[1]<=4 || firmware.bytes[1]-4>plan.sqe_bytes)
         return checkpoint(5,kIOReturnBadArgument,"SQE bounds");
-    if(context->bufferCount()==GpuBufferCountGen8) {
-        /* Zero and publish Gen8 non-priv restore records and scratch page before SQE starts. */
-        for(unsigned idx=11;idx<GpuBufferCountGen8;++idx) {
+    if(context->bufferCount()>=GpuBufferCountA740) {
+        /* Zero and publish Gen8 preemption records and SMMU info pages before SQE starts (matches reset_rb_preempt_record). */
+        for(unsigned idx=5;idx<=8;++idx) {
             auto &buf=const_cast<NativeAdrenoMemory &>(context->buffer(idx));
             if(buf.mapping()) {
                 memset(buf.mapping(),0,buf.bytes());
@@ -401,7 +404,7 @@ IOReturn bringUp()
         }
     }
     ring.setTimeline(true); // existing A8xx CP_ALWAYS_ON timestamps around each real job
-    if(preempt_arg!=0 && context->bufferCount()==GpuBufferCountGen8 && submit.tableMode()==2) {
+    if(preempt_arg!=0 && context->bufferCount()>=GpuBufferCountA740 && submit.tableMode()==2) {
         unsigned preempt_mode=2;
         PE_parse_boot_argn("nezha-gpu-preempt-mode",&preempt_mode,sizeof preempt_mode);
         if(preempt_mode<1 || preempt_mode>2)preempt_mode=2;
@@ -410,9 +413,9 @@ IOReturn bringUp()
             context->buffer(10).mapping(),context->buffer(10).bytes(),GpuMemptrs1Iova);
         if(!pstat) {
             ring1.setTimeline(true);
-            pstat=ring.setPreempt(context->bufferIova(5),context->bufferIova(7),GpuMemptrsIova+8,context->bufferIova(11));
+            pstat=ring.setPreempt(context->bufferIova(5),context->bufferIova(7),GpuMemptrsIova+8,0);
         }
-        if(!pstat)pstat=ring1.setPreempt(context->bufferIova(6),context->bufferIova(8),GpuMemptrs1Iova+8,context->bufferIova(12));
+        if(!pstat)pstat=ring1.setPreempt(context->bufferIova(6),context->bufferIova(8),GpuMemptrs1Iova+8,0);
         if(!pstat) {
             NativeAdrenoSubmit::PreemptSetup setup{};
             setup.io.cookie=nullptr;
@@ -433,16 +436,20 @@ IOReturn bringUp()
             setup.pages.record_cpu[1]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(6).mapping()));
             setup.pages.smmu_cpu[0]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(7).mapping()));
             setup.pages.smmu_cpu[1]=static_cast<uint8_t *>(const_cast<void *>(context->buffer(8).mapping()));
-            setup.pages.nonpriv_record[0]=context->bufferIova(11);
-            setup.pages.nonpriv_record[1]=context->bufferIova(12);
+            setup.pages.nonpriv_record[0]=0;
+            setup.pages.nonpriv_record[1]=0;
             setup.pages.scratch_val[0]=0;
             setup.pages.scratch_val[1]=0;
             setup.now=nowUs;
             setup.clock=nullptr;
             setup.mode=preempt_mode;
+            IOLog("NEZHA A840: PREEMPT attaching Gen8 L%u non-secure (rec0=%#llx rec1=%#llx smmu=%#llx/%#llx)\n",
+                  setup.io.level,(unsigned long long)setup.pages.record[0],(unsigned long long)setup.pages.record[1],
+                  (unsigned long long)setup.pages.smmu_info[0],(unsigned long long)setup.pages.smmu_info[1]);
             pstat=native_adreno_enable_preemption(&ring1,&setup);
         }
         if(!pstat) {
+            IOLog("NEZHA A840: PREEMPT attached; running RB0->RB1->RB0 roundtrip\n");
             (void)native_adreno_check_preempt_roundtrip(50000);
         } else {
             IOLog("NEZHA A840: PREEMPT setup skipped/failed rc=%#x; staying in table_mode=2 single-ring\n",unsigned(pstat));

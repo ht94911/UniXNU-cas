@@ -14,11 +14,13 @@ enum : uint32_t {
     PreemptSmmuInfo = 0x08a1,
     PreemptRestoreAddr = 0x08a3,
     PreemptLevelStatus = 0x08ab,
-    /* Gen8 SM8850 (gen8_2_0) verified from Xiaomi 17 Ultra msm_kgsl.ko disassembly. */
+    /* Gen8 SM8850 (gen8_2_0) verified from Xiaomi 17 Ultra msm_kgsl.ko disassembly:
+     * 0x08c0 CNTL, 0x08c1/2 SMMU_INFO, 0x08c3/4 PRIV_NON_SECURE_RESTORE_ADDR ("preemption_desc"),
+     * 0x08c5/6 PRIV_SECURE_RESTORE_ADDR ("secure_preemption_desc", KGSL_MEMFLAGS_SECURE — NEVER touched by non-secure HLOS!),
+     * 0x08c7/8 NON_PRIV_RESTORE_ADDR ("preempt_scratch", 0 when unused), 0x08cb LEVEL_STATUS. */
     Gen8PreemptCntl = 0x08c0,
     Gen8PreemptSmmuInfo = 0x08c1,
     Gen8PreemptRestoreAddr = 0x08c3,
-    Gen8PreemptNonPrivRestoreAddr = 0x08c5,
     Gen8PreemptScratchRestoreAddr = 0x08c7,
     Gen8PreemptLevelStatus = 0x08cb,
     PreemptGmemSaveRestore = 0x8e50,
@@ -48,7 +50,6 @@ enum : uint32_t {
 uint32_t NativeAdrenoPreempt::cntlReg() const {return io_.generation==8?Gen8PreemptCntl:PreemptCntl;}
 uint32_t NativeAdrenoPreempt::smmuReg() const {return io_.generation==8?Gen8PreemptSmmuInfo:PreemptSmmuInfo;}
 uint32_t NativeAdrenoPreempt::restoreReg() const {return io_.generation==8?Gen8PreemptRestoreAddr:PreemptRestoreAddr;}
-uint32_t NativeAdrenoPreempt::nonprivReg() const {return io_.generation==8?uint32_t(Gen8PreemptNonPrivRestoreAddr):0u;}
 uint32_t NativeAdrenoPreempt::scratchReg() const {return io_.generation==8?uint32_t(Gen8PreemptScratchRestoreAddr):0u;}
 uint32_t NativeAdrenoPreempt::levelStatusReg() const {return io_.generation==8?Gen8PreemptLevelStatus:PreemptLevelStatus;}
 uint32_t NativeAdrenoPreempt::gmuKeepaliveReg() const {return io_.generation==8?Gen8GmuPreemptKeepalive:GmuPreemptKeepalive;}
@@ -128,9 +129,10 @@ IOReturn NativeAdrenoPreempt::attach(const NativeAdrenoPreemptIo *io,const Nativ
     now_us_=now;clock_cookie_=clock;
     if(io_.generation==8) {
         /* Gen8: RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE lives in PIPE_BR and is programmed in hw_init.
-         * Zero SMMU_INFO and restore address registers here (matches msm_kgsl.ko gen8_preemption_start). */
-        if(io_.write32(io_.cookie,smmuReg(),0) || io_.write32(io_.cookie,smmuReg()+1,0) ||
-            io_.write32(io_.cookie,nonprivReg(),0) || io_.write32(io_.cookie,nonprivReg()+1,0) ||
+         * Program valid SMMU_INFO IOVA (matches msm_kgsl.ko gen8_preemption_start) and clear NON_PRIV_RESTORE (0x08c7/8).
+         * NEVER write 0x08c5/0x08c6 (CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_ADDR -> TZ secure-world violation). */
+        const uint64_t info0=rings_.smmu_info[loaded];
+        if(io_.write32(io_.cookie,smmuReg(),(uint32_t)info0) || io_.write32(io_.cookie,smmuReg()+1,(uint32_t)(info0>>32)) ||
             io_.write32(io_.cookie,scratchReg(),0) || io_.write32(io_.cookie,scratchReg()+1,0) ||
             io_.barrier(io_.cookie))return kIOReturnIOError;
     } else {
@@ -220,10 +222,8 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
         io_.write32(io_.cookie,restoreReg()+1,(uint32_t)(record>>32)))
         {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     if(io_.generation==8) {
-        const uint64_t np=rings_.nonpriv_record[ring],sc=rings_.scratch_val[ring];
-        if(io_.write32(io_.cookie,nonprivReg(),(uint32_t)np) ||
-            io_.write32(io_.cookie,nonprivReg()+1,(uint32_t)(np>>32)) ||
-            io_.write32(io_.cookie,scratchReg(),(uint32_t)sc) ||
+        const uint64_t sc=rings_.scratch_val[ring];
+        if(io_.write32(io_.cookie,scratchReg(),(uint32_t)sc) ||
             io_.write32(io_.cookie,scratchReg()+1,(uint32_t)(sc>>32)))
             {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     }
@@ -267,10 +267,8 @@ bool NativeAdrenoPreempt::rearm(uint32_t cntl)
         io_.write32(io_.cookie,restoreReg(),(uint32_t)record) ||
         io_.write32(io_.cookie,restoreReg()+1,(uint32_t)(record>>32)))return false;
     if(io_.generation==8) {
-        const uint64_t np=rings_.nonpriv_record[next_],sc=rings_.scratch_val[next_];
-        if(io_.write32(io_.cookie,nonprivReg(),(uint32_t)np) ||
-            io_.write32(io_.cookie,nonprivReg()+1,(uint32_t)(np>>32)) ||
-            io_.write32(io_.cookie,scratchReg(),(uint32_t)sc) ||
+        const uint64_t sc=rings_.scratch_val[next_];
+        if(io_.write32(io_.cookie,scratchReg(),(uint32_t)sc) ||
             io_.write32(io_.cookie,scratchReg()+1,(uint32_t)(sc>>32)))return false;
     }
     if(io_.barrier(io_.cookie))return false;
