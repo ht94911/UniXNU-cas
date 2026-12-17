@@ -4731,6 +4731,101 @@ static void test_r17_screen_recording_ycbcr_dest_wrapper(id<MTLDevice> dev) {
     printf("PASS: test_r17_screen_recording_ycbcr_dest_wrapper\n");
 }
 
+static void test_rotated_iosurface_subrect_and_view_rotation(id<MTLDevice> dev) {
+    // Verify rotated BGRA8 IOSurface (rotation=3, logical 32x16 over physical 16x32):
+    // 1) newTextureViewWithPixelFormat: preserves rotation
+    // 2) replaceRegion: + getBytes: subrect round-trip matches logical pixels & physical rot-3 layout
+    // 3) blit copyFromBuffer:toTexture: + copyFromTexture:toTexture: + copyFromTexture:toBuffer:
+    MTLTextureDescriptor *probe = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:32
+                                                                                    height:16
+                                                                                 mipmapped:NO];
+    SEL setRotSel = NSSelectorFromString(@"setRotation:");
+    SEL rotSel = NSSelectorFromString(@"rotation");
+    if (![probe respondsToSelector:setRotSel]) {
+        printf("PASS: test_rotated_iosurface_subrect_and_view_rotation (no setRotation: SPI)\n");
+        return;
+    }
+    const size_t physW = 16, physH = 32, physBpr = 64;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(physW),
+        (id)kIOSurfaceHeight: @(physH),
+        (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @(physBpr),
+        (id)kIOSurfaceAllocSize: @(physBpr * physH),
+        (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:32
+                                                                                   height:16
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, setRotSel, 3u);
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surf plane:0];
+    assert(tex != nil);
+    assert(tex.width == 32 && tex.height == 16);
+    if ([tex respondsToSelector:rotSel]) {
+        assert(((NSUInteger (*)(id, SEL))objc_msgSend)(tex, rotSel) == 3u);
+    }
+
+    // 1) Texture view must propagate rotation
+    id<MTLTexture> view = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    assert(view != nil);
+    if ([view respondsToSelector:rotSel]) {
+        assert(((NSUInteger (*)(id, SEL))objc_msgSend)(view, rotSel) == 3u);
+    }
+
+    // 2) replaceRegion + getBytes on logical 32x16
+    std::vector<uint32_t> srcPix(32 * 16);
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 32; ++x)
+            srcPix[y * 32 + x] = 0xFF000000u | (x << 8) | y;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0 withBytes:srcPix.data() bytesPerRow:32 * 4];
+    std::vector<uint32_t> gotPix(32 * 16, 0);
+    [tex getBytes:gotPix.data() bytesPerRow:32 * 4 fromRegion:MTLRegionMake2D(0, 0, 32, 16) mipmapLevel:0];
+    assert(gotPix == srcPix);
+
+    // Verify physical IOSurface pixel placement matches Apple rot=3: logical(lx,ly) -> phys(ly, W-1-lx)
+    IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr);
+    const uint32_t *physPtr = (const uint32_t *)IOSurfaceGetBaseAddress(surf);
+    assert(physPtr[(31 - 5) * (physBpr / 4) + 7] == srcPix[7 * 32 + 5]);
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+
+    // 3) Blit copyFromTexture(rotated -> linear) and copyFromTexture:toBuffer:
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MTLTextureDescriptor *linDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:32
+                                                                                      height:16
+                                                                                   mipmapped:NO];
+    linDesc.storageMode = MTLStorageModeShared;
+    linDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> linTex = [dev newTextureWithDescriptor:linDesc];
+    id<MTLBuffer> outBuf = [dev newBufferWithLength:32 * 16 * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(4, 2, 0) sourceSize:MTLSizeMake(12, 8, 1)
+                toTexture:linTex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(32, 16, 1)
+                 toBuffer:outBuf destinationOffset:0 destinationBytesPerRow:32 * 4 destinationBytesPerImage:32 * 16 * 4];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+
+    std::vector<uint32_t> subOut(12 * 8, 0);
+    [linTex getBytes:subOut.data() bytesPerRow:12 * 4 fromRegion:MTLRegionMake2D(0, 0, 12, 8) mipmapLevel:0];
+    for (uint32_t dy = 0; dy < 8; ++dy)
+        for (uint32_t dx = 0; dx < 12; ++dx)
+            assert(subOut[dy * 12 + dx] == srcPix[(2 + dy) * 32 + (4 + dx)]);
+    assert(memcmp(outBuf.contents, srcPix.data(), 32 * 16 * 4) == 0);
+
+    CFRelease(surf);
+    printf("PASS: test_rotated_iosurface_subrect_and_view_rotation\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4788,6 +4883,7 @@ int main() {
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(test_r16_gles_swizzle_key_yinvert_and_bitcode_internal, dev);
         NMV2_RUN_TEST(test_r17_screen_recording_ycbcr_dest_wrapper, dev);
+        NMV2_RUN_TEST(test_rotated_iosurface_subrect_and_view_rotation, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

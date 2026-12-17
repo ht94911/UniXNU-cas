@@ -490,14 +490,22 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     //    /var/mobile/tmp or /private/var/tmp, which launchd dirs_cleaner empties on every boot.
     //    Route them to <home>/Library/Caches/<identifier>/<subName>, which persists across reboots
     //    and is allowed by backboardd's sandbox (filipnavara a238115).
+    auto isEmptyHomePath = ^BOOL(NSString *path) {
+        if (!path || path.length == 0) return NO;
+        return [path isEqualToString:@"/var/empty"] ||
+               [path isEqualToString:@"/private/var/empty"] ||
+               [path hasPrefix:@"/var/empty/"] ||
+               [path hasPrefix:@"/private/var/empty/"];
+    };
+    const char *prog = getprogname();
+
     const BOOL darwinCacheVolatile = darwinCache.length == 0 || [darwinCache containsString:@"/tmp/"] ||
                                      [darwinCache hasSuffix:@"/tmp"];
     if (darwinCacheVolatile) {
         NSString *home = NSHomeDirectory();
-        const char *prog = getprogname();
         NSString *ident = bundleId.length > 0 ? bundleId
                         : (prog && prog[0] ? [@"com.apple." stringByAppendingString:@(prog)] : nil);
-        if (home.length > 1 && ident.length > 0 && ![home containsString:@"/tmp"]) {
+        if (home.length > 1 && ident.length > 0 && ![home containsString:@"/tmp"] && !isEmptyHomePath(home)) {
             NSString *dir = [[[[home stringByAppendingPathComponent:@"Library"]
                                stringByAppendingPathComponent:@"Caches"]
                               stringByAppendingPathComponent:ident]
@@ -530,9 +538,27 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     // 3. ~/Library/Caches fallback (also reboot-persistent for unsandboxed apps).
     NSString *userCaches =
         NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-    if (userCaches.length > 0) {
+    if (userCaches.length > 0 && !isEmptyHomePath(userCaches)) {
         NSString *dir = [userCaches stringByAppendingPathComponent:subName];
         if (tryDir(dir, nullptr, NO)) return dir;
+    }
+
+    // 3.5. iconservicesagent (_iconservices, uid 276) has home=/var/empty so Steps 0 and 3 skip it.
+    //      Probe its reboot-persistent system group container (guarded by access() on parent Caches
+    //      so it never triggers a sandbox deny) before falling back to volatile /var/tmp.
+    if ((prog && strcmp(prog, "iconservicesagent") == 0) || getuid() == 276u) {
+        static constexpr const char *kIconGroupCaches =
+            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches";
+        if (access(kIconGroupCaches, W_OK | X_OK) == 0) {
+            NSString *iconBase = [NSString stringWithUTF8String:kIconGroupCaches];
+            if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+                NSString *metalDir = [[iconBase stringByAppendingPathComponent:@"com.apple.metal"]
+                                      stringByAppendingPathComponent:subName];
+                if (tryDir(metalDir, metalSandboxPrefix, YES)) return metalDir;
+            }
+            NSString *directDir = [iconBase stringByAppendingPathComponent:subName];
+            if (tryDir(directDir, nullptr, NO)) return directDir;
+        }
     }
 
     // 4. NSTemporaryDirectory() (and TemporaryItems for transient Clang module caches) + /var/tmp.
@@ -651,11 +677,12 @@ static const char *nm_v2_air_cache_dir(void) {
 // Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3)
 // populated by _windowserver (macOS) or backboardd (iOS 27) and readable inside every graphics sandbox.
 static const char *nm_v2_system_air_cache_dir(void) {
-    static std::atomic<int> sState{0}; // 0=unchecked, 1=macOS path, 2=iOS backboardd path, -1=disabled
+    static std::atomic<int> sState{0}; // 0=unchecked, 1=macOS, 2=iOS backboardd air-cache, 3=iOS air-v3, -1=disabled
     const int cur = sState.load(std::memory_order_acquire);
     if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
 #if !TARGET_OS_OSX
-    if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
+    if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/NativeAdrenoMetalV2-air-cache";
+    if (cur == 3) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
 #endif
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
@@ -669,9 +696,14 @@ static const char *nm_v2_system_air_cache_dir(void) {
         return kSysCachePath;
     }
 #if !TARGET_OS_OSX
+    static constexpr const char *kIosAirCachePath = "/var/mobile/Library/Caches/com.apple.backboardd/NativeAdrenoMetalV2-air-cache";
+    if (access(kIosAirCachePath, R_OK | X_OK) == 0) {
+        sState.store(2, std::memory_order_release);
+        return kIosAirCachePath;
+    }
     static constexpr const char *kIosSysCachePath = "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
     if (access(kIosSysCachePath, R_OK | X_OK) == 0) {
-        sState.store(2, std::memory_order_release);
+        sState.store(3, std::memory_order_release);
         return kIosSysCachePath;
     }
 #endif
@@ -1548,11 +1580,12 @@ static bool nm_v2_ios27_write_task(uintptr_t address, const void *data, size_t s
     return vm_write(mach_task_self(), address, (vm_offset_t)data, (mach_msg_type_number_t)size) == KERN_SUCCESS;
 }
 
-static uint32_t nm_v2_ios27_patch_fb_branch(uintptr_t site) {
+static uint32_t nm_v2_ios27_patch_branch_word(uintptr_t site, uint32_t expectedWord,
+                                              uint32_t okCode, uint32_t mismatchCode) {
     uint32_t word = 0;
     if (!nm_v2_ios27_read_task(site, &word, sizeof(word))) return 0x6E40u;
-    if (word == 0xd503201fu) return 0x6E42u;
-    if (word != 0x37000608u) return 0x6E41u;
+    if (word == 0xd503201fu) return okCode;
+    if (word != expectedWord) return mismatchCode;
     const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
     if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
@@ -1565,7 +1598,11 @@ static uint32_t nm_v2_ios27_patch_fb_branch(uintptr_t site) {
     sys_icache_invalidate((void *)site, sizeof(nop));
     if (!wrote) return 0x6E52u;
     if (!restored) return 0x6E53u;
-    return 0x6E42u;
+    return okCode;
+}
+
+static uint32_t nm_v2_ios27_patch_fb_branch(uintptr_t site) {
+    return nm_v2_ios27_patch_branch_word(site, 0x37000608u, 0x6E42u, 0x6E41u);
 }
 
 // Configure iOS 27 (24A446) CoreAnimation / QuartzCore framebuffer format & pacing once per process.
@@ -1609,6 +1646,14 @@ static void nm_v2_ios27_prepare_process(io_service_t port) {
             nm_v2_ios27_mark(port, nm_v2_ios27_write_task(0x1e702116cULL + 156ULL + slide, &off, sizeof(off)) ? 0x6E03u : 0x6EF3u);
             if (nm_v2_ios27_bootarg_set("fb-bgra=1") || nm_v2_ios27_bootarg_set("sheng-fb-bgra=1")) {
                 nm_v2_ios27_mark(port, nm_v2_ios27_patch_fb_branch(0x184461928ULL + slide));
+            }
+            // Match stock iPhone 16/17 (CAEnableFramebufferCompression=YES) landscape swapchain path:
+            // keep com.apple.coreanimation.framebuffer-surface unrotated (rotation=0, direct 1200x2608)
+            // so CABackdropLayer Liquid Glass samples the same coordinate space, avoids shadowed/direct
+            // IOSurface conflict (wrc=-5), and keeps DPU DIRECT + WCOMB zero-copy in landscape.
+            if (!nm_v2_ios27_bootarg_set("nezha-fb-rot=1")) {
+                nm_v2_ios27_mark(port, nm_v2_ios27_patch_branch_word(0x184463b54ULL + slide,
+                                                                     0x37101088u, 0x6E44u, 0x6E45u));
             }
         }
 #endif
@@ -6999,6 +7044,78 @@ static void nm_v2_rotate_copy_plane(uint8_t rot, uint32_t logicalW, uint32_t log
             }
         }
     }
+}
+
+// Bounds-checked sub-rectangle rotation copy between a caller's logical 2D region
+// [regX..regX+regW) x [regY..regY+regH) (inside logicalW x logicalH) and physical IOSurface memory.
+// Uses the exact Apple Metal / M4 Max rotation mapping from nm_v2_rotate_copy_plane.
+static BOOL nm_v2_rotate_copy_subrect(uint8_t rot, uint32_t logicalW, uint32_t logicalH, uint32_t bpp,
+                                      BOOL intoLogical,
+                                      uint32_t regX, uint32_t regY, uint32_t regW, uint32_t regH,
+                                      const uint8_t *physSrc, uint8_t *physDst, size_t physBpr, uint64_t physLimit,
+                                      const uint8_t *logSrc, uint8_t *logDst, size_t logBpr, uint64_t logLimit) {
+    if (rot < 1u || rot > 4u || logicalW == 0u || logicalH == 0u || bpp == 0u || regW == 0u || regH == 0u) {
+        return NO;
+    }
+    if (regX > logicalW || regW > logicalW - regX || regY > logicalH || regH > logicalH - regY) {
+        return NO;
+    }
+    if (intoLogical ? (!physSrc || !logDst) : (!logSrc || !physDst)) {
+        return NO;
+    }
+    const bool quarter = (rot == 1u || rot == 3u || rot == 4u);
+    const uint32_t physW = quarter ? logicalH : logicalW;
+    const uint32_t physH = quarter ? logicalW : logicalH;
+    if ((uint64_t)physW > (uint64_t)physBpr / (uint64_t)bpp ||
+        (uint64_t)regW > (uint64_t)logBpr / (uint64_t)bpp) {
+        return NO;
+    }
+    const uint64_t physReq = (uint64_t)(physH - 1u) * (uint64_t)physBpr + (uint64_t)physW * (uint64_t)bpp;
+    const uint64_t logReq = (uint64_t)(regH - 1u) * (uint64_t)logBpr + (uint64_t)regW * (uint64_t)bpp;
+    if (physReq > physLimit || logReq > logLimit) {
+        return NO;
+    }
+    const bool fast32 = (bpp == 4u && (physBpr & 3u) == 0u && (logBpr & 3u) == 0u);
+    const size_t physStride32 = physBpr >> 2u;
+    const size_t logStride32 = logBpr >> 2u;
+    for (uint32_t dy = 0u; dy < regH; ++dy) {
+        const uint32_t ly = regY + dy;
+        for (uint32_t dx = 0u; dx < regW; ++dx) {
+            const uint32_t lx = regX + dx;
+            uint32_t px = lx, py = ly;
+            if (rot == 1u) {
+                px = logicalH - 1u - ly;
+                py = lx;
+            } else if (rot == 2u) {
+                px = logicalW - 1u - lx;
+                py = logicalH - 1u - ly;
+            } else if (rot == 3u) {
+                px = ly;
+                py = logicalW - 1u - lx;
+            } else { // rot == 4u: store as rot 1, load transposed (M4 Max verified)
+                if (intoLogical) { px = ly; py = lx; }
+                else             { px = logicalH - 1u - ly; py = lx; }
+            }
+            if (fast32) {
+                if (intoLogical) {
+                    ((uint32_t *)logDst)[(size_t)dy * logStride32 + dx] =
+                        ((const uint32_t *)physSrc)[(size_t)py * physStride32 + px];
+                } else {
+                    ((uint32_t *)physDst)[(size_t)py * physStride32 + px] =
+                        ((const uint32_t *)logSrc)[(size_t)dy * logStride32 + dx];
+                }
+            } else {
+                const size_t pOff = (size_t)py * physBpr + (size_t)px * bpp;
+                const size_t lOff = (size_t)dy * logBpr + (size_t)dx * bpp;
+                if (intoLogical) {
+                    memcpy(logDst + lOff, physSrc + pOff, bpp);
+                } else {
+                    memcpy(physDst + pOff, logSrc + lOff, bpp);
+                }
+            }
+        }
+    }
+    return YES;
 }
 
 - (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
@@ -14301,9 +14418,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         // in-flight GPU writeback) and invalidate `_shadowHasValidData`.
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
-            region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
-            xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+        const BOOL isRotShadow = (sr->_rotation >= 1u && sr->_rotation <= 4u);
+        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1) {
+            return;
+        }
+        if (isRotShadow) {
+            if (region.origin.x > sr->_rotLogicalW || region.size.width > sr->_rotLogicalW - region.origin.x ||
+                region.origin.y > sr->_rotLogicalH || region.size.height > sr->_rotLogicalH - region.origin.y) {
+                return;
+            }
+        } else if (region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
+                   xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
             return;
         }
         BOOL faulted = NO;
@@ -14331,14 +14456,23 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
                 uint8_t *dstPlane = (uint8_t *)surfBase + sr->_physRange.relOffset;
-                const size_t lastDstY = (size_t)(region.origin.y + region.size.height - 1u);
-                const size_t lastRowLimit = (lastDstY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
-                if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
-                    const uint64_t dstStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
-                    (void)nm_v2_copy_2d_rows_safe(
-                        dstPlane, sr->_physRange.byteExtent, dstStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
-                        (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, 0ULL, 0ULL,
-                        NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                if (isRotShadow) {
+                    (void)nm_v2_rotate_copy_subrect(
+                        sr->_rotation, sr->_rotLogicalW, sr->_rotLogicalH, sr->_rotBpp, NO,
+                        (uint32_t)region.origin.x, (uint32_t)region.origin.y,
+                        (uint32_t)region.size.width, (uint32_t)region.size.height,
+                        nullptr, dstPlane, sr->_origBpr, sr->_physRange.byteExtent,
+                        (const uint8_t *)pixelBytes, nullptr, (size_t)srcStride, UINT64_MAX);
+                } else {
+                    const size_t lastDstY = (size_t)(region.origin.y + region.size.height - 1u);
+                    const size_t lastRowLimit = (lastDstY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
+                    if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
+                        const uint64_t dstStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
+                        (void)nm_v2_copy_2d_rows_safe(
+                            dstPlane, sr->_physRange.byteExtent, dstStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
+                            (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, 0ULL, 0ULL,
+                            NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                    }
                 }
             }
             IOSurfaceUnlock(sr->_iosurface, 0, nullptr);
@@ -14464,9 +14598,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         // (guaranteeing any pending GPU writeback has already published to the IOSurface).
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
-            region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
-            xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+        const BOOL isRotShadow = (sr->_rotation >= 1u && sr->_rotation <= 4u);
+        if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1) {
+            return;
+        }
+        if (isRotShadow) {
+            if (region.origin.x > sr->_rotLogicalW || region.size.width > sr->_rotLogicalW - region.origin.x ||
+                region.origin.y > sr->_rotLogicalH || region.size.height > sr->_rotLogicalH - region.origin.y) {
+                return;
+            }
+        } else if (region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
+                   xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
             return;
         }
         BOOL faulted = NO;
@@ -14491,14 +14633,23 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             if (surfBase && sr->_physRange.relOffset <= (uint64_t)allocSize &&
                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
                 const uint8_t *srcPlane = (const uint8_t *)surfBase + sr->_physRange.relOffset;
-                const size_t lastSrcY = (size_t)(region.origin.y + region.size.height - 1u);
-                const size_t lastRowLimit = (lastSrcY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
-                if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
-                    const uint64_t srcStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
-                    (void)nm_v2_copy_2d_rows_safe(
-                        (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, 0ULL, 0ULL,
-                        srcPlane, sr->_physRange.byteExtent, srcStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
-                        NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                if (isRotShadow) {
+                    (void)nm_v2_rotate_copy_subrect(
+                        sr->_rotation, sr->_rotLogicalW, sr->_rotLogicalH, sr->_rotBpp, YES,
+                        (uint32_t)region.origin.x, (uint32_t)region.origin.y,
+                        (uint32_t)region.size.width, (uint32_t)region.size.height,
+                        srcPlane, nullptr, sr->_origBpr, sr->_physRange.byteExtent,
+                        nullptr, (uint8_t *)pixelBytes, (size_t)dstStride, UINT64_MAX);
+                } else {
+                    const size_t lastSrcY = (size_t)(region.origin.y + region.size.height - 1u);
+                    const size_t lastRowLimit = (lastSrcY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
+                    if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
+                        const uint64_t srcStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
+                        (void)nm_v2_copy_2d_rows_safe(
+                            (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, 0ULL, 0ULL,
+                            srcPlane, sr->_physRange.byteExtent, srcStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
+                            NO, (size_t)copyRow, (size_t)region.size.height, 1u);
+                    }
                 }
             }
             IOSurfaceUnlock(sr->_iosurface, kIOSurfaceLockReadOnly, nullptr);
@@ -14796,6 +14947,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_iosurface = _iosurface;
     if (view->_iosurface) CFRetain(view->_iosurface);
     view->_iosurfacePlane = _iosurfacePlane;
+    view->_rotation = _rotation;
     view->_iosurfaceShadowRoot = _iosurfaceShadowRoot;
     view->_plane1ShadowRoot = _plane1ShadowRoot;
     view->_ownsShadowRootRef = NO; // Parent texture strongly retained via _parentTexture owns the root refcount.
@@ -25761,20 +25913,60 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             (uint64_t)(sourceOrigin.y / bh) * (uint64_t)sEffPitch + (uint64_t)(sourceOrigin.x / bw) * (uint64_t)bpp;
         const uint64_t dStartOff = dEffBase + (uint64_t)destinationOrigin.z * dEffSliceStride +
             (uint64_t)(destinationOrigin.y / bh) * (uint64_t)dEffPitch + (uint64_t)(destinationOrigin.x / bw) * (uint64_t)bpp;
-        const NMV2PhysRange effSPr = sSr ? sSr->_physRange : sPr;
-        const NMV2PhysRange effDPr = dSr ? dSr->_physRange : dPr;
-        BOOL samePhysSurf = NO;
-        BOOL forceBounce = NO;
-        uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
-        nm_v2_resolve_copy_phys_backing(
-            lockPair.samePhysicalSurface, (sSr != nil || hasSPr), effSPr, sStartOff,
-            (dSr != nil || hasDPr), effDPr, dStartOff,
-            &samePhysSurf, &sPhysStart, &dPhysStart, &forceBounce);
-        const BOOL copyOk = nm_v2_copy_2d_rows_safe(
-            dp, dLimit, dStartOff, (uint64_t)dEffPitch, dEffSliceStride, dPhysStart,
-            sp, sLimit, sStartOff, (uint64_t)sEffPitch, sEffSliceStride, sPhysStart,
-            samePhysSurf, (size_t)rowBytes, (size_t)copyBy, (size_t)sourceSize.depth,
-            forceBounce);
+        const BOOL sIsRot = (sSr && sSr->_rotation >= 1u && sSr->_rotation <= 4u);
+        const BOOL dIsRot = (dSr && dSr->_rotation >= 1u && dSr->_rotation <= 4u);
+        BOOL copyOk = NO;
+        if (sIsRot || dIsRot) {
+            const uint64_t bounceBytes = (uint64_t)rowBytes * (uint64_t)copyBy;
+            if (sourceSize.depth == 1 && sourceOrigin.z == 0 && destinationOrigin.z == 0 &&
+                bw == 1u && bh == 1u && bounceBytes > 0ULL && bounceBytes <= (256ULL * 1024ULL * 1024ULL)) {
+                std::vector<uint8_t> bounce((size_t)bounceBytes);
+                BOOL readOk = NO;
+                if (sIsRot) {
+                    readOk = nm_v2_rotate_copy_subrect(
+                        sSr->_rotation, sSr->_rotLogicalW, sSr->_rotLogicalH, sSr->_rotBpp, YES,
+                        (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+                        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+                        sp, nullptr, (size_t)sEffPitch, sLimit,
+                        nullptr, bounce.data(), (size_t)rowBytes, (uint64_t)bounce.size());
+                } else {
+                    readOk = nm_v2_copy_2d_rows_safe(
+                        bounce.data(), (uint64_t)bounce.size(), 0ULL, (uint64_t)rowBytes, 0ULL, 0ULL,
+                        sp, sLimit, sStartOff, (uint64_t)sEffPitch, sEffSliceStride, 0ULL,
+                        NO, (size_t)rowBytes, (size_t)copyBy, 1u, NO);
+                }
+                if (readOk) {
+                    if (dIsRot) {
+                        copyOk = nm_v2_rotate_copy_subrect(
+                            dSr->_rotation, dSr->_rotLogicalW, dSr->_rotLogicalH, dSr->_rotBpp, NO,
+                            (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+                            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+                            nullptr, dp, (size_t)dEffPitch, dLimit,
+                            bounce.data(), nullptr, (size_t)rowBytes, (uint64_t)bounce.size());
+                    } else {
+                        copyOk = nm_v2_copy_2d_rows_safe(
+                            dp, dLimit, dStartOff, (uint64_t)dEffPitch, dEffSliceStride, 0ULL,
+                            bounce.data(), (uint64_t)bounce.size(), 0ULL, (uint64_t)rowBytes, 0ULL, 0ULL,
+                            NO, (size_t)rowBytes, (size_t)copyBy, 1u, NO);
+                    }
+                }
+            }
+        } else {
+            const NMV2PhysRange effSPr = sSr ? sSr->_physRange : sPr;
+            const NMV2PhysRange effDPr = dSr ? dSr->_physRange : dPr;
+            BOOL samePhysSurf = NO;
+            BOOL forceBounce = NO;
+            uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
+            nm_v2_resolve_copy_phys_backing(
+                lockPair.samePhysicalSurface, (sSr != nil || hasSPr), effSPr, sStartOff,
+                (dSr != nil || hasDPr), effDPr, dStartOff,
+                &samePhysSurf, &sPhysStart, &dPhysStart, &forceBounce);
+            copyOk = nm_v2_copy_2d_rows_safe(
+                dp, dLimit, dStartOff, (uint64_t)dEffPitch, dEffSliceStride, dPhysStart,
+                sp, sLimit, sStartOff, (uint64_t)sEffPitch, sEffSliceStride, sPhysStart,
+                samePhysSurf, (size_t)rowBytes, (size_t)copyBy, (size_t)sourceSize.depth,
+                forceBounce);
+        }
         nm_v2_unlock_iosurface_pair(lockPair);
         if (!copyOk) {
             [st _endDirectCpuCacheScope:cpuScope writeRanges:{} writeExtraTokens:{}];
@@ -26183,28 +26375,41 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             if (dSr) {
                 void *db = IOSurfaceGetBaseAddress(dSurf);
                 const size_t da = IOSurfaceGetAllocSize(dSurf);
-                const size_t lastDstY = (size_t)(destinationOrigin.y + sourceSize.height - 1u);
-                const uint64_t xOff = (uint64_t)destinationOrigin.x * (uint64_t)bpp;
-                const size_t lastRowLim = (lastDstY + 1u < dSr->_planeHeight) ? dSr->_origBpr : dSr->_lastRowCopyBytes;
                 if (db && dSr->_physRange.relOffset <= (uint64_t)da &&
                     dSr->_physRange.byteExtent <= (uint64_t)da - dSr->_physRange.relOffset &&
-                    destinationOrigin.z == 0 && sourceSize.depth == 1 &&
-                    lastDstY < dSr->_planeHeight && xOff <= (uint64_t)lastRowLim &&
-                    rowBytes <= (uint64_t)lastRowLim - xOff) {
+                    destinationOrigin.z == 0 && sourceSize.depth == 1) {
                     uint8_t *dstPlane = (uint8_t *)db + dSr->_physRange.relOffset;
-                    const uint64_t dStartOff = (uint64_t)destinationOrigin.y * (uint64_t)dSr->_origBpr + xOff;
-                    BOOL samePhysSurf = NO;
-                    BOOL forceBounce = NO;
-                    uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
-                    nm_v2_resolve_copy_phys_backing(
-                        lockPair.samePhysicalSurface, hasSSubPr, sSubPr, 0ULL,
-                        YES, dSr->_physRange, dStartOff,
-                        &samePhysSurf, &sPhysStart, &dPhysStart, &forceBounce);
-                    copyOk = nm_v2_copy_2d_rows_safe(
-                        dstPlane, dSr->_physRange.byteExtent, dStartOff, (uint64_t)dSr->_origBpr, 0ULL, dPhysStart,
-                        (const uint8_t *)s->_res.cpu_ptr, (uint64_t)s->_length, (uint64_t)sourceOffset,
-                        effBpr, effBpi, sPhysStart, samePhysSurf,
-                        (size_t)rowBytes, (size_t)sourceSize.height, 1u, forceBounce);
+                    if (dSr->_rotation >= 1u && dSr->_rotation <= 4u) {
+                        if ((uint64_t)sourceOffset <= (uint64_t)s->_length) {
+                            copyOk = nm_v2_rotate_copy_subrect(
+                                dSr->_rotation, dSr->_rotLogicalW, dSr->_rotLogicalH, dSr->_rotBpp, NO,
+                                (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+                                (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+                                nullptr, dstPlane, dSr->_origBpr, dSr->_physRange.byteExtent,
+                                (const uint8_t *)s->_res.cpu_ptr + sourceOffset, nullptr,
+                                (size_t)effBpr, (uint64_t)s->_length - (uint64_t)sourceOffset);
+                        }
+                    } else {
+                        const size_t lastDstY = (size_t)(destinationOrigin.y + sourceSize.height - 1u);
+                        const uint64_t xOff = (uint64_t)destinationOrigin.x * (uint64_t)bpp;
+                        const size_t lastRowLim = (lastDstY + 1u < dSr->_planeHeight) ? dSr->_origBpr : dSr->_lastRowCopyBytes;
+                        if (lastDstY < dSr->_planeHeight && xOff <= (uint64_t)lastRowLim &&
+                            rowBytes <= (uint64_t)lastRowLim - xOff) {
+                            const uint64_t dStartOff = (uint64_t)destinationOrigin.y * (uint64_t)dSr->_origBpr + xOff;
+                            BOOL samePhysSurf = NO;
+                            BOOL forceBounce = NO;
+                            uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
+                            nm_v2_resolve_copy_phys_backing(
+                                lockPair.samePhysicalSurface, hasSSubPr, sSubPr, 0ULL,
+                                YES, dSr->_physRange, dStartOff,
+                                &samePhysSurf, &sPhysStart, &dPhysStart, &forceBounce);
+                            copyOk = nm_v2_copy_2d_rows_safe(
+                                dstPlane, dSr->_physRange.byteExtent, dStartOff, (uint64_t)dSr->_origBpr, 0ULL, dPhysStart,
+                                (const uint8_t *)s->_res.cpu_ptr, (uint64_t)s->_length, (uint64_t)sourceOffset,
+                                effBpr, effBpi, sPhysStart, samePhysSurf,
+                                (size_t)rowBytes, (size_t)sourceSize.height, 1u, forceBounce);
+                        }
+                    }
                 }
             } else {
                 const uint64_t dStartOff = mipOff + (uint64_t)destinationOrigin.z * texSliceStride +
@@ -26644,28 +26849,41 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             if (sSr) {
                 void *sb = IOSurfaceGetBaseAddress(sSurf);
                 const size_t sa = IOSurfaceGetAllocSize(sSurf);
-                const size_t lastSrcY = (size_t)(sourceOrigin.y + sourceSize.height - 1u);
-                const uint64_t xOff = (uint64_t)sourceOrigin.x * (uint64_t)bpp;
-                const size_t lastRowLim = (lastSrcY + 1u < sSr->_planeHeight) ? sSr->_origBpr : sSr->_lastRowCopyBytes;
                 if (sb && sSr->_physRange.relOffset <= (uint64_t)sa &&
                     sSr->_physRange.byteExtent <= (uint64_t)sa - sSr->_physRange.relOffset &&
-                    sourceOrigin.z == 0 && sourceSize.depth == 1 &&
-                    lastSrcY < sSr->_planeHeight && xOff <= (uint64_t)lastRowLim &&
-                    rowBytes <= (uint64_t)lastRowLim - xOff) {
+                    sourceOrigin.z == 0 && sourceSize.depth == 1) {
                     const uint8_t *srcPlane = (const uint8_t *)sb + sSr->_physRange.relOffset;
-                    const uint64_t sStartOff = (uint64_t)sourceOrigin.y * (uint64_t)sSr->_origBpr + xOff;
-                    BOOL samePhysSurf = NO;
-                    BOOL forceBounce = NO;
-                    uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
-                    nm_v2_resolve_copy_phys_backing(
-                        lockPair.samePhysicalSurface, YES, sSr->_physRange, sStartOff,
-                        hasDSubPr, dSubPr, 0ULL,
-                        &samePhysSurf, &sPhysStart, &dPhysStart, &forceBounce);
-                    copyOk = nm_v2_copy_2d_rows_safe(
-                        (uint8_t *)d->_res.cpu_ptr, (uint64_t)d->_length, (uint64_t)destinationOffset,
-                        effBpr, effBpi, dPhysStart,
-                        srcPlane, sSr->_physRange.byteExtent, sStartOff, (uint64_t)sSr->_origBpr, 0ULL, sPhysStart,
-                        samePhysSurf, (size_t)rowBytes, (size_t)sourceSize.height, 1u, forceBounce);
+                    if (sSr->_rotation >= 1u && sSr->_rotation <= 4u) {
+                        if ((uint64_t)destinationOffset <= (uint64_t)d->_length) {
+                            copyOk = nm_v2_rotate_copy_subrect(
+                                sSr->_rotation, sSr->_rotLogicalW, sSr->_rotLogicalH, sSr->_rotBpp, YES,
+                                (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+                                (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+                                srcPlane, nullptr, sSr->_origBpr, sSr->_physRange.byteExtent,
+                                nullptr, (uint8_t *)d->_res.cpu_ptr + destinationOffset,
+                                (size_t)effBpr, (uint64_t)d->_length - (uint64_t)destinationOffset);
+                        }
+                    } else {
+                        const size_t lastSrcY = (size_t)(sourceOrigin.y + sourceSize.height - 1u);
+                        const uint64_t xOff = (uint64_t)sourceOrigin.x * (uint64_t)bpp;
+                        const size_t lastRowLim = (lastSrcY + 1u < sSr->_planeHeight) ? sSr->_origBpr : sSr->_lastRowCopyBytes;
+                        if (lastSrcY < sSr->_planeHeight && xOff <= (uint64_t)lastRowLim &&
+                            rowBytes <= (uint64_t)lastRowLim - xOff) {
+                            const uint64_t sStartOff = (uint64_t)sourceOrigin.y * (uint64_t)sSr->_origBpr + xOff;
+                            BOOL samePhysSurf = NO;
+                            BOOL forceBounce = NO;
+                            uint64_t sPhysStart = 0ULL, dPhysStart = 0ULL;
+                            nm_v2_resolve_copy_phys_backing(
+                                lockPair.samePhysicalSurface, YES, sSr->_physRange, sStartOff,
+                                hasDSubPr, dSubPr, 0ULL,
+                                &samePhysSurf, &sPhysStart, &dPhysStart, &forceBounce);
+                            copyOk = nm_v2_copy_2d_rows_safe(
+                                (uint8_t *)d->_res.cpu_ptr, (uint64_t)d->_length, (uint64_t)destinationOffset,
+                                effBpr, effBpi, dPhysStart,
+                                srcPlane, sSr->_physRange.byteExtent, sStartOff, (uint64_t)sSr->_origBpr, 0ULL, sPhysStart,
+                                samePhysSurf, (size_t)rowBytes, (size_t)sourceSize.height, 1u, forceBounce);
+                        }
+                    }
                 }
             } else {
                 const uint64_t sStartOff = mipOff + (uint64_t)sourceOrigin.z * texSliceStride +
