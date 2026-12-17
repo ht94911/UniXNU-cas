@@ -593,6 +593,7 @@ static const uint32_t th_mhz[3][TH_STAGES] = {
 extern volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
 extern volatile uint64_t nezha_power_battery_updated_ms __attribute__((weak_import));
 static uint32_t th_stage, th_gpu_stage, th_soc_stage, th_gpu_soc_stage, th_bat_stage;
+volatile uint32_t nezha_cpu_bat_stage;
 static uint32_t th_hot_rounds, th_cool_rounds, th_gpu_hot_rounds, th_gpu_cool_rounds, th_steps;
 static uint32_t th_soft = 880, th_hard = 960, th_gpu_soft = 880, th_gpu_hard = 950;
 static bool th_bat_enabled = true;
@@ -849,6 +850,7 @@ cpu_thermal(void)
 			th_bat_stale_rounds = 0;
 		}
 		th_bat_stage = bat_stage;
+		__atomic_store_n(&nezha_cpu_bat_stage, bat_stage, __ATOMIC_RELEASE);
 		th_bat_last_centi_c = bat_cc;
 		const uint32_t eff_mhz[3] = {
 			nz27_thermal_effective_mhz(soc_stage ? th_mhz[0][soc_stage] : 0u, nz27_bat_th_mhz[0][bat_stage]),

@@ -134,6 +134,57 @@ bool NativeAdrenoUserClient::mapped(uint64_t handle)
 {
     Entry *entry=find(handle);return entry && entry->mapped_state;
 }
+bool NativeAdrenoUserClient::manifestTargetsPhysicalPage(uint32_t method,const void *input,
+    size_t input_size,uint64_t target_pa)
+{
+    if(!open_ || !input || !target_pa)return false;
+    target_pa &= ~UINT64_C(0xfff);
+    auto entryMatches=[&](uint64_t handle,uint32_t pages_and_flags)->bool {
+        if((pages_and_flags & NativeAdrenoAccessFlagWrite)==0u)return false;
+        Entry *e=find(handle);
+        if(!e || !e->mapped_state || !e->memory.spanCount() || !e->memory.spans())return false;
+        return (e->memory.spans()[0].physical & ~UINT64_C(0xfff))==target_pa;
+    };
+    if(method==NativeAdrenoMethodSubmitManifestFlex) {
+        if(input_size<sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) || input_size>NativeAdrenoAbiMaxManifestFlexWireBytes)
+            return false;
+        NativeAdrenoAbiSubmitManifestFlexHdr hdr{};
+        memcpy(&hdr,input,sizeof(hdr));
+        if(!hdr.buffer_count || hdr.buffer_count>NativeAdrenoAbiMaxManifestFlexBuffers ||
+           hdr.access_count>NativeAdrenoAbiMaxManifestFlexAccesses)return false;
+        const size_t buf_bytes=(size_t)hdr.buffer_count*sizeof(NativeAdrenoAbiSubmitBuffer);
+        const size_t expected=sizeof(hdr)+buf_bytes+(size_t)hdr.access_count*sizeof(NativeAdrenoAbiSubmitAccess);
+        if(input_size!=expected)return false;
+        const uint8_t *raw_acc=static_cast<const uint8_t *>(input)+sizeof(hdr)+buf_bytes;
+        for(uint32_t i=0;i<hdr.access_count;++i) {
+            NativeAdrenoAbiSubmitAccess a{};
+            memcpy(&a,raw_acc+(size_t)i*sizeof(a),sizeof(a));
+            if(entryMatches(a.handle,a.pages_and_flags))return true;
+        }
+        return false;
+    }
+    if(method==NativeAdrenoMethodSubmitManifest) {
+        if(input_size!=sizeof(NativeAdrenoAbiSubmitManifest))return false;
+        const auto *req=static_cast<const NativeAdrenoAbiSubmitManifest *>(input);
+        const bool has_cpu_tags=(req->manifest_flags & NativeAdrenoManifestFlagHasCpuTags)!=0;
+        const uint32_t max_entries=has_cpu_tags?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses;
+        if(req->access_count>max_entries)return false;
+        const uint8_t *raw_acc=reinterpret_cast<const uint8_t *>(req->accesses);
+        for(uint32_t i=0;i<req->access_count;++i) {
+            uint64_t bo_handle=0;uint32_t pf=0;
+            if(has_cpu_tags) {
+                bo_handle=req->accesses[i].handle;pf=req->accesses[i].pages_and_flags;
+            } else {
+                NativeAdrenoAbiSubmitAccessLegacy a{};
+                memcpy(&a,raw_acc+(size_t)i*sizeof(a),sizeof(a));
+                bo_handle=a.handle;pf=a.pages_and_flags;
+            }
+            if(entryMatches(bo_handle,pf))return true;
+        }
+        return false;
+    }
+    return false;
+}
 NativeAdrenoMemory *NativeAdrenoUserClient::memoryOf(uint64_t handle)
 {
     Entry *entry=find(handle);return entry && !entry->unreleasable?&entry->memory:nullptr;

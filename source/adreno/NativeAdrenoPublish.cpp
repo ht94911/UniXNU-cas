@@ -257,6 +257,10 @@ static_assert(sizeof(NativeAdrenoBoTrace)==56,"bo trace");
 extern "C" {void (*native_adreno_bo_hook)(const NativeAdrenoBoTrace *);}
 /* BoFrees whose pages were unwired and freed after the lock (the BoFree row of the boot log). */
 extern "C" {volatile uint32_t native_adreno_freed_outside;volatile uint32_t native_adreno_freed_outside_imp;}
+extern "C" uint64_t nezha_dpu_direct_shown_first_pa(void) __attribute__((weak_import));
+extern "C" uint32_t nezha_dpu_direct_flip_in_flight(void) __attribute__((weak_import));
+extern "C" uint32_t nezha_dpu_direct_shown_waits(void) __attribute__((weak_import));
+extern "C" bool nezha_dpu_direct_wait_not_shown(uint64_t pa,uint32_t max_ms) __attribute__((weak_import));
 extern "C" volatile uint32_t native_adreno_bo_memory[8];   /* NativeAdrenoMemory.cpp: [1] counts the spans of system BOs */
 
 /* The two sandbox gates IOServiceOpen applies after newUserClient (XNU IOUserClient.cpp is_io_service_open_extended): the MACF open check on
@@ -1377,6 +1381,21 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         const bool freeing=method==NativeAdrenoMethodBoFree;
         lockTimed(lockWait);
         locked=mach_absolute_time();
+        /* T5-K2: If backboardd writes to the physical surface currently on screen while a triple-buffer
+         * DPU flip is in flight, drop g.lock and event-wait for ddFlushWait() to latch the new buffer. */
+        if(connection->live_ && !connection->kernel_ &&
+           (method==NativeAdrenoMethodSubmitManifestFlex || method==NativeAdrenoMethodSubmitManifest) &&
+           (!strcmp(connection->name_,"backboardd") || !strcmp(connection->name_,"WindowServer")) &&
+           &nezha_dpu_direct_shown_first_pa && &nezha_dpu_direct_flip_in_flight && &nezha_dpu_direct_wait_not_shown &&
+           nezha_dpu_direct_flip_in_flight()>0u) {
+            const uint64_t shownPa=nezha_dpu_direct_shown_first_pa();
+            if(shownPa!=0ull && connection->core_->manifestTargetsPhysicalPage(method,input,input_size,shownPa)) {
+                unlockTimed(lockWait);
+                (void)nezha_dpu_direct_wait_not_shown(shownPa,25u);
+                lockTimed(lockWait);
+                locked=mach_absolute_time();
+            }
+        }
         spans=native_adreno_bo_memory[1];
         /* Offered for every BoAlloc, held or not: allocateSystem then knows it runs under the lock and leaves the pool alone. */
         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
@@ -2498,10 +2517,11 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                         pon?pstats[0]:0u,pon?pstats[1]:0u,pon?pstats[3]:0u,pon?pstats[16]:0u,
                         lw_max,lh_max,lh_m,l0_max,l1_max);
                     const uint32_t fwaits=__atomic_load_n(&native_adreno_fair_waits,__ATOMIC_RELAXED);
-                    IOLog("NEZHA GPU T3: gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u fair=%u\n",
+                    const uint32_t dpuw=&nezha_dpu_direct_shown_waits?nezha_dpu_direct_shown_waits():0u;
+                    IOLog("NEZHA GPU T3: gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u fair=%u dpuw=%u\n",
                         hw_avg,hw_max,native_adreno_ws_swapchain_promoted,
                         (unsigned long long)native_adreno_retire_unlocked[0],
-                        native_adreno_freed_outside_imp,native_adreno_map_impw_skips,fwaits);
+                        native_adreno_freed_outside_imp,native_adreno_map_impw_skips,fwaits,dpuw);
                     char topBuf[96]="";
                     native_adreno_drain_pid_top(topBuf,sizeof topBuf);
                     if(hw_max>8333u && topBuf[0]) {

@@ -81,6 +81,16 @@ static inline uint32_t nezha_gpu_perf_bandwidth(uint32_t level,uint32_t base,
     return base;
 }
 
+/* T5-K1: Full LPDDR5X DDR bandwidth (index 11 = 20.83 GB/s) on active GPU tiers
+ * while battery thermal stage < 3 (<49.0 C, 1.5 C hyst) and interactive/frame demand
+ * is active, independent of GPU die cool<80 C or level==10 legacy lock. */
+static inline uint32_t nezha_gpu_perf_bandwidth_v2(uint32_t level,uint32_t base,
+    uint32_t mode,int cool,int demand,uint32_t thermal,int bw_boost,uint32_t bat_stage)
+{
+    if(bw_boost && mode==0 && bat_stage<3u && level>=10u && demand)return 11u;
+    return nezha_gpu_perf_bandwidth(level,base,mode,cool,demand,thermal);
+}
+
 /* Caller must supply one coherent CPU snapshot and its same-publication
  * uptime timestamp. No fresh timestamp is available in the existing015 ABI;
  * this gate must not be wired to a cached snapshot without adding that link. */

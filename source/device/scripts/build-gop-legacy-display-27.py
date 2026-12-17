@@ -231,7 +231,10 @@ text = text.replace(
     'extern "C" void native_adreno_set_fence_wake(void (*fn)(void *),void *cookie) __attribute__((weak_import));\n'
     'extern "C" bool nezha_dpu_direct_want(uint32_t w,uint32_t h,uint64_t stride);\n'
     'extern "C" bool nezha_dpu_direct_show(IOMemoryDescriptor *mem,uint32_t w,uint32_t h,uint64_t stride);\n'
-    'extern "C" void nezha_dpu_direct_off(void);\n' + decl_anchor,
+    'extern "C" void nezha_dpu_direct_off(void);\n'
+    'extern "C" uint32_t nezha_dpu_direct_remaps(void);\n'
+    'extern "C" void nezha_dpu_direct_begin_flip(void);\n'
+    'extern "C" void nezha_dpu_direct_end_flip(void);\n' + decl_anchor,
     1,
 )
 member_anchor = '    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;'
@@ -242,7 +245,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
     uint32_t cpuFenceWakeSeq=0;
     bool bootMappingWc=false;
     uint32_t colorRemapMode=0;
-    bool cpuCopyWorkerStarted=false, cpuCopyWorkerAlive=false, cpuCopyStop=false, cpuCopyPending=false;
+    bool cpuCopyWorkerStarted=false, cpuCopyWorkerAlive=false, cpuCopyStop=false, cpuCopyPending=false, asyncCpuDirectFlip=false;
     static void cpuFenceWakeCb(void *cookie) {
         auto *self=static_cast<NativeLegacyDisplay *>(cookie);
         if(!self || !self->cpuFenceLock) return;
@@ -362,6 +365,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
             IOMemoryDescriptor *mem=asyncCpuMem; asyncCpuMem=nullptr;
             const uint64_t srcStride=asyncCpuStride, alloc=asyncCpuAlloc, len=asyncCpuLength, dstRow=asyncCpuDstRow;
             const uint32_t w=asyncCpuW, h=asyncCpuH, targetSub=asyncCpuTargetSub;
+            const bool wasDirectFlip=asyncCpuDirectFlip; asyncCpuDirectFlip=false;
             cpuCopyPending=false;
             IOLockUnlock(cpuCopyLock);
 
@@ -421,6 +425,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 status=0;
                 tCopy1=mach_absolute_time();
             }
+            if(wasDirectFlip) nezha_dpu_direct_end_flip();
             IOMemoryMap *source=(!dpuDirectHit && mem) ? acquireCopybackMap(mem,&cpuMapHit) : nullptr;
             if(!dpuDirectHit) { tMap1=mach_absolute_time(); tFlush0=tMap1; tFlush1=tMap1; tCopy1=tMap1; }
             if(source && source->getVirtualAddress() && source->getLength()>=alloc && bootMapping && bootMapping->getVirtualAddress()) {
@@ -532,10 +537,14 @@ fence_and_map = """        {
                 asyncCpuReq=request;
                 asyncCpuLength=length;
                 asyncCpuRetired=false;
+                static int dpuTripleCfg=-1;
+                if(dpuTripleCfg<0){unsigned v=1u;PE_parse_boot_argn("nezha-dpu-triple",&v,sizeof v);dpuTripleCfg=(v!=0u)?1:0;}
+                if(wantDirect) nezha_dpu_direct_begin_flip();
+                const bool allowEarly=!wantDirect || (dpuTripleCfg && nezha_dpu_direct_remaps()>=3u);
                 unsigned early=1;PE_parse_boot_argn("sheng-early-retire",&early,sizeof(early));
-                /* T4-fix1: Under zero-copy DPU direct scanout, never early-retire before ddFlushWait()
-                 * confirms hardware switched away from the previous buffer (prevents 3-buffer overwrite flicker). */
-                if(!wantDirect && early==1 && retireSwap(request,true)) {
+                /* T5-K2: Under triple-buffered DPU Direct (remaps>=3), allow early-retire so CPU+GPU render
+                 * the 3rd buffer in parallel while NativeAdrenoPublish guards against overwriting shownFirstPa. */
+                if(allowEarly && early==1 && retireSwap(request,true)) {
                     asyncCpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
                 }
                 memory->retain();
@@ -548,6 +557,7 @@ fence_and_map = """        {
                 asyncCpuH=height;
                 asyncCpuDstRow=video.v_rowBytes;
                 asyncCpuTargetSub=gpuSub;
+                asyncCpuDirectFlip=wantDirect;
                 cpuCopyPending=true;
                 IOLockWakeup(cpuCopyLock,&cpuCopyPending,true);
                 IOLockUnlock(cpuCopyLock);

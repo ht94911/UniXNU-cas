@@ -4121,10 +4121,15 @@ uint32_t pandora_gpu_level_at_most(uint32_t mhz)
     return level;
 }
 extern bool nezha_cpu27_snapshot_at(int32_t out[20],uint64_t *temperature_us);
+extern volatile uint32_t nezha_cpu_bat_stage __attribute__((weak_import));
 static uint32_t shared_perf_seq,shared_perf_started,shared_perf_mode,shared_perf_failed;
 static uint64_t shared_perf_until,shared_perf_words[16];
 static const uint8_t shared_opp_bw[] = {1,1,1,2,2,2,3,3,4,5,6,7,7,8,9,10,11,11};
+/* T5-K1: Raised active-tier DDR BW floor (levels 10..18 = 578..1200 MHz -> 12.45..20.83 GB/s);
+ * idle/low tiers (levels 1..9) remain untouched to keep idle power zero-regression. */
+static const uint8_t shared_opp_bw_boost[] = {1,1,1,2,2,2,3,3,4,7,9,10,10,11,11,11,11,11};
 _Static_assert(sizeof(shared_opp_bw)==NGPU-1,"one bandwidth per firmware GPU level");
+_Static_assert(sizeof(shared_opp_bw_boost)==NGPU-1,"one boosted bandwidth per firmware GPU level");
 static uint32_t shared_level_for(uint64_t hz)
 {
     uint32_t level=1;
@@ -4166,6 +4171,9 @@ static void shared_perf_thread(void *arg,wait_result_t result)
     uint32_t last_touches=&native_hid_input_events?native_hid_input_events[6]:0;
     uint32_t frame_target_us=7000u;
     (void)PE_parse_boot_argn("nezha-gpu-frame-us",&frame_target_us,sizeof frame_target_us);
+    uint32_t bw_boost_arg=1u;
+    (void)PE_parse_boot_argn("nezha-gpu-bw-boost",&bw_boost_arg,sizeof bw_boost_arg);
+    const bool bw_boost=(bw_boost_arg!=0u);
     nezha_gpu_dcvs_mhz=gpu_opps[cur-1].hz/1000000;
     gmu_wr(0x23b0eu,0xff000000u);
     gmu_wr(0x1fc40u,(gmu_rd(0x1fc40u)&~0xffu)|(1u<<5));
@@ -4219,9 +4227,16 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const uint32_t wanted=nezha_gpu_perf_thermal_cap(
             nezha_gpu_perf_level(mode,permille,since_submit,pending,stalled,dynamic_level),
             thermal,mode,NGPU-1,probe);
-        if(((valid && permille>600) || frame_boost) && cool && (pending || frame_boost) && !stalled)bandwidth_hold=now+80000;
-        const uint32_t wanted_bw=nezha_gpu_perf_bandwidth(wanted,shared_opp_bw[wanted-1],mode,
-            cool,now<bandwidth_hold && since_submit<80000,thermal);
+        const uint32_t bat_stage=&nezha_cpu_bat_stage?__atomic_load_n(&nezha_cpu_bat_stage,__ATOMIC_ACQUIRE):0u;
+        if(bw_boost) {
+            if((((valid && permille>400) || frame_boost || now<touch_hold) && bat_stage<3u &&
+                (pending || frame_boost || now<touch_hold) && !stalled))bandwidth_hold=now+120000;
+        } else {
+            if(((valid && permille>600) || frame_boost) && cool && (pending || frame_boost) && !stalled)bandwidth_hold=now+80000;
+        }
+        const uint32_t base_bw=(bw_boost && bat_stage<3u)?shared_opp_bw_boost[wanted-1]:shared_opp_bw[wanted-1];
+        const uint32_t wanted_bw=nezha_gpu_perf_bandwidth_v2(wanted,base_bw,mode,
+            cool,now<bandwidth_hold && since_submit<80000,thermal,bw_boost?1:0,bat_stage);
         if((wanted!=cur || wanted_bw!=bw) && !recovery.latched) {
             uint32_t vote[4]={0,1,wanted,wanted_bw};
             if(hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE,vote,4)) {

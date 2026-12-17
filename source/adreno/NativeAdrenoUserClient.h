@@ -181,5 +181,7 @@ public:
     /* Backing object of a live handle, for the IOKit wrapper's clientMemoryForType and for kernel self-tests;
      * null for an unknown or unreleasable handle. The client keeps ownership. */
     NativeAdrenoMemory *memoryOf(uint64_t handle);
+    /* T5-K2: Returns true iff a SubmitManifest/SubmitManifestFlex writes a mapped BO whose first page == target_pa. */
+    bool manifestTargetsPhysicalPage(uint32_t method,const void *input,size_t input_size,uint64_t target_pa);
 };
 #endif

@@ -3,6 +3,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "NezhaDpuDirectMath.h"
@@ -15,6 +16,7 @@ struct NezhaDpuDirectSlot {
     IOMemoryDescriptor *mem;
     uint32_t bytes;
     uint64_t used;
+    uint64_t firstPa;
     bool prepared;
 };
 
@@ -31,6 +33,13 @@ struct NezhaDpuDirectState {
     NezhaDpuDirectSlot slot[NEZHA_DD_SLOTS];
     uint32_t activeSlot;
     uint32_t shown, latched, kicked, unlatched, remaps, consecUnlatched;
+    /* T5-K2: Shown-surface physical-page guard for zero-flicker triple-buffered DPU Direct. */
+    IOLock *shownLock;
+    uint32_t shownSeq;
+    volatile uint64_t shownFirstPa;
+    volatile uint32_t flipInFlight;
+    volatile uint32_t shownWaits;
+    volatile uint32_t shownWaitTimeouts;
 };
 
 static NezhaDpuDirectState gNezhaDd;
@@ -249,6 +258,9 @@ static bool ddSetup()
     gNezhaDd.savedSrc0[1] = v1Src;
     gNezhaDd.savedStride[0] = ddRd(gNezhaDd.mdp, NEZHA_DD_VIG0 + NEZHA_DD_REC + 0x5cu);
     gNezhaDd.savedStride[1] = ddRd(gNezhaDd.mdp, NEZHA_DD_VIG1 + NEZHA_DD_REC + 0x5cu);
+    if (!gNezhaDd.shownLock) {
+        __atomic_store_n(&gNezhaDd.shownLock, IOLockAlloc(), __ATOMIC_RELEASE);
+    }
     gNezhaDd.ready = true;
     IOLog("NEZHA DPU DIRECT: ready bank=%u slots=%ux%uMiB fb=%#x stride=%u line=%#x\n",
           bank, NEZHA_DD_SLOTS, NEZHA_DD_SLOT_BYTES >> 20, fb32, gNezhaDd.savedStride[0],
@@ -291,6 +303,7 @@ static uint64_t ddMapSurface(IOMemoryDescriptor *mem, uint32_t bytes, uint32_t *
     }
     const uint32_t pages = (bytes + 0xfffu) >> 12;
     uint32_t page = 0;
+    uint64_t firstPa = 0ull;
     IOByteCount off = 0;
     while (page < pages) {
         IOByteCount segLen = 0;
@@ -303,6 +316,7 @@ static uint64_t ddMapSurface(IOMemoryDescriptor *mem, uint32_t bytes, uint32_t *
         uint64_t curPa = pa;
         IOByteCount rem = segLen & ~IOByteCount(0xfffu);
         while (rem >= 0x1000u && page < pages) {
+            if (page == 0u) firstPa = curPa;
             ddTable(nezha_dd_l3_table_for_page(s, page))[nezha_dd_l3_entry_for_page(page)] =
                 curPa | NEZHA_DD_PTE_ATTR | 3ull;
             curPa += 0x1000ull;
@@ -316,13 +330,91 @@ static uint64_t ddMapSurface(IOMemoryDescriptor *mem, uint32_t bytes, uint32_t *
     }
     ddClean(ddTable(2u + s * NEZHA_DD_SLOT_TABLES), NEZHA_DD_SLOT_TABLES * 0x1000u);
     ddTlbFlush();
-    gNezhaDd.slot[s] = { mem, bytes, now, true };
-    gNezhaDd.remaps++;
+    gNezhaDd.slot[s] = { mem, bytes, now, firstPa, true };
+    __atomic_fetch_add(&gNezhaDd.remaps, 1u, __ATOMIC_RELEASE);
     if (slotOut) *slotOut = s;
     return nezha_dd_slot_iova(s);
 }
 
+static void ddPublishShownPa(uint64_t newPa)
+{
+    IOLock *lk = __atomic_load_n(&gNezhaDd.shownLock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    __atomic_store_n(&gNezhaDd.shownFirstPa, newPa & ~0xFFFULL, __ATOMIC_RELEASE);
+    gNezhaDd.shownSeq++;
+    if (lk) {
+        IOLockWakeup(lk, &gNezhaDd.shownSeq, false);
+        IOLockUnlock(lk);
+    }
+}
+
 } // namespace
+
+extern "C" uint32_t nezha_dpu_direct_remaps(void)
+{
+    return __atomic_load_n(&gNezhaDd.remaps, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint64_t nezha_dpu_direct_shown_first_pa(void)
+{
+    return __atomic_load_n(&gNezhaDd.shownFirstPa, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t nezha_dpu_direct_flip_in_flight(void)
+{
+    return __atomic_load_n(&gNezhaDd.flipInFlight, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t nezha_dpu_direct_shown_waits(void)
+{
+    return __atomic_load_n(&gNezhaDd.shownWaits, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void nezha_dpu_direct_begin_flip(void)
+{
+    __atomic_fetch_add(&gNezhaDd.flipInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
+extern "C" void nezha_dpu_direct_end_flip(void)
+{
+    IOLock *lk = __atomic_load_n(&gNezhaDd.shownLock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    uint32_t cur = __atomic_load_n(&gNezhaDd.flipInFlight, __ATOMIC_ACQUIRE);
+    if (cur > 0u) {
+        __atomic_store_n(&gNezhaDd.flipInFlight, cur - 1u, __ATOMIC_RELEASE);
+    }
+    gNezhaDd.shownSeq++;
+    if (lk) {
+        IOLockWakeup(lk, &gNezhaDd.shownSeq, false);
+        IOLockUnlock(lk);
+    }
+}
+
+extern "C" bool nezha_dpu_direct_wait_not_shown(uint64_t pa, uint32_t max_ms)
+{
+    pa &= ~0xFFFULL;
+    if (!pa ||
+        __atomic_load_n(&gNezhaDd.shownFirstPa, __ATOMIC_ACQUIRE) != pa ||
+        __atomic_load_n(&gNezhaDd.flipInFlight, __ATOMIC_ACQUIRE) == 0u) {
+        return false;
+    }
+    IOLock *lk = __atomic_load_n(&gNezhaDd.shownLock, __ATOMIC_ACQUIRE);
+    if (!lk) return false;
+    __atomic_fetch_add(&gNezhaDd.shownWaits, 1u, __ATOMIC_RELAXED);
+    uint64_t dl = 0;
+    clock_interval_to_deadline(max_ms ? max_ms : 25u, NSEC_PER_MSEC, &dl);
+    IOLockLock(lk);
+    while (__atomic_load_n(&gNezhaDd.shownFirstPa, __ATOMIC_ACQUIRE) == pa &&
+           __atomic_load_n(&gNezhaDd.flipInFlight, __ATOMIC_ACQUIRE) > 0u) {
+        if (mach_absolute_time() >= dl) {
+            __atomic_fetch_add(&gNezhaDd.shownWaitTimeouts, 1u, __ATOMIC_RELAXED);
+            break;
+        }
+        (void)IOLockSleepDeadline(lk, &gNezhaDd.shownSeq, dl, THREAD_UNINT);
+    }
+    IOLockUnlock(lk);
+    return true;
+}
 
 extern "C" void nezha_dpu_direct_off(void)
 {
@@ -343,6 +435,8 @@ extern "C" void nezha_dpu_direct_off(void)
             gNezhaDd.slot[i] = {};
         }
     }
+    __atomic_store_n(&gNezhaDd.flipInFlight, 0u, __ATOMIC_RELEASE);
+    ddPublishShownPa(0ull);
     gNezhaDd.activeSlot = NEZHA_DD_SLOTS;
 }
 
@@ -405,6 +499,7 @@ extern "C" bool nezha_dpu_direct_show(IOMemoryDescriptor *mem, uint32_t width, u
         }
     } else {
         gNezhaDd.consecUnlatched = 0u;
+        ddPublishShownPa(gNezhaDd.slot[slot].firstPa);
     }
     gNezhaDd.activeSlot = slot;
     gNezhaDd.showing = true;
