@@ -544,20 +544,27 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     }
 
     // 3.5. iconservicesagent (_iconservices, uid 276) has home=/var/empty so Steps 0 and 3 skip it.
-    //      Probe its reboot-persistent system group container (guarded by access() on parent Caches
-    //      so it never triggers a sandbox deny) before falling back to volatile /var/tmp.
+    //      On iOS 27 Data27, .../Library/Caches is owned by nobody (mode 0000) while
+    //      .../Library/Caches/com.apple.IconsCache is owned by uid 276 (mode 0711, rwx--x--x).
+    //      Probe com.apple.IconsCache/.nmv2-cache first (dotfile subdir so ISStore UUID cleanup
+    //      skips it), then Library/Caches, guarded by access() so zero sandbox denies occur.
     if ((prog && strcmp(prog, "iconservicesagent") == 0) || getuid() == 276u) {
-        static constexpr const char *kIconGroupCaches =
-            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches";
-        if (access(kIconGroupCaches, W_OK | X_OK) == 0) {
-            NSString *iconBase = [NSString stringWithUTF8String:kIconGroupCaches];
-            if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
-                NSString *metalDir = [[iconBase stringByAppendingPathComponent:@"com.apple.metal"]
-                                      stringByAppendingPathComponent:subName];
-                if (tryDir(metalDir, metalSandboxPrefix, YES)) return metalDir;
+        static constexpr const char *kIconWritableRoots[] = {
+            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
+            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches",
+        };
+        for (size_t ri = 0; ri < sizeof(kIconWritableRoots) / sizeof(kIconWritableRoots[0]); ++ri) {
+            if (access(kIconWritableRoots[ri], W_OK | X_OK) == 0) {
+                NSString *iconBase = [NSString stringWithUTF8String:kIconWritableRoots[ri]];
+                NSString *anchor = (ri == 0) ? [iconBase stringByAppendingPathComponent:@".nmv2-cache"] : iconBase;
+                if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+                    NSString *metalDir = [[anchor stringByAppendingPathComponent:@"com.apple.metal"]
+                                          stringByAppendingPathComponent:subName];
+                    if (tryDir(metalDir, metalSandboxPrefix, YES)) return metalDir;
+                }
+                NSString *directDir = [anchor stringByAppendingPathComponent:subName];
+                if (tryDir(directDir, nullptr, NO)) return directDir;
             }
-            NSString *directDir = [iconBase stringByAppendingPathComponent:subName];
-            if (tryDir(directDir, nullptr, NO)) return directDir;
         }
     }
 
