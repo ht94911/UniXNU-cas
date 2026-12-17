@@ -2943,8 +2943,41 @@ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+static inline BOOL nm_v2_is_icon_service_proc(void) {
+    static BOOL sIsIcon = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *prog = getprogname();
+        sIsIcon = (prog != nullptr && strcmp(prog, "iconservicesagent") == 0) || (getuid() == 276u);
+    });
+    return sIsIcon;
+}
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
-    return nm_v2_is_window_server_proc() ? 256u : 128u;
+    return (nm_v2_is_window_server_proc() || nm_v2_is_icon_service_proc()) ? 1024u : 512u;
+}
+static inline NSUInteger nm_v2_stitched_lib_cache_max_entries(void) {
+    return (nm_v2_is_window_server_proc() || nm_v2_is_icon_service_proc()) ? 256u : 128u;
+}
+static inline NSArray *nm_v2_trim_dict_fraction(NSMutableDictionary *dict,
+                                                NSUInteger maxEntries,
+                                                NSUInteger denom) {
+    if (!dict || maxEntries == 0u) return nil;
+    const NSUInteger count = dict.count;
+    if (count < maxEntries) return nil;
+    NSUInteger toRemove = (denom > 0u) ? (count / denom) : count;
+    if (toRemove == 0u) toRemove = 1u;
+    NSMutableArray *keysToDrop = [[NSMutableArray alloc] initWithCapacity:toRemove];
+    NSMutableArray *evictedVals = [[NSMutableArray alloc] initWithCapacity:toRemove];
+    for (id key in dict) {
+        [keysToDrop addObject:key];
+        id val = dict[key];
+        if (val) [evictedVals addObject:val];
+        if (keysToDrop.count >= toRemove) break;
+    }
+    if (keysToDrop.count > 0u) {
+        [dict removeObjectsForKeys:keysToDrop];
+    }
+    return evictedVals;
 }
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
@@ -3132,16 +3165,29 @@ static inline void nm_v2_elevate_compositor_queue_if_needed(id<MTLCommandQueue> 
                     [strongSelf _purgeTransientBoPool];
                     [strongSelf _purgeSmallBufferSlabsForFault:NO];
                     [strongSelf _purgeOwnedBoPoolForFault:NO];
-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+                    const unsigned long mpFlags = dispatch_source_get_data(strongSelf->_ioSurfaceMemPressureSource);
+                    const BOOL isProcLimit = ((mpFlags & kNMV2MemPressureProcLimit) != 0ul);
+                    const NSUInteger pipeHalf = nm_v2_pipeline_cache_max_entries() / 2u;
+                    const NSUInteger stitchHalf = nm_v2_stitched_lib_cache_max_entries() / 2u;
+                    __attribute__((objc_precise_lifetime)) id dropPipelines = nil;
+                    __attribute__((objc_precise_lifetime)) id dropStitched = nil;
                     NMV2_LOCK(strongSelf) {
-                        if (strongSelf->_pipelineCache.count > 64u) {
-                            dropPipelines = strongSelf->_pipelineCache;
-                            strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
-                        }
-                        if (strongSelf->_stitchedLibCache.count > 0u) {
-                            dropStitched = strongSelf->_stitchedLibCache;
-                            strongSelf->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+                        if (isProcLimit) {
+                            if (strongSelf->_pipelineCache.count > 64u) {
+                                dropPipelines = strongSelf->_pipelineCache;
+                                strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
+                            }
+                            if (strongSelf->_stitchedLibCache.count > 0u) {
+                                dropStitched = strongSelf->_stitchedLibCache;
+                                strongSelf->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+                            }
+                        } else {
+                            if (strongSelf->_pipelineCache.count > pipeHalf) {
+                                dropPipelines = nm_v2_trim_dict_fraction(strongSelf->_pipelineCache, pipeHalf, 2u);
+                            }
+                            if (strongSelf->_stitchedLibCache.count > stitchHalf) {
+                                dropStitched = nm_v2_trim_dict_fraction(strongSelf->_stitchedLibCache, stitchHalf, 2u);
+                            }
                         }
                     }
                     dropPipelines = nil;
@@ -36450,15 +36496,16 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
     }
     id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
     if (lib && stitchSt && stitchCacheKey) {
+        __attribute__((objc_precise_lifetime)) NSArray *dropStitched = nil;
         NMV2_LOCK(stitchSt) {
             if (!stitchSt->_stitchedLibCache) {
                 stitchSt->_stitchedLibCache = [[NSMutableDictionary alloc] init];
             }
-            if (stitchSt->_stitchedLibCache.count >= 64u) {
-                [stitchSt->_stitchedLibCache removeAllObjects];
-            }
+            dropStitched = nm_v2_trim_dict_fraction(
+                stitchSt->_stitchedLibCache, nm_v2_stitched_lib_cache_max_entries(), 4u);
             stitchSt->_stitchedLibCache[stitchCacheKey] = lib;
         }
+        dropStitched = nil;
     }
     nm_v2_diag_logf("MTLCompiler stitch (req 14) ok fns=%lu mtlb=%lu -> lib=%p",
                     (unsigned long)functions.count, (unsigned long)metallib.length, (__bridge void *)lib);
@@ -37188,12 +37235,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSArray *dropPipelines = nil;
     NMV2_LOCK(st) {
-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
-            dropPipelines = st->_pipelineCache;
-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
-        }
+        dropPipelines = nm_v2_trim_dict_fraction(
+            st->_pipelineCache, nm_v2_pipeline_cache_max_entries(), 4u);
         st->_pipelineCache[cacheKey] = pso;
     }
     dropPipelines = nil;
@@ -38189,12 +38234,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
         }
     }
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSArray *dropPipelines = nil;
     NMV2_LOCK(st) {
-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
-            dropPipelines = st->_pipelineCache;
-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
-        }
+        dropPipelines = nm_v2_trim_dict_fraction(
+            st->_pipelineCache, nm_v2_pipeline_cache_max_entries(), 4u);
         st->_pipelineCache[cacheKey] = pso;
     }
     dropPipelines = nil;
