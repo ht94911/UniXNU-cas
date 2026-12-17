@@ -1,0 +1,145 @@
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -80,6 +80,46 @@
+ 
+ #define BINDFS_ENTITLEMENT "com.apple.private.bindfs-allow"
+ 
++static uint64_t
++bindfs_splitmix64(uint64_t x)
++{
++	x += 0x9e3779b97f4a7c15ULL;
++	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++	return x ^ (x >> 31);
++}
++
++/*
++ * Synthesize a deterministic, reboot-stable RFC 4122 v5 volume UUID for a bindfs
++ * mount from the underlying filesystem UUID and the mountpoint path. LaunchServices
++ * and CoreServicesInternal rely on ATTR_VOL_UUID + ATTR_CMN_FULLPATH to match
++ * persisted containers (e.g. /Applications, /System/Library/CoreServices) across boots.
++ */
++static void
++bindfs_derive_uuid(const uuid_t lower_uuid, int has_lower_uuid, const char *mnton, uuid_t out_uuid)
++{
++	uint64_t h0 = 0xcbf29ce484222325ULL ^ 0x4e455a4841424e44ULL;
++	uint64_t h1 = 0x84222325cbf29ce4ULL ^ 0x564f4c5555494431ULL;
++	if (has_lower_uuid) {
++		for (size_t i = 0; i < sizeof(uuid_t); ++i) {
++			h0 = (h0 ^ (uint64_t)lower_uuid[i]) * 0x100000001b3ULL;
++			h1 = (h1 ^ (uint64_t)(lower_uuid[i] ^ 0x5au)) * 0x100000001b3ULL;
++		}
++	}
++	const size_t n = mnton ? strnlen(mnton, MAXPATHLEN) : 0;
++	for (size_t i = 0; i < n; ++i) {
++		const uint8_t b = (uint8_t)mnton[i];
++		h0 = (h0 ^ (uint64_t)b) * 0x100000001b3ULL;
++		h1 = (h1 ^ (uint64_t)(b + (uint8_t)i)) * 0x100000001b3ULL;
++	}
++	h0 = bindfs_splitmix64(h0 ^ ((uint64_t)n << 32));
++	h1 = bindfs_splitmix64(h1 ^ (uint64_t)n ^ 0xa5a5a5a55a5a5a5aULL);
++	memcpy(out_uuid, &h0, 8);
++	memcpy(out_uuid + 8, &h1, 8);
++	out_uuid[6] = (uint8_t)((out_uuid[6] & 0x0fu) | 0x50u);
++	out_uuid[8] = (uint8_t)((out_uuid[8] & 0x3fu) | 0x80u);
++}
++
+ static int
+ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ {
+@@ -94,6 +134,9 @@
+ 	VFSATTR_WANTED(vfap, f_files);
+ 	VFSATTR_WANTED(vfap, f_ffree);
+ 	VFSATTR_WANTED(vfap, f_capabilities);
++	VFSATTR_WANTED(vfap, f_uuid);
++	VFSATTR_WANTED(vfap, f_create_time);
++	VFSATTR_WANTED(vfap, f_attributes);
+ 
+ 	return vfs_getattr(mp, vfap, ctx);
+ }
+@@ -406,7 +449,8 @@
+ 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 
+-	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
++	int lower_ok = (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0);
++	if (lower_ok) {
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+ 			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
+@@ -426,7 +470,11 @@
+ 	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_create_time)) {
+-		VFSATTR_RETURN(vfap, f_create_time, tzero);
++		struct timespec ctime = {.tv_sec = 1700000000, .tv_nsec = 0};
++		if (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_create_time) && vfa.f_create_time.tv_sec != 0) {
++			ctime = vfa.f_create_time;
++		}
++		VFSATTR_RETURN(vfap, f_create_time, ctime);
+ 	}
+ 
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_modify_time)) {
+@@ -483,20 +531,40 @@
+ 		VFSATTR_SET_SUPPORTED(vfap, f_capabilities);
+ 	}
+ 
++	if (VFSATTR_IS_ACTIVE(vfap, f_uuid)) {
++		uuid_t zero_uuid;
++		memset(zero_uuid, 0, sizeof(zero_uuid));
++		const int has_lower_uuid = (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_uuid));
++		bindfs_derive_uuid(has_lower_uuid ? vfa.f_uuid : zero_uuid, has_lower_uuid,
++		    sp->f_mntonname, vfap->f_uuid);
++		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
++	}
++
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_attributes)) {
+ 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
+ 
+-		volattr->validattr.commonattr = 0;
+-		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
+-		volattr->validattr.dirattr    = 0;
+-		volattr->validattr.fileattr   = 0;
+-		volattr->validattr.forkattr   = 0;
+-
+-		volattr->nativeattr.commonattr = 0;
+-		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
+-		volattr->nativeattr.dirattr    = 0;
+-		volattr->nativeattr.fileattr   = 0;
+-		volattr->nativeattr.forkattr   = 0;
++		memset(volattr, 0, sizeof(*volattr));
++		if (lower_ok && VFSATTR_IS_SUPPORTED(&vfa, f_attributes)) {
++			*volattr = vfa.f_attributes;
++		}
++		volattr->validattr.commonattr |= ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_FSID |
++		    ATTR_CMN_OBJTYPE | ATTR_CMN_OBJTAG | ATTR_CMN_OBJID | ATTR_CMN_PAROBJID |
++		    ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_FNDRINFO |
++		    ATTR_CMN_OWNERID | ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS |
++		    ATTR_CMN_USERACCESS | ATTR_CMN_FILEID | ATTR_CMN_PARENTID | ATTR_CMN_RETURNED_ATTRS |
++		    ATTR_CMN_DOCUMENT_ID | ATTR_CMN_GEN_COUNT | ATTR_CMN_DATA_PROTECT_FLAGS |
++		    ATTR_CMN_FULLPATH;
++		volattr->validattr.volattr    |= ATTR_VOL_FSTYPE | ATTR_VOL_FSTYPENAME | ATTR_VOL_SIGNATURE |
++		    ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL | ATTR_VOL_IOBLOCKSIZE |
++		    ATTR_VOL_MOUNTPOINT | ATTR_VOL_NAME | ATTR_VOL_MOUNTFLAGS | ATTR_VOL_MOUNTEDDEVICE |
++		    ATTR_VOL_CAPABILITIES | ATTR_VOL_UUID | ATTR_VOL_CREATE_TIME | ATTR_VOL_ATTRIBUTES |
++		    ATTR_VOL_ENCODINGSUSED | ATTR_VOL_MOUNTEXTFLAGS;
++		volattr->validattr.dirattr    |= ATTR_DIR_LINKCOUNT | ATTR_DIR_MOUNTSTATUS;
++		volattr->validattr.fileattr   |= ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE |
++		    ATTR_FILE_ALLOCSIZE | ATTR_FILE_IOBLOCKSIZE | ATTR_FILE_DEVTYPE |
++		    ATTR_FILE_DATALENGTH | ATTR_FILE_DATAALLOCSIZE;
++		volattr->nativeattr.volattr   |= ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES |
++		    ATTR_VOL_ATTRIBUTES | ATTR_VOL_UUID | ATTR_VOL_CREATE_TIME;
+ 
+ 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
+ 	}
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -678,7 +678,7 @@
+ 	                         ATTR_CMN_USERACCESS | ATTR_CMN_FILEID | \
+ 	                         ATTR_CMN_PARENTID | ATTR_CMN_RETURNED_ATTRS | \
+ 	                         ATTR_CMN_DOCUMENT_ID | ATTR_CMN_GEN_COUNT | \
+-	                         ATTR_CMN_DATA_PROTECT_FLAGS)
++	                         ATTR_CMN_DATA_PROTECT_FLAGS | ATTR_CMN_FULLPATH)
+ 
+ #define VFS_DFLT_ATTR_CMN_EXT   (ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |  \
+ 	                         ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID |  \

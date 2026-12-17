@@ -1,0 +1,260 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8563,6 +8563,161 @@
+ 	vnode_put(vp);
+ 	return error;
+ }
++volatile int nezha_ls_persist_active = 0;
++volatile uint32_t nezha_sb_abort_count = 0;
++static uint64_t
++native_ls_store_file_size(const char *fullpath, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(fullpath, 0, &vp, ctx) != 0) {
++		return 0;
++	}
++	uint64_t sz = 0;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
++		sz = va.va_data_size;
++	}
++	vnode_put(vp);
++	return sz;
++}
++static uint8_t
++nezha_read_marker_byte(const char *fullpath, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(fullpath, 0, &vp, ctx) != 0) {
++		return 0;
++	}
++	uint8_t ch = 0;
++	int resid = 0;
++	int err = vn_rdwr(UIO_READ, vp, (caddr_t)&ch, 1, 0, UIO_SYSSPACE, IO_NODELOCKED,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_put(vp);
++	return (err == 0 && resid == 0) ? ch : 0;
++}
++void
++nezha_ls_store_mark_shutdown_health(void)
++{
++	static const char state_path[] = "/private/var/ngpu/ls-persist-state";
++	if (!nezha_ls_persist_active) {
++		return;
++	}
++	uint32_t aborts = __atomic_load_n(&nezha_sb_abort_count, __ATOMIC_RELAXED);
++	if (aborts == 0) {
++		int err = native_gpu_addon_write(state_path, (const uint8_t *)"O\n", 2, 0644, vfs_context_kernel());
++		printf("NEZHA LS STORE: marked healthy (O) before unmount err=%d\n", err);
++	} else {
++		printf("NEZHA LS STORE: keeping pending (P) due to SpringBoard aborts=%u\n", aborts);
++	}
++}
++static void
++nezha_iconcache_clean_once(proc_t p, user_addr_t scratch, vfs_context_t ctx)
++{
++	/* One-time purge of zombie-poisoned com.apple.IconsCache/<salt>/ (store.index + stale .isdata),
++	 * strictly preserving .nmv2-cache/ compiled Metal shaders. */
++	static const char marker[] = "/private/var/ngpu/iconscache-clean-1";
++	static const char sg_root[] = "/private/var/containers/Shared/SystemGroup";
++	uint32_t force_reset = 0;
++	(void)PE_parse_boot_argn("nezha-iconcache-reset", &force_reset, sizeof(force_reset));
++	if (!force_reset) {
++		vnode_t mvp = NULLVP;
++		if (vnode_lookup(marker, 0, &mvp, ctx) == 0) {
++			vnode_put(mvp);
++			printf("NEZHA ICONCACHE: preserved (clean marker present)\n");
++			return;
++		}
++	}
++	char (*groups)[64] = kalloc_data(64 * 64, Z_WAITOK);
++	char (*subs)[64] = kalloc_data(32 * 64, Z_WAITOK);
++	char (*files)[64] = kalloc_data(64 * 64, Z_WAITOK);
++	char *path = kalloc_data(512, Z_WAITOK);
++	char *subpath = kalloc_data(512, Z_WAITOK);
++	char *fpath = kalloc_data(512, Z_WAITOK);
++	unsigned files_removed = 0, dirs_cleaned = 0;
++	if (!groups || !subs || !files || !path || !subpath || !fpath) {
++		goto out;
++	}
++	unsigned ngroups = 0;
++	if (native_ls_store_names(sg_root, "", groups, 64, &ngroups) == 0) {
++		for (unsigned g = 0; g < ngroups; ++g) {
++			snprintf(path, 512, "%s/%s/Library/Caches/com.apple.IconsCache", sg_root, groups[g]);
++			unsigned nsubs = 0;
++			if (native_ls_store_names(path, "", subs, 32, &nsubs) != 0) {
++				continue;
++			}
++			for (unsigned s = 0; s < nsubs; ++s) {
++				if (!strcmp(subs[s], ".nmv2-cache")) {
++					continue;
++				}
++				snprintf(subpath, 512, "%s/%s", path, subs[s]);
++				unsigned nf = 0;
++				int err = native_ls_store_names(subpath, "", files, 64, &nf);
++				if (err == ENOTDIR) {
++					struct unlink_args req = {.path = scratch + 0xc00};
++					int32_t res = 0;
++					if (!copyout(subpath, req.path, strlen(subpath) + 1) && !unlink(p, &req, &res)) {
++						files_removed++;
++					}
++					continue;
++				}
++				if (err != 0) {
++					continue;
++				}
++				dirs_cleaned++;
++				for (unsigned batch = 0; batch < 64u && nf > 0u; ++batch) {
++					unsigned batch_removed = 0;
++					for (unsigned m = 0; m < nf; ++m) {
++						snprintf(fpath, 512, "%s/%s", subpath, files[m]);
++						struct unlink_args req = {.path = scratch + 0xc00};
++						int32_t res = 0;
++						if (!copyout(fpath, req.path, strlen(fpath) + 1) && !unlink(p, &req, &res)) {
++							files_removed++;
++							batch_removed++;
++						}
++					}
++					if (batch_removed == 0u) {
++						break;
++					}
++					nf = 0;
++					if (native_ls_store_names(subpath, "", files, 64, &nf) != 0) {
++						break;
++					}
++				}
++			}
++		}
++	}
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	printf("NEZHA ICONCACHE: cleaned files=%u dirs=%u forced=%u\n",
++	    files_removed, dirs_cleaned, (unsigned)force_reset);
++out:
++	if (groups) {
++		kfree_data(groups, 64 * 64);
++	}
++	if (subs) {
++		kfree_data(subs, 32 * 64);
++	}
++	if (files) {
++		kfree_data(files, 64 * 64);
++	}
++	if (path) {
++		kfree_data(path, 512);
++	}
++	if (subpath) {
++		kfree_data(subpath, 512);
++	}
++	if (fpath) {
++		kfree_data(fpath, 512);
++	}
++}
++static bool
++nezha_ls_store_should_preserve(uint32_t force_drop, uint8_t prev_state, unsigned total_files, uint64_t max_bytes)
++{
++	/* Preserve LaunchServices DB only when built under bindfs persistent UUIDs (state == 'O'),
++	 * fully populated (>= 1 MiB), not force-dropped, and previous persist boot completed cleanly. */
++	static const uint64_t kMinPersistBytes = 1048576ULL;
++	return !force_drop && prev_state == 'O' && total_files > 0u && max_bytes >= kMinPersistBytes;
++}
+ static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
+@@ -8581,15 +8736,52 @@
+ 	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
+ 		                              "/private/var/containers/Data/System"};
+ 	static const char prefix[] = "com.apple.LaunchServices-";
++	static const char state_path[] = "/private/var/ngpu/ls-persist-state";
+ 	vfs_context_t ctx = vfs_context_current();
++	nezha_iconcache_clean_once(p, scratch, ctx);
+ 	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+ 	int removed = 0, looked = 0;
++	uint32_t force_drop = 0;
++	unsigned total_files = 0;
++	uint64_t max_bytes = 0;
++	uint8_t prev_state = 0;
+ 	if (!containers || !files || !path) {
+ 		native_ls_store_status = -ENOMEM;
+ 		goto done;
+ 	}
++	(void)PE_parse_boot_argn("nezha-ls-drop", &force_drop, sizeof(force_drop));
++	prev_state = nezha_read_marker_byte(state_path, ctx);
++	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
++		unsigned count = 0;
++		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
++			continue;
++		}
++		for (unsigned i = 0; i < count; ++i) {
++			snprintf(path, 256, "%s/%s/Library/Caches", parents[k], containers[i]);
++			unsigned n = 0;
++			if (native_ls_store_names(path, prefix, files, 8, &n)) {
++				continue;
++			}
++			for (unsigned j = 0; j < n; ++j) {
++				snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
++				const uint64_t fsz = native_ls_store_file_size(path, ctx);
++				total_files++;
++				if (fsz > max_bytes) {
++					max_bytes = fsz;
++				}
++			}
++		}
++	}
++	if (nezha_ls_store_should_preserve(force_drop, prev_state, total_files, max_bytes)) {
++		(void)native_gpu_addon_write(state_path, (const uint8_t *)"P\n", 2, 0644, ctx);
++		nezha_ls_persist_active = 1;
++		printf("NEZHA LS STORE: preserved files=%u max_bytes=%llu (state O->P)\n",
++		    total_files, (unsigned long long)max_bytes);
++		native_ls_store_status = -2;
++		goto done;
++	}
+ 	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
+ 		unsigned count = 0;
+ 		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
+@@ -8612,5 +8804,9 @@
+ 			}
+ 		}
+ 	}
++	(void)native_gpu_addon_write(state_path, (const uint8_t *)"O\n", 2, 0644, ctx);
++	nezha_ls_persist_active = 0;
++	printf("NEZHA LS STORE: dropped removed=%d files=%u max_bytes=%llu prev=0x%02x forced=%u (state->O)\n",
++	    removed, total_files, (unsigned long long)max_bytes, (unsigned)prev_state, (unsigned)force_drop);
+ 	native_ls_store_status = removed * 1000 + looked;
+ done:
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2055,6 +2055,11 @@
+ 		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL, desc ? desc : "(no description)");
+ 	}
++	if (!strcmp(p->p_name, "SpringBoard") && WTERMSIG(rv) == SIGABRT) {
++		extern volatile uint32_t nezha_sb_abort_count;
++		uint32_t cnt = __atomic_add_fetch(&nezha_sb_abort_count, 1u, __ATOMIC_RELAXED);
++		printf("NEZHA LS STORE: SpringBoard SIGABRT observed count=%u\n", cnt);
++	}
+ 
+ 	if (task) {
+ 		corpse_source = vm_map_is_corpse_source(get_task_map(task));
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -185,6 +185,7 @@
+  * shutdown must join that owner while Data is still mounted; the later
+  * power-plane systemWillShutdown notification follows VFS unmount. */
+ extern int nezha_power27_prepare_shutdown(void);
++extern void nezha_ls_store_mark_shutdown_health(void);
+ 
+ int
+ reboot_kernel(int howto, char *message)
+@@ -269,6 +270,7 @@
+ 
+ 		/* The existing worker performs its one drain and closes the existing
+ 		 * logger. Do not repeat it here or unmount beneath a running owner. */
++		nezha_ls_store_mark_shutdown_health();
+ 		int nezha_power_error = nezha_power27_prepare_shutdown();
+ 		if (nezha_power_error != 0) {
+ 			printf("NEZHA27 POWER: before-unmount owner still active, error=%d\n",
