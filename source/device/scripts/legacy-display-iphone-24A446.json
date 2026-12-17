@@ -1570,7 +1570,9 @@
     "_native_legacy_surface_handle": "0xfffffff009c0290c",
     "_native_legacy_surface_lookup": "0xfffffff009c13e40",
     "_native_legacy_surface_lock": "0xfffffff009c05cf8",
-    "_native_legacy_surface_unlock": "0xfffffff009c05d58"
+    "_native_legacy_surface_unlock": "0xfffffff009c05d58",
+    "_native_legacy_surface_inc_use": "0xfffffff009c03d98",
+    "_native_legacy_surface_dec_use": "0xfffffff009c03fc4"
   },
   "checks": [
     [

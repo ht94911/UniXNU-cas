@@ -234,7 +234,9 @@ text = text.replace(
     'extern "C" void nezha_dpu_direct_off(void);\n'
     'extern "C" uint32_t nezha_dpu_direct_remaps(void);\n'
     'extern "C" void nezha_dpu_direct_begin_flip(void);\n'
-    'extern "C" void nezha_dpu_direct_end_flip(void);\n' + decl_anchor,
+    'extern "C" void nezha_dpu_direct_end_flip(void);\n'
+    'extern "C" IOReturn native_legacy_surface_inc_use(OSObject *surface);\n'
+    'extern "C" void native_legacy_surface_dec_use(OSObject *surface);\n' + decl_anchor,
     1,
 )
 member_anchor = '    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;'
@@ -274,11 +276,12 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
             dstMap->getLength(),dstRow,reinterpret_cast<const void *>(srcAddr),srcBytes,srcStride,w,h)!=0;
     }
     IOMemoryDescriptor *asyncCpuMem=nullptr;
+    OSObject *asyncCpuSurf=nullptr, *dpuShownSurf=nullptr;
     uint64_t asyncCpuStride=0, asyncCpuAlloc=0, asyncCpuLength=0, asyncCpuDstRow=0;
     uint32_t asyncCpuW=0, asyncCpuH=0, asyncCpuTargetSub=0;
     const OriginalLegacySwapRequest *asyncCpuReq=nullptr;
     bool asyncCpuRetired=false, dpuMapsDropped=false;
-    uint32_t dpuFenceTimeouts=0;
+    uint32_t dpuFenceTimeouts=0, dpuPinOk=0, dpuPinFail=0;
     void dropCpuMaps() {
         for(auto &e: cpuMaps) { OSSafeReleaseNULL(e.map); OSSafeReleaseNULL(e.mem); e.used=0; }
     }
@@ -296,10 +299,15 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
             IOLockUnlock(cpuFenceLock);
         }
         for(unsigned i=0;i<500 && cpuCopyWorkerAlive;++i) IOSleep(1);
+        OSObject *dropNext=nullptr, *dropShown=nullptr;
         IOLockLock(cpuCopyLock);
         OSSafeReleaseNULL(asyncCpuMem);
+        dropNext=asyncCpuSurf; asyncCpuSurf=nullptr;
+        dropShown=dpuShownSurf; dpuShownSurf=nullptr;
         cpuCopyPending=false;
         IOLockUnlock(cpuCopyLock);
+        if(dropNext){native_legacy_surface_dec_use(dropNext);dropNext->release();}
+        if(dropShown){native_legacy_surface_dec_use(dropShown);dropShown->release();}
         IOLockFree(cpuCopyLock);
         cpuCopyLock=nullptr;
         if(cpuFenceLock) { IOLockFree(cpuFenceLock); cpuFenceLock=nullptr; }
@@ -363,6 +371,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 return;
             }
             IOMemoryDescriptor *mem=asyncCpuMem; asyncCpuMem=nullptr;
+            OSObject *nextSurf=asyncCpuSurf; asyncCpuSurf=nullptr;
             const uint64_t srcStride=asyncCpuStride, alloc=asyncCpuAlloc, len=asyncCpuLength, dstRow=asyncCpuDstRow;
             const uint32_t w=asyncCpuW, h=asyncCpuH, targetSub=asyncCpuTargetSub;
             const bool wasDirectFlip=asyncCpuDirectFlip; asyncCpuDirectFlip=false;
@@ -426,6 +435,17 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 tCopy1=mach_absolute_time();
             }
             if(wasDirectFlip) nezha_dpu_direct_end_flip();
+            /* T6-K1: DPU hardware has now latched the new buffer (or fallen back). Release the PREVIOUS
+             * on-screen IOSurface useCount so QuartzCore can recycle it without ever overwriting live scanout! */
+            if(dpuDirectHit) {
+                OSObject *prevSurf=dpuShownSurf;
+                dpuShownSurf=nextSurf;
+                nextSurf=nullptr;
+                if(prevSurf){native_legacy_surface_dec_use(prevSurf);prevSurf->release();}
+            } else {
+                if(nextSurf){native_legacy_surface_dec_use(nextSurf);nextSurf->release();nextSurf=nullptr;}
+                if(dpuShownSurf){native_legacy_surface_dec_use(dpuShownSurf);dpuShownSurf->release();dpuShownSurf=nullptr;}
+            }
             IOMemoryMap *source=(!dpuDirectHit && mem) ? acquireCopybackMap(mem,&cpuMapHit) : nullptr;
             if(!dpuDirectHit) { tMap1=mach_absolute_time(); tFlush0=tMap1; tFlush1=tMap1; tCopy1=tMap1; }
             if(source && source->getVirtualAddress() && source->getLength()>=alloc && bootMapping && bootMapping->getVirtualAddress()) {
@@ -537,19 +557,39 @@ fence_and_map = """        {
                 asyncCpuReq=request;
                 asyncCpuLength=length;
                 asyncCpuRetired=false;
-                static int dpuTripleCfg=-1;
+                static int dpuTripleCfg=-1, dpuPinUseCfg=-1;
                 if(dpuTripleCfg<0){unsigned v=1u;PE_parse_boot_argn("nezha-dpu-triple",&v,sizeof v);dpuTripleCfg=(v!=0u)?1:0;}
+                if(dpuPinUseCfg<0){unsigned v=1u;PE_parse_boot_argn("nezha-dpu-pin-use",&v,sizeof v);dpuPinUseCfg=(v!=0u)?1:0;}
+                OSObject *pinnedSurf=nullptr;
+                if(wantDirect && dpuPinUseCfg && surface) {
+                    surface->retain();
+                    if(native_legacy_surface_inc_use(surface)==kIOReturnSuccess) {
+                        pinnedSurf=surface;
+                        const uint32_t okc=++dpuPinOk;
+                        if(okc==10u || (okc%2000u)==0u) {
+                            IOLog("NEZHA DPU PIN: ok=%u fail=%u remaps=%u\\n", okc, dpuPinFail, nezha_dpu_direct_remaps());
+                        }
+                    } else {
+                        surface->release();
+                        const uint32_t fc=++dpuPinFail;
+                        if(fc<=5u) IOLog("NEZHA DPU PIN: inc_use failed #%u\\n", fc);
+                    }
+                }
                 if(wantDirect) nezha_dpu_direct_begin_flip();
-                const bool allowEarly=!wantDirect || (dpuTripleCfg && nezha_dpu_direct_remaps()>=3u);
+                /* T6-K1: With IOSurface useCount pinned on both shown B0 and in-flight B1, allow early-retire
+                 * from remaps>=1 so QuartzCore immediately allocates and renders into free 3rd buffer B2 (dpuw~=0). */
+                const uint32_t minRemaps=(pinnedSurf!=nullptr)?1u:3u;
+                const bool allowEarly=!wantDirect || (dpuTripleCfg && nezha_dpu_direct_remaps()>=minRemaps);
                 unsigned early=1;PE_parse_boot_argn("sheng-early-retire",&early,sizeof(early));
-                /* T5-K2: Under triple-buffered DPU Direct (remaps>=3), allow early-retire so CPU+GPU render
-                 * the 3rd buffer in parallel while NativeAdrenoPublish guards against overwriting shownFirstPa. */
                 if(allowEarly && early==1 && retireSwap(request,true)) {
                     asyncCpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
                 }
                 memory->retain();
+                OSObject *staleSurf=nullptr;
                 IOLockLock(cpuCopyLock);
                 OSSafeReleaseNULL(asyncCpuMem);
+                staleSurf=asyncCpuSurf;
+                asyncCpuSurf=pinnedSurf;
                 asyncCpuMem=memory;
                 asyncCpuStride=sourceStride;
                 asyncCpuAlloc=allocation;
@@ -561,6 +601,7 @@ fence_and_map = """        {
                 cpuCopyPending=true;
                 IOLockWakeup(cpuCopyLock,&cpuCopyPending,true);
                 IOLockUnlock(cpuCopyLock);
+                if(staleSurf){native_legacy_surface_dec_use(staleSurf);staleSurf->release();}
                 return;
             }
         }

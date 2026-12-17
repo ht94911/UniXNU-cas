@@ -1179,7 +1179,7 @@
     "source/device/package/cpu/NezhaBattery.c": "33d3c69641a66e94df857602f520459dc1873ab97a7715806540cbdb282038dd",
     "source/device/package/cpu/NezhaBattery.h": "f6ca476dd565b6fff4c9686bb4e30a93ffd5636150e2a3197de31219e80a3cab",
     "source/device/package/cpu/NezhaBatteryService.cpp": "6ca8bf11fd1e3fc2706596fb98548918a708592594ecce3dc8c1ca8cd2c4a349",
-    "source/device/package/cpu/NezhaCpu.c": "07c1a19a93d446a01524480ab9412a9662cffb873ed623c450eb472f5ca98680",
+    "source/device/package/cpu/NezhaCpu.c": "a1060db07ae34f070cb2a43165fb4f3876c9ed5a2571d4e6649fb42afd4235f5",
     "source/device/package/cpu/NezhaCpu27Policy.h": "731656b878878c64e985a0c2c336426981e6ce4d35f670bf00eb290e45c79822",
     "source/device/package/gnss27/userland/Info.plist": "d22a8a478357aaf3a42279295f5b7c704415e64c0fc049b3371c9556cabc902e",
     "source/device/package/gnss27/userland/NezhaLocation.entitlements.plist": "3a42773d833db52c8a6113f2ea83cd6e97ed6ffbdd4ecb8f10d506868a037626",
@@ -1698,7 +1698,7 @@
     "source/device/scripts/backlight-iphone-24A446.json": "446eb5fe6440335bfe9fca75b32f7d815ddcafbb8a3c2d7f697c1e5c3f40f6cb",
     "source/device/scripts/build-adreno840.py": "f901ecfc0b0e25ac86d21ef03e575c5891dbafece0dc7b21494959b5d11db749",
     "source/device/scripts/build-boot-progress.py": "a210eb1f0443574eb1506932aa9e8181d5c73aecf99397d8cc731568bd3210ba",
-    "source/device/scripts/build-gop-legacy-display-27.py": "50330a26685f36832078e82cc84417360cd0345cb9b905a9d94caac7543f75ee",
+    "source/device/scripts/build-gop-legacy-display-27.py": "574d8993124efe922c1d98d20be2f52e65a9c98c8870436f1f6caed0a431c8cf",
     "source/device/scripts/build-gop-legacy-display.py": "2285041f7330e3da32c0cf80dda11bfbdf461c0aa42fba7de5f89a418fc43160",
     "source/device/scripts/build-ios27-pmgr.py": "f88a0596937cbf0504922751a3194e3a33bba609f683a415262887d2b64241e4",
     "source/device/scripts/build-nezha27-als-owner.py": "fc9b83797765f8d4ed94284e7c1a1deda53059784c8c7ca9d21a52c979b61cb2",
@@ -1755,7 +1755,7 @@
     "source/device/scripts/finalize-nezha27-camera-profile.py": "5fcd7b458888b0142df4881e7160b212482613b5240e1ae81f567ad4560c4b11",
     "source/device/scripts/gpu27-reader-fd.py": "0793fb70d5ea68fc573d51b2d7c757869f6223e095d2b745b98ee6ea89d907a6",
     "source/device/scripts/hid-device-iphone-24A446.json": "af4668764ba1d2a4649b9c45d1ddbbabcb69e27659e7c35fbf9899f8f6bdbc7d",
-    "source/device/scripts/legacy-display-iphone-24A446.json": "4ecfefff5cf5306ceeae7fc579bb1f5bf819d6219bfa26d469496e9b2eb4d0b0",
+    "source/device/scripts/legacy-display-iphone-24A446.json": "3eedcc241483c367f262b87030732456647b18fd2757491f7fd81d85b8f0657c",
     "source/device/scripts/nezha-armcpu-asm-fix.py": "3588ffc39fa1e6c9e570d3b2722a24f624b72e343419af442ef860493f436ed9",
     "source/device/scripts/nezha-cpu.py": "83bef799659bcee27a5e3d8dda34ed5a7f34cf86212be061553f247b6475d262",
     "source/device/scripts/nezha-gpu.py": "95223a90ae9e6f078cd96293f4c7bf1c0142fe5499c646e964a2359171dbd131",
@@ -1925,7 +1925,8 @@
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
     "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
     "source/device/tests/gpu27-bw-policy.c": "dbfd15f17420020d025ea736ce86d5875d52094ba191c8213ef0c016939b0327",
-    "source/device/tests/dpu-triple-guard.cpp": "67fa82b80016925ca5da23ecad2366752a4a894dfb3a450708fe435e3b157f3b"
+    "source/device/tests/dpu-triple-guard.cpp": "67fa82b80016925ca5da23ecad2366752a4a894dfb3a450708fe435e3b157f3b",
+    "source/device/tests/dpu-pin-use-lifecycle.cpp": "0ad04f289c78aca5079b59ed68cf28aedccaa40073aa67d0bf6de7d1511e0ba1"
   },
   "framework": {
     "ci_gitlink_override": {

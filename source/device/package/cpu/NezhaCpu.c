@@ -588,7 +588,7 @@ static uint32_t cpu_tcap[2] = { ~0u, ~0u };
 static const uint32_t th_mhz[3][TH_STAGES] = {
 	{ 0, 3187, 2899, 2611, 2361, 2112 },   /* domain 0, cpus 0-5 */
 	{ 0, 3840, 3398, 3033, 2745, 2438 },   /* domain 1, cpus 6-7 */
-	{ 0, 1050, 902, 826, 726, 646 },       /* GPU (exact A840 OPPs; battery ladder enforces 646/578/500 at >=45 C) */
+	{ 0, 1100, 1000, 902, 826, 726 },      /* GPU T6-K2 (exact A840 OPPs; battery ladder enforces 646/578/500 at >=45 C) */
 };
 extern volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
 extern volatile uint64_t nezha_power_battery_updated_ms __attribute__((weak_import));
