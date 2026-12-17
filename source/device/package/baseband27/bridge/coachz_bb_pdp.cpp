@@ -76,9 +76,15 @@ static errno_t bb_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
       return ifnet_set_mtu(ifp, static_cast<uint32_t>(mtu));
     }
     case SIOCSIFFLAGS: case SIOCSIFADDR: case SIOCSIFDSTADDR: return 0;
-    default:
-      printf("COACHZ pdp: ioctl 0x%lx unit %u unsupported\n", cmd, ifnet_unit(ifp));
+    default: {
+      static uint32_t unsupported_logged = 0;
+      const uint32_t n = __atomic_fetch_add(&unsupported_logged, 1u, __ATOMIC_RELAXED);
+      if (n < 5u) {
+        printf("COACHZ pdp: ioctl 0x%lx unit %u unsupported%s\n", cmd, ifnet_unit(ifp),
+               n == 4u ? " (further suppressed)" : "");
+      }
       return EOPNOTSUPP;
+    }
   }
 }
 static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m)

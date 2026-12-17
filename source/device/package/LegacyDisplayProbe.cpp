@@ -646,3 +646,4 @@ void native_legacy_display_late_probe(void) {
 }
 
 #include "gpu/NezhaDpuTimingAdapter.h"
+#include "gpu/NezhaDpuDirect.h"

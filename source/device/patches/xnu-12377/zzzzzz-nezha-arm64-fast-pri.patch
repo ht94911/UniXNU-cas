@@ -1,0 +1,107 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c	2026-12-17 15:52:03.951565519 +0800
++++ b/osfmk/kern/sched_prim.c	2026-12-17 15:52:03.951565519 +0800
+@@ -5097,6 +5097,59 @@
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++/*
++ * nezha (SM8850 6+2, adapted from ios-hyper 0004-mach.patch): ADT places all 8 CPUs in one
++ * cluster, so sched_edge falls through to choose_processor() treating 6 main cores (phys 0x0..0x500)
++ * and 2 Prime cores (phys 0x10000/0x10100, MPIDR Aff2 == 1) as homogeneous. Prefer idle Prime cores
++ * for sched_pri >= nezha-fast-pri (default BASEPRI_USER_INITIATED = 37: backboardd, SpringBoard,
++ * foreground UI) and idle main cores for lower priorities; falls through unchanged when busy.
++ * Boot-arg nezha-fast-pri=0 disables.
++ */
++static TUNABLE(uint32_t, nezha_fast_pri, "nezha-fast-pri", BASEPRI_USER_INITIATED);
++static uint64_t nezha_fast_mask;
++static uint64_t nezha_other_mask;
++static bool nezha_fast_looked;
++
++uint64_t nezha_fast_cores(void);
++uint32_t nezha_fast_cores_pri(void);
++uint32_t
++nezha_fast_cores_pri(void)
++{
++	return nezha_fast_pri;
++}
++
++uint64_t
++nezha_fast_cores(void)
++{
++	if (!nezha_fast_looked) {
++		const ml_topology_info_t *topology = ml_get_topology_info();
++		uint64_t mask = 0, all = 0;
++		uint32_t top = 0;
++
++		if (topology != NULL && topology->num_cpus > 1) {
++			for (unsigned i = 0; i < topology->num_cpus; i++) {
++				top = MAX(top, (topology->cpus[i].phys_id >> 16) & 0xff);
++			}
++			for (unsigned i = 0; i < topology->num_cpus; i++) {
++				if (topology->cpus[i].cpu_id >= 64) {
++					continue;
++				}
++				all |= 1ull << topology->cpus[i].cpu_id;
++				if (((topology->cpus[i].phys_id >> 16) & 0xff) == top) {
++					mask |= 1ull << topology->cpus[i].cpu_id;
++				}
++			}
++			if (mask == all) {
++				mask = 0;
++			}
++		}
++		nezha_other_mask = mask != 0 ? all & ~mask : 0;
++		nezha_fast_mask = mask;
++		nezha_fast_looked = true;
++	}
++	return nezha_fast_mask;
++}
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5109,6 +5162,43 @@
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	if (nezha_fast_pri != 0 && thread->sched_pri < BASEPRI_RTQUEUES) {
++		uint64_t fast = nezha_fast_cores();
++
++		if (fast != 0) {
++			const bool high = (uint32_t)thread->sched_pri >= nezha_fast_pri;
++			const uint64_t kind = high ? fast : nezha_other_mask;
++			int first = lsb_first(kind);
++			processor_set_t want_pset = first >= 0 && processor_array[first] != PROCESSOR_NULL ?
++			    processor_array[first]->processor_set : PROCESSOR_SET_NULL;
++
++			if (want_pset != PROCESSOR_SET_NULL && (want_pset == pset ||
++			    (os_atomic_load(&want_pset->cpu_state_map[PROCESSOR_IDLE], relaxed) &
++			    os_atomic_load(&want_pset->recommended_bitmask, relaxed) & kind) != 0)) {
++				uint64_t idle;
++				int cpuid;
++
++				if (want_pset != pset) {
++					pset = change_locked_pset(pset, want_pset);
++				}
++				idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
++				    ~pset->pending_AST_URGENT_cpu_mask & kind;
++				if (idle != 0) {
++					if (processor != PROCESSOR_NULL && processor->processor_set == pset && bit_test(idle, processor->cpu_id)) {
++						return processor;
++					}
++					cpuid = lsb_first(idle);
++					if (cpuid >= 0 && processor_array[cpuid] != PROCESSOR_NULL) {
++						return processor_array[cpuid];
++					}
++				}
++				if (pset != starting_pset) {
++					pset = change_locked_pset(pset, starting_pset);
++				}
++			}
++		}
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or

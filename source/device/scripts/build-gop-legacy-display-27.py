@@ -228,7 +228,10 @@ text = text.replace(
     'extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation,void *parameter,integer_t priority,thread_t *new_thread);\n'
     'extern "C" bool native_adreno_ring0_fences(uint32_t *submitted,uint32_t *retired);\n'
     'extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);\n'
-    'extern "C" void native_adreno_set_fence_wake(void (*fn)(void *),void *cookie) __attribute__((weak_import));\n' + decl_anchor,
+    'extern "C" void native_adreno_set_fence_wake(void (*fn)(void *),void *cookie) __attribute__((weak_import));\n'
+    'extern "C" bool nezha_dpu_direct_want(uint32_t w,uint32_t h,uint64_t stride);\n'
+    'extern "C" bool nezha_dpu_direct_show(IOMemoryDescriptor *mem,uint32_t w,uint32_t h,uint64_t stride);\n'
+    'extern "C" void nezha_dpu_direct_off(void);\n' + decl_anchor,
     1,
 )
 member_anchor = '    void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;'
@@ -405,11 +408,15 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 }
                 tFence1=mach_absolute_time();
             }
-            bool cpuMapHit=false;
-            uint64_t tMap0=tFence1;
-            IOMemoryMap *source=mem ? acquireCopybackMap(mem,&cpuMapHit) : nullptr;
-            uint64_t tMap1=mach_absolute_time();
-            uint64_t tFlush0=tMap1, tFlush1=tMap1, tCopy1=tMap1;
+            bool cpuMapHit=false, dpuDirectHit=false;
+            uint64_t tMap0=tFence1, tMap1=tFence1, tFlush0=tFence1, tFlush1=tFence1, tCopy1=tFence1;
+            if(mem && nezha_dpu_direct_want(w,h,srcStride) && nezha_dpu_direct_show(mem,w,h,srcStride)) {
+                dpuDirectHit=true;
+                status=0;
+                tCopy1=mach_absolute_time();
+            }
+            IOMemoryMap *source=(!dpuDirectHit && mem) ? acquireCopybackMap(mem,&cpuMapHit) : nullptr;
+            if(!dpuDirectHit) { tMap1=mach_absolute_time(); tFlush0=tMap1; tFlush1=tMap1; tCopy1=tMap1; }
             if(source && source->getVirtualAddress() && source->getLength()>=alloc && bootMapping && bootMapping->getVirtualAddress()) {
                 const uint64_t srcBytes=source->getLength();
                 const uint64_t srcAddr=source->getVirtualAddress();
@@ -436,7 +443,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
             OSSafeReleaseNULL(source);
             OSSafeReleaseNULL(mem);
             const uint32_t cseq=++cpuCopySeq;
-            if(cseq<=36u || (cseq%200u)==0u) {
+            if(!dpuDirectHit && (cseq<=36u || (cseq%200u)==0u)) {
                 uint64_t wNs=0, mNs=0, fNs=0, cNs=0;
                 absolutetime_to_nanoseconds(tFence1-tFence0,&wNs);
                 absolutetime_to_nanoseconds(tMap1-tMap0,&mNs);
@@ -487,8 +494,8 @@ text = text.replace(member_anchor, member_anchor + '\n' + cache_members, 1)
 
 free_anchor = 'void free() override {stopVsync();'
 require(free_anchor in text, 'NativeLegacyDisplay.cpp free anchor')
-text = text.replace(free_anchor, 'void free() override {stopCpuCopyWorker();dropCpuMaps();stopVsync();', 1)
-text, n_stop = re.subn(r'(void stop\(IOService \*provider\) override \{\s*)stopVsync\(\);', r'\1stopCpuCopyWorker();dropCpuMaps();stopVsync();', text, count=1)
+text = text.replace(free_anchor, 'void free() override {nezha_dpu_direct_off();stopCpuCopyWorker();dropCpuMaps();stopVsync();', 1)
+text, n_stop = re.subn(r'(void stop\(IOService \*provider\) override \{\s*)stopVsync\(\);', r'\1nezha_dpu_direct_off();stopCpuCopyWorker();dropCpuMaps();stopVsync();', text, count=1)
 require(n_stop == 1, 'NativeLegacyDisplay.cpp stop anchor')
 
 dot_pitch_anchor = '    IOReturn getDotPitch(uint32_t *pitch) override {'
@@ -606,6 +613,13 @@ text, n_sync_copy = re.subn(
     'if(!copyPixelsFast(bootMappingWc,bootMapping,video.v_rowBytes,source->getVirtualAddress(),source->getLength(),sourceStride,width,height)) {',
     text,
     count=1,
+)
+offer_anchor = 'if(!gpuBypass && native_legacy_gpu_offer('
+require(offer_anchor in text, 'NativeLegacyDisplay.cpp native_legacy_gpu_offer call anchor')
+text = text.replace(
+    offer_anchor,
+    'if(!gpuBypass && !nezha_dpu_direct_want(width,height,sourceStride) && native_legacy_gpu_offer(',
+    1,
 )
 print(f'NativeLegacyDisplay.cpp sync copyPixelsFast replacements: {n_sync_copy}')
 (staged/'NativeLegacyDisplay.cpp').write_text(text)

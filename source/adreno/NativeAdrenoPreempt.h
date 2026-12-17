@@ -47,6 +47,8 @@ struct NativeAdrenoPreemptIo {
     /* Optional chip generation (7=A7xx default, 8=A8xx SM8850) and preemption level (1=A7xx default, 0=Gen8 Level-0). */
     uint32_t generation=7;
     uint32_t level=1;
+    /* Gen8 mode=1 (ios-hyper gpu8_preempt=1): write 0 to 0x08c1/2 so CP preempt skips SMMU switch (table_mode=2 handles per-submit TTBR0). */
+    bool skip_smmu_info=false;
     /* Optional CPU->device cache clean for record_cpu / smmu_cpu slices before triggering a switch. */
     void *cache_cookie=nullptr;
     int (*cache_publish)(void *, const void *ptr, size_t bytes)=nullptr;

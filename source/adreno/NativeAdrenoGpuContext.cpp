@@ -23,6 +23,14 @@ static size_t planBufferBytes(const NativeAdrenoGpuContextPlan &plan,unsigned in
     if(index==6 || index==12)return plan.preempt1_bytes;
     return kBytes[index];
 }
+static unsigned planBufferPermissions(const NativeAdrenoGpuContextPlan &plan,unsigned index)
+{
+    unsigned perms=index?3u:5u;
+    if(plan.gen8_preempt_layout && (index==3u || (index>=5u && index<=8u))) {
+        perms|=ArmSmmu4KPrivileged;
+    }
+    return perms;
+}
 static uint64_t planBufferIova(const NativeAdrenoGpuContextPlan &plan,unsigned index)
 {
     if(plan.gen8_preempt_layout && index==6)return GpuGen8PreemptRecord1Iova;
@@ -96,7 +104,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         step(Map);
         /* adreno_fw_create_bo maps the SQE MSM_BO_GPU_READONLY without NOEXEC; every other kernel BO read/write. */
         for(unsigned i=0;!status && i<plan_.buffer_count;++i)
-            status=vm_.map(&buffers_[i],0,planBufferIova(plan_,i),i?3u:5u,0,2,&handles_[i]);
+            status=vm_.map(&buffers_[i],0,planBufferIova(plan_,i),planBufferPermissions(plan_,i),0,2,&handles_[i]);
         report->spans=uint32_t(vm_.spanCount());
     }
     if(!status) {
@@ -149,7 +157,7 @@ IOReturn NativeAdrenoGpuContext::createVm(NativeAdrenoProcessVm **out)
     }
     for(unsigned i=0;!status && i<plan_.buffer_count;++i) {
         native_adreno_table_switches[7]=4+i;
-        status=p->vm_.map(&buffers_[i],0,planBufferIova(plan_,i),i?3u:5u,0,2,&p->handles_[i]);
+        status=p->vm_.map(&buffers_[i],0,planBufferIova(plan_,i),planBufferPermissions(plan_,i),0,2,&p->handles_[i]);
     }
     if(status) {
         native_adreno_table_switches[6]=uint32_t(status);

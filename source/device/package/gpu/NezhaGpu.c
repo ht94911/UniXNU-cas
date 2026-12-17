@@ -3964,11 +3964,147 @@ nezha_gpu_platform_render_state(void)
     return gr(0xf08) == (64u << 20) && gr(0xf09) == 0 && gr(0x8b6) == 0x7f007f ? 0 : EIO;
 }
 
+/* T4-K5 (adapted from ios-hyper adreno_gen8.c preempt_pwrup_list): populate the Gen8
+ * CP_ME_INIT power-up register list (77 IFPC + 49 preemption + 60 dynamic = 436 dwords = 1,744 B)
+ * after render registers are programmed so CP context switch / IFPC restores valid Gen8 state. */
+int
+nezha_gpu_platform_fill_pwrup_list(void *pwrup_va, size_t pwrup_bytes)
+{
+    if (!shared_cp_programmed || !pwrup_va || pwrup_bytes < 436u * 4u) return EINVAL;
+    static const uint32_t pwrup_ifpc[] = {
+        0x440u, 0x58fu, 0x5ecu, 0xae02u, 0xae12u, 0xae13u, 0xae08u,
+        0xae09u, 0xae0au, 0xae0fu, 0xae6cu, 0x8b6u, 0x460u,
+    };
+    static const uint32_t pwrup_preemption[] = {
+        0xe01u, 0xe10u, 0xe12u, 0xe04u, 0xf01u, 0xf02u, 0xf08u, 0xf09u,
+        0xf0au, 0xf0bu, 0xf06u, 0xf07u, 0xf04u, 0xf05u, 0xe16u, 0xe06u,
+        0xe07u, 0xe08u, 0xe09u, 0xe11u, 0xdf0u, 0x8f00u, 0xae6bu, 0xae10u,
+        0xae11u, 0xae6du, 0xb604u, 0xb600u, 0xb602u,
+    };
+    static const struct { uint32_t reg, pipes; } pwrup_dynamic[] = {
+        { 0x8b4u, 0xfeu }, { 0x8b8u, 0xfeu }, { 0x84eu, 0x0eu }, { 0x8afu, 0x0eu },
+        { 0x8600u, 0x06u }, { 0x8700u, 0x06u }, { 0x8702u, 0x06u },
+        { 0x8e07u, 0x02u }, { 0x8e06u, 0x02u }, { 0x8e08u, 0x02u },
+        { 0x8f00u, 0x02u }, { 0x8f01u, 0x02u }, { 0x8f02u, 0x02u },
+        { 0x8e09u, 0x02u }, { 0x8e50u, 0x02u },
+        { 0x9741u, 0x06u }, { 0x9e50u, 0x06u }, { 0x9f20u, 0x06u },
+        { 0x9e22u, 0x06u }, { 0x9e23u, 0x06u }, { 0x9e0au, 0x06u },
+        { 0x9e0du, 0x06u }, { 0x9e64u, 0x06u },
+        { 0xa639u, 0x06u }, { 0xa63au, 0x06u }, { 0xa63bu, 0x06u },
+        { 0xa63cu, 0x06u }, { 0xa600u, 0x06u },
+    };
+    /* Enable RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE (0x8e50) in PIPE_BR before capture. */
+    gw(CP_APERTURE_CNTL_HOST, 1u << 12);
+    gw(0x8e50u, 1u);
+    gw(CP_APERTURE_CNTL_HOST, 0u);
+
+    volatile uint32_t *lock = (volatile uint32_t *)pwrup_va;
+    volatile uint32_t *dest = lock + 4;
+    lock[0] = lock[1] = lock[2] = 0u;
+    const uint32_t n_ifpc = (uint32_t)(sizeof(pwrup_ifpc) / sizeof(pwrup_ifpc[0])) + 64u;
+    for (unsigned i = 0; i < sizeof(pwrup_ifpc) / sizeof(pwrup_ifpc[0]); ++i) {
+        *dest++ = pwrup_ifpc[i];
+        *dest++ = gr(pwrup_ifpc[i]);
+    }
+    for (unsigned i = 0; i < 64u; ++i) {
+        *dest++ = 0x850u + i;
+        *dest++ = gr(0x850u + i);
+    }
+    const uint32_t n_pre = (uint32_t)(sizeof(pwrup_preemption) / sizeof(pwrup_preemption[0])) + 20u;
+    for (unsigned i = 0; i < sizeof(pwrup_preemption) / sizeof(pwrup_preemption[0]); ++i) {
+        *dest++ = pwrup_preemption[i];
+        *dest++ = gr(pwrup_preemption[i]);
+    }
+    for (unsigned i = 0; i < 20u; ++i) {
+        *dest++ = 0xb606u + i;
+        *dest++ = gr(0xb606u + i);
+    }
+    uint32_t n_dyn = 0;
+    for (uint32_t pipe = 1u; pipe <= 7u; ++pipe) {
+        for (unsigned i = 0; i < sizeof(pwrup_dynamic) / sizeof(pwrup_dynamic[0]); ++i) {
+            if (!(pwrup_dynamic[i].pipes & (1u << pipe))) continue;
+            gw(CP_APERTURE_CNTL_HOST, pipe << 12);
+            *dest++ = pipe << 12;
+            *dest++ = pwrup_dynamic[i].reg;
+            *dest++ = gr(pwrup_dynamic[i].reg);
+            n_dyn++;
+        }
+    }
+    gw(CP_APERTURE_CNTL_HOST, 0u);
+    lock[3] = n_ifpc | (n_pre << 8) | (n_dyn << 16);
+    __asm__ volatile("dsb sy" ::: "memory");
+    printf("NEZHA A840: pwrup_list populated ifpc=%u pre=%u dyn=%u words=%u\n",
+           n_ifpc, n_pre, n_dyn, (unsigned)(dest - lock));
+    return 0;
+}
+
+/* T4-K8 (adapted from ios-hyper adreno_gen8.c gen8_gpu_recover): SM8850 Gen8 halt -> SW reset ->
+ * clear SMMU FSR -> reprogram CP/APRIV/SQE so NativeAdrenoSubmit::recover() can replay innocent jobs. */
+static bool
+shared_ack_within(uint32_t reg, uint32_t mask, uint32_t ms)
+{
+    for (uint32_t i = 0; i < ms * 10u; ++i) {
+        if ((gr(reg) & mask) == mask) return true;
+        delay(100);
+    }
+    return false;
+}
+
+int
+nezha_gpu_platform_recover(uint64_t sqe_iova, uint64_t memptrs_iova)
+{
+    if (!shared_prepared || !shared_cp_programmed || !gpu_regs) return ENXIO;
+    if (!sqe_iova || !memptrs_iova || ((sqe_iova | memptrs_iova) & 4095)) return EINVAL;
+    gw(CP_APERTURE_CNTL_HOST, 0u);
+    gw(CP_SQE_CNTL, 0u);
+    gw(RBBM_GBIF_HALT, 1u);
+    bool halted = shared_ack_within(0x000bu, 1u, 100u);
+    gw(GBIF_HALT, 1u);
+    halted = shared_ack_within(0x3c46u, 1u, 100u) && halted;
+    gw(GBIF_HALT, 2u);
+    halted = shared_ack_within(0x3c46u, 2u, 100u) && halted;
+    gw(GBIF_HALT, 0u);
+    gw(0x0073u, 1u); (void)gr(0x0073u); delay(100);
+    gw(0x0073u, 0u); (void)gr(0x0073u); delay(10);
+    if (gpu_smmu_va) {
+        const uint32_t id1 = gpu_rd(gpu_smmu_va, SMMU_ID1);
+        const uint64_t page = (id1 & (1u << 31)) ? 0x10000 : 0x1000;
+        const uint64_t pages = 1ull << (((id1 >> 28) & 7) + 1);
+        const uint64_t cb = pages * page + GPU_BANK * page;
+        if (cb + 0x1000 <= SMMU_SIZE) {
+            gpu_wr(gpu_smmu_va, (uint32_t)cb + 0x58u, 0xffffffffu);
+        }
+    }
+    gw(CP_APERTURE_CNTL_HOST, 0u);
+    gw(GBIF_HALT, 0u); (void)gr(GBIF_HALT);
+    gw(RBBM_GBIF_HALT, 0u); (void)gr(RBBM_GBIF_HALT);
+    gw(RBBM_SECVID_TSB_CNTL, 0u);
+    gw(RBBM_SECVID_TSB_TRUSTED_BASE, 0u); gw(RBBM_SECVID_TSB_TRUSTED_BASE + 1u, 0u);
+    gw(RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
+    const uint32_t pipes[] = {1, 2, 4, 5, 6, 7};
+    for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); ++i) {
+        gw(CP_APERTURE_CNTL_HOST, pipes[i] << 12);
+        gw(CP_APRIV_CNTL_PIPE, pipes[i] == 1 ? 0x6fu : 0x0fu);
+    }
+    gw(CP_APERTURE_CNTL_HOST, 0u);
+    gw(CP_SQE_INSTR_BASE, (uint32_t)sqe_iova);
+    gw(CP_SQE_INSTR_BASE + 1u, (uint32_t)(sqe_iova >> 32));
+    gw(CP_RB_RPTR_ADDR, (uint32_t)memptrs_iova);
+    gw(CP_RB_RPTR_ADDR + 1u, (uint32_t)(memptrs_iova >> 32));
+    gw(CP_RB_RPTR_ADDR_BV, (uint32_t)(memptrs_iova + 8u));
+    gw(CP_RB_RPTR_ADDR_BV + 1u, (uint32_t)((memptrs_iova + 8u) >> 32));
+    gw(CP_SQE_CNTL, 1u);
+    delay(1000);
+    printf("NEZHA A840: hardware reset done halted=%u rbbm=%#x\n", halted ? 1u : 0u, gr(RBBM_STATUS_A8XX));
+    return 0;
+}
+
 /* Shared backend performance owner. Only this normal thread sends runtime
  * HFI votes. USB callbacks merely copy cached words or set a bounded lease. */
 #include "NezhaGpuPerfPolicy.h"
 #include "NezhaGpuPerfVotePolicy.h"
 extern uint64_t native_adreno_perf_jobs[14];
+extern volatile uint32_t native_adreno_dcvs_longest_us __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern uint32_t system_inshutdown;
 /* Shared equivalent of the existing18A thermal interface. The old
@@ -4028,6 +4164,8 @@ static void shared_perf_thread(void *arg,wait_result_t result)
     uint64_t bandwidth_hold=0,touch_hold=0;struct nezha_gpu_vote_recovery recovery={0};
     struct nezha_gpu_perf_dynamic_state dynamic={0};
     uint32_t last_touches=&native_hid_input_events?native_hid_input_events[6]:0;
+    uint32_t frame_target_us=7000u;
+    (void)PE_parse_boot_argn("nezha-gpu-frame-us",&frame_target_us,sizeof frame_target_us);
     nezha_gpu_dcvs_mhz=gpu_opps[cur-1].hz/1000000;
     gmu_wr(0x23b0eu,0xff000000u);
     gmu_wr(0x1fc40u,(gmu_rd(0x1fc40u)&~0xffu)|(1u<<5));
@@ -4066,7 +4204,14 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const bool cool=sampled_cpu && cpu[2]>=2 && cpu[10]>=0 && cpu[10]<800;
         const bool probe=sampled_cpu && !recovery.latched &&
             nezha_gpu_perf_probe_allowed(mode,now,temperature_us,cpu,valid,pending,stalled,thermal);
-        const uint64_t needed_hz=(uint64_t)gpu_opps[cur-1].hz*permille*2/1000;
+        uint64_t needed_hz=(uint64_t)gpu_opps[cur-1].hz*permille*2/1000;
+        const uint32_t longest_us=&native_adreno_dcvs_longest_us?__atomic_exchange_n(&native_adreno_dcvs_longest_us,0u,__ATOMIC_RELAXED):0u;
+        bool frame_boost=false;
+        if(frame_target_us!=0u && longest_us>frame_target_us && !stalled) {
+            const uint64_t fhz=(uint64_t)gpu_opps[cur-1].hz*longest_us/frame_target_us;
+            if(fhz>needed_hz)needed_hz=fhz;
+            frame_boost=true;
+        }
         uint32_t dynamic_level=nezha_gpu_perf_dynamic_level(&dynamic,cur,NGPU-1,
             shared_level_for(needed_hz*11/10),needed_hz,cur>1?gpu_opps[cur-2].hz:0,
             permille,dt,valid,since_submit,pending);
@@ -4074,7 +4219,7 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const uint32_t wanted=nezha_gpu_perf_thermal_cap(
             nezha_gpu_perf_level(mode,permille,since_submit,pending,stalled,dynamic_level),
             thermal,mode,NGPU-1,probe);
-        if(valid && permille>600 && cool && pending && !stalled)bandwidth_hold=now+80000;
+        if(((valid && permille>600) || frame_boost) && cool && (pending || frame_boost) && !stalled)bandwidth_hold=now+80000;
         const uint32_t wanted_bw=nezha_gpu_perf_bandwidth(wanted,shared_opp_bw[wanted-1],mode,
             cool,now<bandwidth_hold && since_submit<80000,thermal);
         if((wanted!=cur || wanted_bw!=bw) && !recovery.latched) {

@@ -1,0 +1,223 @@
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c	2026-12-17 15:52:03.955706483 +0800
++++ b/osfmk/kern/processor.c	2026-12-17 15:52:03.955706483 +0800
+@@ -2050,3 +2050,110 @@
+ 	recount_processor_usage(&p->pr_recount, &usage, &idle);
+ 	return idle;
+ }
++
++/*
++ * On-demand kernel thread CPU top sampler (adapted from ios-hyper cpu_idle.c hakios_kernel_threads_top).
++ * Called only under high load (>= 4.0 cores busy) or explicit nezha-cputop=N; zero overhead otherwise.
++ */
++#define NEZHA_KTOP_THREADS 192
++#define NEZHA_KTOP_NAMES   64
++
++static struct {
++	uint64_t id;
++	uint64_t total;
++} nezha_ktop_was[NEZHA_KTOP_THREADS], nezha_ktop_now[NEZHA_KTOP_THREADS];
++static unsigned nezha_ktop_was_count;
++static struct {
++	char name[24];
++	uint64_t took;
++} nezha_ktop_named[NEZHA_KTOP_NAMES];
++
++void nezha_kernel_threads_top(char *line, size_t size, unsigned shown);
++void
++nezha_kernel_threads_top(char *line, size_t size, unsigned shown)
++{
++	thread_t thread;
++	unsigned now_count = 0, named = 0, j;
++	size_t at = 0;
++
++	if (line == NULL || size == 0) {
++		return;
++	}
++	line[0] = '\0';
++	if (kernel_task == TASK_NULL) {
++		return;
++	}
++	task_lock(kernel_task);
++	queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
++		char name[MAXTHREADNAMESIZE] = "";
++		uint64_t total, took, id = thread_tid(thread);
++		spl_t s;
++
++		if (now_count >= NEZHA_KTOP_THREADS) {
++			break;
++		}
++		s = splsched();
++		thread_lock(thread);
++		total = recount_thread_time_mach(thread);
++		thread_unlock(thread);
++		splx(s);
++		took = total;
++		for (j = 0; j < nezha_ktop_was_count; j++) {
++			if (nezha_ktop_was[j].id == id) {
++				took = total >= nezha_ktop_was[j].total ? total - nezha_ktop_was[j].total : 0;
++				break;
++			}
++		}
++		nezha_ktop_now[now_count].id = id;
++		nezha_ktop_now[now_count].total = total;
++		now_count++;
++		if (took == 0) {
++			continue;
++		}
++		thread_get_thread_name(thread, name);
++		if (name[0] == '\0') {
++			snprintf(name, sizeof(name), "?%llx", (unsigned long long)VM_KERNEL_UNSLIDE((vm_offset_t)thread->continuation));
++		}
++		if (strncmp(name, "idle #", 6) == 0 || (thread->state & TH_IDLE)) {
++			continue;
++		}
++		for (j = 0; j < named && strncmp(nezha_ktop_named[j].name, name, sizeof(nezha_ktop_named[j].name) - 1) != 0; j++) {
++		}
++		if (j == named) {
++			if (named == NEZHA_KTOP_NAMES) {
++				continue;
++			}
++			strlcpy(nezha_ktop_named[j].name, name, sizeof(nezha_ktop_named[j].name));
++			nezha_ktop_named[j].took = 0;
++			named++;
++		}
++		nezha_ktop_named[j].took += took;
++	}
++	task_unlock(kernel_task);
++	if (now_count > 0) {
++		bcopy(nezha_ktop_now, nezha_ktop_was, sizeof(nezha_ktop_now[0]) * now_count);
++	}
++	nezha_ktop_was_count = now_count;
++	for (unsigned k = 0; k < shown && k < named && at + 1 < size; k++) {
++		unsigned best = k;
++		uint64_t ns = 0;
++
++		for (j = k + 1; j < named; j++) {
++			if (nezha_ktop_named[j].took > nezha_ktop_named[best].took) {
++				best = j;
++			}
++		}
++		if (best != k) {
++			char tmp_name[24];
++			uint64_t tmp_took = nezha_ktop_named[k].took;
++			strlcpy(tmp_name, nezha_ktop_named[k].name, sizeof(tmp_name));
++			strlcpy(nezha_ktop_named[k].name, nezha_ktop_named[best].name, sizeof(nezha_ktop_named[k].name));
++			nezha_ktop_named[k].took = nezha_ktop_named[best].took;
++			strlcpy(nezha_ktop_named[best].name, tmp_name, sizeof(nezha_ktop_named[best].name));
++			nezha_ktop_named[best].took = tmp_took;
++		}
++		absolutetime_to_nanoseconds(nezha_ktop_named[k].took, &ns);
++		at += (size_t)snprintf(line + at, size - at, "%s%s:%llums", k ? " " : "",
++		    nezha_ktop_named[k].name, (unsigned long long)(ns / NSEC_PER_MSEC));
++	}
++}
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c	2026-12-17 15:52:03.959847447 +0800
++++ b/bsd/kern/kern_proc.c	2026-12-17 15:52:03.959847447 +0800
+@@ -103,6 +103,7 @@
+ #include <kern/kalloc.h>
+ #include <kern/smr_hash.h>
+ #include <kern/task.h>
++#include <kern/recount.h>
+ #include <kern/coalition.h>
+ #include <kern/cs_blobs.h>
+ #include <sys/coalition.h>
+@@ -6948,3 +6949,97 @@
+     CTLFLAG_RW | CTLFLAG_LOCKED, &total_corpses_allowed, DEFAULT_TOTAL_CORPSES_ALLOWED,
+     "Maximum in-flight corpse count");
+ #endif /* DEVELOPMENT || DEBUG */
++
++/*
++ * On-demand user-process CPU top sampler (adapted from ios-hyper drivers/board/cputop.c).
++ * Called from NezhaCpu.c only when total CPU busy >= 4.0 cores or nezha-cputop=N is set.
++ */
++#define NEZHA_CPUTOP_PROCS 512
++
++struct nezha_cputop_entry {
++	int      pid;
++	uint64_t total;
++	uint64_t took;
++	char     name[20];
++};
++
++static struct nezha_cputop_entry nezha_ctop_was[NEZHA_CPUTOP_PROCS];
++static struct nezha_cputop_entry nezha_ctop_now[NEZHA_CPUTOP_PROCS];
++static uint32_t nezha_ctop_was_count;
++static uint32_t nezha_ctop_now_count;
++static uint64_t nezha_ctop_last_abs;
++
++static int
++nezha_cputop_one(proc_t p, void *arg __unused)
++{
++	task_t task = proc_task(p);
++	int pid = proc_pid(p);
++	struct recount_times_mach times;
++	struct nezha_cputop_entry *e;
++	uint64_t total, prev = 0;
++
++	if (task == TASK_NULL || nezha_ctop_now_count >= NEZHA_CPUTOP_PROCS) {
++		return PROC_RETURNED;
++	}
++	times = recount_task_times(task);
++	total = times.rtm_user + times.rtm_system;
++	for (uint32_t i = 0; i < nezha_ctop_was_count; i++) {
++		if (nezha_ctop_was[i].pid == pid) {
++			prev = nezha_ctop_was[i].total;
++			break;
++		}
++	}
++	e = &nezha_ctop_now[nezha_ctop_now_count++];
++	e->pid = pid;
++	e->total = total;
++	e->took = total >= prev ? total - prev : 0;
++	proc_name(pid, e->name, (int)sizeof(e->name));
++	return PROC_RETURNED;
++}
++
++void nezha_proc_cpu_top(char *line, size_t size, unsigned shown, bool emit);
++void
++nezha_proc_cpu_top(char *line, size_t size, unsigned shown, bool emit)
++{
++	uint64_t now = mach_absolute_time();
++	uint64_t elapsed_ns = 0;
++	size_t at = 0;
++
++	if (line != NULL && size > 0) {
++		line[0] = '\0';
++	}
++	nezha_ctop_now_count = 0;
++	proc_iterate(PROC_ALLPROCLIST, nezha_cputop_one, NULL, NULL, NULL);
++	if (nezha_ctop_last_abs != 0 && now > nezha_ctop_last_abs) {
++		absolutetime_to_nanoseconds(now - nezha_ctop_last_abs, &elapsed_ns);
++	}
++	nezha_ctop_last_abs = now;
++	if (emit && line != NULL && size > 0 && elapsed_ns > 0) {
++		for (unsigned k = 0; k < shown && k < nezha_ctop_now_count && at + 1 < size; k++) {
++			uint32_t best = k;
++			uint64_t ns = 0;
++
++			for (uint32_t j = k + 1; j < nezha_ctop_now_count; j++) {
++				if (nezha_ctop_now[j].took > nezha_ctop_now[best].took) {
++					best = j;
++				}
++			}
++			if (best != k) {
++				struct nezha_cputop_entry tmp = nezha_ctop_now[k];
++				nezha_ctop_now[k] = nezha_ctop_now[best];
++				nezha_ctop_now[best] = tmp;
++			}
++			if (nezha_ctop_now[k].took == 0) {
++				break;
++			}
++			absolutetime_to_nanoseconds(nezha_ctop_now[k].took, &ns);
++			uint64_t pct = (ns * 100ull) / elapsed_ns;
++			at += (size_t)snprintf(line + at, size - at, "%s%s(%d):%llu%%",
++			    k ? " " : "", nezha_ctop_now[k].name, nezha_ctop_now[k].pid, (unsigned long long)pct);
++		}
++	}
++	if (nezha_ctop_now_count > 0) {
++		bcopy(nezha_ctop_now, nezha_ctop_was, sizeof(nezha_ctop_now[0]) * nezha_ctop_now_count);
++	}
++	nezha_ctop_was_count = nezha_ctop_now_count;
++}

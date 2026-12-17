@@ -32,7 +32,41 @@
 #include "NativeGpuTrace.inc"
 
 extern "C" void proc_selfname(char *, int);
+#include "AdrenoPM4.h"
 extern "C" int proc_selfpid(void);
+extern "C" void native_adreno_drain_pid_top(char *out,size_t cap);
+extern "C" {
+struct proc;
+typedef struct proc *proc_t;
+proc_t proc_find(int pid);
+int proc_rele(proc_t p);
+void psignal(proc_t p,int signum);
+volatile uint32_t native_adreno_fair_waits=0;
+}
+struct NezhaHangBlameSlot { int32_t pid; uint64_t first_us; uint32_t count; };
+static NezhaHangBlameSlot gHangBlame[8];
+static void noteHangBlameLocked(int32_t pid,bool is_ws,uint64_t now_us,int32_t *kill_pid_out)
+{
+    if(kill_pid_out)*kill_pid_out=-1;
+    if(pid<=1)return;
+    unsigned empty=8, oldest=0;
+    for(unsigned i=0;i<8;++i) {
+        if(gHangBlame[i].pid==pid) {
+            if(now_us>gHangBlame[i].first_us && now_us-gHangBlame[i].first_us>60000000ull) {
+                gHangBlame[i].first_us=now_us;gHangBlame[i].count=1;
+            } else {
+                gHangBlame[i].count++;
+            }
+            const uint32_t limit=is_ws?4u:2u;
+            if(gHangBlame[i].count>=limit && kill_pid_out) *kill_pid_out=pid;
+            return;
+        }
+        if(gHangBlame[i].pid==0 && empty==8) empty=i;
+        if(gHangBlame[i].first_us<gHangBlame[oldest].first_us) oldest=i;
+    }
+    const unsigned idx=empty<8?empty:oldest;
+    gHangBlame[idx]={pid,now_us,1u};
+}
 /* Submission callers hold g.lock. Keep the first failures outside the rolling
  * trace so a later snapshot still identifies the rejected IB. */
 extern "C" {
@@ -518,6 +552,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
         IOLockLock(g.lock);
         waitRetireIdleLocked();
         bool hung=false;
+        int32_t blameKillPid=-1;
         const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;
         static IOReturn last_check=0;
         if(checked && checked!=last_check) {
@@ -610,6 +645,10 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 native_adreno_recovery[3]=result.fence;native_adreno_recovery[4]=uint32_t(status?status:result.status);
                 native_adreno_recovery[5]=native_adreno_recovery[5]+result.replayed;
                 if(result.guilty)native_adreno_recovery[6]=native_adreno_recovery[6]+1;
+                if(result.guilty_pid>1) {
+                    const uint64_t bnow=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
+                    noteHangBlameLocked(result.guilty_pid,result.guilty_is_ws,bnow,&blameKillPid);
+                }
                 if(result.guilty==g.vm)native_adreno_recovery[7]=native_adreno_recovery[7]+1;
                 if(status)native_adreno_recovery[2]=native_adreno_recovery[2]+1;
                 else native_adreno_recovery[1]=native_adreno_recovery[1]+1;
@@ -632,6 +671,14 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
             }
         }
         IOLockUnlock(g.lock);
+        if(blameKillPid>1) {
+            proc_t bp=proc_find(blameKillPid);
+            if(bp) {
+                IOLog("[adreno recovery] hang blame SIGKILL pid=%d\n",blameKillPid);
+                psignal(bp,9);
+                proc_rele(bp);
+            }
+        }
         /* msm's hangcheck_handler retires here too ("workaround for missing irq"): a fence whose interrupt was lost still wakes its
          * waiters and moves the rings within one period. */
         fencePass(true);
@@ -720,6 +767,7 @@ class AGXDeviceUserClient : public IOUserClient {
     unsigned row_=4;
     int32_t pid_=0;   /* the process that opened it, for the views' table */
     char name_[20]{};
+    uint32_t last_submit_fence_=0;
     /* One user-view descriptor per BO token, reused by every clientMemoryForType call. IOConnectUnmapMemory64 asks clientMemoryForType for
      * the descriptor again and unmaps only a mapping that belongs to THAT descriptor (kIOMapReference); a fresh descriptor per call made the
      * unmap a silent no-op, the user PTEs outlived BoCpuUnmap, and BoFree handed pages with a live user mapping to the VM:
@@ -1274,6 +1322,56 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             offered=pages.held();pooled=pages.grant!=nullptr;made=pages.made;wired=pages.wired;cleaned=pages.cleaned;
             prepared=mach_absolute_time();
         }
+        /* T4-K7: Non-compositor 1-in-flight fair wait (adapted from ios-hyper BoardGPU gGPUFairWaits).
+         * Runs OUTSIDE g.lock with 0%-CPU IRQ wake so background apps never queue deep bursts ahead of backboardd. */
+        {
+            const bool req_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
+                                   method==NativeAdrenoMethodSubmitManifestFlex);
+            if(req_submit && connection->live_ && !connection->kernel_ && g.clock.now_us &&
+               strcmp(connection->name_,"backboardd")!=0 && strcmp(connection->name_,"WindowServer")!=0) {
+                static int fairMsCfg=-1;
+                if(fairMsCfg<0) {
+                    unsigned v=16u;
+                    PE_parse_boot_argn("nezha-gpu-fair-ms",&v,sizeof v);
+                    fairMsCfg=int(v>200u?200u:v);
+                }
+                const uint32_t prevFence=__atomic_load_n(&connection->last_submit_fence_,__ATOMIC_RELAXED);
+                if(fairMsCfg>0 && prevFence!=0u && fencePending(prevFence)) {
+                    const uint64_t limit_us=uint64_t(fairMsCfg)*1000ull;
+                    const uint64_t fbegan=g.clock.now_us(g.clock.cookie);
+                    __atomic_fetch_add(&native_adreno_fair_waits,1u,__ATOMIC_RELAXED);
+                    const bool fwake=g.interrupts && g.wake_by_interrupt && g.wake_lock;
+                    FenceWaiter fself{prevFence,false,nullptr,nullptr};
+                    if(fwake) {
+                        IOLockLock(g.wake_lock);
+                        fself.next=g.waiters;if(g.waiters)g.waiters->prev=&fself;g.waiters=&fself;
+                        IOLockUnlock(g.wake_lock);
+                    }
+                    for(;;) {
+                        const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-fbegan;
+                        if(elapsed>=limit_us || !fencePending(prevFence) || !connection->live_) break;
+                        if(fwake) {
+                            IOLockLock(g.wake_lock);
+                            fself.armed=true;
+                            if(fencePending(prevFence)) {
+                                uint64_t dl=0;
+                                clock_interval_to_deadline(uint32_t(limit_us-elapsed),NSEC_PER_USEC,&dl);
+                                (void)IOLockSleepDeadline(g.wake_lock,&fself,dl,THREAD_UNINT);
+                            }
+                            IOLockUnlock(g.wake_lock);
+                        } else {
+                            IOSleep(1);
+                        }
+                    }
+                    if(fwake) {
+                        IOLockLock(g.wake_lock);
+                        if(fself.prev)fself.prev->next=fself.next;else g.waiters=fself.next;
+                        if(fself.next)fself.next->prev=fself.prev;
+                        IOLockUnlock(g.wake_lock);
+                    }
+                }
+            }
+        }
         /* i e38a0b1eb: a BoFree held the lock up to 38 ms, unwiring and freeing a large BO's pages; they now go after the lock. */
         NativeAdrenoSystemPages freed{};
         const bool freeing=method==NativeAdrenoMethodBoFree;
@@ -1326,6 +1424,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(output && output_size>=sizeof(NativeAdrenoAbiSubmitReply)) {
                 NativeAdrenoAbiSubmitReply reply{};memcpy(&reply,output,sizeof reply);
                 const uint32_t f=uint32_t(reply.fence);
+                if(f)__atomic_store_n(&connection->last_submit_fence_,f,__ATOMIC_RELAXED);
                 if(f && f!=r0 && (!g.submit || !g.submit->preemptDead())) {
                     __atomic_store_n(&native_adreno_ring1_submitted,f,__ATOMIC_RELEASE);
                     if(!strcmp(connection->name_,"backboardd"))
@@ -2156,6 +2255,13 @@ extern "C" IOReturn native_adreno_check_preempt_roundtrip(uint32_t timeout_us)
     NativeAdrenoSubmitBuffer ib{};
     if(!status)status=g.context->probeBuffer(space,&ib.handle,&ib.iova,&ib.bytes);
     uint32_t fence0=0,fence1=0,fence2=0;
+    /* T4-K5 (ios-hyper a8xx_preempt_start): emit CP_SET_PROTECTED_MODE(0) before initial pseudo_regs + yield. */
+    if(!status) {
+        uint32_t pm[2]={0,0};
+        if(AdrenoPM4Type7(0x5fu,1u,&pm[0])==AdrenoPM4Success) {
+            (void)g.ring->submitUnfenced(pm,2u);
+        }
+    }
     /* Step 0: prime RB0 with 1 framed NOP so SQE latches CP_SET_PSEUDO_REG + CP_SET_AMBLE + YIELD before first switch out. */
     if(!status) {
         g.submit->nextPriority(0);
@@ -2391,10 +2497,16 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
                         native_adreno_cp_aperture[3],native_adreno_table_switches[0],native_adreno_table_switches[1],
                         pon?pstats[0]:0u,pon?pstats[1]:0u,pon?pstats[3]:0u,pon?pstats[16]:0u,
                         lw_max,lh_max,lh_m,l0_max,l1_max);
-                    IOLog("NEZHA GPU T3: gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u\n",
+                    const uint32_t fwaits=__atomic_load_n(&native_adreno_fair_waits,__ATOMIC_RELAXED);
+                    IOLog("NEZHA GPU T3: gdur=%u/%uus wswc=%u ret=%llu bof=%u msk=%u fair=%u\n",
                         hw_avg,hw_max,native_adreno_ws_swapchain_promoted,
                         (unsigned long long)native_adreno_retire_unlocked[0],
-                        native_adreno_freed_outside_imp,native_adreno_map_impw_skips);
+                        native_adreno_freed_outside_imp,native_adreno_map_impw_skips,fwaits);
+                    char topBuf[96]="";
+                    native_adreno_drain_pid_top(topBuf,sizeof topBuf);
+                    if(hw_max>8333u && topBuf[0]) {
+                        IOLog("NEZHA GPU TOP: %s\n",topBuf);
+                    }
                 }
             }
         };

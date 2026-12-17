@@ -41,6 +41,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *,NativeAdrenoSubmit *,
     const NativeAdrenoRingClock *,const NativeAdrenoTimer *,const NativeAdrenoAbiDeviceInfo *,uint32_t,uint32_t);
 extern "C" IOReturn native_adreno_enable_preemption(NativeAdrenoRing *,const NativeAdrenoSubmit::PreemptSetup *);
 extern "C" IOReturn native_adreno_check_preempt_roundtrip(uint32_t timeout_us);
+extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cookie);
 extern "C" IOService *native_adreno_accelerator_allocate(void);
 extern "C" unsigned native_adreno_accelerator_instance_size(void);
 extern "C" void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
@@ -184,6 +185,54 @@ int acquire(void *,volatile uint32_t *words,size_t bytes)
             return memory.acquireDeviceWrites(0,bytes);
     }
     return -1;
+}
+static uint32_t gNezhaRecoverCount=0;
+static uint64_t gNezhaRecoverWinUs=0;
+static bool gNezhaPreemptActive=false;
+static IOReturn nezhaAdreno840Restart(void *,NativeAdrenoRing *r,uint32_t completed)
+{
+    if(!r || !context)return kIOReturnNotReady;
+    const uint64_t now=nowUs(nullptr);
+    if(gNezhaRecoverWinUs && now>gNezhaRecoverWinUs && now-gNezhaRecoverWinUs>=60000000ull) {
+        gNezhaRecoverCount=0;gNezhaRecoverWinUs=now;
+    } else if(!gNezhaRecoverWinUs) {
+        gNezhaRecoverWinUs=now;
+    }
+    if(gNezhaRecoverCount>=5u) {
+        IOLog("NEZHA A840: recovery limit (5/60s) reached; giving up\n");
+        return kIOReturnIOError;
+    }
+    ++gNezhaRecoverCount;
+    if(nezha_gpu_platform_recover(GpuSqeIova,GpuMemptrsIova))return kIOReturnIOError;
+    IOReturn st=r->restart(completed);
+    if(st)return st;
+    /* Re-run CP_THREAD_CONTROL + CP_ME_INIT + CP_SET_SECURE_MODE(0) unfenced, then idle. */
+    uint32_t initWords[12]={};
+    if(AdrenoPM4Type7(0x17u,1u,&initWords[0])!=AdrenoPM4Success ||
+       AdrenoPM4Type7(0x48u,7u,&initWords[2])!=AdrenoPM4Success ||
+       AdrenoPM4Type7(0x66u,1u,&initWords[10])!=AdrenoPM4Success)return kIOReturnBadArgument;
+    initWords[1]=1u<<27;
+    initWords[3]=NativeAdrenoCpInit::meInitMask();
+    initWords[4]=0x00000003u;
+    initWords[5]=0x20000000u;
+    initWords[6]=0x00000002u;
+    initWords[7]=(uint32_t)GpuPwrupIova;
+    initWords[8]=(uint32_t)(GpuPwrupIova>>32);
+    initWords[9]=1u<<31;
+    initWords[11]=0u;
+    st=r->submitUnfenced(initWords,12u);
+    if(st)return st;
+    st=r->idle(&clock,1000000u);
+    if(st)return st;
+    if(nezha_gpu_platform_render_state())return kIOReturnIOError;
+    if(gNezhaPreemptActive && context->bufferCount()>3u) {
+        auto &pw=const_cast<NativeAdrenoMemory &>(context->buffer(3));
+        if(pw.mapping()) {
+            (void)nezha_gpu_platform_fill_pwrup_list(pw.mapping(),pw.bytes());
+            (void)pw.publishForDevice(0,pw.bytes(),true,true);
+        }
+    }
+    return kIOReturnSuccess;
 }
 int publishPreemptSlice(void *,const void *ptr,size_t bytes)
 {
@@ -407,9 +456,18 @@ IOReturn bringUp()
     }
     ring.setTimeline(true); // existing A8xx CP_ALWAYS_ON timestamps around each real job
     if(preempt_arg!=0 && context->bufferCount()>=GpuBufferCountA740 && submit.tableMode()==2) {
-        unsigned preempt_mode=2;
+        /* T4-K5 (ios-hyper gpu8_preempt=1): default mode=1 (0x08c1/2=0, table_mode=2 switches TTBR0 in-ring),
+         * level=1 (0x08c0=0x341: LEVEL(1)|USES_GMEM|SKIP_SAVE_RESTORE|STOP), populated pwrup_reglist, privileged PTEs. */
+        unsigned preempt_mode=1;
         PE_parse_boot_argn("nezha-gpu-preempt-mode",&preempt_mode,sizeof preempt_mode);
-        if(preempt_mode<1 || preempt_mode>2)preempt_mode=2;
+        if(preempt_mode<1 || preempt_mode>2)preempt_mode=1;
+        {
+            auto &pw=const_cast<NativeAdrenoMemory &>(context->buffer(3));
+            if(pw.mapping()) {
+                (void)nezha_gpu_platform_fill_pwrup_list(pw.mapping(),pw.bytes());
+                (void)pw.publishForDevice(0,pw.bytes(),true,true);
+            }
+        }
         IOReturn pstat=ring1.useChip(&NativeAdrenoChipA8xx);
         if(!pstat)pstat=ring1.attachSecondary(&io,&cache,context->buffer(9).mapping(),context->buffer(9).bytes(),GpuRing1Iova,
             context->buffer(10).mapping(),context->buffer(10).bytes(),GpuMemptrs1Iova);
@@ -427,7 +485,8 @@ IOReturn bringUp()
             setup.io.gmu_cookie=nullptr;
             setup.io.gmu_write32=gmuWrite32;
             setup.io.generation=8;
-            setup.io.level=(preempt_arg==2)?1u:0u;
+            setup.io.level=(preempt_arg==3)?0u:1u;
+            setup.io.skip_smmu_info=(preempt_mode==1u);
             setup.io.cache_cookie=nullptr;
             setup.io.cache_publish=publishPreemptSlice;
             setup.pages.record[0]=context->bufferIova(5);
@@ -452,9 +511,17 @@ IOReturn bringUp()
         }
         if(!pstat) {
             IOLog("NEZHA A840: PREEMPT attached; running RB0->RB1->RB0 roundtrip\n");
-            (void)native_adreno_check_preempt_roundtrip(50000);
+            if(native_adreno_check_preempt_roundtrip(50000)==kIOReturnSuccess)gNezhaPreemptActive=true;
         } else {
             IOLog("NEZHA A840: PREEMPT setup skipped/failed rc=%#x; staying in table_mode=2 single-ring\n",unsigned(pstat));
+        }
+    }
+    {
+        unsigned recover_arg=1u;
+        PE_parse_boot_argn("nezha-gpu-recover",&recover_arg,sizeof recover_arg);
+        if(recover_arg!=0u) {
+            native_adreno_set_restart(nezhaAdreno840Restart,nullptr);
+            IOLog("NEZHA A840: Gen8 hang hot-recovery + blame installed (nezha-gpu-recover=1)\n");
         }
     }
     if(native_gpu_trace_enabled() && !native_adreno_bo_hook) {

@@ -4,7 +4,8 @@
 #include "NativeAdrenoSubmit.h"
 extern "C" {uint64_t native_adreno_perf_jobs[14]; volatile uint32_t native_adreno_snap_ring_lat_us[2];
 volatile uint64_t native_adreno_snap_hw_dur_sum_us=0;
-volatile uint32_t native_adreno_snap_hw_dur_cnt=0, native_adreno_snap_hw_dur_max_us=0;}
+volatile uint32_t native_adreno_snap_hw_dur_cnt=0, native_adreno_snap_hw_dur_max_us=0;
+volatile uint32_t native_adreno_dcvs_longest_us=0;}
 static void snapMaxU32(volatile uint32_t *slot,uint32_t value)
 {
     uint32_t cur=__atomic_load_n(slot,__ATOMIC_RELAXED);
@@ -19,6 +20,42 @@ static inline void nezhaPerfMax(unsigned slot,uint64_t value)
 #include "NativeAdrenoSubmitDiagnostic.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
+#ifdef NATIVE_ADRENO_HOST_TEST
+#include <stdio.h>
+#endif
+struct NativeAdrenoPidGpuSlot { int32_t pid; uint32_t jobs; uint64_t us; };
+static NativeAdrenoPidGpuSlot gPidGpuTop[16];
+static void notePidGpuUs(int32_t pid,uint64_t us)
+{
+    if(pid<=0 || !us)return;
+    unsigned empty=16, lowest=0;
+    for(unsigned i=0;i<16;++i) {
+        if(gPidGpuTop[i].pid==pid) { gPidGpuTop[i].jobs++; gPidGpuTop[i].us+=us; return; }
+        if(gPidGpuTop[i].pid==0 && empty==16) empty=i;
+        if(gPidGpuTop[i].us<gPidGpuTop[lowest].us) lowest=i;
+    }
+    const unsigned idx=(empty<16)?empty:lowest;
+    if(empty<16 || us>gPidGpuTop[idx].us) { gPidGpuTop[idx]={pid,1u,us}; }
+}
+extern "C" void native_adreno_drain_pid_top(char *out,size_t cap)
+{
+    if(out && cap) out[0]=0;
+    NativeAdrenoPidGpuSlot snap[16];
+    for(unsigned i=0;i<16;++i) { snap[i]=gPidGpuTop[i]; gPidGpuTop[i]={}; }
+    if(!out || cap<8) return;
+    size_t at=0;
+    for(unsigned k=0;k<3;++k) {
+        unsigned best=k;
+        for(unsigned j=k+1;j<16;++j) if(snap[j].us>snap[best].us) best=j;
+        if(best!=k) { NativeAdrenoPidGpuSlot t=snap[k]; snap[k]=snap[best]; snap[best]=t; }
+        if(snap[k].pid<=0 || snap[k].us==0) break;
+        const int n=snprintf(out+at,cap-at,"%sp%d:%llu.%llums/%u",k?" ":"",
+            snap[k].pid,(unsigned long long)(snap[k].us/1000ull),
+            (unsigned long long)((snap[k].us%1000ull)/100ull),snap[k].jobs);
+        if(n<=0 || (size_t)n>=cap-at) break;
+        at+=(size_t)n;
+    }
+}
 
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
  * and IB_SIZE in dwords (bits 0..19), exactly as the pinned adreno_pm4.xml
@@ -909,7 +946,10 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
                 const uint64_t hw_us=(end-start)*10/192;
                 __atomic_fetch_add(&native_adreno_snap_hw_dur_sum_us,hw_us,__ATOMIC_RELAXED);
                 __atomic_fetch_add(&native_adreno_snap_hw_dur_cnt,1u,__ATOMIC_RELAXED);
-                snapMaxU32(&native_adreno_snap_hw_dur_max_us,uint32_t(hw_us>UINT32_MAX?UINT32_MAX:hw_us));
+                const uint32_t hw32=uint32_t(hw_us>UINT32_MAX?UINT32_MAX:hw_us);
+                snapMaxU32(&native_adreno_snap_hw_dur_max_us,hw32);
+                snapMaxU32(&native_adreno_dcvs_longest_us,hw32);
+                notePidGpuUs(int32_t(job.owner),hw_us);
             }
         }
         if(retired_us>=job.submit_us && job.submit_us) {
@@ -1785,10 +1825,11 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     const uint32_t hung=fence<last?fence+1:fence;
     Job *guilty=(!stranded && fence<last)?find(hung):nullptr;
-    out->fence=hung;
+    out->fence=hung;out->guilty_pid=-1;out->guilty_is_ws=false;
     if(guilty) {
         NativeAdrenoVm *vm=guilty->vm?guilty->vm:vm_;
         vm->noteHang(vm!=vm_);out->guilty=vm;
+        out->guilty_pid=int32_t(guilty->owner);out->guilty_is_ws=guilty->is_ws;
     }
     /* A hang inside a second-ring job is blamed on the second ring: it is given up (reason 4), the replay and everything after run on the first. */
     if(guilty && guilty->ring==1)markPreemptDead(4);

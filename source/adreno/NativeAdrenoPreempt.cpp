@@ -131,7 +131,7 @@ IOReturn NativeAdrenoPreempt::attach(const NativeAdrenoPreemptIo *io,const Nativ
         /* Gen8: RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE lives in PIPE_BR and is programmed in hw_init.
          * Program valid SMMU_INFO IOVA (matches msm_kgsl.ko gen8_preemption_start) and clear NON_PRIV_RESTORE (0x08c7/8).
          * NEVER write 0x08c5/0x08c6 (CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_ADDR -> TZ secure-world violation). */
-        const uint64_t info0=rings_.smmu_info[loaded];
+        const uint64_t info0=io_.skip_smmu_info?0ull:rings_.smmu_info[loaded];
         if(io_.write32(io_.cookie,smmuReg(),(uint32_t)info0) || io_.write32(io_.cookie,smmuReg()+1,(uint32_t)(info0>>32)) ||
             io_.write32(io_.cookie,scratchReg(),0) || io_.write32(io_.cookie,scratchReg()+1,0) ||
             io_.barrier(io_.cookie))return kIOReturnIOError;
@@ -214,7 +214,7 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
         if(rings_.smmu_cpu[ring] && io_.cache_publish(io_.cache_cookie,rings_.smmu_cpu[ring],64))
             {stats_.faulted++;releaseKeepalive();return false;}
     }
-    const uint64_t info=rings_.smmu_info[ring],record=rings_.record[ring];
+    const uint64_t info=(io_.generation==8 && io_.skip_smmu_info)?0ull:rings_.smmu_info[ring],record=rings_.record[ring];
     event_=openEvent(ring);
     if(io_.write32(io_.cookie,smmuReg(),(uint32_t)info) ||
         io_.write32(io_.cookie,smmuReg()+1,(uint32_t)(info>>32)) ||
@@ -261,7 +261,7 @@ bool NativeAdrenoPreempt::rearm(uint32_t cntl)
     if(io_.barrier(io_.cookie))return false;
     /* Clear STOP first so writing `cntl` creates a clean 0 -> 1 rising edge in CP hardware. */
     if(io_.write32(io_.cookie,cntlReg(),0) || io_.barrier(io_.cookie))return false;
-    const uint64_t info=rings_.smmu_info[next_],record=rings_.record[next_];
+    const uint64_t info=(io_.generation==8 && io_.skip_smmu_info)?0ull:rings_.smmu_info[next_],record=rings_.record[next_];
     if(io_.write32(io_.cookie,smmuReg(),(uint32_t)info) ||
         io_.write32(io_.cookie,smmuReg()+1,(uint32_t)(info>>32)) ||
         io_.write32(io_.cookie,restoreReg(),(uint32_t)record) ||

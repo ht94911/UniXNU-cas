@@ -37,5 +37,28 @@ int main(void)
     assert(!nz27_scmi_envelope(h,h,0));
     assert(!nz27_scmi_envelope(h,h,5));
     assert(!nz27_scmi_envelope(h,h,108));
+    /* T4-K2: decoupled battery thermal ladder + hysteresis + silent-sensor hold */
+    assert(nz27_bat_stage_next(0, 4499, true, 0) == 0);
+    assert(nz27_bat_stage_next(0, 4500, true, 0) == 1);
+    assert(nz27_bat_stage_next(1, 4400, true, 0) == 1); /* hysteresis keeps 1 above 43.5 C */
+    assert(nz27_bat_stage_next(1, 4349, true, 0) == 0);
+    assert(nz27_bat_stage_next(1, 4750, true, 0) == 2);
+    assert(nz27_bat_stage_next(2, 4650, true, 0) == 2); /* hysteresis keeps 2 above 46.0 C */
+    assert(nz27_bat_stage_next(2, 4599, true, 0) == 1);
+    assert(nz27_bat_stage_next(2, 4900, true, 0) == 3);
+    assert(nz27_bat_stage_next(3, 4760, true, 0) == 3);
+    assert(nz27_bat_stage_next(3, 4749, true, 0) == 2);
+    assert(nz27_bat_stage_next(3, 0, false, 100) == 3); /* stale sensor holds stage < 60s */
+    assert(nz27_bat_stage_next(3, 0, false, 600) == 0);
+    assert(nz27_bat_th_mhz[0][3] == 1555 && nz27_bat_th_mhz[1][3] == 1747 && nz27_bat_th_mhz[2][3] == 500);
+    assert(nz27_thermal_effective_mhz(0, 0) == 0);
+    assert(nz27_thermal_effective_mhz(2112, 0) == 2112);
+    assert(nz27_thermal_effective_mhz(0, 1785) == 1785);
+    assert(nz27_thermal_effective_mhz(2112, 1555) == 1555);
+    assert(nz27_thermal_effective_mhz(1555, 2112) == 1555);
+    assert(!nz27_tsens_silent_hold(0xffffu, 0xffffu));
+    assert(nz27_tsens_silent_hold(0xffffu, 0xfffdu));
+    assert(!nz27_tsens_silent_hold(0u, 0u));
+    puts("PASS: T4-K2 decoupled battery ladder, effective MHz ceiling, and silent-sensor hold");
     puts("PASS: CPU load ratios and wrap,100000 counter cases,firmware envelope and bounded frequency ceiling");
 }

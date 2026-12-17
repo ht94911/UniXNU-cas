@@ -65,6 +65,8 @@ struct NativeAdrenoRecovery {
     uint32_t fault_status;     /* SMMU fault status captured before reset */
     uint32_t replayed;         /* submissions given to the ring again after the restart */
     NativeAdrenoVm *guilty;    /* the VM of the hung submission, null when no job held that fence */
+    int32_t guilty_pid;        /* PID of the hung submission (-1 if unknown) */
+    bool guilty_is_ws;         /* true if the hung submission belonged to the window server */
     IOReturn status;
 };
 /* Each client's queues are one range of the shared queue space: client n owns [n << 32, (n + 1) << 32). */

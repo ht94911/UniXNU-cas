@@ -53,3 +53,5 @@ zzzzzz-nezha-vtpv-kobj-map-grant.patch
 zzzzzz-nezha-19p2mhz-rt-quantum-clamp.patch
 zzzzzz-nezha-strip-dev-overhead.patch
 zzzzzz-nezha-arm64-range-tlbi.patch
+zzzzzz-nezha-arm64-fast-pri.patch
+zzzzzz-nezha-cputop.patch
