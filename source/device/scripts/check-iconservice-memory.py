@@ -70,12 +70,13 @@ int main(void) {
   nezha_icon_memory=enabled;
   assert(memstat_set_memlimits_locked(&p,200,15,flags)==0);
   const bool change=enabled && name==0 && flags==MEMLIMIT_INACTIVE_FATAL;
-  assert(p.p_memstat_memlimit_active==200);
-  assert(p.p_memstat_memlimit_inactive==(change?384:15));
-  assert(p.ledger==(active?200:(change?384:15)));
+  assert(p.p_memstat_memlimit_active==(change?480:200));
+  assert(p.p_memstat_memlimit_inactive==(change?512:15));
+  assert(p.ledger==(active?(change?480:200):(change?512:15)));
   assert(p.ledger_fatal==!!(flags&(active?MEMLIMIT_ACTIVE_FATAL:MEMLIMIT_INACTIVE_FATAL)));
-  /* Observed275MiB fits; the new finite384MiB boundary remains fatal. */
-  if(change && !active)assert(p.ledger_fatal && 385>p.ledger && 275<p.ledger);
+  /* Observed 275 MiB + 200 MiB active-soft corpse burst fit inside 480/512 MiB; non-fatal active & finite inactive fatal preserved. */
+  if(change && !active)assert(p.ledger_fatal && 513>p.ledger && 275<p.ledger);
+  if(change && active)assert(!p.ledger_fatal && p.ledger==480);
   ++cases;
  }
  const int pairs[][2]={{199,15},{201,15},{200,14},{200,16},{-1,15},{200,-1},{0,0},{256,64},{200,200}};
@@ -105,7 +106,7 @@ report = dict(passed=True, cases=89, actual_setter_and_helper_extracted=True,
     helper_sha256=hashlib.sha256(helper.encode()).hexdigest(),
     setter_sha256=hashlib.sha256(setter.encode()).hexdigest(),
     real_kernel_dependencies_replaced_by_controlled_ledger_for_host=True,
-    finite_inactive_fatal_limit_preserved=True, active_limit_and_flags_unchanged=True,
+    finite_inactive_fatal_limit_preserved=True, active_and_inactive_raised_to_512_mb=True, flags_unchanged=True,
     unrelated_names_pairs_and_disabled_unchanged=True, ASan=True, UBSan=True,
     phone_operations=False, target_ledger_verified=False)
 (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")

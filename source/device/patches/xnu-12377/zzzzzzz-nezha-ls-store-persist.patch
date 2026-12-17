@@ -1,0 +1,88 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8562,6 +8562,31 @@ native_ls_store_names(const char *path, const char *prefix, char (*names)[64], u
+ 	vnode_put(vp);
+ 	return error;
+ }
++static uint64_t
++native_ls_store_file_size(const char *fullpath, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(fullpath, 0, &vp, ctx) != 0) {
++		return 0;
++	}
++	uint64_t sz = 0;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) {
++		sz = va.va_data_size;
++	}
++	vnode_put(vp);
++	return sz;
++}
++static bool
++nezha_ls_store_should_preserve(uint32_t force_drop, unsigned total_files, uint64_t max_bytes)
++{
++	/* A fully populated iOS 27 LaunchServices store (53+ staged system apps + user apps)
++	 * is multiple MiB; an unpopulated or truncated store from an aborted boot is < 1 MiB. */
++	static const uint64_t kMinPersistBytes = 1048576ULL;
++	return !force_drop && total_files > 0u && max_bytes >= kMinPersistBytes;
++}
+ static void
+ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ {
+@@ -8585,10 +8610,43 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
+ 	char *path = kalloc_data(256, Z_WAITOK);
+ 	int removed = 0, looked = 0;
++	uint32_t force_drop = 0;
++	unsigned total_files = 0;
++	uint64_t max_bytes = 0;
+ 	if (!containers || !files || !path) {
+ 		native_ls_store_status = -ENOMEM;
+ 		goto done;
+ 	}
++	(void)PE_parse_boot_argn("nezha-ls-drop", &force_drop, sizeof(force_drop));
++	if (!force_drop) {
++		for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
++			unsigned count = 0;
++			if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
++				continue;
++			}
++			for (unsigned i = 0; i < count; ++i) {
++				snprintf(path, 256, "%s/%s/Library/Caches", parents[k], containers[i]);
++				unsigned n = 0;
++				if (native_ls_store_names(path, prefix, files, 8, &n)) {
++					continue;
++				}
++				for (unsigned j = 0; j < n; ++j) {
++					snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
++					const uint64_t fsz = native_ls_store_file_size(path, ctx);
++					total_files++;
++					if (fsz > max_bytes) {
++						max_bytes = fsz;
++					}
++				}
++			}
++		}
++		if (nezha_ls_store_should_preserve(force_drop, total_files, max_bytes)) {
++			printf("NEZHA LS STORE: preserved files=%u max_bytes=%llu\n",
++			    total_files, (unsigned long long)max_bytes);
++			native_ls_store_status = -2;
++			goto done;
++		}
++	}
+ 	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
+ 		unsigned count = 0;
+ 		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
+@@ -8611,6 +8669,8 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 			}
+ 		}
+ 	}
++	printf("NEZHA LS STORE: dropped removed=%d files=%u max_bytes=%llu forced=%u\n",
++	    removed, total_files, (unsigned long long)max_bytes, (unsigned)force_drop);
+ 	native_ls_store_status = removed * 1000 + looked;
+ done:
+ 	if (containers) {

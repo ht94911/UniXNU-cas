@@ -1,16 +1,18 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -185,5 +185,27 @@
+@@ -185,6 +185,29 @@ static bool memstat_proc_is_active_locked(proc_t);
+ 
  static int memorystatus_highwater_enabled = 1;  /* Update the cached memlimit data. */
  
 +/*
 + * The 24A446 icon service keeps its in-process native Metal device after work.
 + * Its original 15 MiB inactive allowance killed it at 114/192 MiB on nezha,
-+ * with more than 1 GiB of free pages. GPU055/056 still died around250-270MiB
-+ * at the200MiB inactive limit. Allow384MiB while idle; retain the200MiB soft
-+ * active threshold for pressure notifications. Priority, idle exit and fatality stay
-+ * with the original policy. Other processes and other limit pairs are unchanged.
++ * and its 200 MiB active soft limit still triggered EXC_RESOURCE Full Corpse
++ * stalls (~407 ms) during Settings / App Library icon bursts (T5a real log).
++ * Raise active soft limit to 480 MiB (avoiding power-of-2 default_active_limit
++ * fatal promotion) and inactive fatal limit to 512 MiB; all other processes
++ * and pairs remain unchanged.
 + */
 +static TUNABLE(bool, nezha_icon_memory, "nezha-icon-memory", false);
 +
@@ -21,7 +23,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	if (enabled && active == 200 && inactive == 15 &&
 +	    (options & (MEMLIMIT_ACTIVE_FATAL | MEMLIMIT_INACTIVE_FATAL)) == MEMLIMIT_INACTIVE_FATAL &&
 +	    strcmp(name, "iconservicesagent") == 0) {
-+		return 384;
++		return 512;
 +	}
 +	return inactive;
 +}
@@ -29,15 +31,17 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  /*
   * Cache this proc's active limit as its current limit before writing it to
   * the ledger. Returns whether the new limit should be written to the ledger.
-@@ -3235,6 +3256,13 @@
+@@ -3241,6 +3264,15 @@ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
  	int err = 0;
  	LCK_MTX_ASSERT(&proc_list_mlock, LCK_MTX_ASSERT_OWNED);
  
 +	const int32_t adjusted = nezha_icon_inactive_limit(nezha_icon_memory,
 +	    proc_best_name(p), active_limit, inactive_limit, options);
 +	if (adjusted != inactive_limit) {
-+		printf("NEZHA ICON MEMORY: pid %d active %d inactive %d->%d MB flags 0x%x\n",
-+		    proc_getpid(p), active_limit, inactive_limit, adjusted, (unsigned int)options);
++		const int32_t active_adj = 480;
++		printf("NEZHA ICON MEMORY: pid %d active %d->%d inactive %d->%d MB flags 0x%x\n",
++		    proc_getpid(p), active_limit, active_adj, inactive_limit, adjusted, (unsigned int)options);
++		active_limit = active_adj;
 +		inactive_limit = adjusted;
 +	}
  	int32_t default_active_limit = memorystatus_get_default_task_active_limit(p);

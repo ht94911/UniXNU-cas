@@ -1332,7 +1332,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             const bool req_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest ||
                                    method==NativeAdrenoMethodSubmitManifestFlex);
             if(req_submit && connection->live_ && !connection->kernel_ && g.clock.now_us &&
-               strcmp(connection->name_,"backboardd")!=0 && strcmp(connection->name_,"WindowServer")!=0) {
+               strcmp(connection->name_,"backboardd")!=0 && strcmp(connection->name_,"WindowServer")!=0 &&
+               strcmp(connection->name_,"iconservicesagent")!=0 && strcmp(connection->name_,"SpringBoard")!=0) {
                 static int fairMsCfg=-1;
                 if(fairMsCfg<0) {
                     unsigned v=16u;
