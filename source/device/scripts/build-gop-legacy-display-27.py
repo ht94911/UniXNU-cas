@@ -274,7 +274,8 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
     uint64_t asyncCpuStride=0, asyncCpuAlloc=0, asyncCpuLength=0, asyncCpuDstRow=0;
     uint32_t asyncCpuW=0, asyncCpuH=0, asyncCpuTargetSub=0;
     const OriginalLegacySwapRequest *asyncCpuReq=nullptr;
-    bool asyncCpuRetired=false;
+    bool asyncCpuRetired=false, dpuMapsDropped=false;
+    uint32_t dpuFenceTimeouts=0;
     void dropCpuMaps() {
         for(auto &e: cpuMaps) { OSSafeReleaseNULL(e.map); OSSafeReleaseNULL(e.mem); e.used=0; }
     }
@@ -324,7 +325,8 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
         cpuMaps[best]={mem,m,++cpuMapTick};
         return m;
     }
-    void finishAsyncCpuSwap(int status) {
+    void finishAsyncCpuSwap(int status, bool directHit=false) {
+        if(directHit && !dpuMapsDropped) { dpuMapsDropped=true; dropCpuMaps(); }
         const OriginalLegacySwapRequest *req=asyncCpuReq;
         if(!req) return;
         asyncCpuReq=nullptr;
@@ -373,7 +375,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                 logRet=gpuRet;
                 if(ok && targetSub!=0u && (int32_t)(targetSub-gpuRet)>0) {
                     uint64_t waitLimit=0u, stepTick=0u;
-                    nanoseconds_to_absolutetime(16000000ULL,&waitLimit);
+                    nanoseconds_to_absolutetime(250000000ULL,&waitLimit);
                     nanoseconds_to_absolutetime(1000000ULL,&stepTick);
                     const uint64_t hardDeadline=tFence0+waitLimit;
                     // Short 150us fast poll for already-finishing frames, then 0%-CPU GPU-IRQ sleep!
@@ -404,6 +406,10 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                         if(!rok) break;
                     }
                     logRet=gpuRet;
+                    if((int32_t)(targetSub-gpuRet)>0) {
+                        const uint32_t to=++dpuFenceTimeouts;
+                        if(to<=5u) IOLog("NEZHA DPU DIRECT: fence timeout #%u sub=%u ret=%u\n", to, targetSub, gpuRet);
+                    }
                     __asm__ volatile("dsb sy" ::: "memory");
                 }
                 tFence1=mach_absolute_time();
@@ -454,15 +460,15 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                       (unsigned long long)(mNs/1000ULL), (unsigned long long)(fNs/1000ULL),
                       (unsigned long long)(cNs/1000ULL), logSub, logRet, cpuFenceWakeSeq);
             }
-            struct AsyncDoneArgs { NativeLegacyDisplay *d; int st; } dargs={this,status};
+            struct AsyncDoneArgs { NativeLegacyDisplay *d; int st; bool direct; } dargs={this,status,dpuDirectHit};
             IOWorkLoop *loop=getWorkLoop();
             auto doneAct=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
                 auto *a=static_cast<AsyncDoneArgs *>(a0);
-                a->d->finishAsyncCpuSwap(a->st);
+                a->d->finishAsyncCpuSwap(a->st, a->direct);
                 return kIOReturnSuccess;
             };
             if(loop) loop->runAction(doneAct,this,&dargs);
-            else finishAsyncCpuSwap(status);
+            else finishAsyncCpuSwap(status, dpuDirectHit);
         }
     }
     bool ensureCpuCopyWorker() {
@@ -512,7 +518,8 @@ require(copy_anchor in text, 'NativeLegacyDisplay.cpp CPU copy anchor')
 fence_and_map = """        {
             static int asyncCpuCfg=-1;
             if(asyncCpuCfg<0){unsigned v=1;PE_parse_boot_argn("sheng-fb-async-cpu",&v,sizeof v);asyncCpuCfg=(v!=0)?1:0;}
-            if(asyncCpuCfg && scanBudget==0u && ensureCpuCopyWorker()) {
+            const bool wantDirect=nezha_dpu_direct_want(width,height,sourceStride);
+            if(asyncCpuCfg && (wantDirect || scanBudget==0u) && ensureCpuCopyWorker()) {
                 if(!native_legacy_prepare_scanout()) {
                     native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
                 }
@@ -526,7 +533,9 @@ fence_and_map = """        {
                 asyncCpuLength=length;
                 asyncCpuRetired=false;
                 unsigned early=1;PE_parse_boot_argn("sheng-early-retire",&early,sizeof(early));
-                if(early==1 && retireSwap(request,true)) {
+                /* T4-fix1: Under zero-copy DPU direct scanout, never early-retire before ddFlushWait()
+                 * confirms hardware switched away from the previous buffer (prevents 3-buffer overwrite flicker). */
+                if(!wantDirect && early==1 && retireSwap(request,true)) {
                     asyncCpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
                 }
                 memory->retain();
@@ -554,7 +563,7 @@ fence_and_map = """        {
             logSub = gpuSub; logRet = gpuRet;
             if (ok && gpuSub != 0u && (int32_t)(gpuSub - gpuRet) > 0) {
                 uint64_t waitLimit = 0u, fastSpinLimit = 0u;
-                nanoseconds_to_absolutetime(16000000ULL, &waitLimit);
+                nanoseconds_to_absolutetime(100000000ULL, &waitLimit);
                 nanoseconds_to_absolutetime(2000000ULL, &fastSpinLimit);
                 while ((int32_t)(gpuSub - gpuRet) > 0) {
                     uint64_t elapsed = mach_absolute_time() - tFence0;

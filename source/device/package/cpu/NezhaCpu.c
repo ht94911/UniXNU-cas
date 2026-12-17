@@ -582,19 +582,19 @@ static uint32_t cpu_tcap[2] = { ~0u, ~0u };
  * both CPU domains and the GPU (MHz below; the last row is the hard cap). The thermal round runs every 96 ms, so a cap is in force
  * within about 0.1 s. The pandora 0213 limits (105/114/118 C per core, 95 C GPU) stay as the last line. */
 #define TH_STAGES 6
-/* highhz001: Decoupled SM8850 CPU & GPU thermal tables (3nm Oryon + A840).
- * CPU soft 88 C / hard 96 C (domain sensors 0..15 only); GPU soft 82 C / hard 90 C (sensors 16..27 only).
+/* T4-fix1: Decoupled SM8850 CPU & GPU thermal tables (3nm Oryon + A840).
+ * CPU soft 88 C / hard 96 C (domain sensors 0..15 only); GPU soft 88 C / hard 95 C with 2 C hyst (sensors 16..27 only).
  * Battery safety ladder (45.0 / 47.5 / 49.0 C) and hard die cutoffs (105/114/118 C CPU, 95 C GPU) remain active on both domains. */
 static const uint32_t th_mhz[3][TH_STAGES] = {
 	{ 0, 3187, 2899, 2611, 2361, 2112 },   /* domain 0, cpus 0-5 */
 	{ 0, 3840, 3398, 3033, 2745, 2438 },   /* domain 1, cpus 6-7 */
-	{ 0, 902, 826, 726, 646, 578 },        /* GPU */
+	{ 0, 1050, 902, 826, 726, 646 },       /* GPU (exact A840 OPPs; battery ladder enforces 646/578/500 at >=45 C) */
 };
 extern volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
 extern volatile uint64_t nezha_power_battery_updated_ms __attribute__((weak_import));
 static uint32_t th_stage, th_gpu_stage, th_soc_stage, th_gpu_soc_stage, th_bat_stage;
 static uint32_t th_hot_rounds, th_cool_rounds, th_gpu_hot_rounds, th_gpu_cool_rounds, th_steps;
-static uint32_t th_soft = 880, th_hard = 960, th_gpu_soft = 820, th_gpu_hard = 900;
+static uint32_t th_soft = 880, th_hard = 960, th_gpu_soft = 880, th_gpu_hard = 950;
 static bool th_bat_enabled = true;
 static int32_t th_bat_last_centi_c = INT32_MIN;
 static uint32_t th_bat_stale_rounds;
@@ -814,7 +814,7 @@ cpu_thermal(void)
 			if (th_gpu_hot_rounds >= 6) {
 				th_gpu_hot_rounds = 1;
 			}
-		} else if (!gpu_silent_hold && gpu_tmax != INT32_MIN && gpu_tmax < (int32_t)th_gpu_soft - 40) {
+		} else if (!gpu_silent_hold && gpu_tmax != INT32_MIN && gpu_tmax < (int32_t)th_gpu_soft - 20) {
 			th_gpu_hot_rounds = 0;
 			if (g_soc_stage && ++th_gpu_cool_rounds >= 5) {
 				th_gpu_cool_rounds = 0;
@@ -1132,6 +1132,7 @@ cpu_loop(void)
 	uint64_t win_khz[2] = { 0, 0 }, win_gmhz = 0;
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-ms", &boost_ms, sizeof(boost_ms));
 	(void)PE_parse_boot_argn("nezha-cpufreq-frame-ms", &frame_ms, sizeof(frame_ms));
+	(void)PE_parse_boot_argn("ncfm", &frame_ms, sizeof(frame_ms));
 	(void)PE_parse_boot_argn("nezha-cpufreq-frame-pct", &frame_pct, sizeof(frame_pct));
 	if (frame_pct > 100) {
 		frame_pct = 100;
