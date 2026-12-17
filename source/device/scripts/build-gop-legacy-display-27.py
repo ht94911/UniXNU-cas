@@ -220,6 +220,25 @@ text = text.replace(
     'unsigned locked=1;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));',
     1,
 )
+# T7-K1: Phase-lock NativeLegacyDisplay::armVsync() and vsyncTick() to SM8850 DPU INTF1 hardware scanline PLL.
+arm_vsync_anchor = '        vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;'
+require(arm_vsync_anchor in text, 'NativeLegacyDisplay.cpp armVsync anchor')
+text = text.replace(
+    arm_vsync_anchor,
+    '        vsyncArmed=true;{const uint64_t now=mach_absolute_time();uint64_t hwNext=0,hwPer=0;'
+    'if(nezha_dpu_direct_next_vsync(now,0,&hwNext,&hwPer)){vsyncNext=hwNext;if(hwPer)vsyncInterval=hwPer;}'
+    'else vsyncNext=now+vsyncInterval;}',
+    1,
+)
+tick_vsync_anchor = '        vsyncNext+=vsyncInterval;\n        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}'
+require(tick_vsync_anchor in text, 'NativeLegacyDisplay.cpp vsyncTick anchor')
+text = text.replace(
+    tick_vsync_anchor,
+    '        {uint64_t hwNext=0,hwPer=0;'
+    'if(nezha_dpu_direct_next_vsync(now,vsyncNext,&hwNext,&hwPer)){vsyncNext=hwNext;if(hwPer)vsyncInterval=hwPer;}'
+    'else{vsyncNext+=vsyncInterval;if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}}}',
+    1,
+)
 decl_anchor = 'extern "C" bool native_legacy_gpu_offer('
 require(decl_anchor in text, 'NativeLegacyDisplay.cpp gpu_offer decl')
 text = text.replace(
@@ -235,6 +254,7 @@ text = text.replace(
     'extern "C" uint32_t nezha_dpu_direct_remaps(void);\n'
     'extern "C" void nezha_dpu_direct_begin_flip(void);\n'
     'extern "C" void nezha_dpu_direct_end_flip(void);\n'
+    'extern "C" bool nezha_dpu_direct_next_vsync(uint64_t now,uint64_t prev_vsync,uint64_t *next_out,uint64_t *period_out);\n'
     'extern "C" IOReturn native_legacy_surface_inc_use(OSObject *surface);\n'
     'extern "C" void native_legacy_surface_dec_use(OSObject *surface);\n' + decl_anchor,
     1,
@@ -559,7 +579,7 @@ fence_and_map = """        {
                 asyncCpuRetired=false;
                 static int dpuTripleCfg=-1, dpuPinUseCfg=-1;
                 if(dpuTripleCfg<0){unsigned v=1u;PE_parse_boot_argn("nezha-dpu-triple",&v,sizeof v);dpuTripleCfg=(v!=0u)?1:0;}
-                if(dpuPinUseCfg<0){unsigned v=1u;PE_parse_boot_argn("nezha-dpu-pin-use",&v,sizeof v);dpuPinUseCfg=(v!=0u)?1:0;}
+                if(dpuPinUseCfg<0){unsigned v=0u;PE_parse_boot_argn("nezha-dpu-pin-use",&v,sizeof v);dpuPinUseCfg=(v!=0u)?1:0;}
                 OSObject *pinnedSurf=nullptr;
                 if(wantDirect && dpuPinUseCfg && surface) {
                     surface->retain();

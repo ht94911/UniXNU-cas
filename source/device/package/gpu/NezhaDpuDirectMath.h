@@ -19,6 +19,7 @@ enum {
     NEZHA_DD_VIG1        = 0x34000u,
     NEZHA_DD_REC         = 0x1000u,
     NEZHA_DD_CTL0        = 0x1f000u,
+    NEZHA_DD_INTF1_FRAME = 0x18e0acu,
     NEZHA_DD_INTF1_LINE  = 0x18e0b0u,
     NEZHA_DD_PANEL_W     = 1200u,
     NEZHA_DD_PANEL_H     = 2608u,
@@ -65,4 +66,86 @@ static inline uint32_t nezha_dd_l3_table_for_page(uint32_t slot, uint32_t page)
 static inline uint32_t nezha_dd_l3_entry_for_page(uint32_t page)
 {
     return page & 511u;
+}
+
+/* T7-K1: Pure SM8850 DPU INTF1 hardware scanline VSYNC PLL math (host-testable, zero MMIO). */
+typedef struct NezhaDpuPll {
+    bool     locked;
+    uint32_t lines;
+    uint64_t line_ticks;
+    uint64_t period_ticks;
+    uint64_t start_ticks;
+    uint32_t frame;
+    uint64_t ref_start_ticks;
+    uint32_t ref_frame;
+} NezhaDpuPll;
+
+static inline bool nezha_dd_pll_init(NezhaDpuPll *p, uint32_t lines,
+                                     uint64_t t0, uint32_t l0,
+                                     uint64_t t1, uint32_t l1, uint32_t f1,
+                                     uint64_t t2, uint32_t l2, uint32_t f2,
+                                     uint64_t min_period_ticks, uint64_t max_period_ticks)
+{
+    if (!p || lines < 256u || l1 <= l0 || t1 <= t0 || f2 == f1) return false;
+    const uint32_t df = f2 - f1;
+    if (df == 0u || df > 64u) return false;
+    const uint64_t line_ticks = (t1 - t0) / (uint64_t)(l1 - l0);
+    if (line_ticks == 0ull) return false;
+    const uint64_t start1 = t1 - (uint64_t)l1 * line_ticks;
+    const uint64_t start2 = t2 - (uint64_t)l2 * line_ticks;
+    if (start2 <= start1) return false;
+    const uint64_t period = (start2 - start1) / (uint64_t)df;
+    if (period < min_period_ticks || period > max_period_ticks) return false;
+    /* Command-mode readout must be faster than a full refresh period. */
+    if (line_ticks * (uint64_t)lines > period) return false;
+    p->locked = true;
+    p->lines = lines;
+    p->line_ticks = line_ticks;
+    p->period_ticks = period;
+    p->start_ticks = start2;
+    p->frame = f2;
+    p->ref_start_ticks = start2;
+    p->ref_frame = f2;
+    return true;
+}
+
+static inline void nezha_dd_pll_observe(NezhaDpuPll *p, uint64_t now, uint32_t frame, uint32_t line,
+                                        uint64_t min_period_ticks, uint64_t max_period_ticks)
+{
+    if (!p || !p->locked || line < 8u || line >= p->lines) return;
+    const uint64_t start = now - (uint64_t)line * p->line_ticks;
+    p->start_ticks = start;
+    p->frame = frame;
+    const uint32_t df = frame - p->ref_frame;
+    if (df >= 240u && df < 0x80000000u && start > p->ref_start_ticks) {
+        const uint64_t cand = (start - p->ref_start_ticks) / (uint64_t)df;
+        if (cand >= min_period_ticks && cand <= max_period_ticks) {
+            p->period_ticks = cand;
+        }
+        /* Slide anchor every ~4s so long runs stay tight without overflow. */
+        if (df >= 480u) {
+            p->ref_start_ticks = start;
+            p->ref_frame = frame;
+        }
+    }
+}
+
+static inline uint64_t nezha_dd_pll_next_start(const NezhaDpuPll *p, uint64_t after)
+{
+    if (!p || !p->locked || p->period_ticks == 0ull) return 0ull;
+    if (after <= p->start_ticks) return p->start_ticks;
+    const uint64_t delta = after - p->start_ticks;
+    const uint64_t steps = (delta + p->period_ticks - 1ull) / p->period_ticks;
+    return p->start_ticks + steps * p->period_ticks;
+}
+
+static inline uint64_t nezha_dd_pll_next_vsync(const NezhaDpuPll *p, uint64_t now, uint64_t prev_vsync,
+                                               uint64_t min_lead_ticks)
+{
+    if (!p || !p->locked || p->period_ticks == 0ull) return 0ull;
+    uint64_t next = nezha_dd_pll_next_start(p, now + min_lead_ticks);
+    if (prev_vsync != 0ull && next < prev_vsync + (p->period_ticks >> 1)) {
+        next += p->period_ticks;
+    }
+    return next;
 }

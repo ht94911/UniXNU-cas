@@ -586,9 +586,9 @@ static uint32_t cpu_tcap[2] = { ~0u, ~0u };
  * CPU soft 88 C / hard 96 C (domain sensors 0..15 only); GPU soft 88 C / hard 95 C with 2 C hyst (sensors 16..27 only).
  * Battery safety ladder (45.0 / 47.5 / 49.0 C) and hard die cutoffs (105/114/118 C CPU, 95 C GPU) remain active on both domains. */
 static const uint32_t th_mhz[3][TH_STAGES] = {
-	{ 0, 3187, 2899, 2611, 2361, 2112 },   /* domain 0, cpus 0-5 */
-	{ 0, 3840, 3398, 3033, 2745, 2438 },   /* domain 1, cpus 6-7 */
-	{ 0, 1100, 1000, 902, 826, 726 },      /* GPU T6-K2 (exact A840 OPPs; battery ladder enforces 646/578/500 at >=45 C) */
+	{ 0, 3187, 2611, 2112, 1785, 1555 },   /* domain 0, cpus 0-5 (T7-K2: exact SM8850 OPPs; -39.2% Little heat into GPU while fast_pri keeps UI on Prime) */
+	{ 0, 3840, 3398, 3033, 2745, 2438 },   /* domain 1, cpus 6-7 (Prime cores kept fast for foreground UI / backboardd / SpringBoard) */
+	{ 0, 1050,  902,  826,  726,  646 },   /* GPU T7-K2 (reverted T6-K2 726MHz gpu_tcap95 regression; steady 646MHz zero collapse) */
 };
 extern volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
 extern volatile uint64_t nezha_power_battery_updated_ms __attribute__((weak_import));

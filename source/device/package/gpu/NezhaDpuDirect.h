@@ -40,6 +40,13 @@ struct NezhaDpuDirectState {
     volatile uint32_t flipInFlight;
     volatile uint32_t shownWaits;
     volatile uint32_t shownWaitTimeouts;
+    /* T7-K1: Hardware DPU INTF1 scanline VSYNC PLL + latch timing telemetry. */
+    bool pllEnabled;
+    bool pllCalibTried;
+    NezhaDpuPll pll;
+    uint64_t pllMinPeriodTicks, pllMaxPeriodTicks;
+    uint64_t latchTotalUs, latchMaxUs;
+    uint32_t latchSamples;
 };
 
 static NezhaDpuDirectState gNezhaDd;
@@ -89,22 +96,143 @@ static IOMemoryMap *ddMapMmio(uint64_t pa, uint64_t len)
     return map;
 }
 
+static inline uint64_t ddUsToTicks(uint64_t us)
+{
+    uint64_t t = 0ull;
+    nanoseconds_to_absolutetime(us * 1000ull, &t);
+    return t;
+}
+
+static void ddPllObserveLocked()
+{
+    if (!gNezhaDd.mdp || !gNezhaDd.pll.locked) return;
+    const uint32_t frame = ddRd(gNezhaDd.mdp, NEZHA_DD_INTF1_FRAME);
+    const uint32_t line = ddRd(gNezhaDd.mdp, NEZHA_DD_INTF1_LINE);
+    const uint64_t now = mach_absolute_time();
+    nezha_dd_pll_observe(&gNezhaDd.pll, now, frame, line,
+                         gNezhaDd.pllMinPeriodTicks, gNezhaDd.pllMaxPeriodTicks);
+}
+
+static void ddPllCalibrate()
+{
+    gNezhaDd.pllCalibTried = true;
+    unsigned en = 1u;
+    PE_parse_boot_argn("nezha-dpu-pll", &en, sizeof en);
+    gNezhaDd.pllEnabled = (en != 0u);
+    if (!gNezhaDd.pllEnabled || !gNezhaDd.mdp) return;
+
+    nanoseconds_to_absolutetime(1000000000ull / 135ull, &gNezhaDd.pllMinPeriodTicks);
+    nanoseconds_to_absolutetime(1000000000ull / 105ull, &gNezhaDd.pllMaxPeriodTicks);
+
+    const uint64_t deadline = mach_absolute_time() + ddUsToTicks(60000ull);
+    uint64_t t0 = 0ull, t1 = 0ull;
+    uint32_t f0 = 0u, l0 = 0u, f1 = 0u, l1 = 0u;
+    bool have0 = false, have1 = false;
+    while (mach_absolute_time() < deadline) {
+        const uint32_t f = ddRd(gNezhaDd.mdp, NEZHA_DD_INTF1_FRAME);
+        const uint32_t l = ddRd(gNezhaDd.mdp, NEZHA_DD_INTF1_LINE);
+        const uint64_t now = mach_absolute_time();
+        if (l >= 100u && l + 100u < NEZHA_DD_PANEL_H) {
+            if (!have0 || f != f0 || l < l0) {
+                t0 = now; f0 = f; l0 = l; have0 = true;
+            } else if (l >= l0 + 400u) {
+                t1 = now; f1 = f; l1 = l; have1 = true;
+                break;
+            }
+        }
+        IODelay(40u);
+    }
+    if (!have1) {
+        IOLog("NEZHA DPU PLL: skip no readout in 60ms\n");
+        return;
+    }
+    while (mach_absolute_time() < deadline) {
+        const uint32_t f = ddRd(gNezhaDd.mdp, NEZHA_DD_INTF1_FRAME);
+        const uint32_t l = ddRd(gNezhaDd.mdp, NEZHA_DD_INTF1_LINE);
+        const uint64_t now = mach_absolute_time();
+        if (f != f1 && l >= 100u && l + 100u < NEZHA_DD_PANEL_H) {
+            if (nezha_dd_pll_init(&gNezhaDd.pll, NEZHA_DD_PANEL_H,
+                                  t0, l0, t1, l1, f1, now, l, f,
+                                  gNezhaDd.pllMinPeriodTicks, gNezhaDd.pllMaxPeriodTicks)) {
+                uint64_t perNs = 0ull, readNs = 0ull;
+                absolutetime_to_nanoseconds(gNezhaDd.pll.period_ticks, &perNs);
+                absolutetime_to_nanoseconds(gNezhaDd.pll.line_ticks * (uint64_t)NEZHA_DD_PANEL_H, &readNs);
+                IOLog("NEZHA DPU PLL: locked period=%lluus readout=%lluus hz=%llu\n",
+                      (unsigned long long)(perNs / 1000ull),
+                      (unsigned long long)(readNs / 1000ull),
+                      (unsigned long long)(perNs ? (1000000000ull / perNs) : 0ull));
+            } else {
+                IOLog("NEZHA DPU PLL: skip implausible timing f=%u->%u\n", f1, f);
+            }
+            return;
+        }
+        IODelay(40u);
+    }
+    IOLog("NEZHA DPU PLL: skip no second frame in 60ms\n");
+}
+
 static bool ddFlushWait()
 {
     volatile uint8_t *ctl = gNezhaDd.mdp + NEZHA_DD_CTL0;
+    const uint64_t tStart = mach_absolute_time();
     ddWr(ctl, 0x18u, (1u << 0) | (1u << 1) | (1u << 17));
-    for (unsigned i = 0; i < 10u; ++i) {
-        if ((ddRd(ctl, 0x18u) & 3u) == 0u) { gNezhaDd.latched++; return true; }
-        IODelay(100u);
+    if ((ddRd(ctl, 0x18u) & 3u) == 0u) {
+        gNezhaDd.latched++;
+        gNezhaDd.latchSamples++;
+        return true;
     }
-    for (unsigned ms = 0; ms < 25u; ++ms) {
-        if ((ddRd(ctl, 0x18u) & 3u) == 0u) { gNezhaDd.latched++; return true; }
-        IOSleep(1);
+    IOLock *lk = __atomic_load_n(&gNezhaDd.shownLock, __ATOMIC_ACQUIRE);
+    auto recordLatch = [&]() {
+        uint64_t ns = 0ull;
+        absolutetime_to_nanoseconds(mach_absolute_time() - tStart, &ns);
+        const uint64_t us = ns / 1000ull;
+        gNezhaDd.latchTotalUs += us;
+        if (us > gNezhaDd.latchMaxUs) gNezhaDd.latchMaxUs = us;
+        gNezhaDd.latchSamples++;
+        gNezhaDd.latched++;
+    };
+    /* T7-K1: If PLL is locked and the next hardware VSYNC edge is > 350us away,
+     * sleep cleanly until 250us before the edge instead of coarse IOSleep(1) (1..1.8ms jitter). */
+    if (gNezhaDd.pllEnabled && gNezhaDd.pll.locked && lk) {
+        ddPllObserveLocked();
+        const uint64_t now = mach_absolute_time();
+        const uint64_t lead = ddUsToTicks(250ull);
+        const uint64_t edge = nezha_dd_pll_next_start(&gNezhaDd.pll, now);
+        if (edge > now + ddUsToTicks(350ull) && (edge - now) <= gNezhaDd.pll.period_ticks) {
+            const uint64_t wakeAt = edge - lead;
+            uint32_t dummy = 0u;
+            IOLockLock(lk);
+            (void)IOLockSleepDeadline(lk, &dummy, wakeAt, THREAD_UNINT);
+            IOLockUnlock(lk);
+        }
+        /* Fine 50us edge capture window (~750us) catches CTL_FLUSH clear right at hardware VSYNC. */
+        for (unsigned i = 0; i < 16u; ++i) {
+            if ((ddRd(ctl, 0x18u) & 3u) == 0u) { recordLatch(); return true; }
+            IODelay(50u);
+        }
+    } else {
+        for (unsigned i = 0; i < 10u; ++i) {
+            if ((ddRd(ctl, 0x18u) & 3u) == 0u) { recordLatch(); return true; }
+            IODelay(100u);
+        }
+    }
+    const uint64_t stepTicks = ddUsToTicks(250ull);
+    const uint64_t deadline = tStart + ddUsToTicks(25000ull);
+    while (mach_absolute_time() < deadline) {
+        if ((ddRd(ctl, 0x18u) & 3u) == 0u) { recordLatch(); return true; }
+        if (lk) {
+            uint32_t dummy = 0u;
+            IOLockLock(lk);
+            (void)IOLockSleepDeadline(lk, &dummy, mach_absolute_time() + stepTicks, THREAD_UNINT);
+            IOLockUnlock(lk);
+        } else {
+            IOSleep(1);
+        }
     }
     ddWr(ctl, 0x1cu, 1u); /* CTL_START fallback if autorefresh paused */
     gNezhaDd.kicked++;
     for (unsigned ms = 0; ms < 25u; ++ms) {
-        if ((ddRd(ctl, 0x18u) & 3u) == 0u) { gNezhaDd.latched++; return true; }
+        if ((ddRd(ctl, 0x18u) & 3u) == 0u) { recordLatch(); return true; }
         IOSleep(1);
     }
     gNezhaDd.unlatched++;
@@ -261,6 +389,7 @@ static bool ddSetup()
     if (!gNezhaDd.shownLock) {
         __atomic_store_n(&gNezhaDd.shownLock, IOLockAlloc(), __ATOMIC_RELEASE);
     }
+    ddPllCalibrate();
     gNezhaDd.ready = true;
     IOLog("NEZHA DPU DIRECT: ready bank=%u slots=%ux%uMiB fb=%#x stride=%u line=%#x\n",
           bank, NEZHA_DD_SLOTS, NEZHA_DD_SLOT_BYTES >> 20, fb32, gNezhaDd.savedStride[0],
@@ -363,6 +492,17 @@ extern "C" uint64_t nezha_dpu_direct_shown_first_pa(void)
 extern "C" uint32_t nezha_dpu_direct_flip_in_flight(void)
 {
     return __atomic_load_n(&gNezhaDd.flipInFlight, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool nezha_dpu_direct_next_vsync(uint64_t now, uint64_t prev_vsync, uint64_t *next_out, uint64_t *period_out)
+{
+    if (!next_out || !gNezhaDd.ready || !gNezhaDd.pllEnabled || !gNezhaDd.pll.locked) return false;
+    ddPllObserveLocked();
+    const uint64_t next = nezha_dd_pll_next_vsync(&gNezhaDd.pll, now, prev_vsync, ddUsToTicks(500ull));
+    if (next == 0ull) return false;
+    *next_out = next;
+    if (period_out) *period_out = gNezhaDd.pll.period_ticks;
+    return true;
 }
 
 extern "C" uint32_t nezha_dpu_direct_shown_waits(void)
@@ -505,9 +645,17 @@ extern "C" bool nezha_dpu_direct_show(IOMemoryDescriptor *mem, uint32_t width, u
     gNezhaDd.showing = true;
     gNezhaDd.shown++;
     if (gNezhaDd.shown == 1u || gNezhaDd.shown == 10u || gNezhaDd.shown == 50u || (gNezhaDd.shown % 1000u) == 0u) {
-        IOLog("NEZHA DPU DIRECT: #%u iova=%#x stride=%u latch=%u kick=%u unl=%u remaps=%u fsr=%#x\n",
-              gNezhaDd.shown, (uint32_t)iova, (uint32_t)stride, gNezhaDd.latched, gNezhaDd.kicked,
-              gNezhaDd.unlatched, gNezhaDd.remaps, fsr);
+        uint64_t perNs = 0ull;
+        if (gNezhaDd.pll.locked) absolutetime_to_nanoseconds(gNezhaDd.pll.period_ticks, &perNs);
+        const uint32_t lAvg = gNezhaDd.latchSamples ? (uint32_t)(gNezhaDd.latchTotalUs / gNezhaDd.latchSamples) : 0u;
+        const uint32_t lMax = (uint32_t)gNezhaDd.latchMaxUs;
+        gNezhaDd.latchTotalUs = 0ull;
+        gNezhaDd.latchMaxUs = 0ull;
+        gNezhaDd.latchSamples = 0u;
+        IOLog("NEZHA DPU DIRECT: #%u iova=%#x latch=%u kick=%u unl=%u remaps=%u fsr=%#x pll=%u per=%u lw=%u/%u\n",
+              gNezhaDd.shown, (uint32_t)iova, gNezhaDd.latched, gNezhaDd.kicked,
+              gNezhaDd.unlatched, gNezhaDd.remaps, fsr,
+              gNezhaDd.pll.locked ? 1u : 0u, (uint32_t)(perNs / 1000ull), lAvg, lMax);
     }
     return true;
 }
