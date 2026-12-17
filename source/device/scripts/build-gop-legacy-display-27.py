@@ -408,7 +408,7 @@ cache_members = """    struct CpuMapSlot { IOMemoryDescriptor *mem; IOMemoryMap 
                     logRet=gpuRet;
                     if((int32_t)(targetSub-gpuRet)>0) {
                         const uint32_t to=++dpuFenceTimeouts;
-                        if(to<=5u) IOLog("NEZHA DPU DIRECT: fence timeout #%u sub=%u ret=%u\n", to, targetSub, gpuRet);
+                        if(to<=5u) IOLog("NEZHA DPU DIRECT: fence timeout #%u sub=%u ret=%u\\n", to, targetSub, gpuRet);
                     }
                     __asm__ volatile("dsb sy" ::: "memory");
                 }
