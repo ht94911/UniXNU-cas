@@ -903,6 +903,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint64_t oq_offset = 0ULL;
         int32_t oq_slot_idx = -1;
         bool oq_hw_open = false;
+        bool scoped_fb_order_active = false;
+        bool cur_gras_fb_flush = false;
     };
     struct PassOqState {
         uint64_t vis_buf_va = 0ULL;
@@ -924,6 +926,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     PassOqState cur_pass_oq{};
     PassInnerState cur_pass_state{};
     bool gmem_ccu_active = false;
+    bool gmem_chain_barrier_satisfied = false;
+    static const bool sDisableGmemChain = []() {
+        const char *v = std::getenv("NATIVE_METAL_DISABLE_GMEM_CHAIN");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    static const bool sDisableScopedFbOrder = []() {
+        const char *v = std::getenv("NATIVE_METAL_DISABLE_SCOPED_FB_ORDER");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    auto peek_next_gmem_pass = [&](uint32_t from_ci, bool *saw_barrier_out) -> bool {
+        bool saw_bar = false;
+        for (uint32_t k = from_ci + 1u; k < hdr.command_count; ++k) {
+            const auto &nc = commands[k];
+            if (nc.opcode == NM_CMD_NOP) continue;
+            if (nc.opcode == NM_CMD_BARRIER) {
+                saw_bar = true;
+                continue;
+            }
+            if (nc.opcode == NM_CMD_BEGIN_PASS && nc.payload_bytes >= sizeof(NmRenderPassBeginPayload)) {
+                NmRenderPassBeginPayload nrp{};
+                std::memcpy(&nrp, batch_bytes + hdr.payload_offset + nc.payload_offset, sizeof(nrp));
+                if (nrp.render_mode == NM_RENDER_MODE_GMEM) {
+                    if (saw_barrier_out) *saw_barrier_out = saw_bar;
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
+    };
     uint64_t batch_gmem_emitted = 0ULL;
     uint64_t batch_sysmem_emitted = 0ULL;
     uint64_t batch_a740_high_tile_demoted = 0ULL;
@@ -963,6 +995,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         es = emit_gmem_pass_epilogue(writer);
         if (es != NM_EMIT_OK) return es;
         gmem_ccu_active = false;
+        gmem_chain_barrier_satisfied = false;
         return NM_EMIT_OK;
     };
     auto bind_fb_fetch_mask = [&](const NmCommandRecord &c) -> uint32_t {
@@ -1253,6 +1286,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(NM_REG(writer, GRAS_SU_DEPTH_PLANE_CNTL,  .z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
+                }
+                // T5-U2: When scoped FB-fetch ordering is active on A840, toggle GRAS_SC_CNTL
+                // single_prim_mode only around FB-fetch PSOs so normal icon/wallpaper/text draws
+                // run with NO_FLUSH instead of stalling per overlapping primitive.
+                if (pstate.scoped_fb_order_active && reads_fb != pstate.cur_gras_fb_flush) {
+                    rs = dst_writer.emit_reg32(NM_REG(dst_writer, GRAS_SC_CNTL,
+                        .single_prim_mode = reads_fb ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+                        .raster_mode = TYPE_TILED,
+                        .raster_direction = LR_TB,
+                        .sequenced_thread_distribution = DIST_SCREEN_COORD,
+                        .ccusinglecachelinesize = 2,
+                    ));
+                    if (rs != NM_EMIT_OK) return rs;
+                    pstate.cur_gras_fb_flush = reads_fb;
                 }
                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
@@ -1975,8 +2022,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
-            st = ensure_sysmem_ccu_mode();
-            if (st != NM_EMIT_OK) return st;
+            const bool keep_gmem_chain =
+                (cmd.opcode == NM_CMD_NOP || cmd.opcode == NM_CMD_BARRIER) &&
+                peek_next_gmem_pass(ci, nullptr);
+            if (!keep_gmem_chain) {
+                st = ensure_sysmem_ccu_mode();
+                if (st != NM_EMIT_OK) return st;
+            }
         }
         const auto &cmd_relocs = relocs_by_cmd[ci];
         const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : static_cast<uint32_t>(cmd_relocs.size());
@@ -2660,6 +2712,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              has_sep_stencil);
                         gmem_pstate.color_count = rp.color_count;
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                        const bool allow_scoped_fb_order =
+                            writer.is_a8xx() && !sDisableScopedFbOrder && !raster_order_feedback &&
+                            (scan_pass_fb_fetch_mask(ci, end_ci) != 0u);
+                        gmem_pstate.scoped_fb_order_active = allow_scoped_fb_order;
+                        gmem_pstate.cur_gras_fb_flush = false;
                         std::vector<NmOqSlotDesc> gmem_oq_slots = cur_pass_oq.slots;
                         if (!gmem_oq_slots.empty()) {
                             gmem_pstate.oq_vis_buf_va = cur_pass_oq.vis_buf_va;
@@ -2700,6 +2757,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             st = emit_render_pass_inner_cmd(body_scratch, j, true, gmem_pstate);
                             if (st != NM_EMIT_OK) return st;
+                        }
+                        if (gmem_pstate.scoped_fb_order_active && gmem_pstate.cur_gras_fb_flush) {
+                            st = body_scratch.emit_reg32(NM_REG(body_scratch, GRAS_SC_CNTL,
+                                .single_prim_mode = NO_FLUSH,
+                                .raster_mode = TYPE_TILED,
+                                .raster_direction = LR_TB,
+                                .sequenced_thread_distribution = DIST_SCREEN_COORD,
+                                .ccusinglecachelinesize = 2,
+                            ));
+                            if (st != NM_EMIT_OK) return st;
+                            gmem_pstate.cur_gras_fb_flush = false;
                         }
                         if (gmem_pstate.oq_hw_open && gmem_pstate.oq_slot_idx >= 0) {
                             const uint64_t close_va = limits.oq_scratch_va +
@@ -4082,8 +4150,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            const bool gmem_fb_order =
-                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
+                            const bool gmem_fb_order = allow_scoped_fb_order
+                                ? false
+                                : (raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier);
                             if (rp.has_depth_stencil) {
                                 invalidate_lrz_va(rp.depth_stencil.va);
                             }
@@ -4208,18 +4277,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
 
-                            // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
-                            // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
-                            // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
-                            st = emit_gmem_pass_epilogue(writer);
-                            if (st != NM_EMIT_OK) return st;
-                            if (gmem_has_oq) {
-                                st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
-                                                      cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
-                                                      static_cast<uint32_t>(cur_pass_oq.slots.size()));
+                            // T5-U1 (A840): Chain consecutive GMEM->GMEM passes without SYSMEM CCU
+                            // bounce or redundant WFI/L2 wipe; non-chained passes keep full epilogue.
+                            bool next_gmem_has_barrier = false;
+                            const bool chain_next_gmem =
+                                writer.is_a8xx() && !sDisableGmemChain &&
+                                !gmem_has_oq && !gmem_hoisted_signal_fence &&
+                                peek_next_gmem_pass(cur_end_ci, &next_gmem_has_barrier);
+                            if (chain_next_gmem) {
+                                st = emit_gmem_inter_pass_sync_a8xx(writer, next_gmem_has_barrier);
                                 if (st != NM_EMIT_OK) return st;
+                                gmem_ccu_active = true;
+                                gmem_chain_barrier_satisfied = next_gmem_has_barrier;
+                            } else {
+                                st = emit_gmem_pass_epilogue(writer);
+                                if (st != NM_EMIT_OK) return st;
+                                if (gmem_has_oq) {
+                                    st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
+                                                          cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
+                                                          static_cast<uint32_t>(cur_pass_oq.slots.size()));
+                                    if (st != NM_EMIT_OK) return st;
+                                }
+                                gmem_ccu_active = false;
+                                gmem_chain_barrier_satisfied = false;
                             }
-                            gmem_ccu_active = false;
                             if (gmem_hoisted_signal_fence) {
                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
                                 if (st != NM_EMIT_OK) return st;
@@ -6874,6 +6955,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_BARRIER: {
+                if (gmem_ccu_active && gmem_chain_barrier_satisfied) {
+                    gmem_chain_barrier_satisfied = false;
+                    break;
+                }
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);

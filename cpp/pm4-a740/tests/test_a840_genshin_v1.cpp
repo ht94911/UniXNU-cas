@@ -420,6 +420,260 @@ static void test_t11_1_a840_ubwc6_and_indirect_clean_only() {
     printf("[PASS] T11.1 A840 UBWC 6.0 (10 formats + GMEM/SYSMEM u= counter) & INDIRECT_READ clean-only barrier\n");
 }
 
+static uint32_t count_pkt4_reg_writes(const std::vector<uint32_t> &words, uint32_t target_reg, uint32_t *last_val = nullptr) {
+    uint32_t hits = 0u;
+    size_t i = 0u;
+    while (i < words.size()) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t cnt = hdr & 0x7Fu;
+            const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+            if (i + 1u + cnt > words.size()) break;
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                if (reg + k == target_reg) {
+                    hits++;
+                    if (last_val) *last_val = words[i + 1u + k];
+                }
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t cnt = hdr & 0x7FFFu;
+            if (i + 1u + cnt > words.size()) break;
+            i += 1u + cnt;
+        } else {
+            break;
+        }
+    }
+    return hits;
+}
+
+static uint32_t count_event_write7(const std::vector<uint32_t> &words, enum vgt_event_type ev) {
+    uint32_t hits = 0u;
+    size_t i = 0u;
+    while (i < words.size()) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 7u) {
+            const uint32_t cnt = hdr & 0x7FFFu;
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            if (i + 1u + cnt > words.size()) break;
+            if (op == CP_EVENT_WRITE7 && cnt >= 1u && (words[i + 1u] & 0xFFu) == static_cast<uint32_t>(ev)) {
+                hits++;
+            }
+            i += 1u + cnt;
+        } else if (type == 4u) {
+            const uint32_t cnt = hdr & 0x7Fu;
+            if (i + 1u + cnt > words.size()) break;
+            i += 1u + cnt;
+        } else {
+            break;
+        }
+    }
+    return hits;
+}
+
+static std::vector<uint8_t> build_multi_rp_batch(
+    const NmRenderPassBeginPayload &rp1,
+    const NmRenderPassBeginPayload &rp2,
+    bool insert_barrier,
+    bool with_fb_fetch_toggle)
+{
+    std::vector<uint8_t> payload;
+    auto push_pl = [&](const void *data, size_t sz) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(payload.size());
+        const auto *b = static_cast<const uint8_t *>(data);
+        payload.insert(payload.end(), b, b + sz);
+        return off;
+    };
+
+    std::vector<NmCommandRecord> cmds;
+    auto add_pass = [&](uint32_t pid, const NmRenderPassBeginPayload &rp, bool fb_toggle) {
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.pass_id = pid;
+        bp.inline_args[0] = pid;
+        bp.payload_offset = push_pl(&rp, sizeof(rp));
+        bp.payload_bytes = sizeof(rp);
+        cmds.push_back(bp);
+
+        if (fb_toggle) {
+            auto add_bind = [&](uint32_t fb_mask) {
+                NmRenderPipelinePayload pl{};
+                pl.vs_va = 0x60000000ULL;
+                pl.fs_va = 0x60010000ULL + (fb_mask ? 0x1000ULL : 0ULL);
+                pl.vs_instrlen = 4u;
+                pl.fs_instrlen = 4u;
+                pl.fs_flags = (fb_mask & 0xFFu) << 8u;
+                pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+                pl.color_write_mask = 0xFu;
+                pl.sample_count = 1u;
+                NmCommandRecord bc{};
+                bc.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+                bc.pass_id = pid;
+                bc.payload_offset = push_pl(&pl, sizeof(pl));
+                bc.payload_bytes = sizeof(pl);
+                cmds.push_back(bc);
+
+                NmCommandRecord dc{};
+                dc.opcode = NM_CMD_DRAW_PRIMITIVES;
+                dc.pass_id = pid;
+                dc.inline_args[0] = 3u; /* triangles */
+                dc.inline_args[1] = (uint64_t{3u} << 32u); /* vstart=0, vcount=3 */
+                dc.inline_args[2] = 1u; /* icount=1, binst=0 */
+                cmds.push_back(dc);
+            };
+            add_bind(0u);  /* normal draw: NO_FLUSH */
+            add_bind(1u);  /* liquid-glass FB-fetch draw: FLUSH_PER_OVERLAP_AND_OVERWRITE */
+            add_bind(0u);  /* normal draw again: NO_FLUSH */
+        }
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.pass_id = pid;
+        ep.inline_args[0] = pid;
+        cmds.push_back(ep);
+    };
+
+    add_pass(1u, rp1, with_fb_fetch_toggle);
+    if (insert_barrier) {
+        NmCommandRecord br{};
+        br.opcode = NM_CMD_BARRIER;
+        br.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        cmds.push_back(br);
+    }
+    add_pass(2u, rp2, false);
+
+    const uint32_t cmds_off = sizeof(NmCommandBatchHeader);
+    const uint32_t cmds_bytes = static_cast<uint32_t>(cmds.size() * sizeof(NmCommandRecord));
+    const uint32_t pay_off = cmds_off + cmds_bytes;
+
+    NmCommandBatchHeader hdr{};
+    hdr.magic = NM_COMMAND_BATCH_MAGIC;
+    hdr.abi_major = NM_COMMAND_BATCH_ABI_MAJOR;
+    hdr.abi_minor = NM_COMMAND_BATCH_ABI_MINOR;
+    hdr.header_bytes = sizeof(NmCommandBatchHeader);
+    hdr.feature_bits = 1u;
+    hdr.backend_kind = NM_BACKEND_XNU_ADRENO;
+    hdr.flags = NM_BATCH_FLAG_RELEASE_NO_SAMPLING;
+    hdr.address_space_generation = 1u;
+    hdr.batch_id = 1u;
+    hdr.command_count = static_cast<uint32_t>(cmds.size());
+    hdr.commands_offset = cmds_off;
+    hdr.commands_bytes = cmds_bytes;
+    hdr.resources_offset = pay_off;
+    hdr.relocs_offset = pay_off;
+    hdr.fences_offset = pay_off;
+    hdr.payload_offset = pay_off;
+    hdr.payload_bytes = static_cast<uint32_t>(payload.size());
+    hdr.total_bytes = pay_off + hdr.payload_bytes;
+
+    std::vector<uint8_t> out(hdr.total_bytes, 0u);
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    std::memcpy(out.data() + cmds_off, cmds.data(), cmds_bytes);
+    if (!payload.empty()) {
+        std::memcpy(out.data() + pay_off, payload.data(), payload.size());
+    }
+    const uint32_t crc = nm_command_batch_compute_checksum(out.data(), out.size());
+    std::memcpy(out.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
+    return out;
+}
+
+static void test_t5_a840_gmem_chain_and_scoped_fb_order() {
+    nm_a740_set_descriptor_chip_id(NM_ADRENO840_CHIP_ID);
+    NmRenderPassBeginPayload rp1{};
+    rp1.render_width = 512;
+    rp1.render_height = 512;
+    rp1.sample_count = 1;
+    rp1.color_count = 1;
+    rp1.render_mode = NM_RENDER_MODE_GMEM;
+    rp1.colors[0].va = 0x51000000ULL;
+    rp1.colors[0].width = 512;
+    rp1.colors[0].height = 512;
+    rp1.colors[0].stride_bytes = 512 * 4;
+    rp1.colors[0].size_bytes = 512 * 512 * 4;
+    rp1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp1.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp1.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp1.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+    NmRenderPassBeginPayload rp2 = rp1;
+    rp2.colors[0].va = 0x52000000ULL;
+
+    IbLimits lim{};
+    lim.chip_id = NM_ADRENO840_CHIP_ID;
+    lim.max_dwords_per_ib = 65536;
+    lim.max_segments = 16;
+    lim.max_bo_refs_per_ib = 256;
+    lim.max_relocs_per_ib = 1024;
+    lim.enable_gmem_ib2 = false; /* inline body so GRAS_SC_CNTL toggles appear directly in IB1 */
+    lim.emit_ib1_preamble = false;
+
+    const uint32_t ccu_reg = REG_A8XX_RB_CCU_CACHE_CNTL;
+    const uint32_t gras_sc_reg = REG_A8XX_GRAS_SC_CNTL;
+
+    // 1. T5-U1 independent consecutive GMEM passes (no barrier):
+    //    RB_CCU_CACHE_CNTL written ONLY TWICE (1 GMEM setup + 1 final SYSMEM restore, NO inter-pass bounce!)
+    //    and only 1 CACHE_INVALIDATE7 (at final epilogue, ZERO L2 wipe between independent passes!).
+    {
+        auto buf = build_multi_rp_batch(rp1, rp2, false, false);
+        SegmentedBatch out{};
+        assert(emit_command_batch(buf.data(), buf.size(), 1u, lim, out) == NM_EMIT_OK);
+        uint32_t last_ccu = 0u;
+        const uint32_t ccu_writes = count_pkt4_reg_writes(out.words, ccu_reg, &last_ccu);
+        const uint32_t inv_cnt = count_event_write7(out.words, CACHE_INVALIDATE7);
+        assert(ccu_writes == 2u);
+        assert(last_ccu == NM_A840_CCU_SYSMEM_CNTL);
+        assert(inv_cnt <= 1u);
+    }
+
+    // 2. T5-U1 dependent consecutive GMEM passes (with NM_CMD_BARRIER between them):
+    //    Still only 2 RB_CCU_CACHE_CNTL writes (NO SYSMEM bounce!) and barrier coalesced cleanly.
+    {
+        auto buf = build_multi_rp_batch(rp1, rp2, true, false);
+        SegmentedBatch out{};
+        assert(emit_command_batch(buf.data(), buf.size(), 1u, lim, out) == NM_EMIT_OK);
+        uint32_t last_ccu = 0u;
+        const uint32_t ccu_writes = count_pkt4_reg_writes(out.words, ccu_reg, &last_ccu);
+        const uint32_t inv_cnt = count_event_write7(out.words, CACHE_INVALIDATE7);
+        assert(ccu_writes == 2u);
+        assert(last_ccu == NM_A840_CCU_SYSMEM_CNTL);
+        assert(inv_cnt <= 2u);
+    }
+
+    // 3. T5-U2 scoped GRAS_SC_CNTL: preamble starts NO_FLUSH, toggles ON for FB-fetch PSO, restores NO_FLUSH for normal PSO!
+    {
+        auto buf = build_multi_rp_batch(rp1, rp2, false, true);
+        SegmentedBatch out{};
+        assert(emit_command_batch(buf.data(), buf.size(), 1u, lim, out) == NM_EMIT_OK);
+        std::vector<uint32_t> gras_vals;
+        size_t i = 0u;
+        while (i < out.words.size()) {
+            const uint32_t hdr = out.words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                const uint32_t cnt = hdr & 0x7Fu;
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0u; k < cnt && i + 1u + k < out.words.size(); ++k) {
+                    if (reg + k == gras_sc_reg) gras_vals.push_back(out.words[i + 1u + k]);
+                }
+                i += 1u + cnt;
+            } else if (type == 7u) {
+                i += 1u + (hdr & 0x7FFFu);
+            } else {
+                break;
+            }
+        }
+        // Pass 1 preamble (NO_FLUSH=0) -> FB-fetch PSO (FLUSH_PER_OVERLAP_AND_OVERWRITE=3) -> normal PSO (NO_FLUSH=0)
+        assert(gras_vals.size() >= 3u);
+        assert(((gras_vals[0] >> 3u) & 0x3u) == static_cast<uint32_t>(NO_FLUSH));
+        assert(((gras_vals[1] >> 3u) & 0x3u) == static_cast<uint32_t>(FLUSH_PER_OVERLAP_AND_OVERWRITE));
+        assert(((gras_vals[2] >> 3u) & 0x3u) == static_cast<uint32_t>(NO_FLUSH));
+    }
+
+    printf("[PASS] T5-U1/U2 A840 GMEM->GMEM chain (zero CCU bounce, L2 hot) & scoped GRAS_SC_CNTL FB-fetch toggle\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_t2_a840_compressed_descriptors();
@@ -427,6 +681,7 @@ int main() {
     test_t8_a840_lrz_regs_and_no_a6xx_regs();
     test_t7_t8_a840_gmem_1tile_and_lrz_default_off();
     test_t11_1_a840_ubwc6_and_indirect_clean_only();
+    test_t5_a840_gmem_chain_and_scoped_fb_order();
     printf("ALL A840 ASAN/UBSAN VERIFICATION TESTS PASSED!\n");
     return 0;
 }

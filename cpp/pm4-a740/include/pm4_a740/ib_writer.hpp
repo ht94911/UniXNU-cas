@@ -472,6 +472,7 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     bool disable_sample_counter = false,
                                     const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
+NmEmitStatus emit_gmem_inter_pass_sync_a8xx(IbWriter &writer, bool need_tpl1_inv);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
                                         const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,

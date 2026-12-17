@@ -2885,6 +2885,24 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
     return writer.emit_a740_barrier(true, true, true);
 }
 
+NmEmitStatus emit_gmem_inter_pass_sync_a8xx(IbWriter &writer, bool need_tpl1_inv) {
+    // T5-U1 (Adreno 840 Gen8): Transition directly from GMEM pass #k to GMEM pass #(k+1)
+    // without bouncing RB_CCU_CACHE_CNTL / VPC / 10 renderpass regs through SYSMEM or flushing
+    // unused SYSMEM CCU color/depth caches. Tile-end already emitted CCU_END_RESOLVE_GROUP + WFI.
+    if (!need_tpl1_inv) {
+        // Independent GMEM passes (no inter-pass barrier): drain resolve writes only and keep
+        // A840's 2 MiB L2 UCHE hot (no CACHE_INVALIDATE7, no second WFI).
+        NmEmitStatus st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+        return writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    }
+    // Dependent GMEM passes (next pass samples resolved output): flush resolve/blit cache
+    // (+ UCHE/image if shaders wrote them) and invalidate L2 UCHE once, coalescing with the
+    // immediately following NM_CMD_BARRIER into a single WFI.
+    writer.mark_dirty(IbWriter::NM_DIRTY_BLIT_CACHE);
+    return writer.emit_a740_barrier(true, true, true);
+}
+
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     // 1+2. Clean all dirty caches (CCU color/depth + A7XX resolve/blit + A750 CACHE_CLEAN) ->
     //      CP_WAIT_MEM_WRITES + WFI -> invalidate CCU & UCHE -> WFI, updating IbWriter barrier
