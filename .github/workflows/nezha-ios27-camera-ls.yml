@@ -1,7 +1,7 @@
-name: nezha iOS27 libNezhaCameraLS27 bindfs container guard
+name: nezha iOS27 libNezhaCameraLS27 bindfs + CoreTypes persisted-DB guard
 on:
   push:
-    branches: [codex/ios27-fix-rot-iconcache-004-ls-20261218]
+    branches: [codex/ios27-fix-rot-iconcache-005-ls-20261218]
 permissions:
   contents: read
 concurrency:

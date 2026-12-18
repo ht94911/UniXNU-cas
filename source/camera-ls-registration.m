@@ -75,6 +75,55 @@ static void store_fixture(id self,SEL selector,id completion)
 static void rebuilt_fixture(id self,SEL selector)
 {assert(self && selector==sel_registerName("sendDatabaseRebuiltNotification"));++rebuilt_calls;}
 
+
+static unsigned fixture_fsnode_deallocs;
+static unsigned fixture_fsnode_orig_fsr_calls;
+
+@interface FixtureFSNodeObj : NSObject
+@property(nonatomic,copy) NSString *pathStr;
+@end
+@implementation FixtureFSNodeObj
+- (void)dealloc { ++fixture_fsnode_deallocs; }
+- (NSString *)canonicalPathWithError:(NSError *__autoreleasing *)error
+{ (void)error; return self.pathStr; }
+- (BOOL)getVolumeIdentifier:(uint64_t *)outVol error:(NSError *__autoreleasing *)error
+{ (void)error; if (outVol) *outVol = 0x01000005ULL; return YES; }
+@end
+
+static id __attribute__((ns_returns_retained)) fixture_fsnode_orig_initWithFSR(
+    id __attribute__((ns_consumed)) self, SEL sel, const char *fsr, uint32_t flags,
+    NSError *__autoreleasing *error)
+{
+    (void)sel; (void)flags; (void)error;
+    ++fixture_fsnode_orig_fsr_calls;
+    FixtureFSNodeObj *obj = [self init];
+    obj.pathStr = fsr ? [NSString stringWithUTF8String:fsr] : nil;
+    return obj;
+}
+
+static void write_synthetic_csstore(const char *path, size_t total_size,
+                                    uint32_t magic, const char *build,
+                                    size_t alias_off, const char *alias_str,
+                                    size_t ut_off, const char *ut_str)
+{
+    uint8_t *buf = (uint8_t *)calloc(1, total_size);
+    assert(buf != NULL);
+    memcpy(buf, &magic, sizeof(magic));
+    if (build) memcpy(buf + 0x1af0, build, strlen(build) + 1);
+    if (alias_str) memcpy(buf + alias_off, alias_str, strlen(alias_str));
+    if (ut_str) memcpy(buf + ut_off, ut_str, strlen(ut_str));
+    const int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    assert(fd >= 0);
+    size_t done = 0;
+    while (done < total_size) {
+        const ssize_t w = write(fd, buf + done, total_size - done);
+        assert(w > 0);
+        done += (size_t)w;
+    }
+    close(fd);
+    free(buf);
+}
+
 static bool register_url_fixture(void *context,NSURL *url,uint32_t flags,id installation,NSError **error)
 {
     assert(!context && flags==0x02000001u && [installation isKindOfClass:[RegistrationFixture class]] && error);
@@ -239,7 +288,76 @@ int main(void)
         assert(nezha_fsnode_isEqual(objA, @selector(isEqual:), objB) == NO);
         assert(fsnode_orig_isequal_calls == 2);
         ls_present = false;
-        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases passed");
+        /* Verify CoreTypes persisted-DB preservation guard (12 cases: file validator, chunk boundary, dir scan, ARC lifecycle). */
+        NSURL *ct_root = [files.temporaryDirectory URLByAppendingPathComponent:
+            [@"nezha-ct-guard-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
+        NSURL *ct_caches = [[ct_root URLByAppendingPathComponent:@"Library" isDirectory:YES]
+            URLByAppendingPathComponent:@"Caches" isDirectory:YES];
+        assert([files createDirectoryAtURL:ct_caches withIntermediateDirectories:YES attributes:nil error:NULL]);
+        NSString *cs_valid = [ct_caches.path stringByAppendingPathComponent:@"com.apple.LaunchServices-33554481-v2.csstore"];
+        NSString *cs_small = [ct_root.path stringByAppendingPathComponent:@"small.csstore"];
+        NSString *cs_badmagic = [ct_root.path stringByAppendingPathComponent:@"badmagic.csstore"];
+        NSString *cs_wrongbuild = [ct_root.path stringByAppendingPathComponent:@"wrongbuild.csstore"];
+        NSString *cs_noalias = [ct_root.path stringByAppendingPathComponent:@"noalias.csstore"];
+        NSString *cs_nout = [ct_root.path stringByAppendingPathComponent:@"nout.csstore"];
+        NSString *cs_boundary = [ct_root.path stringByAppendingPathComponent:@"boundary.csstore"];
+        uint64_t cs_sz = 0;
+        /* Case 1: valid persisted .csstore (>= 1 MiB, magic, matching build, alias + graphic-icon UTType). */
+        write_synthetic_csstore(cs_valid.UTF8String, 1100000, 0x6c736462U, "24A446",
+                                0x7ced4, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(nezha_csstore_file_has_coretypes(cs_valid.UTF8String, "24A446", &cs_sz) && cs_sz == 1100000);
+        /* Case 2: wrong OS build must NOT skip (forces fresh CoreTypes registration after OS update). */
+        assert(!nezha_csstore_file_has_coretypes(cs_valid.UTF8String, "24A447", &cs_sz));
+        /* Case 3: file < 1 MiB rejected. */
+        write_synthetic_csstore(cs_small.UTF8String, 512 * 1024, 0x6c736462U, "24A446",
+                                0x2000, kMobileCoreTypesAlias, 0x4000, kMobileCoreTypesGraphicUTType);
+        assert(!nezha_csstore_file_has_coretypes(cs_small.UTF8String, "24A446", &cs_sz));
+        /* Case 4: bad magic rejected. */
+        write_synthetic_csstore(cs_badmagic.UTF8String, 1100000, 0xdeadbeefU, "24A446",
+                                0x7ced4, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(!nezha_csstore_file_has_coretypes(cs_badmagic.UTF8String, "24A446", &cs_sz));
+        /* Case 5: wrong build embedded in file rejected. */
+        write_synthetic_csstore(cs_wrongbuild.UTF8String, 1100000, 0x6c736462U, "24A400",
+                                0x7ced4, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(!nezha_csstore_file_has_coretypes(cs_wrongbuild.UTF8String, "24A446", &cs_sz));
+        /* Case 6: missing MobileCoreTypes alias rejected. */
+        write_synthetic_csstore(cs_noalias.UTF8String, 1100000, 0x6c736462U, "24A446",
+                                0x7ced4, NULL, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(!nezha_csstore_file_has_coretypes(cs_noalias.UTF8String, "24A446", &cs_sz));
+        /* Case 7: missing com.apple.graphic-icon.wifi UTType rejected. */
+        write_synthetic_csstore(cs_nout.UTF8String, 1100000, 0x6c736462U, "24A446",
+                                0x7ced4, kMobileCoreTypesAlias, 0x105000, NULL);
+        assert(!nezha_csstore_file_has_coretypes(cs_nout.UTF8String, "24A446", &cs_sz));
+        /* Case 8: patterns straddling the 65536-byte chunk boundary found cleanly without OOB. */
+        write_synthetic_csstore(cs_boundary.UTF8String, 1100000, 0x6c736462U, "24A446",
+                                65536 - 13, kMobileCoreTypesAlias, 131072 - 9, kMobileCoreTypesGraphicUTType);
+        assert(nezha_csstore_file_has_coretypes(cs_boundary.UTF8String, "24A446", &cs_sz));
+        /* Case 9: Boot 1 fresh DB (saw_root == false) MUST NOT skip even if csstore exists. */
+        assert(!nezha_should_skip_coretypes_clean(false, 0u, "24A446", ct_root.path.UTF8String, &cs_sz));
+        assert(!nezha_should_skip_coretypes_clean(false, 2u, "24A446", ct_root.path.UTF8String, &cs_sz));
+        /* Case 10: Boot 2 persisted DB (saw_root == true, containers >= 1, valid csstore in HOME/Library/Caches) MUST skip. */
+        assert(nezha_should_skip_coretypes_clean(true, 2u, "24A446", ct_root.path.UTF8String, &cs_sz) && cs_sz == 1100000);
+        /* Case 11: Boot 2 persisted DB with wrong build MUST NOT skip. */
+        assert(!nezha_should_skip_coretypes_clean(true, 2u, "24A999", ct_root.path.UTF8String, &cs_sz));
+        /* Case 12: ARC ns_consumed/ns_returns_retained lifecycle test on nezha_fsnode_initWithFSR (zero leak / zero double-free under ASan). */
+        original_fsnode_initWithFSR = (IMP)fixture_fsnode_orig_initWithFSR;
+        fixture_fsnode_deallocs = 0;
+        fixture_fsnode_orig_fsr_calls = 0;
+        ls_present = true;
+        ls_slide = 0;
+        @autoreleasepool {
+            id created = nezha_fsnode_initWithFSR([FixtureFSNodeObj alloc],
+                sel_registerName("initWithFileSystemRepresentation:flags:error:"),
+                kMobileCoreTypesPath, 0, nil);
+            assert(created != nil);
+            assert(fixture_fsnode_orig_fsr_calls == 1);
+            assert(fixture_fsnode_deallocs == 0);
+            created = nil;
+        }
+        assert(fixture_fsnode_deallocs == 1);
+        ls_present = false;
+        assert([files removeItemAtURL:ct_root error:NULL]);
+        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 12 coretypes guard cases passed");
     }
     return 0;
 }

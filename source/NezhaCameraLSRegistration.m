@@ -10,8 +10,12 @@
 #include <errno.h>
 #include <limits.h>
 #include <os/log.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* Original24A446 LSDatabaseBuilder is called inside
@@ -43,14 +47,17 @@
 - (id)XPCConnection;
 + (unsigned short)connectionType;
 - (BOOL)getFileSystemRepresentation:(char *)buffer error:(NSError *__autoreleasing *)error;
+- (NSString *)canonicalPathWithError:(NSError *__autoreleasing *)error;
+- (BOOL)getVolumeIdentifier:(uint64_t *)outVolumeIdentifier error:(NSError *__autoreleasing *)error;
 - (NSURL *)URL;
 @end
 
 static IMP original_seed,original_completion,original_listener_init,original_listener_accept,original_listener_resume;
 static IMP original_read_queries,original_read_store,original_rebuilt,original_fsnode_isEqual;
+static IMP original_fsnode_initWithPath,original_fsnode_initWithFSR;
 static intptr_t ls_slide;
 static bool ls_present, installed,listener_observer_installed,listener_accept_installed,listener_resume_installed;
-static bool read_observers_installed,fsnode_guard_installed;
+static bool read_observers_installed,fsnode_guard_installed,fsnode_coretypes_guard_installed;
 static unsigned registration_attempted,completion_registration_attempted;
 static id (*original_defaults)(void);
 static bool (*original_register_url)(void *,NSURL *,uint32_t,id,NSError *__autoreleasing *);
@@ -314,6 +321,324 @@ static void install_fsnode_bindfs_guard(void)
            (void *)(uintptr_t)ls_slide);
     fputs("nezha-camera-ls: FSNode bindfs container guard installed\n", stderr);
 }
+/* 24A446 CoreServices.framework (UUID 51e9d14e-5db6-374f-9908-c95386d54c0d):
+ * Inside _LSDatabaseClean (0x186eba88c), after updating existing containers in
+ * enumeration block 0x186ebe92c (-[FSNode initWithPath:flags:error:] return
+ * address 0x186ebe998), LaunchServices calls -[FSNode
+ * initWithFileSystemRepresentation:"/System/Library/CoreServices/MobileCoreTypes.bundle"
+ * flags:0 error:0] at 0x186eba9c4 (return address 0x186eba9c8), followed by
+ * `cbz x0, #0x186ebaa28` and _LSRegisterBundleNode at 0x186eba9f4.
+ *
+ * Across reboots on UniXNU iOS 27, _LSRegisterBundleNode deletes Boot 1's
+ * MobileCoreTypes.bundle (2,037 UTType units, including all 26 Settings
+ * com.apple.graphic-icon.* units) and re-allocates them at +2,359 higher unit
+ * IDs, causing iconservicesagent collectGarbage to delete all 26 Settings
+ * .isdata cache files on every boot while leaving stale store.index nodes
+ * (107x "Store Unit not found on match 1" in Preferences).
+ *
+ * Guard ONLY that exact call site (0x186eba9c8 + ls_slide), and ONLY when ALL
+ * four safety gates pass:
+ *   1. Exact return address & exact MobileCoreTypes.bundle path;
+ *   2. _LSDatabaseClean's container loop (0x186ebe998) just refreshed "/" on
+ *      this thread (proves a persisted non-empty DB was loaded; false on Boot 1
+ *      fresh DB or runtime rebuild);
+ *   3. Persisted .csstore on disk (>= 1 MiB, magic 0x6c736462) matches the
+ *      running OS build (kern.osversion);
+ *   4. That persisted .csstore already contains both the MobileCoreTypes.bundle
+ *      alias and com.apple.graphic-icon.wifi UTType.
+ * Returning nil at 0x186eba9c8 branches cleanly to 0x186ebaa28 (identical target
+ * and register state as _LSRegisterBundleNode returning 0 no-op). */
+static const uintptr_t kLSCleanContainerInitWithPathReturnOffset = 0x186ebe998ULL;
+static const uintptr_t kLSCleanCoreTypesInitWithFSRReturnOffset = 0x186eba9c8ULL;
+static const uintptr_t kFSNodeInitWithPathIMPOffset = 0x186e4a4b0ULL;
+static const uintptr_t kFSNodeInitWithFSRIMPOffset = 0x186df2370ULL;
+static const char kMobileCoreTypesPath[] = "/System/Library/CoreServices/MobileCoreTypes.bundle";
+static const char kMobileCoreTypesAlias[] = "/System/Library/CoreServices/MobileCoreTypes.bundle/";
+static const char kMobileCoreTypesGraphicUTType[] = "com.apple.graphic-icon.wifi";
+
+static _Thread_local bool tls_clean_saw_root_container;
+static _Thread_local unsigned tls_clean_container_count;
+
+typedef id __attribute__((ns_returns_retained)) (*NezhaInitPathIMP)(
+    id __attribute__((ns_consumed)), SEL, NSString *, uint32_t, NSError *__autoreleasing *);
+typedef id __attribute__((ns_returns_retained)) (*NezhaInitFSRIMP)(
+    id __attribute__((ns_consumed)), SEL, const char *, uint32_t, NSError *__autoreleasing *);
+
+static bool nezha_read_os_build(char *out, size_t out_size)
+{
+    if (!out || out_size < 4) return false;
+    out[0] = '\0';
+    size_t len = out_size;
+    if (sysctlbyname("kern.osversion", out, &len, NULL, 0) == 0 && len > 1 && out[0] != '\0') {
+        out[out_size - 1] = '\0';
+        return true;
+    }
+    NSDictionary *sv = [NSDictionary dictionaryWithContentsOfFile:
+        @"/System/Library/CoreServices/SystemVersion.plist"];
+    NSString *b = [sv isKindOfClass:[NSDictionary class]] ? sv[@"ProductBuildVersion"] : nil;
+    if ([b isKindOfClass:[NSString class]] && b.length > 0 && b.UTF8String) {
+        strlcpy(out, b.UTF8String, out_size);
+        return out[0] != '\0';
+    }
+    return false;
+}
+
+static bool nezha_csstore_file_has_coretypes(const char *path,
+                                             const char *os_build,
+                                             uint64_t *out_size)
+{
+    if (out_size) *out_size = 0;
+    if (!path || path[0] != '/' || !os_build || os_build[0] == '\0') return false;
+    const size_t build_len = strlen(os_build);
+    if (build_len == 0 || build_len > 31) return false;
+
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+
+    bool ok = false;
+    uint8_t *buf = NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) goto done;
+    if (st.st_size < (off_t)(1024 * 1024) || st.st_size > (off_t)(256 * 1024 * 1024)) goto done;
+    if (out_size) *out_size = (uint64_t)st.st_size;
+
+    uint8_t hdr[8192];
+    const ssize_t hdr_n = pread(fd, hdr, sizeof(hdr), 0);
+    if (hdr_n < 0x100) goto done;
+    uint32_t magic = 0;
+    memcpy(&magic, hdr, sizeof(magic));
+    if (magic != 0x6c736462U) goto done;
+
+    char build_z[32];
+    memcpy(build_z, os_build, build_len);
+    build_z[build_len] = '\0';
+    if (!memmem(hdr, (size_t)hdr_n, build_z, build_len + 1)) goto done;
+
+    const size_t chunk = 65536;
+    const size_t overlap = 128;
+    buf = (uint8_t *)malloc(chunk + overlap);
+    if (!buf) goto done;
+
+    const size_t alias_len = sizeof(kMobileCoreTypesAlias) - 1;
+    const size_t uttype_len = sizeof(kMobileCoreTypesGraphicUTType) - 1;
+    bool found_alias = false;
+    bool found_uttype = false;
+    size_t carry = 0;
+    off_t off = 0;
+
+    while (off < st.st_size && !(found_alias && found_uttype)) {
+        const ssize_t n = pread(fd, buf + carry, chunk, off);
+        if (n <= 0) break;
+        const size_t total = carry + (size_t)n;
+        if (!found_alias && memmem(buf, total, kMobileCoreTypesAlias, alias_len) != NULL) {
+            found_alias = true;
+        }
+        if (!found_uttype && memmem(buf, total, kMobileCoreTypesGraphicUTType, uttype_len) != NULL) {
+            found_uttype = true;
+        }
+        off += n;
+        if (total >= overlap) {
+            memmove(buf, buf + (total - overlap), overlap);
+            carry = overlap;
+        } else {
+            carry = total;
+        }
+    }
+    ok = (found_alias && found_uttype);
+
+done:
+    free(buf);
+    close(fd);
+    return ok;
+}
+
+static bool nezha_find_valid_csstore_in_caches_dir(const char *caches_dir,
+                                                   const char *os_build,
+                                                   uint64_t *out_size)
+{
+    if (out_size) *out_size = 0;
+    if (!caches_dir || caches_dir[0] != '/') return false;
+    DIR *dir = opendir(caches_dir);
+    if (!dir) return false;
+    bool found = false;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        const char *name = ent->d_name;
+        const size_t nlen = strlen(name);
+        if (nlen < 34) continue;
+        if (strncmp(name, "com.apple.LaunchServices-", 25) != 0) continue;
+        if (strcmp(name + nlen - 8, ".csstore") != 0) continue;
+        char full[PATH_MAX];
+        const int written = snprintf(full, sizeof(full), "%s/%s", caches_dir, name);
+        if (written <= 0 || (size_t)written >= sizeof(full)) continue;
+        if (nezha_csstore_file_has_coretypes(full, os_build, out_size)) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static bool nezha_find_valid_persisted_csstore(const char *os_build,
+                                               const char *home_dir,
+                                               uint64_t *out_size)
+{
+    if (out_size) *out_size = 0;
+    if (!os_build || os_build[0] == '\0') return false;
+    if (home_dir && home_dir[0] == '/') {
+        char caches[PATH_MAX];
+        const int w = snprintf(caches, sizeof(caches), "%s/Library/Caches", home_dir);
+        if (w > 0 && (size_t)w < sizeof(caches) &&
+            nezha_find_valid_csstore_in_caches_dir(caches, os_build, out_size)) {
+            return true;
+        }
+    }
+    static const char *const parents[] = {
+        "/private/var/mobile/Containers/Data/InternalDaemon",
+        "/private/var/containers/Data/InternalDaemon",
+        "/private/var/containers/Data/System"
+    };
+    for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); ++i) {
+        DIR *pdir = opendir(parents[i]);
+        if (!pdir) continue;
+        struct dirent *ent = NULL;
+        while ((ent = readdir(pdir)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            char caches[PATH_MAX];
+            const int w = snprintf(caches, sizeof(caches), "%s/%s/Library/Caches",
+                                   parents[i], ent->d_name);
+            if (w <= 0 || (size_t)w >= sizeof(caches)) continue;
+            if (nezha_find_valid_csstore_in_caches_dir(caches, os_build, out_size)) {
+                closedir(pdir);
+                return true;
+            }
+        }
+        closedir(pdir);
+    }
+    return false;
+}
+
+static id __attribute__((ns_returns_retained)) nezha_fsnode_initWithPath(
+    id __attribute__((ns_consumed)) self, SEL selector,
+    NSString *path, uint32_t flags, NSError *__autoreleasing *error)
+{
+    if (ls_present) {
+        const uintptr_t lr = (uintptr_t)ptrauth_strip(
+            __builtin_return_address(0), ptrauth_key_return_address);
+        const uintptr_t expected = (uintptr_t)(kLSCleanContainerInitWithPathReturnOffset + (uintptr_t)ls_slide);
+        if (lr == expected) {
+            tls_clean_container_count += 1u;
+            if ([path isKindOfClass:[NSString class]] && [path isEqualToString:@"/"]) {
+                tls_clean_saw_root_container = true;
+            }
+        }
+    }
+    return ((NezhaInitPathIMP)original_fsnode_initWithPath)(self, selector, path, flags, error);
+}
+
+static bool nezha_should_skip_coretypes_clean(bool saw_root,
+                                              unsigned container_count,
+                                              const char *os_build,
+                                              const char *home_dir,
+                                              uint64_t *out_csstore_size)
+{
+    if (out_csstore_size) *out_csstore_size = 0;
+    if (!saw_root || container_count == 0u) return false;
+    return nezha_find_valid_persisted_csstore(os_build, home_dir, out_csstore_size);
+}
+
+static id __attribute__((ns_returns_retained)) nezha_fsnode_initWithFSR(
+    id __attribute__((ns_consumed)) self, SEL selector,
+    const char *fsr, uint32_t flags, NSError *__autoreleasing *error)
+{
+    const uintptr_t lr = ls_present
+        ? (uintptr_t)ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address)
+        : 0u;
+    id node = ((NezhaInitFSRIMP)original_fsnode_initWithFSR)(self, selector, fsr, flags, error);
+    if (!ls_present || !fsr) return node;
+    const uintptr_t expected = (uintptr_t)(kLSCleanCoreTypesInitWithFSRReturnOffset + (uintptr_t)ls_slide);
+    if (lr != expected || strcmp(fsr, kMobileCoreTypesPath) != 0) return node;
+
+    const bool saw_root = tls_clean_saw_root_container;
+    const unsigned cont_cnt = tls_clean_container_count;
+    tls_clean_saw_root_container = false;
+    tls_clean_container_count = 0u;
+
+    uint64_t vol_id = 0;
+    BOOL vol_ok = NO;
+    NSString *canon = nil;
+    if (node) {
+        if ([node respondsToSelector:@selector(getVolumeIdentifier:error:)]) {
+            vol_ok = [node getVolumeIdentifier:&vol_id error:nil];
+        }
+        if ([node respondsToSelector:@selector(canonicalPathWithError:)]) {
+            canon = [node canonicalPathWithError:nil];
+        }
+    }
+
+    char os_build[32];
+    const bool got_build = nezha_read_os_build(os_build, sizeof(os_build));
+    const char *home_env = getenv("HOME");
+    NSString *ns_home = (!home_env || home_env[0] != '/') ? NSHomeDirectory() : nil;
+    const char *home_dir = (home_env && home_env[0] == '/')
+        ? home_env : (ns_home ? ns_home.UTF8String : NULL);
+    uint64_t csstore_sz = 0;
+    const bool skip = got_build && nezha_should_skip_coretypes_clean(
+        saw_root, cont_cnt, os_build, home_dir, &csstore_sz);
+
+    const char *canon_str = (canon && canon.UTF8String) ? canon.UTF8String : "<nil>";
+    os_log(OS_LOG_DEFAULT,
+           "nezha-camera-ls: coretypes-clean saw_root=%u containers=%u vol_ok=%u vol=0x%llx canon=%{public}s build=%{public}s csstore_sz=%llu skip=%u",
+           (unsigned)saw_root, cont_cnt, (unsigned)vol_ok, (unsigned long long)vol_id,
+           canon_str, got_build ? os_build : "<none>",
+           (unsigned long long)csstore_sz, (unsigned)skip);
+    fprintf(stderr,
+            "nezha-camera-ls: coretypes-clean saw_root=%u containers=%u vol_ok=%u vol=0x%llx canon=%s build=%s csstore_sz=%llu skip=%u\n",
+            (unsigned)saw_root, cont_cnt, (unsigned)vol_ok, (unsigned long long)vol_id,
+            canon_str, got_build ? os_build : "<none>",
+            (unsigned long long)csstore_sz, (unsigned)skip);
+
+    if (skip) return nil;
+    return node;
+}
+
+static void install_fsnode_coretypes_guard(void)
+{
+    if (!ls_present || fsnode_coretypes_guard_installed) return;
+    Class fsnode = objc_getClass("FSNode");
+    if (!fsnode) return;
+    Method m_path = class_getInstanceMethod(fsnode, sel_registerName("initWithPath:flags:error:"));
+    Method m_fsr = class_getInstanceMethod(fsnode, sel_registerName("initWithFileSystemRepresentation:flags:error:"));
+    if (!m_path || !m_fsr) return;
+    IMP imp_path = method_getImplementation(m_path);
+    IMP imp_fsr = method_getImplementation(m_fsr);
+    const char *enc_path = method_getTypeEncoding(m_path);
+    const char *enc_fsr = method_getTypeEncoding(m_fsr);
+    if (!imp_path || !imp_fsr || !enc_path || !enc_fsr || enc_path[0] != '@' || enc_fsr[0] != '@') return;
+    if ((uintptr_t)ptrauth_strip(imp_path, ptrauth_key_function_pointer) !=
+            (uintptr_t)(kFSNodeInitWithPathIMPOffset + (uintptr_t)ls_slide) ||
+        (uintptr_t)ptrauth_strip(imp_fsr, ptrauth_key_function_pointer) !=
+            (uintptr_t)(kFSNodeInitWithFSRIMPOffset + (uintptr_t)ls_slide)) return;
+    unsigned int mcount = 0;
+    Method *mlist = class_copyMethodList(fsnode, &mcount);
+    bool own_path = false, own_fsr = false;
+    for (unsigned int i = 0; i < mcount; ++i) {
+        if (mlist[i] == m_path) own_path = true;
+        if (mlist[i] == m_fsr) own_fsr = true;
+    }
+    free(mlist);
+    if (!own_path || !own_fsr) return;
+    original_fsnode_initWithPath = imp_path;
+    original_fsnode_initWithFSR = imp_fsr;
+    method_setImplementation(m_path, (IMP)nezha_fsnode_initWithPath);
+    method_setImplementation(m_fsr, (IMP)nezha_fsnode_initWithFSR);
+    fsnode_coretypes_guard_installed = true;
+    os_log(OS_LOG_DEFAULT, "nezha-camera-ls: FSNode CoreTypes persisted-DB guard installed (slide=%p)",
+           (void *)(uintptr_t)ls_slide);
+    fputs("nezha-camera-ls: FSNode CoreTypes persisted-DB guard installed\n", stderr);
+}
+
 
 static bool ls_service_name(NSString *name)
 {
@@ -441,11 +766,12 @@ static bool image_matches(const struct mach_header_64 *header)
 
 static void image_arrived(const struct mach_header *header,intptr_t slide)
 {
-    if (installed && listener_observer_installed && listener_accept_installed && listener_resume_installed && read_observers_installed && fsnode_guard_installed) return;
+    if (installed && listener_observer_installed && listener_accept_installed && listener_resume_installed && read_observers_installed && fsnode_guard_installed && fsnode_coretypes_guard_installed) return;
     if (image_matches((const struct mach_header_64 *)header)) { ls_present=true;ls_slide=slide; }
     if (!ls_present) return;
     install_read_observers();
     install_fsnode_bindfs_guard();
+    install_fsnode_coretypes_guard();
     /* Foundation's native listener has a serviceName and resumes its real
      * libxpc connection. Observe that boundary only inside original lsd.
      * No new listener, endpoint, privilege option or bootstrap domain. */
