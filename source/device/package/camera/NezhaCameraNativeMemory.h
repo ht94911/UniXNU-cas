@@ -60,6 +60,17 @@ bool nezha_camera_native_memory_drop(struct NezhaCameraNativeMemory *memory, uns
  * recycles the pool or drops its device references. */
 bool nezha_camera_native_memory_release(struct NezhaCameraNativeMemory **memory, bool dma_detached);
 
+/* Phase 2 zero-copy DMA ring mapping helpers.
+ * ensure_pool wires the 3 x 15 MiB write-combined DMA frame descriptors once
+ * (if not already wired) so RING_MAP_IOCTL can map them read-only into
+ * cameracaptured right after open(). unmap_ring must run on close before
+ * releasing the task mapping. index_of returns 0..2 or UINT32_MAX. */
+bool nezha_camera_native_memory_ensure_pool(unsigned physical_bits);
+bool nezha_camera_native_memory_map_ring(void *task, uint64_t out_addrs[3],
+    uint32_t *out_slot_bytes, void *out_maps[3]);
+void nezha_camera_native_memory_unmap_ring(void *maps[3]);
+unsigned nezha_camera_native_memory_index_of(const void *frame);
+
 #ifdef __cplusplus
 }
 #endif

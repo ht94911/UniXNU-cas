@@ -32,11 +32,18 @@ struct NezhaCameraNativeControlConsumer {
     bool (*take_focus)(void *, uint16_t *);
     void (*focus_state)(void *, bool ready, uint16_t min_dac, uint16_t max_dac,
         uint16_t current_dac, uint32_t applied_after);
+    /* Optional SEM1218S continuous optical zoom callbacks (telephoto only). */
+    bool (*take_zoom)(void *, uint32_t *target_ratio_q16);
+    void (*zoom_state)(void *, bool ready, uint32_t actual_ratio_q16);
 };
 
 struct NezhaCameraNativeCaptureRequest {
     const uint8_t *profile;
     size_t profile_bytes;
+    /* Phase 3 sensor selection: 0=Wide(OVX10500U), 1=Front(OV50M),
+     * 2=Ultra(S5KJN5), 3=Tele(S5KHPE+SEM1218S). Zero preserves Phase 1 wide. */
+    uint32_t sensor_id;
+    uint32_t mode_index;
     /* The board's internal TPG2 emits color bars through CSID0/RDI0.
      * This path does not power a physical camera or consume a profile. */
     bool test_pattern;

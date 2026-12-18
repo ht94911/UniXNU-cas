@@ -25,7 +25,7 @@ index 4019395..dc6e054 100644
  
  	MAC_CHECK(file_check_ioctl, cred, fg, NULL, cmd);
 +	extern bool nezha_camera_exposure_ioctl_allowed(vfs_context_t, vnode_t, u_long) __attribute__((weak_import));
-+	if (error == EPERM && cmd == 0x80184e31UL && fg &&
++	if (error == EPERM && fg &&
 +	    FILEGLOB_DTYPE(fg) == DTYPE_VNODE && nezha_camera_exposure_ioctl_allowed &&
 +	    nezha_camera_exposure_ioctl_allowed(vfs_context_current(), (vnode_t)fg_get_data(fg), cmd))
 +		return 0;
@@ -92,7 +92,14 @@ index dd66717..fee835a 100644
 +bool
 +nezha_camera_exposure_ioctl_allowed(vfs_context_t ctx, vnode_t vp, u_long cmd)
 +{
-+    return cmd == 0x80184e31UL && nezha_camera_node_reader(ctx, vp);
++    const bool valid_cmd = (cmd == 0x80184e31UL || /* exposure/focus */
++                            cmd == 0x40284e32UL || /* ring map */
++                            cmd == 0xc0804e33UL || /* ring acquire */
++                            cmd == 0x80044e34UL || /* ring release */
++                            cmd == 0x80104e35UL || /* select sensor */
++                            cmd == 0xc0104e36UL || /* optical zoom */
++                            cmd == 0x40204e37UL);  /* query caps */
++    return valid_cmd && nezha_camera_node_reader(ctx, vp);
 +}
 +
  int

@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraNativeDevice.h"
 #include "NezhaCameraNativeCapture.h"
+#include "NezhaCameraNativeMemory.h"
 #include "NezhaCameraControl.h"
+#include "NezhaCameraRingState.h"
 #include "NezhaCameraFrameExposure.h"
 #include "userland/upstream/hakios/hakios.camera.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
@@ -55,6 +58,15 @@ static bool controls_observed;
 static bool af_ready,focus_pending;
 static uint16_t af_min_dac,af_max_dac,af_current_dac,af_prev_dac,pending_focus_dac;
 static uint32_t af_applied_after;
+static struct NezhaCameraRingState ring_state;
+static void *ring_maps[NEZHA_CAMERA_RING_SLOTS];
+static uint32_t selected_sensor_id=NEZHA_CAM_SENSOR_WIDE;
+static uint32_t selected_mode_index=0;
+static uint32_t available_sensor_mask=(1u<<NEZHA_CAM_SENSOR_WIDE);
+static uint32_t optical_zoom_target_q16=0x30000u; /* 3.0x */
+static uint32_t optical_zoom_actual_q16=0x30000u;
+static bool optical_zoom_pending=false;
+static bool optical_zoom_ready=false;
 extern void thread_terminate_self(void);
 extern volatile uint32_t native_source_storage_boot_state;
 extern volatile unsigned nezha27_usb_reset_owner_ready;
@@ -158,8 +170,172 @@ static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
-    if (command!=NEZHA_CAMERA_EXPOSURE_IOCTL) return ENOTTY;
     if (!data) return EINVAL;
+
+    if (command==NEZHA_CAMERA_QUERY_CAPS_IOCTL) {
+        struct nezha_camera_caps *caps=(void *)data;
+        bzero(caps,sizeof(*caps));
+        lck_mtx_lock(&camera_mutex);
+        caps->version=NEZHA_CAMERA_RING_VERSION;
+        caps->sensor_mask=available_sensor_mask;
+        caps->active_sensor=selected_sensor_id;
+        caps->feature_flags=NEZHA_CAMERA_CAP_ZERO_COPY_RING |
+            ((available_sensor_mask & ~(1u<<NEZHA_CAM_SENSOR_WIDE)) ? NEZHA_CAMERA_CAP_MULTI_SENSOR : 0u) |
+            ((available_sensor_mask & (1u<<NEZHA_CAM_SENSOR_TELE)) ? NEZHA_CAMERA_CAP_OPTICAL_ZOOM : 0u);
+        caps->zoom_min_q16=0x30000u;      /* 3.00x */
+        caps->zoom_max_q16=0x45eb8u;      /* 4.37x */
+        caps->focal_min_mm_q16=75u<<16;   /* 75mm */
+        caps->focal_max_mm_q16=100u<<16;  /* 100mm */
+        lck_mtx_unlock(&camera_mutex);
+        return 0;
+    }
+
+    if (command==NEZHA_CAMERA_SELECT_SENSOR_IOCTL) {
+        const struct nezha_camera_sensor_select *sel=(const void *)data;
+        if (sel->sensor_id>=NEZHA_CAM_SENSOR_COUNT) return EINVAL;
+        lck_mtx_lock(&camera_mutex);
+        int error=0;
+        if (!(available_sensor_mask & (1u<<sel->sensor_id))) {
+            error=ENODEV;
+        } else {
+            selected_sensor_id=sel->sensor_id;
+            selected_mode_index=sel->mode_index;
+            request.sensor_id=sel->sensor_id;
+            request.mode_index=sel->mode_index;
+        }
+        lck_mtx_unlock(&camera_mutex);
+        return error;
+    }
+
+    if (command==NEZHA_CAMERA_ZOOM_IOCTL) {
+        struct nezha_camera_zoom_cmd *zc=(void *)data;
+        uint32_t req_q16=zc->target_ratio_q16;
+        if (req_q16<0x30000u) req_q16=0x30000u;
+        if (req_q16>0x45eb8u) req_q16=0x45eb8u;
+        lck_mtx_lock(&camera_mutex);
+        int error=0;
+        if (!opened || !worker_active) {
+            error=ENXIO;
+        } else if (selected_sensor_id!=NEZHA_CAM_SENSOR_TELE) {
+            error=ENODEV;
+        } else {
+            if (!(zc->flags & NEZHA_CAMERA_ZOOM_FLAG_QUERY)) {
+                optical_zoom_target_q16=req_q16;
+                optical_zoom_pending=true;
+            }
+            const uint32_t cur=optical_zoom_ready ? optical_zoom_actual_q16 : optical_zoom_target_q16;
+            zc->actual_ratio_q16=cur;
+            /* Map 3.00x..4.37x (0x30000..0x45eb8) linearly to 75..100mm Q16.16 */
+            const uint64_t span=(uint64_t)(cur-0x30000u);
+            zc->focal_mm_q16=(75u<<16)+(uint32_t)((span*(25u<<16))/(0x45eb8u-0x30000u));
+            zc->flags=optical_zoom_ready && !optical_zoom_pending ? NEZHA_CAMERA_ZOOM_FLAG_SETTLED : 0u;
+        }
+        lck_mtx_unlock(&camera_mutex);
+        return error;
+    }
+
+    if (command==NEZHA_CAMERA_RING_MAP_IOCTL) {
+        struct nezha_camera_ring_map *rm=(void *)data;
+        bzero(rm,sizeof(*rm));
+        lck_mtx_lock(&camera_mutex);
+        if (!opened || failure) {
+            const int err=failure ? failure : ENXIO;
+            lck_mtx_unlock(&camera_mutex);
+            return err;
+        }
+        if (ring_state.mapped) {
+            lck_mtx_unlock(&camera_mutex);
+            return EBUSY;
+        }
+        lck_mtx_unlock(&camera_mutex);
+
+        /* Ensure the 3 x 15 MiB write-combined DMA pool is wired before mapping. */
+        if (!nezha_camera_native_memory_ensure_pool(36u)) return ENOMEM;
+        uint64_t addrs[NEZHA_CAMERA_RING_SLOTS]={0};
+        uint32_t slot_bytes=0;
+        void *maps[NEZHA_CAMERA_RING_SLOTS]={NULL};
+        if (!nezha_camera_native_memory_map_ring(current_task(),addrs,&slot_bytes,maps)) return ENOMEM;
+
+        lck_mtx_lock(&camera_mutex);
+        if (!opened || failure || ring_state.mapped) {
+            lck_mtx_unlock(&camera_mutex);
+            nezha_camera_native_memory_unmap_ring(maps);
+            return EBUSY;
+        }
+        for (unsigned i=0;i<NEZHA_CAMERA_RING_SLOTS;++i) ring_maps[i]=maps[i];
+        nezha_camera_ring_set_mapped(&ring_state,true);
+        last_read=mach_absolute_time();
+        lck_mtx_unlock(&camera_mutex);
+
+        rm->version=NEZHA_CAMERA_RING_VERSION;
+        rm->slot_count=NEZHA_CAMERA_RING_SLOTS;
+        rm->slot_bytes=slot_bytes;
+        rm->flags=0;
+        for (unsigned i=0;i<NEZHA_CAMERA_RING_SLOTS;++i) rm->slot_addr[i]=addrs[i];
+        printf("NEZHA CAMERA: zero-copy ring mapped slots=%u bytes=%u\n",rm->slot_count,rm->slot_bytes);
+        return 0;
+    }
+
+    if (command==NEZHA_CAMERA_RING_ACQUIRE_IOCTL) {
+        struct nezha_camera_ring_frame *rf=(void *)data;
+        uint32_t timeout_ms=rf->timeout_ms;
+        if (timeout_ms>5000u) timeout_ms=5000u;
+        const uint64_t start=mach_absolute_time();
+        lck_mtx_lock(&camera_mutex);
+        last_read=start;
+        if (!opened || !worker_active || !ring_state.mapped) {
+            const int err=failure ? failure : ENXIO;
+            lck_mtx_unlock(&camera_mutex);
+            return err;
+        }
+        if (!nezha_camera_ring_begin_wait(&ring_state)) {
+            lck_mtx_unlock(&camera_mutex);
+            return EBUSY;
+        }
+        int error=0;
+        while (!ring_state.frame_ready) {
+            if (!opened || failure || !worker_active || !ring_state.mapped) {
+                error=failure ? failure : ENXIO;
+                break;
+            }
+            if (timeout_ms==0 || elapsed_ms(start)>=timeout_ms) {
+                error=EAGAIN;
+                break;
+            }
+            struct timespec wait={0,20000000};
+            const int werr=msleep(&frame_ready,&camera_mutex,PZERO|PCATCH,"nezha-cam-ring",&wait);
+            if (werr && werr!=EWOULDBLOCK) { error=werr; break; }
+        }
+        if (!error) {
+            uint32_t slot=0;
+            struct hakios_camera_frame hdr;
+            if (!nezha_camera_ring_claim(&ring_state,&slot,&hdr)) {
+                error=EAGAIN;
+            } else {
+                rf->slot_index=slot;
+                rf->header=hdr;
+                last_read=mach_absolute_time();
+                ++completed_reads;
+            }
+        } else {
+            nezha_camera_ring_end_wait(&ring_state);
+        }
+        lck_mtx_unlock(&camera_mutex);
+        return error;
+    }
+
+    if (command==NEZHA_CAMERA_RING_RELEASE_IOCTL) {
+        const uint32_t slot=*(const uint32_t *)data;
+        lck_mtx_lock(&camera_mutex);
+        const bool ok=nezha_camera_ring_release(&ring_state,slot);
+        if (ok) last_read=mach_absolute_time();
+        lck_mtx_unlock(&camera_mutex);
+        if (!ok) return EINVAL;
+        wakeup(&ring_state);
+        return 0;
+    }
+
+    if (command!=NEZHA_CAMERA_EXPOSURE_IOCTL) return ENOTTY;
     const struct hakios_camera_command *input=(const void *)data;
     if (input->command==HAKIOS_CAMERA_FOCUS) {
         if (input->bytes || input->b || input->c || input->d || input->a>NezhaCameraAk7316MaxDac)
@@ -200,23 +376,24 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
     const uint8_t *frame,size_t bytes,uint64_t ticks,uint32_t sequence)
 {
     (void)context;
-    if (!frame || bytes!=FrameBytes || !ticks || layout->width!=4096 ||
-        layout->height!=3072 || layout->stride!=5120) return false;
+    if (!frame || !bytes || bytes>FrameBytes || !ticks || !layout ||
+        !layout->width || !layout->height || !layout->stride) return false;
+    const unsigned slot_idx=nezha_camera_native_memory_index_of(frame);
     lck_mtx_lock(&camera_mutex);
-    const bool copy=opened && !reading && read_wanted;
+    const bool use_ring=opened && ring_state.mapped && slot_idx<NEZHA_CAMERA_RING_SLOTS;
+    const bool copy=!use_ring && opened && !reading && read_wanted;
     struct hakios_camera_frame completed={0};
-    if (copy) {
-        /* Copy only for an actual pending read. Preserve an already
-         * published frame until its reader consumes it; while the ISP
-         * holds its user buffer, DMA can return frames without another
-         * 15 MiB staging overwrite. A read during this copy remains a
-         * request for this same result. Close still joins the worker. */
-        frame_ready=false;
+    if (use_ring || copy) {
         memcpy(completed.magic,HAKIOS_CAMERA_MAGIC,8);
         completed.header_bytes=sizeof(completed);
-        completed.width=4096;completed.height=3072;completed.stride=5120;
-        completed.format=1;completed.bayer=3;completed.black=64;
+        completed.width=layout->width;completed.height=layout->height;completed.stride=layout->stride;
+        completed.format=1;
+        completed.bayer=(selected_sensor_id==NEZHA_CAM_SENSOR_WIDE) ? 3u :
+                        (selected_sensor_id==NEZHA_CAM_SENSOR_FRONT) ? 2u :
+                        (selected_sensor_id==NEZHA_CAM_SENSOR_ULTRA) ? 1u : 1u;
+        completed.black=64;
         completed.sequence=sequence;completed.time=ticks;completed.focus=HAKIOS_CAMERA_NO_FOCUS;
+        completed.sensor=selected_sensor_id;
         if (af_ready) {
             const bool settled=!af_applied_after || sequence>af_applied_after+1u;
             completed.focus=settled ? af_current_dac : af_prev_dac;
@@ -234,6 +411,51 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
                 (void)nezha_camera_frame_exposure(&completed,&observed_controls,
                     controls_observed_after,sequence);
         }
+    }
+    if (use_ring) {
+        const bool offered=nezha_camera_ring_offer(&ring_state,slot_idx,&completed);
+        lck_mtx_unlock(&camera_mutex);
+        if (offered) {
+            wakeup(&frame_ready);
+            /* Hold this DMA slot out of VFE RDI0 while Metal Compute ISP reads
+             * it zero-copy. Service the other two DMA slots every 2 ms so VFE
+             * never overflows (bounded 120 ms safety cap). */
+            const uint64_t wait_start=mach_absolute_time();
+            bool complete=true;
+            for (;;) {
+                lck_mtx_lock(&camera_mutex);
+                const bool held=opened && nezha_camera_ring_slot_held(&ring_state,slot_idx);
+                if (!held) { lck_mtx_unlock(&camera_mutex); break; }
+                if (elapsed_ms(wait_start)>=120) {
+                    nezha_camera_ring_expire(&ring_state,slot_idx);
+                    lck_mtx_unlock(&camera_mutex);
+                    break;
+                }
+                struct timespec wait={0,2000000};
+                (void)msleep(&ring_state,&camera_mutex,PZERO,"nezha-cam-hold",&wait);
+                lck_mtx_unlock(&camera_mutex);
+                if (!nezha_camera_native_capture_service_copy(frame)) {
+                    complete=false;
+                    lck_mtx_lock(&camera_mutex);
+                    nezha_camera_ring_expire(&ring_state,slot_idx);
+                    lck_mtx_unlock(&camera_mutex);
+                    break;
+                }
+            }
+            if (!complete) return !continuing(NULL);
+        }
+        if (sequence==1)
+            printf("NEZHA CAMERA: zero-copy first frame sensor=%u slot=%u seq=%u bytes=%u ticks=%llu\n",
+                selected_sensor_id,slot_idx,sequence,(unsigned)bytes,(unsigned long long)ticks);
+        return true;
+    }
+    if (copy) {
+        /* Copy only for an actual pending read. Preserve an already
+         * published frame until its reader consumes it; while the ISP
+         * holds its user buffer, DMA can return frames without another
+         * 15 MiB staging overwrite. A read during this copy remains a
+         * request for this same result. Close still joins the worker. */
+        frame_ready=false;
     } else if (opened) ++staging_skipped;
     lck_mtx_unlock(&camera_mutex);
     if (copy) {
@@ -379,6 +601,8 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     controls_observed=false;controls_observed_after=0;
     af_ready=focus_pending=false;
     af_min_dac=af_max_dac=af_current_dac=af_prev_dac=pending_focus_dac=0;af_applied_after=0;
+    nezha_camera_ring_reset(&ring_state);
+    optical_zoom_pending=false;
     bzero(&result,sizeof(result));
     bzero(&header,sizeof(header));last_read=mach_absolute_time();
     lck_mtx_unlock(&camera_mutex);
@@ -398,16 +622,29 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
 static int device_close(dev_t dev,int flags,int type,struct proc *process)
 {
     (void)dev;(void)flags;(void)type;(void)process;
-    lck_mtx_lock(&camera_mutex);opened=false;frame_ready=read_wanted=false;control_pending=false;focus_pending=false;lck_mtx_unlock(&camera_mutex);
-    nezha_camera_native_capture_request_stop();wakeup(&frame_ready);
+    lck_mtx_lock(&camera_mutex);
+    opened=false;frame_ready=read_wanted=false;control_pending=false;focus_pending=false;
+    nezha_camera_ring_close(&ring_state);
+    lck_mtx_unlock(&camera_mutex);
+    nezha_camera_native_capture_request_stop();
+    wakeup(&frame_ready);
+    wakeup(&ring_state);
     const uint64_t start=mach_absolute_time();
     lck_mtx_lock(&camera_mutex);
     while (worker_active && elapsed_ms(start)<5000) {
         struct timespec wait={0,10000000};
         (void)msleep(&worker_active,&camera_mutex,PZERO,"nezha-camera-stop",&wait);
     }
+    void *maps_to_free[NEZHA_CAMERA_RING_SLOTS]={NULL};
+    for (unsigned i=0;i<NEZHA_CAMERA_RING_SLOTS;++i) {
+        maps_to_free[i]=ring_maps[i];
+        ring_maps[i]=NULL;
+    }
+    nezha_camera_ring_reset(&ring_state);
     const int error=worker_active ? EBUSY:0;
-    lck_mtx_unlock(&camera_mutex);return error;
+    lck_mtx_unlock(&camera_mutex);
+    nezha_camera_native_memory_unmap_ring(maps_to_free);
+    return error;
 }
 
 static int device_read(dev_t dev,struct uio *uio,int flags)

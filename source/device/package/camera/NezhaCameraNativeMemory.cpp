@@ -4,6 +4,7 @@
 #include "NativeAdrenoMemory.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 
 namespace {
 constexpr size_t Page = 4096;
@@ -77,12 +78,11 @@ bool nezha_camera_native_memory_prepare(NezhaCameraNativeMemory **out,
         return failed(NezhaMemoryLayout, 0, kIOReturnBadArgument);
     }
     auto *memory = &memory_storage;
-    const size_t bytes = (size_t(layout.layout.frame_bytes) + Page - 1) & ~(Page - 1);
+    const size_t bytes = MaxFrame; // Fixed 15 MiB per slot supports both 4096x3072 and 4080x3072.
     const bool reused = memory->pool_ready;
     memory_failure.reused = reused;
     if (memory->held || memory->cpu || (reused &&
-        (memory->physical_bits != physical_bits || memory->frame_bytes != bytes ||
-         memory->layout.width != width || memory->layout.height != height))) {
+        (memory->physical_bits != physical_bits || memory->frame_bytes != bytes))) {
         return failed(NezhaMemoryPool, 0, kIOReturnBusy, bytes);
     }
     memory_in_use = true;
@@ -294,4 +294,67 @@ bool nezha_camera_native_memory_release(NezhaCameraNativeMemory **out, bool dma_
     memory_in_use = false;
     *out = nullptr;
     return true;
+}
+
+bool nezha_camera_native_memory_ensure_pool(unsigned physical_bits)
+{
+    auto *memory = &memory_storage;
+    if (memory->pool_ready) return memory->physical_bits == physical_bits && memory->frame_bytes == MaxFrame;
+    if (memory_in_use) return false;
+    NezhaCameraNativeMemory *tmp = nullptr;
+    if (!nezha_camera_native_memory_prepare(&tmp, physical_bits, 4096u, 3072u)) {
+        if (tmp) (void)nezha_camera_native_memory_release(&tmp, true);
+        return false;
+    }
+    return nezha_camera_native_memory_release(&tmp, true);
+}
+
+bool nezha_camera_native_memory_map_ring(void *task, uint64_t out_addrs[3],
+    uint32_t *out_slot_bytes, void *out_maps[3])
+{
+    auto *memory = &memory_storage;
+    if (!task || !out_addrs || !out_slot_bytes || !out_maps) return false;
+    if (!memory->pool_ready || memory->frame_bytes != MaxFrame) return false;
+    for (unsigned i = 0; i < Frames; ++i) {
+        out_addrs[i] = 0;
+        out_maps[i] = nullptr;
+    }
+    for (unsigned i = 0; i < Frames; ++i) {
+        IOBufferMemoryDescriptor *desc = memory->frame[i].descriptor();
+        if (!desc) {
+            nezha_camera_native_memory_unmap_ring(out_maps);
+            return false;
+        }
+        IOMemoryMap *map = desc->createMappingInTask(static_cast<task_t>(task), 0,
+            kIOMapAnywhere | kIOMapReadOnly | kIOMapWriteCombineCache);
+        if (!map) {
+            nezha_camera_native_memory_unmap_ring(out_maps);
+            return false;
+        }
+        out_maps[i] = map;
+        out_addrs[i] = static_cast<uint64_t>(map->getAddress());
+    }
+    *out_slot_bytes = static_cast<uint32_t>(memory->frame_bytes);
+    return true;
+}
+
+void nezha_camera_native_memory_unmap_ring(void *maps[3])
+{
+    if (!maps) return;
+    for (unsigned i = 0; i < Frames; ++i) {
+        if (maps[i]) {
+            static_cast<IOMemoryMap *>(maps[i])->release();
+            maps[i] = nullptr;
+        }
+    }
+}
+
+unsigned nezha_camera_native_memory_index_of(const void *frame)
+{
+    auto *memory = &memory_storage;
+    if (!frame || !memory->pool_ready) return UINT32_MAX;
+    for (unsigned i = 0; i < Frames; ++i) {
+        if (memory->frame[i].mapping() == frame) return i;
+    }
+    return UINT32_MAX;
 }
