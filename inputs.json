@@ -1943,7 +1943,12 @@
     "source/device/package/camera/NezhaCameraSem1218s.h": "9237e74e642737c3be75e5f5b14ed492046f5adfc94aa0f522dcbce271034a2c",
     "source/device/package/camera/NezhaCameraSem1218s.c": "d7c8bb13c552df263e01e0a817662dfe4625a4933dc262d1c2213f30a5adae40",
     "source/device/package/camera/NezhaCameraSensorDesc.h": "f7a5f19e77534a8874a4aaec709dbd0248a4ac7d6e406b6c6cc7047933727dd9",
-    "source/device/package/camera/NezhaCameraSensorDesc.c": "888f295d9d3a3252e6defc447024678f5209931a4884098234b58f18551ad527"
+    "source/device/package/camera/NezhaCameraSensorDesc.c": "888f295d9d3a3252e6defc447024678f5209931a4884098234b58f18551ad527",
+    "source/device/package/camera/tests/camera_multicam_test.c": "8007453623081f4d81210564154f16fb9485a1881ef62ebb4799d3f937175f7f",
+    "source/device/package/camera/tests/camera_ring_state_test.c": "b6bf0d1cdf9f84fd5102f60ea03735661c6c334e839bef5e6c83e8717c4c39a9",
+    "source/device/package/sensors/tests/sensors_mag_baro_test.c": "86cbbe1f1ecf2d1f3e8687623be457d362a55b15afef5036af889fb5080ed5b8",
+    "source/device/package/torch27/tests/torch_core_test.c": "23a37f753b413bfc97f27ce5febdc5a79e771e6cbbb3065287ebe0a7601b49d3",
+    "source/device/scripts/pack-nezha27-multicam-profile.py": "82be170c8962249253f541432620c3dac73a8bace1aa4778318fa1ce759e5a3c"
   },
   "framework": {
     "ci_gitlink_override": {
