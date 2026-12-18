@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare openssl@3 for CMS seal
-        run: brew install openssl@3 > "$RUNNER_TEMP/setup.log" 2>&1
+        run: if [ ! -x "$(brew --prefix openssl@3 2>/dev/null)/bin/openssl" ]; then brew install openssl@3 > "$RUNNER_TEMP/setup.log" 2>&1; fi
       - name: Build, ASan/UBSan test, and sign libNezhaCameraLS27.dylib
         run: |
           set -euo pipefail

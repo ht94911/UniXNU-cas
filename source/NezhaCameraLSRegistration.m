@@ -493,7 +493,7 @@ done:
     return ok;
 }
 
-static bool nezha_csstore_file_has_coretypes(const char *path,
+__attribute__((unused)) static bool nezha_csstore_file_has_coretypes(const char *path,
                                              const char *os_build,
                                              uint64_t *out_size)
 {
@@ -639,7 +639,7 @@ static bool nezha_should_skip_coretypes_clean_detail(bool saw_root,
     return nezha_find_valid_persisted_csstore_detail(os_build, home_dir, out_csstore_size, out_reason);
 }
 
-static bool nezha_should_skip_coretypes_clean(bool saw_root,
+__attribute__((unused)) static bool nezha_should_skip_coretypes_clean(bool saw_root,
                                               unsigned container_count,
                                               const char *os_build,
                                               const char *home_dir,
