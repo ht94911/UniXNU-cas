@@ -42,7 +42,7 @@ try:
         '-framework', 'Foundation', '-o', host_ls
     ])
     host_out = run('host-ls-run', [host_ls])
-    assert b'10 bindfs container guard cases + 12 coretypes guard cases passed' in host_out
+    assert b'10 bindfs container guard cases + 15 coretypes guard cases passed' in host_out
 
     sdk = run('sdk', ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path']).decode().strip()
     library = a.out / 'libNezhaCameraLS27.dylib'
@@ -76,7 +76,7 @@ try:
         target='arm64e-apple-ios27.0',
         sdk=sdk,
         LS_library_sha256=sha(library),
-        host_cases='28+10+12',
+        host_cases='28+10+15',
         bindfs_container_guard=True,
         kLSContainerCleanupIsEqualReturnOffset='0x186f48b30',
         coretypes_clean_guard=True,

@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -383,11 +384,31 @@ static bool nezha_read_os_build(char *out, size_t out_size)
     return false;
 }
 
-static bool nezha_csstore_file_has_coretypes(const char *path,
-                                             const char *os_build,
-                                             uint64_t *out_size)
+enum {
+    kNezhaCSReasonOK = 0u,
+    kNezhaCSReasonNoFile = 1u,
+    kNezhaCSReasonBadSize = 2u,
+    kNezhaCSReasonBadMagic = 3u,
+    kNezhaCSReasonNoBuild = 4u,
+    kNezhaCSReasonNoAliasOrUTType = 5u,
+};
+
+static bool nezha_csstore_name_matches(const char *name)
+{
+    if (!name) return false;
+    const size_t nlen = strlen(name);
+    if (nlen < 34) return false;
+    if (strncmp(name, "com.apple.LaunchServices-", 25) != 0) return false;
+    return strcmp(name + nlen - 8, ".csstore") == 0;
+}
+
+static bool nezha_csstore_file_has_coretypes_detail(const char *path,
+                                                    const char *os_build,
+                                                    uint64_t *out_size,
+                                                    unsigned *out_reason)
 {
     if (out_size) *out_size = 0;
+    if (out_reason) *out_reason = kNezhaCSReasonNoFile;
     if (!path || path[0] != '/' || !os_build || os_build[0] == '\0') return false;
     const size_t build_len = strlen(os_build);
     if (build_len == 0 || build_len > 31) return false;
@@ -396,35 +417,53 @@ static bool nezha_csstore_file_has_coretypes(const char *path,
     if (fd < 0) return false;
 
     bool ok = false;
+    unsigned reason = kNezhaCSReasonBadSize;
     uint8_t *buf = NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) goto done;
-    if (st.st_size < (off_t)(1024 * 1024) || st.st_size > (off_t)(256 * 1024 * 1024)) goto done;
     if (out_size) *out_size = (uint64_t)st.st_size;
-
-    uint8_t hdr[8192];
-    const ssize_t hdr_n = pread(fd, hdr, sizeof(hdr), 0);
-    if (hdr_n < 0x100) goto done;
-    uint32_t magic = 0;
-    memcpy(&magic, hdr, sizeof(magic));
-    if (magic != 0x6c736462U) goto done;
-
-    char build_z[32];
-    memcpy(build_z, os_build, build_len);
-    build_z[build_len] = '\0';
-    if (!memmem(hdr, (size_t)hdr_n, build_z, build_len + 1)) goto done;
+    if (st.st_size < (off_t)(1024 * 1024) || st.st_size > (off_t)(256 * 1024 * 1024)) goto done;
 
     const size_t chunk = 65536;
     const size_t overlap = 128;
     buf = (uint8_t *)malloc(chunk + overlap);
-    if (!buf) goto done;
+    if (!buf) {
+        reason = kNezhaCSReasonNoFile;
+        goto done;
+    }
+
+    const ssize_t hdr_n = pread(fd, buf, chunk, 0);
+    if (hdr_n < 0x100) {
+        reason = kNezhaCSReasonBadMagic;
+        goto done;
+    }
+    uint32_t magic = 0;
+    memcpy(&magic, buf, sizeof(magic));
+    if (magic != 0x6c736462U) {
+        reason = kNezhaCSReasonBadMagic;
+        goto done;
+    }
+
+    char build_z[32];
+    memcpy(build_z, os_build, build_len);
+    build_z[build_len] = '\0';
+    if (!memmem(buf, (size_t)hdr_n, build_z, build_len + 1)) {
+        reason = kNezhaCSReasonNoBuild;
+        goto done;
+    }
 
     const size_t alias_len = sizeof(kMobileCoreTypesAlias) - 1;
     const size_t uttype_len = sizeof(kMobileCoreTypesGraphicUTType) - 1;
-    bool found_alias = false;
-    bool found_uttype = false;
+    bool found_alias = (memmem(buf, (size_t)hdr_n, kMobileCoreTypesAlias, alias_len) != NULL);
+    bool found_uttype = (memmem(buf, (size_t)hdr_n, kMobileCoreTypesGraphicUTType, uttype_len) != NULL);
     size_t carry = 0;
-    off_t off = 0;
+    off_t off = hdr_n;
+    if ((size_t)hdr_n >= overlap) {
+        memmove(buf, buf + ((size_t)hdr_n - overlap), overlap);
+        carry = overlap;
+    } else {
+        carry = (size_t)hdr_n;
+    }
 
     while (off < st.st_size && !(found_alias && found_uttype)) {
         const ssize_t n = pread(fd, buf + carry, chunk, off);
@@ -445,55 +484,101 @@ static bool nezha_csstore_file_has_coretypes(const char *path,
         }
     }
     ok = (found_alias && found_uttype);
+    reason = ok ? kNezhaCSReasonOK : kNezhaCSReasonNoAliasOrUTType;
 
 done:
+    if (out_reason) *out_reason = reason;
     free(buf);
     close(fd);
     return ok;
 }
 
+static bool nezha_csstore_file_has_coretypes(const char *path,
+                                             const char *os_build,
+                                             uint64_t *out_size)
+{
+    return nezha_csstore_file_has_coretypes_detail(path, os_build, out_size, NULL);
+}
+
+static void nezha_record_best_csstore_attempt(uint64_t cand_sz, unsigned cand_reason,
+                                              uint64_t *best_sz, unsigned *best_reason)
+{
+    if (!best_sz || !best_reason) return;
+    if (cand_sz > *best_sz || (*best_sz == 0 && cand_reason != kNezhaCSReasonNoFile)) {
+        *best_sz = cand_sz;
+        *best_reason = cand_reason;
+    }
+}
+
 static bool nezha_find_valid_csstore_in_caches_dir(const char *caches_dir,
                                                    const char *os_build,
-                                                   uint64_t *out_size)
+                                                   uint64_t *best_size,
+                                                   unsigned *best_reason)
 {
-    if (out_size) *out_size = 0;
     if (!caches_dir || caches_dir[0] != '/') return false;
     DIR *dir = opendir(caches_dir);
     if (!dir) return false;
     bool found = false;
     struct dirent *ent = NULL;
     while ((ent = readdir(dir)) != NULL) {
-        const char *name = ent->d_name;
-        const size_t nlen = strlen(name);
-        if (nlen < 34) continue;
-        if (strncmp(name, "com.apple.LaunchServices-", 25) != 0) continue;
-        if (strcmp(name + nlen - 8, ".csstore") != 0) continue;
+        if (!nezha_csstore_name_matches(ent->d_name)) continue;
         char full[PATH_MAX];
-        const int written = snprintf(full, sizeof(full), "%s/%s", caches_dir, name);
+        const int written = snprintf(full, sizeof(full), "%s/%s", caches_dir, ent->d_name);
         if (written <= 0 || (size_t)written >= sizeof(full)) continue;
-        if (nezha_csstore_file_has_coretypes(full, os_build, out_size)) {
+        uint64_t cand_sz = 0;
+        unsigned cand_reason = kNezhaCSReasonNoFile;
+        if (nezha_csstore_file_has_coretypes_detail(full, os_build, &cand_sz, &cand_reason)) {
+            if (best_size) *best_size = cand_sz;
+            if (best_reason) *best_reason = kNezhaCSReasonOK;
             found = true;
             break;
         }
+        nezha_record_best_csstore_attempt(cand_sz, cand_reason, best_size, best_reason);
     }
     closedir(dir);
     return found;
 }
 
-static bool nezha_find_valid_persisted_csstore(const char *os_build,
-                                               const char *home_dir,
-                                               uint64_t *out_size)
+static bool nezha_find_valid_persisted_csstore_detail(const char *os_build,
+                                                      const char *home_dir,
+                                                      uint64_t *out_size,
+                                                      unsigned *out_reason)
 {
+    uint64_t best_sz = 0;
+    unsigned best_reason = kNezhaCSReasonNoFile;
     if (out_size) *out_size = 0;
+    if (out_reason) *out_reason = kNezhaCSReasonNoFile;
     if (!os_build || os_build[0] == '\0') return false;
+
     if (home_dir && home_dir[0] == '/') {
         char caches[PATH_MAX];
         const int w = snprintf(caches, sizeof(caches), "%s/Library/Caches", home_dir);
         if (w > 0 && (size_t)w < sizeof(caches) &&
-            nezha_find_valid_csstore_in_caches_dir(caches, os_build, out_size)) {
+            nezha_find_valid_csstore_in_caches_dir(caches, os_build, &best_sz, &best_reason)) {
+            if (out_size) *out_size = best_sz;
+            if (out_reason) *out_reason = best_reason;
             return true;
         }
     }
+
+#ifdef F_GETPATH
+    for (int fd = 3; fd < 256; ++fd) {
+        char fd_path[MAXPATHLEN];
+        fd_path[0] = '\0';
+        if (fcntl(fd, F_GETPATH, fd_path) != 0 || fd_path[0] != '/') continue;
+        const char *slash = strrchr(fd_path, '/');
+        if (!slash || !nezha_csstore_name_matches(slash + 1)) continue;
+        uint64_t cand_sz = 0;
+        unsigned cand_reason = kNezhaCSReasonNoFile;
+        if (nezha_csstore_file_has_coretypes_detail(fd_path, os_build, &cand_sz, &cand_reason)) {
+            if (out_size) *out_size = cand_sz;
+            if (out_reason) *out_reason = kNezhaCSReasonOK;
+            return true;
+        }
+        nezha_record_best_csstore_attempt(cand_sz, cand_reason, &best_sz, &best_reason);
+    }
+#endif
+
     static const char *const parents[] = {
         "/private/var/mobile/Containers/Data/InternalDaemon",
         "/private/var/containers/Data/InternalDaemon",
@@ -509,13 +594,17 @@ static bool nezha_find_valid_persisted_csstore(const char *os_build,
             const int w = snprintf(caches, sizeof(caches), "%s/%s/Library/Caches",
                                    parents[i], ent->d_name);
             if (w <= 0 || (size_t)w >= sizeof(caches)) continue;
-            if (nezha_find_valid_csstore_in_caches_dir(caches, os_build, out_size)) {
+            if (nezha_find_valid_csstore_in_caches_dir(caches, os_build, &best_sz, &best_reason)) {
                 closedir(pdir);
+                if (out_size) *out_size = best_sz;
+                if (out_reason) *out_reason = best_reason;
                 return true;
             }
         }
         closedir(pdir);
     }
+    if (out_size) *out_size = best_sz;
+    if (out_reason) *out_reason = best_reason;
     return false;
 }
 
@@ -537,15 +626,26 @@ static id __attribute__((ns_returns_retained)) nezha_fsnode_initWithPath(
     return ((NezhaInitPathIMP)original_fsnode_initWithPath)(self, selector, path, flags, error);
 }
 
+static bool nezha_should_skip_coretypes_clean_detail(bool saw_root,
+                                                     unsigned container_count,
+                                                     const char *os_build,
+                                                     const char *home_dir,
+                                                     uint64_t *out_csstore_size,
+                                                     unsigned *out_reason)
+{
+    if (out_csstore_size) *out_csstore_size = 0;
+    if (out_reason) *out_reason = kNezhaCSReasonNoFile;
+    if (!saw_root || container_count == 0u) return false;
+    return nezha_find_valid_persisted_csstore_detail(os_build, home_dir, out_csstore_size, out_reason);
+}
+
 static bool nezha_should_skip_coretypes_clean(bool saw_root,
                                               unsigned container_count,
                                               const char *os_build,
                                               const char *home_dir,
                                               uint64_t *out_csstore_size)
 {
-    if (out_csstore_size) *out_csstore_size = 0;
-    if (!saw_root || container_count == 0u) return false;
-    return nezha_find_valid_persisted_csstore(os_build, home_dir, out_csstore_size);
+    return nezha_should_skip_coretypes_clean_detail(saw_root, container_count, os_build, home_dir, out_csstore_size, NULL);
 }
 
 static id __attribute__((ns_returns_retained)) nezha_fsnode_initWithFSR(
@@ -584,20 +684,21 @@ static id __attribute__((ns_returns_retained)) nezha_fsnode_initWithFSR(
     const char *home_dir = (home_env && home_env[0] == '/')
         ? home_env : (ns_home ? ns_home.UTF8String : NULL);
     uint64_t csstore_sz = 0;
-    const bool skip = got_build && nezha_should_skip_coretypes_clean(
-        saw_root, cont_cnt, os_build, home_dir, &csstore_sz);
+    unsigned cs_reason = kNezhaCSReasonNoFile;
+    const bool skip = got_build && nezha_should_skip_coretypes_clean_detail(
+        saw_root, cont_cnt, os_build, home_dir, &csstore_sz, &cs_reason);
 
     const char *canon_str = (canon && canon.UTF8String) ? canon.UTF8String : "<nil>";
     os_log(OS_LOG_DEFAULT,
-           "nezha-camera-ls: coretypes-clean saw_root=%u containers=%u vol_ok=%u vol=0x%llx canon=%{public}s build=%{public}s csstore_sz=%llu skip=%u",
+           "nezha-camera-ls: coretypes-clean saw_root=%u containers=%u vol_ok=%u vol=0x%llx canon=%{public}s build=%{public}s csstore_sz=%llu reason=%u skip=%u",
            (unsigned)saw_root, cont_cnt, (unsigned)vol_ok, (unsigned long long)vol_id,
            canon_str, got_build ? os_build : "<none>",
-           (unsigned long long)csstore_sz, (unsigned)skip);
+           (unsigned long long)csstore_sz, cs_reason, (unsigned)skip);
     fprintf(stderr,
-            "nezha-camera-ls: coretypes-clean saw_root=%u containers=%u vol_ok=%u vol=0x%llx canon=%s build=%s csstore_sz=%llu skip=%u\n",
+            "nezha-camera-ls: coretypes-clean saw_root=%u containers=%u vol_ok=%u vol=0x%llx canon=%s build=%s csstore_sz=%llu reason=%u skip=%u\n",
             (unsigned)saw_root, cont_cnt, (unsigned)vol_ok, (unsigned long long)vol_id,
             canon_str, got_build ? os_build : "<none>",
-            (unsigned long long)csstore_sz, (unsigned)skip);
+            (unsigned long long)csstore_sz, cs_reason, (unsigned)skip);
 
     if (skip) return nil;
     return node;

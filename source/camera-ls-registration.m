@@ -101,15 +101,15 @@ static id __attribute__((ns_returns_retained)) fixture_fsnode_orig_initWithFSR(
     return obj;
 }
 
-static void write_synthetic_csstore(const char *path, size_t total_size,
-                                    uint32_t magic, const char *build,
-                                    size_t alias_off, const char *alias_str,
-                                    size_t ut_off, const char *ut_str)
+static void write_synthetic_csstore_at(const char *path, size_t total_size,
+                                       uint32_t magic, size_t build_off, const char *build,
+                                       size_t alias_off, const char *alias_str,
+                                       size_t ut_off, const char *ut_str)
 {
     uint8_t *buf = (uint8_t *)calloc(1, total_size);
     assert(buf != NULL);
     memcpy(buf, &magic, sizeof(magic));
-    if (build) memcpy(buf + 0x1af0, build, strlen(build) + 1);
+    if (build) memcpy(buf + build_off, build, strlen(build) + 1);
     if (alias_str) memcpy(buf + alias_off, alias_str, strlen(alias_str));
     if (ut_str) memcpy(buf + ut_off, ut_str, strlen(ut_str));
     const int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
@@ -122,6 +122,14 @@ static void write_synthetic_csstore(const char *path, size_t total_size,
     }
     close(fd);
     free(buf);
+}
+
+static void write_synthetic_csstore(const char *path, size_t total_size,
+                                    uint32_t magic, const char *build,
+                                    size_t alias_off, const char *alias_str,
+                                    size_t ut_off, const char *ut_str)
+{
+    write_synthetic_csstore_at(path, total_size, magic, 0x1af0, build, alias_off, alias_str, ut_off, ut_str);
 }
 
 static bool register_url_fixture(void *context,NSURL *url,uint32_t flags,id installation,NSError **error)
@@ -356,8 +364,35 @@ int main(void)
         }
         assert(fixture_fsnode_deallocs == 1);
         ls_present = false;
+        /* Case 13: real 004/005 DBHeader build offset 0x20fc (8444 > 8192) and 0x7f00 (32512) MUST pass! */
+        NSString *cs_005_off = [ct_root.path stringByAppendingPathComponent:@"off20fc.csstore"];
+        unsigned cs_reason = 99u;
+        write_synthetic_csstore_at(cs_005_off.UTF8String, 1100000, 0x6c736462U, 0x20fc, "24A446",
+                                   0x86f9d, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(nezha_csstore_file_has_coretypes_detail(cs_005_off.UTF8String, "24A446", &cs_sz, &cs_reason));
+        assert(cs_sz == 1100000 && cs_reason == kNezhaCSReasonOK);
+        write_synthetic_csstore_at(cs_005_off.UTF8String, 1100000, 0x6c736462U, 0x7f00, "24A446",
+                                   0x86f9d, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(nezha_csstore_file_has_coretypes_detail(cs_005_off.UTF8String, "24A446", &cs_sz, &cs_reason));
+        assert(cs_sz == 1100000 && cs_reason == kNezhaCSReasonOK);
+        /* Case 14: wrong build at 0x20fc MUST fail with kNezhaCSReasonNoBuild while preserving cs_sz. */
+        write_synthetic_csstore_at(cs_005_off.UTF8String, 1100000, 0x6c736462U, 0x20fc, "24A999",
+                                   0x86f9d, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        assert(!nezha_csstore_file_has_coretypes_detail(cs_005_off.UTF8String, "24A446", &cs_sz, &cs_reason));
+        assert(cs_sz == 1100000 && cs_reason == kNezhaCSReasonNoBuild);
+        /* Case 15: open-FD F_GETPATH discovery works even when home_dir is NULL and build is at 0x20fc. */
+        write_synthetic_csstore_at(cs_valid.UTF8String, 1100000, 0x6c736462U, 0x20fc, "24A446",
+                                   0x86f9d, kMobileCoreTypesAlias, 0x105000, kMobileCoreTypesGraphicUTType);
+        int open_cs_fd = open(cs_valid.UTF8String, O_RDONLY);
+        assert(open_cs_fd >= 0);
+        cs_sz = 0;
+        cs_reason = 99u;
+        assert(nezha_should_skip_coretypes_clean_detail(true, 5u, "24A446", NULL, &cs_sz, &cs_reason));
+        assert(cs_sz == 1100000 && cs_reason == kNezhaCSReasonOK);
+        close(open_cs_fd);
+
         assert([files removeItemAtURL:ct_root error:NULL]);
-        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 12 coretypes guard cases passed");
+        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 15 coretypes guard cases passed");
     }
     return 0;
 }
