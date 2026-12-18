@@ -91,10 +91,12 @@ static int identity(void *v,uint32_t kind,const QsscAttributes *a){
         if(a->stream_type!=0||!a->rate_count||
            (!api_has(a->api,"sns_pressure.proto")&&!api_has(a->api,"sns_std_sensor.proto")))return QsscIdentity;
     }else if(kind==QsscAccelCal||kind==QsscGyroCal||kind==QsscMagCal){
-        // The measured nezha qsh HAL still decodes1022 sns_cal_event from
-        // the gyro_cal/accel_cal/mag_cal services advertising sns_oem/std_sensor.
-        if(a->stream_type!=1||(!api_has(a->api,"sns_cal.proto")&&
-           !(api_has(a->api,"sns_oem.proto")&&api_has(a->api,"sns_std_sensor.proto"))))return QsscIdentity;
+        // The measured nezha qsh HAL decodes 1022 sns_cal_event from
+        // gyro_cal/accel_cal (sns_oem+sns_std_sensor) and Calibrated Mag (sns_std_sensor).
+        bool ok_api=api_has(a->api,"sns_cal.proto")||
+            (api_has(a->api,"sns_oem.proto")&&api_has(a->api,"sns_std_sensor.proto"))||
+            (kind==QsscMagCal&&api_has(a->api,"sns_std_sensor.proto"));
+        if(a->stream_type!=1||!ok_api)return QsscIdentity;
     }else if(kind==QsscGameRv){
         if(a->stream_type!=0||!a->rate_count||!api_has(a->api,"sns_game_rv.proto"))return QsscIdentity;
     }else return QsscArgument;

@@ -238,7 +238,7 @@ static void ack_pending(QsscClient *c, Harness *h, uint64_t *now, uint64_t *rcpt
 int main(void)
 {
     nezha_sensor_sysctl_reset();
-    QsscClient c;
+    QsscClient c = {0};
     Harness h = {0};
     QsscClientOps ops = { &h, h_send, h_sample, h_state, h_flushed, h_identity, true, true };
     QsscEndpoint ep = { 5, 10, QSSC_IDL_MAJOR };

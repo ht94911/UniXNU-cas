@@ -297,11 +297,13 @@ static int sample(QsscClient *c,unsigned k,const QsscEvent *e,const QsscVector *
     if(k==QsscProximityKind){if(!proximity)return QsscArgument;QsscProximity p=*proximity;
         a.near=p.near!=0;a.raw_adc=p.raw_adc;a.status=p.status;
     }else if(k==QsscPressure){
-        if(v->count<1||v->count>2)return QsscWire;
+        if(v->count<1||v->count>3)return QsscWire;
         a.status=v->status;
-        for(unsigned n=0;n<v->count;n++){
-            int64_t si;r=qssc_float_q32(v->bits[n],&si);if(r)return r;
-            r=qssc_scaled_q16(si,1,1,&a.value[n]);if(r)return r;
+        int64_t si;r=qssc_float_q32(v->bits[0],&si);if(r)return r;
+        r=qssc_scaled_q16(si,1,1,&a.value[0]);if(r)return r;
+        if(v->count>=2){
+            r=qssc_float_q32(v->bits[v->count-1],&si);if(r)return r;
+            r=qssc_scaled_q16(si,1,1,&a.value[1]);if(r)return r;
         }
     }else{
         unsigned count=k==QsscGravity?6:k==QsscGameRv?4:3;if(v->count!=count)return QsscWire;a.status=v->status;
@@ -331,7 +333,7 @@ static int sample(QsscClient *c,unsigned k,const QsscEvent *e,const QsscVector *
     if(s->sequence==UINT64_MAX)return QsscCapacity;
     // Magnetometer may carry status 0 before dynamic mag_cal converges; still deliver
     // when raw_value is populated so userland compass sphere calibration can converge.
-    a.valid=(a.status!=0)||(k==QsscMag&&a.has_raw);
+    a.valid=(a.status!=0)||(k==QsscMag&&a.has_raw)||(k==QsscPressure&&a.value[0]>0);
     a.sequence=++s->sequence;s->last_ticks=e->ticks;s->last_host=a.timestamp;
     if(!a.valid){c->invalid++;return state(c,k,false,QsscNoData);}
     if(!s->ready){r=state(c,k,true,0);if(r)return r;}
@@ -388,7 +390,7 @@ int qssc_client_receive(QsscClient *c,uint32_t node,uint32_t port,const uint8_t 
         if(e->id==QsscSampleEvent){result=qssc_decode_vector(e,&v);if(result<0)return fail(c,result);
             if((k==QsscAccel||k==QsscGyro||k==QsscMag)&&v.count!=3)return fail(c,QsscWire);
             if(k==QsscGravity&&v.count!=6)return fail(c,QsscWire);
-            if(k==QsscPressure&&(v.count<1||v.count>2))return fail(c,QsscWire);
+            if(k==QsscPressure&&(v.count<1||v.count>3))return fail(c,QsscWire);
             if(k==QsscGameRv&&v.count!=4)return fail(c,QsscWire);}
         else if(e->id==QsscProximityEvent&&k==QsscProximityKind){QsscProximity p;result=qssc_decode_proximity(e,&p);if(result)return fail(c,result);}
         else if(e->id==QsscCalibrationEvent){QsscCalibration a;result=qssc_decode_calibration(e,&a);if(result)return fail(c,result);}
