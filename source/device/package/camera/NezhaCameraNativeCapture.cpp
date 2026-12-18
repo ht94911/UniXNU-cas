@@ -497,7 +497,10 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             if (ga) state.gpio_window = {ga - NezhaCameraGpioOffset, NezhaCameraGpioBytes + NezhaCameraGpioOffset};
         }
         if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x6000), 0x6000};
-        if (!state.gpio_window.address || !state.mclk_window.address) { state.used = false; return false; }
+        if (!state.gpio_window.address || !state.mclk_window.address ||
+            (desc->mclk_index + 1u) * 0x1000u > state.mclk_window.bytes) {
+            state.used = false; return false;
+        }
 
         const NezhaCameraRegisterIo gpio_io{&state.gpio_window, read, write, wait};
         RegisterWindow mclk_slice{state.mclk_window.address + (desc->mclk_index * 0x1000u), 0x1000u};
@@ -618,7 +621,22 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             };
             drive_gpio(desc->reset_gpio, false, false);
             if (desc->power_gpio) { drive_gpio(desc->power_gpio, true, false); wait(nullptr, 2); }
-            mclk_io.write(mclk_io.context, 0x18u, mclk_io.read(mclk_io.context, 0x18u) | 1u);
+            /* Start MCLK RCG at 19.2MHz XO (matching NezhaCameraMainPins start_mclk). */
+            {
+                const uint32_t br = mclk_io.read(mclk_io.context, 0x18u);
+                if ((br & 1u) == 0u) mclk_io.write(mclk_io.context, 0x18u, br | 1u);
+                for (unsigned ms = 0; ms < 50u && (mclk_io.read(mclk_io.context, 0x18u) & (1u << 31)); ++ms) {
+                    wait(nullptr, 1);
+                }
+                const uint32_t cfg = mclk_io.read(mclk_io.context, 0x4u);
+                if ((cfg & 0x371fu) != 1u) {
+                    mclk_io.write(mclk_io.context, 0x4u, (cfg & ~0x371fu) | 1u);
+                    mclk_io.write(mclk_io.context, 0x0u, mclk_io.read(mclk_io.context, 0x0u) | 1u);
+                    for (unsigned ms = 0; ms < 50u && (mclk_io.read(mclk_io.context, 0x0u) & 1u); ++ms) {
+                        wait(nullptr, 1);
+                    }
+                }
+            }
             drive_gpio(desc->mclk_gpio, false, true);
             wait(nullptr, 2);
             drive_gpio(desc->reset_gpio, true, false);
@@ -859,7 +877,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             if (address) state.gpio_window = {address - NezhaCameraGpioOffset,
                 NezhaCameraGpioBytes + NezhaCameraGpioOffset};
         }
-        if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x1000), 0x1000};
+        if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x6000), 0x6000};
         if (!state.gpio_window.address || !state.mclk_window.address) {
             result->status = !state.gpio_window.address ? NezhaCameraGpioPhysical : 0x1764000;
             return false;
