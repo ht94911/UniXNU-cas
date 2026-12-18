@@ -8,7 +8,6 @@
   "device_source_sha256": "2468fe065c24f53d5b946e68fa245e1827f8a74c",
   "discovery_fixture_exact_source_include": true,
   "files": {
-    ".git": "e6a4b002bc3c0009d78e936ff2f5f9aa3ebd4ecf1b349e7e420185ec11da45e7",
     ".github/workflows/nezha-ios27-native.yml": "432cd16642eb2ec086d8de034426e0d3f4c9791e1ee96ad1583740cfb453609a",
     "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
@@ -49,9 +48,9 @@
     "source/tests/camera-platform/kernel-fixture/sys/vnode.h": "1dce1ce242b2da4dd1a08aa45c6f36e4fbcd649f3794022825fe5aaebae22279",
     "source/tests/camera-platform/vendor-fixture/IOSurface/IOSurface.h": "869cef9b3fa1fc8b9b60430ce8b766dfb00097aca8a3f301b261ce8d81f19306",
     "source/tests/camera-platform/vendor-fixture/IOSurface/IOSurfaceRef.h": "c3384386cd71f7303d17af092629a587c08732853da9d5c10026315d9cdc8805",
-    "source/tests/camera-platform/vendor-fixture/mach/mach_time.h": "b22cd01e8aa49412c6e74bb3d41db41a7cefb5e47136f48f79d0c35c9f1cd06c",
     "source/tests/camera-platform/vendor-fixture/mach-o/dyld.h": "307168f3e4effbd8174e484e6e553ac3c982890efbdad288d37c27ab6e7f9658",
     "source/tests/camera-platform/vendor-fixture/mach-o/loader.h": "ea8a20fa20019977f8d376c2972a21f2686f7d4ecfaa92ed37d00a14cccd7ff9",
+    "source/tests/camera-platform/vendor-fixture/mach/mach_time.h": "b22cd01e8aa49412c6e74bb3d41db41a7cefb5e47136f48f79d0c35c9f1cd06c",
     "source/tests/camera-platform/vendor-fixture/objc/message.h": "6fa4d533831f1874b848060b7011bab9eeb1bbe0d4e5b4d80312577772b55ef9",
     "source/tests/camera-platform/vendor-fixture/objc/runtime.h": "5cf46179128456a4961e7e0d808640c46b936bee6ce49c21bdad9b45a1d84512",
     "source/tests/camera-platform/vendor-fixture/ptrauth.h": "91a3caaf31d58a2172b56ff1a751104aaf84c3ea08ee31bff78d6814700dfdca",
