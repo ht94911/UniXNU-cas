@@ -5,7 +5,6 @@
  * guaranteed shutdown turn-off. */
 #include "NezhaTorchRuntime.h"
 #include "NezhaTorchCore.h"
-#include "NezhaBattery.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -32,6 +31,7 @@ extern "C" int nezha_spmi_bus_acquire(void);
 extern "C" void nezha_spmi_bus_release(void);
 extern "C" void thread_terminate_self(void);
 extern "C" uint64_t proc_getcsflags(proc_t);
+extern "C" volatile int32_t nezha_power_battery_centi_c __attribute__((weak_import));
 
 namespace {
 
@@ -150,10 +150,10 @@ void hostSleepMs(void *, unsigned ms)
 
 bool hostReadBatteryTemp(void *, int *temp_c10)
 {
-    struct nezha_battery bat = {};
-    uint32_t seq = 0;
-    if (!nezha_battery_get(&bat, &seq) || !bat.valid) return false;
-    *temp_c10 = bat.temperature_c10;
+    if (!temp_c10 || &nezha_power_battery_centi_c == nullptr) return false;
+    const int32_t cc = __atomic_load_n(&nezha_power_battery_centi_c, __ATOMIC_RELAXED);
+    if (cc <= -2000 || cc >= 9000) return false;
+    *temp_c10 = static_cast<int>(cc / 10);
     return true;
 }
 
