@@ -37,7 +37,7 @@ index a9ef04a..6d225aa 100644
  	/* Reuse sheng's readonly system-path unions and original launchd cache. */
  	uint32_t bluetooth_enabled = 0;
  	if (PE_parse_boot_argn("nezha-bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
-@@ -8736,6 +8747,162 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8736,6 +8747,163 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d cache=%d/%d\n",
  		    bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status, bt_xpc_stage, bt_xpc_status);
  	}

@@ -64,7 +64,7 @@ index dd66717..fee835a 100644
  /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
  #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
  
-@@ -931,6 +940,33 @@ mac_cred_check_label_update_execve(vfs_context_t ctx, struct vnode *vp, off_t of
+@@ -931,6 +941,40 @@ mac_cred_check_label_update_execve(vfs_context_t ctx, struct vnode *vp, off_t of
  	return result;
  }
  
@@ -105,7 +105,7 @@ index dd66717..fee835a 100644
  int
  mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
      int acc_mode)
-@@ -954,6 +990,8 @@ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+@@ -954,6 +998,8 @@ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
  	VFS_KERNEL_DEBUG_START1(29, vp);
  	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
  	VFS_KERNEL_DEBUG_END1(29, vp);
@@ -114,7 +114,7 @@ index dd66717..fee835a 100644
  	return error;
  }
  
-@@ -1510,6 +1548,9 @@ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+@@ -1510,6 +1556,9 @@ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
  	VFS_KERNEL_DEBUG_START1(46, vp);
  	MAC_CHECK(vnode_check_ioctl, cred, vp, mac_vnode_label(vp), cmd);
  	VFS_KERNEL_DEBUG_END1(46, vp);
@@ -124,7 +124,7 @@ index dd66717..fee835a 100644
  	return error;
  }
  
-@@ -1654,6 +1696,9 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+@@ -1654,6 +1703,9 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
  	VFS_KERNEL_DEBUG_START1(51, dvp);
  	MAC_CHECK(vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
  	VFS_KERNEL_DEBUG_END1(51, dvp);
@@ -134,7 +134,7 @@ index dd66717..fee835a 100644
  	return error;
  }
  
-@@ -1676,6 +1721,10 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+@@ -1676,6 +1728,10 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
  	VFS_KERNEL_DEBUG_START1(52, vp);
  	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
  	VFS_KERNEL_DEBUG_END1(52, vp);
@@ -145,7 +145,7 @@ index dd66717..fee835a 100644
  	return error;
  }
  
-@@ -1701,6 +1750,8 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+@@ -1701,6 +1757,8 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
  	    mac_vnode_label(vp));
  	VFS_KERNEL_DEBUG_END1(53, vp);
  
@@ -154,7 +154,7 @@ index dd66717..fee835a 100644
  	return error;
  }
  
-@@ -2061,6 +2112,9 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+@@ -2061,6 +2119,9 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
  	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
  	    mac_vnode_label(vp));
  	VFS_KERNEL_DEBUG_END1(68, vp);
@@ -164,7 +164,7 @@ index dd66717..fee835a 100644
  	return error;
  }
  
-@@ -2133,6 +2187,8 @@ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+@@ -2133,6 +2194,8 @@ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
  	MAC_CHECK(vnode_check_write, cred, file_cred, vp, mac_vnode_label(vp));
  	VFS_KERNEL_DEBUG_END1(71, vp);
  

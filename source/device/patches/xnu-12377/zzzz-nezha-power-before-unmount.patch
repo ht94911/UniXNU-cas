@@ -12,7 +12,7 @@
  
  int
  reboot_kernel(int howto, char *message)
-@@ -267,6 +272,17 @@
+@@ -267,6 +272,19 @@
  			halt_log_enter("shutdown.trace", 0, mach_absolute_time() - startTime);
  		}
  
