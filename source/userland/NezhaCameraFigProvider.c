@@ -973,7 +973,7 @@ static NezhaFigStatus device_control(NezhaFigObject o,NezhaFigArray streams,bool
         __block NezhaFigStatus result=0;
         serial(s,^{
             if (s->invalid) {result=Unavailable;return;}
-            result=release ? 0:begin(s,false);
+            result=(release || s->sensor_id!=0u) ? 0:begin(s,false);
             report_lifecycle(release ? "relinquish":"request",s,result);
         });
         if (result && !final_res) final_res=result;
