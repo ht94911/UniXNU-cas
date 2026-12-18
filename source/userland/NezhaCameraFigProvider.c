@@ -644,29 +644,22 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
     struct Stream *s=stream_of(o);if (!s || !s->queue) return Unavailable;
     __block CFTypeRef value=NULL;
     serial(s,^{
-        static const CFStringRef kPortTypes[4]={
-            CFSTR("PortTypeBack"),CFSTR("PortTypeFront"),
-            CFSTR("PortTypeBackSuperWide"),CFSTR("PortTypeBackTelephoto")
-        };
-        static const CFStringRef kUniqueIDs[4]={
-            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"),
-            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1"),
-            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:5"),
-            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:2")
-        };
-        static const CFStringRef kModelIDs[4]={
-            CFSTR("nezha.ovx10500u.main"),CFSTR("nezha.ov50m.front"),
-            CFSTR("nezha.s5kjn5.ultrawide"),CFSTR("nezha.s5khpe.telephoto")
-        };
-        static const CFStringRef kNames[4]={
-            CFSTR("Back Camera"),CFSTR("Front Camera"),
-            CFSTR("Back Ultra Wide Camera"),CFSTR("Back Telephoto Camera")
-        };
         const uint32_t sid=s->sensor_id<4u ? s->sensor_id : 0u;
-        if (key_is(key,"PortType")) value=CFRetain(kPortTypes[sid]);
-        else if (key_is(key,"UniqueID")) value=CFRetain(kUniqueIDs[sid]);
-        else if (key_is(key,"ModelID")) value=CFRetain(kModelIDs[sid]);
-        else if (key_is(key,"NonLocalizedName") || key_is(key,"LocalizedName")) value=CFRetain(kNames[sid]);
+        if (key_is(key,"PortType")) {
+            value=CFRetain(sid==0u ? CFSTR("PortTypeBack") : sid==1u ? CFSTR("PortTypeFront") :
+                sid==2u ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBackTelephoto"));
+        } else if (key_is(key,"UniqueID")) {
+            value=CFRetain(sid==0u ? CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0") :
+                sid==1u ? CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1") :
+                sid==2u ? CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:5") :
+                CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:2"));
+        } else if (key_is(key,"ModelID")) {
+            value=CFRetain(sid==0u ? CFSTR("nezha.ovx10500u.main") : sid==1u ? CFSTR("nezha.ov50m.front") :
+                sid==2u ? CFSTR("nezha.s5kjn5.ultrawide") : CFSTR("nezha.s5khpe.telephoto"));
+        } else if (key_is(key,"NonLocalizedName") || key_is(key,"LocalizedName")) {
+            value=CFRetain(sid==0u ? CFSTR("Back Camera") : sid==1u ? CFSTR("Front Camera") :
+                sid==2u ? CFSTR("Back Ultra Wide Camera") : CFSTR("Back Telephoto Camera"));
+        }
         else if (key_is(key,"Manufacturer")) value=CFRetain(CFSTR("Xiaomi"));
         else if (key_is(key,"SupportedFormatsArray")) value=CFRetain(s->formats);
         else if (key_is(key,"FormatDescription")) {
