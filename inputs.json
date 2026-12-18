@@ -60,7 +60,7 @@
     "source/userland/NezhaCameraDeviceBackend.h": "71d7ba580f9225a8595488a07e7197f8822cfc700e713b4a6808cf7fa663dcd7",
     "source/userland/NezhaCameraFactory.c": "a961fc0cb7d95ebc18a49c4eaf0d0a57bee95d85d28eceb1f9c67fcaa443c55a",
     "source/userland/NezhaCameraFactory.h": "42934d370ccc191eeda6a29e103b86b457d03964af071db973182f731e62f5a8",
-    "source/userland/NezhaCameraFigProvider.c": "54746b140f1062394ecd4f1338390f449b07269c18c7c401fa32e73f022e2737",
+    "source/userland/NezhaCameraFigProvider.c": "57b31755de2b4bc02fe422f3df4f777c820b483edfdc499e3e208578e2b29d8e",
     "source/userland/NezhaCameraFigProvider.h": "643c4e8df787fc9e4b7162beeead86e37034e02ed09f57c7ae4c2af94125f747",
     "source/userland/NezhaCameraFormats.c": "8da7ed795b37afb9195c582e7fcc27ed6b83a49635e00a959086e33ae7bb9ab8",
     "source/userland/NezhaCameraFormats.h": "8e23c3fbafab0b2c3659236b88dc676d3c48415da37d7f3cbd1d0c9fc0ae9e86",

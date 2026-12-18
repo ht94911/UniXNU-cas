@@ -32,9 +32,15 @@ struct NezhaAfState {
 #include <TargetConditionals.h>
 #endif
 
-extern int nezha_camera_device_backend_select_sensor(uint32_t sensor_id) __attribute__((weak));
-extern int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio) __attribute__((weak));
-extern int nezha_camera_device_backend_set_torch(float level) __attribute__((weak));
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern int nezha_camera_device_backend_select_sensor(uint32_t sensor_id);
+extern int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio);
+extern int nezha_camera_device_backend_set_torch(float level);
+#else
+static inline int nezha_camera_device_backend_select_sensor(uint32_t sensor_id) { (void)sensor_id; return 0; }
+static inline int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio) { (void)zoom_ratio; return 0; }
+static inline int nezha_camera_device_backend_set_torch(float level) { (void)level; return 0; }
+#endif
 
 struct Stream {
     uint32_t sensor_id;
@@ -554,8 +560,7 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
     if (s->invalid) return Unavailable;
     if (graph && s->running) return 0;
     if (!s->collecting) {
-        if (nezha_camera_device_backend_select_sensor)
-            (void)nezha_camera_device_backend_select_sensor(s->sensor_id);
+        (void)nezha_camera_device_backend_select_sensor(s->sensor_id);
         if (s->backend.bind_stream && s->self_obj)
             (void)s->backend.bind_stream(s->backend.context,s->self_obj);
         NezhaFigStatus result=s->backend.begin(s->backend.context);
@@ -820,7 +825,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
             const double max_z=(s->sensor_id==3u) ? 15.0 : 8.0;
             if (!isfinite(n) || n<1.0 || n>max_z) { result=Unsupported;return; }
-            if (s->sensor_id==3u && nezha_camera_device_backend_set_optical_zoom) {
+            if (s->sensor_id==3u) {
                 /* Map Telephoto 1.0x..1.456x (equivalent 3.0x..4.37x) to SEM1218S optical zoom */
                 const double eq=n*3.0;
                 const double opt=eq<3.0 ? 3.0 : (eq>4.37 ? 4.37 : eq);
@@ -881,14 +886,13 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             else if (key_is(key,"DeviceOrientation")) s->device_orientation=n;
             else if (key_is(key,"FlashMode")) {
                 s->flash_mode=n;
-                if (s->sensor_id==0u && nezha_camera_device_backend_set_torch) {
+                if (s->sensor_id==0u) {
                     if (n==1.0) (void)nezha_camera_device_backend_set_torch(0.5f);
                     else if (n==0.0 && s->torch_level<=0.0) (void)nezha_camera_device_backend_set_torch(0.0f);
                 }
             } else if (key_is(key,"TorchLevel")) {
                 s->torch_level=n;
-                if (s->sensor_id==0u && nezha_camera_device_backend_set_torch)
-                    (void)nezha_camera_device_backend_set_torch((float)n);
+                if (s->sensor_id==0u) (void)nezha_camera_device_backend_set_torch((float)n);
             }
             else if (key_is(key,"MaxIntegrationTime")) s->max_integration_time=n;
             else if (key_is(key,"AEMaxGain")) s->ae_max_gain=n;
