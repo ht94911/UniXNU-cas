@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
-@@ -180,6 +180,10 @@
+@@ -180,6 +180,11 @@
  extern int vm_swapfile_create_thread_running;
  extern int vm_swapfile_gc_thread_running;
  extern uint32_t cl_sparse_push_error;
@@ -8,13 +8,17 @@
 + * shutdown must join that owner while Data is still mounted; the later
 + * power-plane systemWillShutdown notification follows VFS unmount. */
 +extern int nezha_power27_prepare_shutdown(void);
++extern int nezha_torch_prepare_shutdown(void) __attribute__((weak_import));
  
  int
  reboot_kernel(int howto, char *message)
-@@ -267,6 +271,16 @@
+@@ -267,6 +272,17 @@
  			halt_log_enter("shutdown.trace", 0, mach_absolute_time() - startTime);
  		}
  
++		if (nezha_torch_prepare_shutdown) {
++			(void)nezha_torch_prepare_shutdown();
++		}
 +		/* The existing worker performs its one drain and closes the existing
 +		 * logger. Do not repeat it here or unmount beneath a running owner. */
 +		int nezha_power_error = nezha_power27_prepare_shutdown();
