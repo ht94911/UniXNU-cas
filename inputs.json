@@ -1642,7 +1642,7 @@
     "source/device/package/software-aes/NativeAESBootstrap.cpp": "47d7dac96a58d61c118959081e15a61b38d939e5958e8adcfc1bfe3384cf6d0e",
     "source/device/package/torch27/NezhaTorchCore.c": "625522f18f8aa4b9dc2a7cb4d349fcf5114ef8b1929d00e02d1e643834ab0736",
     "source/device/package/torch27/NezhaTorchCore.h": "1089899e8771e2669d4fbed8597d3f725730daa2bf0ab9d5410c598151fd692e",
-    "source/device/package/torch27/NezhaTorchRuntime.cpp": "00ba811d9dcaab832f94f81f6191a0dfb9030a16a39a2ca95a3927cb05bc456b",
+    "source/device/package/torch27/NezhaTorchRuntime.cpp": "3df70f606f13dfc79593e411dd7bc8535fd63c74e29868fb6d359b1cd16ac57b",
     "source/device/package/torch27/NezhaTorchRuntime.h": "b2419d6f185349426da771cc468d75cc31a02965d38731a6a33b4207d9200020",
     "source/device/package/torch27/tests/torch_core_test.c": "23a37f753b413bfc97f27ce5febdc5a79e771e6cbbb3065287ebe0a7601b49d3",
     "source/device/patches/xnu-12377/appsync-arm64-default-jop.patch": "18ad02bb13da54677b2a1382eb83f12fd192baefd2c9b257e9a473844b4b654c",

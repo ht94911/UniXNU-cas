@@ -385,14 +385,19 @@ extern "C" int nezha_torch_prepare_shutdown(void)
 
 extern "C" boolean_t nezha_torch_vnode(vfs_context_t ctx, vnode_t vp, struct componentname *cnp)
 {
-    if (!gStarted || gTorchDev == 0) return FALSE;
-    if (cnp && cnp->cn_nameptr) {
-        if (cnp->cn_namelen == 11 && memcmp(cnp->cn_nameptr, "nezha-torch", 11) == 0) {
+    if (!gStarted || gTorchDev == 0 || !ctx || !vp) return FALSE;
+    char fsname[32] = {0};
+    vnode_vfsname(vp, fsname);
+    if (strcmp(fsname, "devfs") != 0) return FALSE;
+    if (cnp) {
+        if (vnode_vtype(vp) == VDIR && cnp->cn_nameptr &&
+            cnp->cn_namelen == 11 && memcmp(cnp->cn_nameptr, "nezha-torch", 11) == 0) {
             return allowedTorchCaller(ctx) ? TRUE : FALSE;
         }
         return FALSE;
     }
-    if (vp && vnode_specrdev(vp) == gTorchDev) {
+    if (vnode_vtype(vp) != VCHR) return FALSE;
+    if (vnode_specrdev(vp) == gTorchDev) {
         return allowedTorchCaller(ctx) ? TRUE : FALSE;
     }
     return FALSE;
