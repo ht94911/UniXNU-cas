@@ -1,0 +1,8 @@
+{
+  "files": {
+    "source/NezhaCameraLSRegistration.m": "892096410d818ac83b40ac0ec8a7c0722efbbc91efc5e03458293ca2c06194ac",
+    "source/camera-ls-registration.m": "823f5ef60e2ed935f1d81025cf7f0d7946141820abb6cd09e49653cbdee51a8d",
+    "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
+    "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7"
+  }
+}
