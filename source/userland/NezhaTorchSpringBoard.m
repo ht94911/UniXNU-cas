@@ -14,10 +14,7 @@
 #include <unistd.h>
 
 #define NEZHA_TORCH_DEV "/dev/nezha-torch"
-#define MSG(ret, ...) ((ret (*)(__VA_ARGS__))objc_msgSend)
-
 static uint32_t gTorchLevel = 0; /* 0..4 (SpringBoard discrete) or mapped 0..1000 */
-static float gTorchFloat = 0.0f;
 static bool gTorchAvailable = false;
 
 static bool nezha_torch_write_permille(uint32_t permille)
@@ -38,7 +35,6 @@ static bool nezha_torch_probe_device(void)
     ssize_t r = read(fd, &cur, sizeof(cur));
     close(fd);
     if (r == (ssize_t)sizeof(cur)) {
-        gTorchFloat = (float)cur / 1000.0f;
         gTorchLevel = cur == 0 ? 0u : (cur <= 250 ? 1u : cur <= 500 ? 2u : cur <= 750 ? 3u : 4u);
     }
     return true;
@@ -76,7 +72,6 @@ static void hk_setLevel(id self, SEL _cmd, unsigned long long level)
     uint32_t permille = (uint32_t)(level * 250u);
     if (nezha_torch_write_permille(permille)) {
         gTorchLevel = (uint32_t)level;
-        gTorchFloat = (float)permille / 1000.0f;
     }
     if (orig_setLevel) ((void (*)(id, SEL, unsigned long long))orig_setLevel)(self, _cmd, level);
 }
@@ -86,7 +81,6 @@ static void hk_turnOn(id self, SEL _cmd, id reason)
     uint32_t target = gTorchLevel > 0 ? gTorchLevel : 4u;
     if (nezha_torch_write_permille(target * 250u)) {
         gTorchLevel = target;
-        gTorchFloat = (float)(target * 250u) / 1000.0f;
     }
     if (orig_turnOn) ((void (*)(id, SEL, id))orig_turnOn)(self, _cmd, reason);
 }
@@ -95,7 +89,6 @@ static void hk_turnOff(id self, SEL _cmd, id reason)
 {
     (void)nezha_torch_write_permille(0u);
     gTorchLevel = 0u;
-    gTorchFloat = 0.0f;
     if (orig_turnOff) ((void (*)(id, SEL, id))orig_turnOff)(self, _cmd, reason);
 }
 

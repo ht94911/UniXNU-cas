@@ -3,9 +3,15 @@
 #include "../NezhaCameraControl.h"
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !defined(NEZHA_CAMERA_HOST_TEST)
+#define NEZHA_CAMERA_USE_GPU_ISP 1
 extern bool nezha_camera_gpu_isp_render_nv12(const struct NezhaCameraPreview *preview,
     const struct NezhaCameraPreviewFrame *frame, const uint8_t *raw, size_t raw_bytes,
-    const struct NezhaCameraPreviewOutput *output, bool still) __attribute__((weak));
+    const struct NezhaCameraPreviewOutput *output, bool still);
+#endif
 
 void nezha_camera_preview_init(struct NezhaCameraPreview *preview)
 {
@@ -114,12 +120,13 @@ static bool render(const struct NezhaCameraPreview *preview,
 
     /* Phase 2 Adreno 840 Metal Compute GPU ISP fast path for full-frame NV12.
      * Transparently falls back to CPU camera_isp.c when unavailable or sliced. */
+#if defined(NEZHA_CAMERA_USE_GPU_ISP)
     if ((output->format == NezhaCameraPreviewNv12Full || output->format == NezhaCameraPreviewNv12Video) &&
         first_row == 0 && end_row == output->height &&
-        nezha_camera_gpu_isp_render_nv12 != NULL &&
         nezha_camera_gpu_isp_render_nv12(preview, frame, raw, raw_bytes, output, still)) {
         return true;
     }
+#endif
 
     struct hakios_camera_frame input;
     memset(&input, 0, sizeof(input));
