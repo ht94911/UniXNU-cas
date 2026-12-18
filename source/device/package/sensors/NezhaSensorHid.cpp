@@ -32,11 +32,13 @@ static_assert(sizeof(IOService)==0x88,"selected27 IOService");
 static_assert(sizeof(IOHIDEventService)==0xc8,"actual24A446 EventService");
 #endif
 namespace {
-const uint32_t usage[QSSC_OUTPUT_COUNT]={3,9,0x70,5};
-const uint32_t eventType[QSSC_OUTPUT_COUNT]={13,20,1,14};
+const uint32_t usage[QSSC_OUTPUT_COUNT]={3,9,0x70,5,0x71,0x72};
+const uint32_t eventType[QSSC_OUTPUT_COUNT]={13,20,1,14,1,1};
 const char *const product[QSSC_OUTPUT_COUNT]={"nezha LSM6DSV Accelerometer","nezha LSM6DSV Gyroscope",
-    "nezha SSC Gravity","nezha SSC Proximity"};
+    "nezha SSC Gravity","nezha SSC Proximity","nezha SSC Magnetometer","nezha SSC Barometer"};
 struct GravityData {uint32_t version,bytes;uint64_t timestamp,sequence;int32_t gravity[3],linear[3];uint32_t status,reserved;};
+struct MagData {uint32_t version,bytes;uint64_t timestamp,sequence;int32_t field_ut_q16[3],raw_ut_q16[3];uint32_t status,has_raw;};
+struct PressureData {uint32_t version,bytes;uint64_t timestamp,sequence;int32_t pressure_hpa_q16,temp_c_q16;uint32_t status,reserved;};
 IOHIDEvent *eventFor(const QsscSample &s){
     if(!s.valid)return nullptr;
     if(s.kind==QsscProximityKind){
@@ -50,6 +52,19 @@ IOHIDEvent *eventFor(const QsscSample &s){
         // Explicit local diagnostic usage; the normal CoreMotion fusion path
         // consumes accel/gyro. This packet does not impersonate Apple SPU.
         return nezha_sensor_original_vendor(s.timestamp,0xff00,0x70,1,
+            reinterpret_cast<uint8_t *>(&data),sizeof data,0);
+    }
+    if(s.kind==QsscMag){
+        MagData data={1,sizeof(MagData),s.timestamp,s.sequence,
+            {s.value[0],s.value[1],s.value[2]},{s.raw_value[0],s.raw_value[1],s.raw_value[2]},
+            s.status,s.has_raw?1u:0u};
+        return nezha_sensor_original_vendor(s.timestamp,0xff00,0x71,1,
+            reinterpret_cast<uint8_t *>(&data),sizeof data,0);
+    }
+    if(s.kind==QsscPressure){
+        PressureData data={1,sizeof(PressureData),s.timestamp,s.sequence,
+            s.value[0],s.value[1],s.status,0};
+        return nezha_sensor_original_vendor(s.timestamp,0xff00,0x72,1,
             reinterpret_cast<uint8_t *>(&data),sizeof data,0);
     }
     int32_t v[3];

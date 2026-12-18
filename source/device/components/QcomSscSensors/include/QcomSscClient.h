@@ -5,18 +5,30 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define QSSC_SENSOR_COUNT 7u
-#define QSSC_OUTPUT_COUNT 4u
+#define QSSC_SENSOR_COUNT 10u
+#define QSSC_OUTPUT_COUNT 6u
 #define QSSC_CONSUMERS 8u
 #define QSSC_CAL_HISTORY 16u
 #define QSSC_PENDING_SAMPLES 64u
-enum QsscKind { QsscAccel,QsscGyro,QsscGravity,QsscProximityKind,QsscAccelCal,QsscGyroCal,QsscGameRv };
+enum QsscKind {
+    QsscAccel,
+    QsscGyro,
+    QsscGravity,
+    QsscProximityKind,
+    QsscMag,
+    QsscPressure,
+    QsscAccelCal,
+    QsscGyroCal,
+    QsscMagCal,
+    QsscGameRv
+};
 enum QsscPhase { QsscCold,QsscLookup,QsscMissing,QsscIdle,QsscRunning,QsscFailed };
 typedef struct {
     uint64_t epoch,timestamp,ssc_ticks,sequence,client_id;
     uint32_t kind,status,raw_adc;
-    int32_t value[6]; // Signed16.16 SI: m/s2 or rad/s; near/far is separate.
-    bool valid,near;
+    int32_t value[6]; // Signed16.16 SI: m/s2, rad/s, uT (mag), or hPa (pressure); near/far is separate.
+    int32_t raw_value[3]; // Unbiased raw Signed16.16 SI for accel/gyro/mag.
+    bool valid,near,has_raw;
 } QsscSample;
 typedef struct { uint32_t interval_us,batch_us;bool active,wakeup; } QsscDemand;
 typedef struct {
@@ -31,6 +43,8 @@ typedef struct {
     // A board whose physical accel already applies SEE calibration may use
     // its sample when the completed accel_cal lookup reports no provider.
     bool optional_accel_cal;
+    // Same for magnetometer when dynamic mag_cal is absent or not yet ready.
+    bool optional_mag_cal;
 } QsscClientOps;
 typedef struct {
     uint64_t ticks;
@@ -61,8 +75,8 @@ typedef struct {
     QsscStream stream[QSSC_SENSOR_COUNT];
     QsscUid proximity_choices[QSSC_UID_CHOICES];
     uint32_t proximity_choice_count,proximity_choice_index;
-    QsscBias calibration[2][QSSC_CAL_HISTORY];
-    uint32_t calibration_count[2];
+    QsscBias calibration[3][QSSC_CAL_HISTORY];
+    uint32_t calibration_count[3];
     QsscPending pending[QSSC_PENDING_SAMPLES];
     uint32_t pending_head,pending_count;
     uint64_t epoch,client_id,deadline_us,last_now_us,last_receipt_counter;

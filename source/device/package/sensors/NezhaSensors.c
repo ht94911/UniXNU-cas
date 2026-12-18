@@ -27,7 +27,10 @@ static int sample(void *v,const QsscSample *s){
         printf("NEZHA SENSORS SAMPLE: kind=%u seq=%llu ssc=%llu host=%llu status=%u v=%d,%d,%d near=%u adc=%u\n",
             s->kind,(unsigned long long)s->sequence,(unsigned long long)s->ssc_ticks,(unsigned long long)s->timestamp,
             s->status,s->value[0],s->value[1],s->value[2],s->near,s->raw_adc);
-    if(s->kind<QSSC_OUTPUT_COUNT){int r=nezha_sensor_hid_sample(s);if(r)return r;}
+    if(s->kind<QSSC_OUTPUT_COUNT){
+        nezha_sensor_sysctl_update(s);
+        int r=nezha_sensor_hid_sample(s);if(r)return r;
+    }
     if(s->kind==QsscGyro||s->kind==QsscGravity||s->kind==QsscGameRv){
         // Raw/diagnostic streams may remain active while fusion is off, or
         // while its gyro/calibration subscription is being restored. They
@@ -81,9 +84,15 @@ static int identity(void *v,uint32_t kind,const QsscAttributes *a){
             physical?"tcs3760":"xiaomi-virtual",a->vendor,physical);
     }else if(kind==QsscGravity){
         if(a->stream_type!=0||!a->rate_count||!api_has(a->api,"sns_gravity.proto"))return QsscIdentity;
-    }else if(kind==QsscAccelCal||kind==QsscGyroCal){
+    }else if(kind==QsscMag){
+        if(a->stream_type!=0||!a->rate_count||
+           (!api_has(a->api,"sns_mag.proto")&&!api_has(a->api,"sns_std_sensor.proto")))return QsscIdentity;
+    }else if(kind==QsscPressure){
+        if(a->stream_type!=0||!a->rate_count||
+           (!api_has(a->api,"sns_pressure.proto")&&!api_has(a->api,"sns_std_sensor.proto")))return QsscIdentity;
+    }else if(kind==QsscAccelCal||kind==QsscGyroCal||kind==QsscMagCal){
         // The measured nezha qsh HAL still decodes1022 sns_cal_event from
-        // the gyro_cal/accel_cal services advertising sns_oem/std_sensor.
+        // the gyro_cal/accel_cal/mag_cal services advertising sns_oem/std_sensor.
         if(a->stream_type!=1||(!api_has(a->api,"sns_cal.proto")&&
            !(api_has(a->api,"sns_oem.proto")&&api_has(a->api,"sns_std_sensor.proto"))))return QsscIdentity;
     }else if(kind==QsscGameRv){
@@ -209,8 +218,8 @@ int nezha_sensors_poll(struct nezha_sensor_adapter *a){
             count++;ep=(QsscEndpoint){a->router->remote[n].node,a->router->remote[n].port,a->router->remote[n].instance};}
         if(!count)return QsscAgain;if(count!=1){nezha_sensors_lost(a,QsscIdentity);return a->error;}
         // Actual stock accelerometer::get_pairedcalsuid falls back to physical
-        // SEE data when no dynamic accel_cal provider exists on this board.
-        QsscClientOps ops={a,send,sample,state,flushed,identity,true};
+        // SEE data when no dynamic accel_cal/mag_cal provider exists on this board.
+        QsscClientOps ops={a,send,sample,state,flushed,identity,true,true};
         int r=a->client.epoch?qssc_client_rebind(&a->client,ep,a->local_port,a->epoch,&a->clock,a->ops.now_us(a->ops.context)):
             qssc_client_begin(&a->client,&ops,ep,a->local_port,a->epoch,&a->clock,a->ops.now_us(a->ops.context));
         if(r){nezha_sensors_lost(a,r);return r;}a->selected=true;
@@ -245,7 +254,7 @@ int nezha_sensors_stop(struct nezha_sensor_adapter *a){
     int r=a->selected?qssc_client_stop(&a->client):QsscOkay;
     // Owner keeps polling to receive per-SUID disable ACKs before final shutdown.
     // HID objects remain retained until that drain is complete.
-    a->stopped=true;nezha_sensor_hid_stop();return r;
+    a->stopped=true;nezha_sensor_sysctl_reset();nezha_sensor_hid_stop();return r;
 }
 void nezha_sensors_status(struct nezha_sensor_adapter *a,struct nezha_sensor_status *s){
     if(!a||!s)return;*s=(struct nezha_sensor_status){0};s->epoch=a->epoch;

@@ -66,6 +66,7 @@ require(sha(qrtr/'QcomQrtr.h')=='665853eacbd6bf293ed16f02bce71f90a656da4feb02c5f
 source_dir=ROOT/'kits/nezha/sensors'
 sources=[source_dir/'NezhaSensorHid.cpp',source_dir/'NezhaSensors.c',source_dir/'NezhaSensorNativeCaller.cpp',
          source_dir/'NezhaSensorOrientation.c',source_dir/'NezhaSensorOrientationHid.cpp',
+         source_dir/'NezhaSensorSysctl.c',
          *[COMP/'src'/name for name in ['QcomSscWire.c','QcomSscMath.c','QcomSscClient.c','QcomSscMotion.c']]]
 objects=[];details=[];errors=[]
 for source in sources:

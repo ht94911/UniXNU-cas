@@ -9,7 +9,7 @@ extern "C" {
 #endif
 #define NEZHA_SENSOR_COMMANDS 32u
 #define NEZHA_SENSOR_EVENTS 128u
-#define NEZHA_SENSOR_FUSION_KIND 7u
+#define NEZHA_SENSOR_FUSION_KIND 10u
 struct nezha_sensor_owner_ops {
     void *context;
     void (*lock)(void *);
@@ -80,6 +80,8 @@ int nezha_sensor_orientation_sample(const QsscSample *);
 int nezha_sensor_orientation_state(uint64_t epoch,bool ready,int error);
 void nezha_sensor_orientation_stop(void);
 bool nezha_sensor_orientation_rebind(uint64_t epoch);
+void nezha_sensor_sysctl_update(const QsscSample *s);
+void nezha_sensor_sysctl_reset(void);
 #ifdef __cplusplus
 }
 #endif

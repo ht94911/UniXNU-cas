@@ -2,8 +2,29 @@
 #include "QcomSscClient.h"
 #include <limits.h>
 #include <string.h>
-static const char *const datatypes[QSSC_SENSOR_COUNT]={"accel","gyro","gravity","proximity","accel_cal","gyro_cal","game_rv"};
+static const char *const datatypes[QSSC_SENSOR_COUNT]={
+    "accel","gyro","gravity","proximity","mag","pressure",
+    "accel_cal","gyro_cal","mag_cal","game_rv"
+};
 static const QsscUid lookup={QSSC_LOOKUP_WORD,QSSC_LOOKUP_WORD};
+static bool has_cal(unsigned k){return k==QsscAccel||k==QsscGyro||k==QsscMag;}
+static bool is_cal(unsigned k){return k==QsscAccelCal||k==QsscGyroCal||k==QsscMagCal;}
+static unsigned cal_kind_for(unsigned k){
+    if(k==QsscAccel)return QsscAccelCal;
+    if(k==QsscGyro)return QsscGyroCal;
+    return QsscMagCal;
+}
+static unsigned cal_index_for_sensor(unsigned k){
+    if(k==QsscAccel)return 0u;
+    if(k==QsscGyro)return 1u;
+    return 2u;
+}
+static unsigned sensor_for_cal(unsigned cal_k){
+    if(cal_k==QsscAccelCal)return QsscAccel;
+    if(cal_k==QsscGyroCal)return QsscGyro;
+    return QsscMag;
+}
+static unsigned cal_index(unsigned cal_k){return cal_k-QsscAccelCal;}
 static int state(QsscClient *c,unsigned k,bool ready,int error){
     QsscStream *s=&c->stream[k];s->ready=ready;
     if((k<QSSC_OUTPUT_COUNT||k==QsscGameRv)&&c->ops.state(c->ops.context,k,c->epoch,ready,error))return QsscConsumer;
@@ -55,7 +76,7 @@ static void merge(QsscClient *c,unsigned k){
         if(!interval||d.interval_us<interval)interval=d.interval_us;if(d.batch_us<batch)batch=d.batch_us;wake|=d.wakeup;
     }
     s->interval_us=interval;s->batch_us=interval?batch:0;s->wakeup=wake;
-    if(k==QsscAccel||k==QsscGyro){unsigned cal=k==QsscAccel?QsscAccelCal:QsscGyroCal;
+    if(has_cal(k)){unsigned cal=cal_kind_for(k);
         c->stream[cal].interval_us=interval?1:0;c->stream[cal].wakeup=wake;c->stream[cal].batch_us=0;}
 }
 int qssc_client_demand(QsscClient *c,uint32_t k,uint32_t consumer,QsscDemand d){
@@ -67,7 +88,7 @@ int qssc_client_demand(QsscClient *c,uint32_t k,uint32_t consumer,QsscDemand d){
     unsigned affected[]={k,QsscGyro,QsscGravity};
     for(unsigned n=0;n<(k==QsscGameRv?3u:1u);n++){
         unsigned kind=affected[n];merge(c,kind);
-        if(c->queued&&(c->tx_kind==kind||((kind==QsscAccel||kind==QsscGyro)&&c->tx_kind==kind+QsscAccelCal)))c->queued=false;
+        if(c->queued&&(c->tx_kind==kind||(has_cal(kind)&&c->tx_kind==cal_kind_for(kind))))c->queued=false;
         if(c->stream[kind].error==QsscUnsupported&&c->stream[kind].interval_us)c->stream[kind].error=0;
         if(!c->stream[kind].interval_us){c->retired_ticks[kind]=c->last_receipt_counter;
             if(state(c,kind,false,0))return fail(c,QsscConsumer);}
@@ -93,6 +114,12 @@ static int prepare(QsscClient *c,unsigned k,unsigned id){
         r=qssc_integer_rate(hz,&bits);
         if(!r){uint32_t selected=0;for(unsigned n=0;n<s->attributes.rate_count;n++){
             uint32_t candidate=s->attributes.rates[n];if(candidate>=bits&&(!selected||candidate<selected))selected=candidate;}
+            // For low-rate sensors (e.g. barometer whose max rate may be lower than default 50Hz),
+            // clamp to the highest supported rate when the consumer requested a faster interval.
+            if(!selected&&(k==QsscPressure||k==QsscMag)&&s->attributes.rate_count){
+                for(unsigned n=0;n<s->attributes.rate_count;n++)
+                    if(s->attributes.rates[n]>selected)selected=s->attributes.rates[n];
+            }
             if(!selected){s->error=QsscUnsupported;s->phase=QsscFailed;
                 if(state(c,k,false,s->error))return fail(c,QsscConsumer);return QsscNoData;}bits=selected;
             r=qssc_encode_stream(s->uid,bits,s->wakeup,s->batch_us,c->transaction,c->tx,sizeof c->tx,&c->tx_bytes);}
@@ -104,14 +131,24 @@ static bool starting(const QsscClient *c,unsigned k){
     return c->awaiting&&c->tx_kind==k&&(c->tx_id==QsscStreamRequest||c->tx_id==QsscOnChangeRequest);
 }
 static bool optional_cal_absent(const QsscClient *c,unsigned k){
-    const QsscStream *cal=&c->stream[QsscAccelCal];
-    return k==QsscAccel&&c->ops.optional_accel_cal&&cal->lookup_sent&&cal->lookup_result_received&&!cal->present;
+    if(k==QsscAccel){
+        const QsscStream *cal=&c->stream[QsscAccelCal];
+        return c->ops.optional_accel_cal&&cal->lookup_sent&&cal->lookup_result_received&&!cal->present;
+    }
+    if(k==QsscMag){
+        const QsscStream *cal=&c->stream[QsscMagCal];
+        return c->ops.optional_mag_cal&&cal->lookup_sent&&(cal->error||(cal->lookup_result_received&&!cal->present));
+    }
+    return false;
 }
 static int choose(QsscClient *c){
     // Cancel unused hardware requests first; each SUID is disabled independently.
     for(unsigned k=0;k<QSSC_SENSOR_COUNT;k++)if(c->stream[k].enabled&&!wanted(c,k))return prepare(c,k,QsscDisableRequest);
     // Calibration subscriptions precede physical streams, preserving stock bias ownership.
-    static const unsigned order[]={QsscAccelCal,QsscGyroCal,QsscAccel,QsscGyro,QsscGravity,QsscProximityKind,QsscGameRv};
+    static const unsigned order[QSSC_SENSOR_COUNT]={
+        QsscAccelCal,QsscGyroCal,QsscMagCal,
+        QsscAccel,QsscGyro,QsscGravity,QsscProximityKind,QsscMag,QsscPressure,QsscGameRv
+    };
     for(unsigned n=0;n<QSSC_SENSOR_COUNT;n++){unsigned k=order[n];QsscStream *s=&c->stream[k];
         // Advance only between completed attribute transactions. All events
         // from the rejected provider remain associated with their original UID.
@@ -125,12 +162,12 @@ static int choose(QsscClient *c){
         if(!s->lookup_sent){s->phase=QsscLookup;return prepare(c,k,QsscLookupRequest);}
         if(!s->present)continue;
         if(!s->attributes_seen)return prepare(c,k,QsscAttrRequest);
-        if((k==QsscAccel||k==QsscGyro)&&!optional_cal_absent(c,k)){unsigned cal=k==QsscAccel?QsscAccelCal:QsscGyroCal;
+        if(has_cal(k)&&!optional_cal_absent(c,k)){unsigned cal=cal_kind_for(k);
             if(c->stream[cal].error){
                 if(state(c,k,false,c->stream[cal].error))return fail(c,QsscConsumer);continue;}
             if(!c->stream[cal].enabled)continue;}
         if(!s->enabled||s->interval_us!=s->configured_interval||s->batch_us!=s->configured_batch||s->wakeup!=s->configured_wakeup)
-            return prepare(c,k,k==QsscAccelCal||k==QsscGyroCal||k==QsscProximityKind?QsscOnChangeRequest:QsscStreamRequest);
+            return prepare(c,k,(is_cal(k)||k==QsscProximityKind)?QsscOnChangeRequest:QsscStreamRequest);
         if(s->flush_pending&&!s->flush_serial)return fail(c,QsscArgument);
         if(s->flush_pending&&!s->flush_sent)return prepare(c,k,QsscFlushRequest);
     }return QsscNoData;
@@ -170,7 +207,7 @@ static int response(QsscClient *c,const uint8_t *raw,size_t bytes){
     if(c->tx_id==QsscAttrRequest){c->attribute_ack=true;lookup_complete(c);return QsscOkay;}
     if(c->tx_id==QsscDisableRequest){s->enabled=false;s->phase=QsscIdle;s->configured_interval=0;s->flush_pending=false;s->flush_sent=false;
         if(state(c,c->tx_kind,false,0))return fail(c,QsscConsumer);
-        if(c->tx_kind==QsscAccelCal||c->tx_kind==QsscGyroCal)c->calibration_count[c->tx_kind-QsscAccelCal]=0;}
+        if(is_cal(c->tx_kind))c->calibration_count[cal_index(c->tx_kind)]=0;}
     else if(c->tx_id==QsscStreamRequest||c->tx_id==QsscOnChangeRequest){
         s->enabled=true;s->phase=QsscRunning;s->configured_interval=c->tx_interval;
         s->configured_batch=c->tx_batch;s->configured_wakeup=c->tx_wakeup;}
@@ -226,25 +263,26 @@ static int lookup_report(QsscClient *c,const QsscReport *r){
 }
 static int calibration(QsscClient *c,unsigned k,const QsscEvent *e){
     QsscCalibration v;int r=qssc_decode_calibration(e,&v);if(r)return r;
-    if(!v.bias_count){c->calibration_count[k-QsscAccelCal]=0;
-        if(state(c,k-QsscAccelCal,false,QsscNoData))return QsscConsumer;return QsscNoData;}
+    unsigned j=cal_index(k),target=sensor_for_cal(k);
+    if(!v.bias_count){c->calibration_count[j]=0;
+        if(target!=QsscMag&&state(c,target,false,QsscNoData))return QsscConsumer;return QsscNoData;}
     if(v.bias_count!=3)return QsscUnsupported;
     // Dynamic cal service supplies bias; factory scale/matrix stays in physical SEE.
     // Stock calibration::get_bias consumes bias+status. Other fields are
     // validated as metadata and are not applied again in the client.
-    unsigned j=k-QsscAccelCal;QsscBias b={0};b.ticks=e->ticks;b.status=v.status;
+    QsscBias b={0};b.ticks=e->ticks;b.status=v.status;
     for(unsigned a=0;a<3;a++){r=qssc_float_q32(v.bias[a],&b.bias[a]);if(r)return r;}
     unsigned count=c->calibration_count[j];
     if(count&&e->ticks<=c->calibration[j][count-1].ticks){c->stale++;return QsscNoData;}
     if(count==QSSC_CAL_HISTORY){
         for(unsigned n=0;n<c->pending_count;n++){QsscPending *p=&c->pending[(c->pending_head+n)%QSSC_PENDING_SAMPLES];
-            if(p->kind==j&&p->ticks<c->calibration[j][1].ticks)return QsscCapacity;}
+            if(p->kind==target&&p->ticks<c->calibration[j][1].ticks)return QsscCapacity;}
         memmove(&c->calibration[j][0],&c->calibration[j][1],(QSSC_CAL_HISTORY-1)*sizeof b);count--;}
     c->calibration[j][count++]=b;c->calibration_count[j]=count;
-    if(!b.status&&state(c,j,false,QsscNoData))return QsscConsumer;return QsscOkay;
+    if(!b.status&&target!=QsscMag&&state(c,target,false,QsscNoData))return QsscConsumer;return QsscOkay;
 }
 static const QsscBias *bias_for(const QsscClient *c,unsigned k,uint64_t ticks){
-    unsigned j=k==QsscAccel?0:1;const QsscBias *selected=0;
+    unsigned j=cal_index_for_sensor(k);const QsscBias *selected=0;
     for(unsigned n=0;n<c->calibration_count[j];n++){
         const QsscBias *b=&c->calibration[j][n];if(b->ticks>ticks)break;selected=b;
     }return selected;
@@ -258,22 +296,43 @@ static int sample(QsscClient *c,unsigned k,const QsscEvent *e,const QsscVector *
     if(a.timestamp<=s->last_host)return QsscTime;
     if(k==QsscProximityKind){if(!proximity)return QsscArgument;QsscProximity p=*proximity;
         a.near=p.near!=0;a.raw_adc=p.raw_adc;a.status=p.status;
+    }else if(k==QsscPressure){
+        if(v->count<1||v->count>2)return QsscWire;
+        a.status=v->status;
+        for(unsigned n=0;n<v->count;n++){
+            int64_t si;r=qssc_float_q32(v->bits[n],&si);if(r)return r;
+            r=qssc_scaled_q16(si,1,1,&a.value[n]);if(r)return r;
+        }
     }else{
         unsigned count=k==QsscGravity?6:k==QsscGameRv?4:3;if(v->count!=count)return QsscWire;a.status=v->status;
         const QsscBias *b=0;
-        if((k==QsscAccel||k==QsscGyro)&&a.status&&!optional_cal_absent(c,k)){
+        if(k==QsscMag){
+            // Magnetometer always delivers both raw field (for userland 3D sphere calibration)
+            // and SEE-calibrated field whenever mag_cal bias is available.
             b=bias_for(c,k,e->ticks);
-            if(!b){unsigned j=k==QsscAccel?0:1;
+            if(b&&b->status>=1){a.status=b->status;}
+            else{b=0;if(c->ops.optional_mag_cal&&a.status==0)a.status=1;}
+        }else if((k==QsscAccel||k==QsscGyro)&&a.status&&!optional_cal_absent(c,k)){
+            b=bias_for(c,k,e->ticks);
+            if(!b){unsigned j=cal_index_for_sensor(k);
                 if(c->calibration_count[j]&&c->calibration[j][0].ticks>e->ticks){c->stale++;return QsscNoData;}
                 return QsscAgain;}
-            if(b->status<a.status)a.status=b->status;}
+            if(b->status<a.status)a.status=b->status;
+        }
         for(unsigned n=0;n<count;n++){int64_t si;r=qssc_float_q32(v->bits[n],&si);if(r)return r;
+            if(has_cal(k)&&n<3){
+                r=qssc_scaled_q16(si,1,1,&a.raw_value[n]);if(r)return r;
+                a.has_raw=true;
+            }
             if(b){int64_t bias=b->bias[n];if((bias>0&&si<INT64_MIN+bias)||(bias<0&&si>INT64_MAX+bias))return QsscCapacity;si-=bias;}
             r=qssc_scaled_q16(si,1,1,&a.value[n]);if(r)return r;
         }
     }
     if(s->sequence==UINT64_MAX)return QsscCapacity;
-    a.valid=a.status!=0;a.sequence=++s->sequence;s->last_ticks=e->ticks;s->last_host=a.timestamp;
+    // Magnetometer may carry status 0 before dynamic mag_cal converges; still deliver
+    // when raw_value is populated so userland compass sphere calibration can converge.
+    a.valid=(a.status!=0)||(k==QsscMag&&a.has_raw);
+    a.sequence=++s->sequence;s->last_ticks=e->ticks;s->last_host=a.timestamp;
     if(!a.valid){c->invalid++;return state(c,k,false,QsscNoData);}
     if(!s->ready){r=state(c,k,true,0);if(r)return r;}
     if(c->ops.sample(c->ops.context,&a))return QsscConsumer;c->delivered++;return QsscOkay;
@@ -327,7 +386,9 @@ int qssc_client_receive(QsscClient *c,uint32_t node,uint32_t port,const uint8_t 
     for(unsigned n=0;n<r.count;n++){
         QsscEvent *e=&r.events[n];QsscVector v;c->last_event_id=e->id;
         if(e->id==QsscSampleEvent){result=qssc_decode_vector(e,&v);if(result<0)return fail(c,result);
-            if(k<QsscGravity&&v.count!=3)return fail(c,QsscWire);if(k==QsscGravity&&v.count!=6)return fail(c,QsscWire);
+            if((k==QsscAccel||k==QsscGyro||k==QsscMag)&&v.count!=3)return fail(c,QsscWire);
+            if(k==QsscGravity&&v.count!=6)return fail(c,QsscWire);
+            if(k==QsscPressure&&(v.count<1||v.count>2))return fail(c,QsscWire);
             if(k==QsscGameRv&&v.count!=4)return fail(c,QsscWire);}
         else if(e->id==QsscProximityEvent&&k==QsscProximityKind){QsscProximity p;result=qssc_decode_proximity(e,&p);if(result)return fail(c,result);}
         else if(e->id==QsscCalibrationEvent){QsscCalibration a;result=qssc_decode_calibration(e,&a);if(result)return fail(c,result);}
@@ -346,10 +407,11 @@ int qssc_client_receive(QsscClient *c,uint32_t node,uint32_t port,const uint8_t 
             if(result){s->error=result;s->phase=QsscFailed;if(state(c,k,false,result))return fail(c,QsscConsumer);}
             else{s->attributes_seen=true;s->error=0;}
             if(c->awaiting&&c->tx_id==QsscAttrRequest&&c->tx_kind==k){c->attribute_event=true;lookup_complete(c);}
-        }else if(e->id==QsscCalibrationEvent&&(k==QsscAccelCal||k==QsscGyroCal)){
+        }else if(e->id==QsscCalibrationEvent&&is_cal(k)){
             if(!wanted(c,k)||(!c->stream[k].enabled&&!starting(c,k))){c->stale++;continue;}
             result=calibration(c,k,e);if(result<0)return fail(c,result);}
-        else if((e->id==QsscSampleEvent&&(k<=QsscGravity||k==QsscGameRv))||(e->id==QsscProximityEvent&&k==QsscProximityKind)){
+        else if((e->id==QsscSampleEvent&&(k==QsscAccel||k==QsscGyro||k==QsscGravity||k==QsscMag||k==QsscPressure||k==QsscGameRv))||
+                (e->id==QsscProximityEvent&&k==QsscProximityKind)){
             QsscVector v={0};QsscProximity proximity={0};
             if(e->id==QsscSampleEvent)qssc_decode_vector(e,&v);
             else qssc_decode_proximity(e,&proximity);
