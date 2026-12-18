@@ -8,7 +8,7 @@
   "device_source_sha256": "2468fe065c24f53d5b946e68fa245e1827f8a74c",
   "discovery_fixture_exact_source_include": true,
   "files": {
-    ".github/workflows/nezha-ios27-native.yml": "000c54c4db996daf007992642499295878dc2e66dbf0aa0c5c9a9bce72412ca5",
+    ".github/workflows/nezha-ios27-native.yml": "432cd16642eb2ec086d8de034426e0d3f4c9791e1ee96ad1583740cfb453609a",
     "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
     "ci/build-renderer.py": "080bb376d533430612fe2eb09aec92db9b818528ff58fd0377e8752f316c91bf",

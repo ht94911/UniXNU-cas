@@ -1,7 +1,8 @@
-name: nezha iPhone27 Camera155 software HEVC registration and photo delivery
+name: nezha iPhone27 Camera Phase2/3 GPU ISP + Multi-Cam + Torch/Compass userland
 on:
   push:
-    branches: [codex/ios27-camera162-phase1-still-single-zoom-20261215]
+    branches: [codex/ios27-camera-phase23-torch-userland-20261219]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
