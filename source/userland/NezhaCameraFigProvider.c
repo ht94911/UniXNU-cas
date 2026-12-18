@@ -28,7 +28,17 @@ struct NezhaAfState {
     float window[4];
     double mode;
 };
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+extern int nezha_camera_device_backend_select_sensor(uint32_t sensor_id) __attribute__((weak));
+extern int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio) __attribute__((weak));
+extern int nezha_camera_device_backend_set_torch(float level) __attribute__((weak));
+
 struct Stream {
+    uint32_t sensor_id;
+    NezhaFigObject self_obj;
     dispatch_queue_t queue;
     struct NezhaCameraFigBackend backend;
     struct NezhaCameraPreview preview;
@@ -544,6 +554,10 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
     if (s->invalid) return Unavailable;
     if (graph && s->running) return 0;
     if (!s->collecting) {
+        if (nezha_camera_device_backend_select_sensor)
+            (void)nezha_camera_device_backend_select_sensor(s->sensor_id);
+        if (s->backend.bind_stream && s->self_obj)
+            (void)s->backend.bind_stream(s->backend.context,s->self_obj);
         NezhaFigStatus result=s->backend.begin(s->backend.context);
         if (result) return result;
         s->collecting=true;
@@ -630,12 +644,29 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
     struct Stream *s=stream_of(o);if (!s || !s->queue) return Unavailable;
     __block CFTypeRef value=NULL;
     serial(s,^{
-        if (key_is(key,"PortType")) value=CFRetain(CFSTR("PortTypeBack"));
-        /* CMCapture's measured model loader looks up this built-in rear
-         * role; ModelID separately names the actual sensor implementation. */
-        else if (key_is(key,"UniqueID")) value=CFRetain(CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"));
-        else if (key_is(key,"ModelID")) value=CFRetain(CFSTR("nezha.ovx10500u.main"));
-        else if (key_is(key,"NonLocalizedName") || key_is(key,"LocalizedName")) value=CFRetain(CFSTR("Back Camera"));
+        static const CFStringRef kPortTypes[4]={
+            CFSTR("PortTypeBack"),CFSTR("PortTypeFront"),
+            CFSTR("PortTypeBackSuperWide"),CFSTR("PortTypeBackTelephoto")
+        };
+        static const CFStringRef kUniqueIDs[4]={
+            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"),
+            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1"),
+            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:5"),
+            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:2")
+        };
+        static const CFStringRef kModelIDs[4]={
+            CFSTR("nezha.ovx10500u.main"),CFSTR("nezha.ov50m.front"),
+            CFSTR("nezha.s5kjn5.ultrawide"),CFSTR("nezha.s5khpe.telephoto")
+        };
+        static const CFStringRef kNames[4]={
+            CFSTR("Back Camera"),CFSTR("Front Camera"),
+            CFSTR("Back Ultra Wide Camera"),CFSTR("Back Telephoto Camera")
+        };
+        const uint32_t sid=s->sensor_id<4u ? s->sensor_id : 0u;
+        if (key_is(key,"PortType")) value=CFRetain(kPortTypes[sid]);
+        else if (key_is(key,"UniqueID")) value=CFRetain(kUniqueIDs[sid]);
+        else if (key_is(key,"ModelID")) value=CFRetain(kModelIDs[sid]);
+        else if (key_is(key,"NonLocalizedName") || key_is(key,"LocalizedName")) value=CFRetain(kNames[sid]);
         else if (key_is(key,"Manufacturer")) value=CFRetain(CFSTR("Xiaomi"));
         else if (key_is(key,"SupportedFormatsArray")) value=CFRetain(s->formats);
         else if (key_is(key,"FormatDescription")) {
@@ -649,10 +680,17 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"MinimumFrameRate")) value=number(s->min_fps);
         else if (key_is(key,"MaximumFrameRate")) value=number(s->max_fps);
         else if (key_is(key,"MaximumAllowedFrameRate")) value=number(s->max_allowed_fps);
-        else if (key_is(key,"FocalLength")) value=number(8.71);
-        else if (key_is(key,"LensFNumber")) value=number(1.67);
-        else if (key_is(key,"PixelSize")) value=number(3.2);
-        else if (key_is(key,"MaxZoomFactor")) value=number(8.0);
+        else if (key_is(key,"FocalLength")) {
+            static const double fl[4]={8.71,2.69,1.54,20.0};
+            value=number(fl[sid]);
+        } else if (key_is(key,"LensFNumber")) {
+            static const double fn[4]={1.67,2.20,2.20,2.39};
+            value=number(fn[sid]);
+        } else if (key_is(key,"PixelSize")) value=number(3.2);
+        else if (key_is(key,"MaxZoomFactor")) {
+            static const double mz[4]={8.0,4.0,4.0,15.0};
+            value=number(mz[sid]);
+        }
         else if (key_is(key,"ZoomFactor")) value=number((double)s->preview.processing.zoom);
         else if (key_is(key,"ColorSpace")) value=number(0);
         else if (key_is(key,"SupportedColorSpaces")) {
@@ -787,8 +825,18 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             double n;
             if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
-            if (!isfinite(n) || n<1.0 || n>8.0) { result=Unsupported;return; }
-            s->preview.processing.zoom=(float)n;
+            const double max_z=(s->sensor_id==3u) ? 15.0 : 8.0;
+            if (!isfinite(n) || n<1.0 || n>max_z) { result=Unsupported;return; }
+            if (s->sensor_id==3u && nezha_camera_device_backend_set_optical_zoom) {
+                /* Map Telephoto 1.0x..1.456x (equivalent 3.0x..4.37x) to SEM1218S optical zoom */
+                const double eq=n*3.0;
+                const double opt=eq<3.0 ? 3.0 : (eq>4.37 ? 4.37 : eq);
+                (void)nezha_camera_device_backend_set_optical_zoom((float)opt);
+                const double rem=eq/opt;
+                s->preview.processing.zoom=(float)(rem<1.0 ? 1.0 : rem);
+            } else {
+                s->preview.processing.zoom=(float)n;
+            }
             result=0;
             return;
         }
@@ -838,8 +886,17 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n) || !isfinite(n)) { result=Invalid;return; }
             if (key_is(key,"ExposureBias")) s->exposure_bias=n;
             else if (key_is(key,"DeviceOrientation")) s->device_orientation=n;
-            else if (key_is(key,"FlashMode")) s->flash_mode=n;
-            else if (key_is(key,"TorchLevel")) s->torch_level=n;
+            else if (key_is(key,"FlashMode")) {
+                s->flash_mode=n;
+                if (s->sensor_id==0u && nezha_camera_device_backend_set_torch) {
+                    if (n==1.0) (void)nezha_camera_device_backend_set_torch(0.5f);
+                    else if (n==0.0 && s->torch_level<=0.0) (void)nezha_camera_device_backend_set_torch(0.0f);
+                }
+            } else if (key_is(key,"TorchLevel")) {
+                s->torch_level=n;
+                if (s->sensor_id==0u && nezha_camera_device_backend_set_torch)
+                    (void)nezha_camera_device_backend_set_torch((float)n);
+            }
             else if (key_is(key,"MaxIntegrationTime")) s->max_integration_time=n;
             else if (key_is(key,"AEMaxGain")) s->ae_max_gain=n;
             else if (key_is(key,"AEMinGain")) s->ae_min_gain=n;
@@ -904,18 +961,27 @@ static const struct NezhaFigStreamVTable stream_table={.base=&stream_base,.strea
 static NezhaFigStatus device_control(NezhaFigObject o,NezhaFigArray streams,bool release)
 {
     struct Device *d=device_of(o);
-    if (!d || !streams || CFGetTypeID(streams)!=CFArrayGetTypeID() || CFArrayGetCount(streams)!=1 ||
-        CFArrayGetValueAtIndex(streams,0)!=d->stream) return Invalid;
-    struct Stream *s=stream_of(d->stream);
-    __block NezhaFigStatus result;
-    serial(s,^{
-        if (s->invalid) {result=Unavailable;return;}
-        /* HakiOS f128f1d keeps the frame worker across the system's
-         * discovery/reservation churn. Only actual graph Stop, inactive
-         * client, invalidate or finalize shuts down this owned sensor. */
-        result=release ? 0:begin(s,false);
-        report_lifecycle(release ? "relinquish":"request",s,result);
-    });return result;
+    if (!d || !streams || CFGetTypeID(streams)!=CFArrayGetTypeID() || CFArrayGetCount(streams)<1) return Invalid;
+    const CFIndex req_count=CFArrayGetCount(streams);
+    const CFIndex own_count=d->streams ? CFArrayGetCount(d->streams) : 0;
+    NezhaFigStatus final_res=0;
+    for (CFIndex ri=0;ri<req_count;++ri) {
+        NezhaFigObject st=(NezhaFigObject)CFArrayGetValueAtIndex(streams,ri);
+        bool owned=false;
+        for (CFIndex oi=0;oi<own_count;++oi) {
+            if (CFArrayGetValueAtIndex(d->streams,oi)==st) { owned=true; break; }
+        }
+        if (!owned) return Invalid;
+        struct Stream *s=stream_of(st);
+        __block NezhaFigStatus result=0;
+        serial(s,^{
+            if (s->invalid) {result=Unavailable;return;}
+            result=release ? 0:begin(s,false);
+            report_lifecycle(release ? "relinquish":"request",s,result);
+        });
+        if (result && !final_res) final_res=result;
+    }
+    return final_res;
 }
 static NezhaFigStatus request(NezhaFigObject o,NezhaFigArray streams,NezhaFigDictionary options)
 { (void)options;return device_control(o,streams,false); }
@@ -1034,35 +1100,57 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"Clock","Clock","ReadOnly"},{"ClientIsActive","Boolean","ReadWrite"},
         {"MemoryPoolID","Number","ReadWrite"},
         {"SupportedSynchronizedStreamsGroups","Collection","ReadOnly"}};
-    NezhaFigObject stream=NULL,device=NULL;
-    NezhaFigStatus status=nezha_fig_capture24_create_stream(allocator,&stream_table,&stream);
-    if (status) return status;
-    struct Stream *s=stream_of(stream);
-    s->backend=*backend;s->formats=CFRetain(formats);
-    s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
-    s->multiple_output_enabled=true;
-    s->max_integration_time=66666.0;s->ae_max_gain=64.0;s->ae_min_gain=1.0;
-    af_reset_window(&s->af);
-    s->queue=dispatch_queue_create("org.unixnu.nezha.camera.main",DISPATCH_QUEUE_SERIAL);
-    s->configurations=dictionary();s->handlers=dictionary();s->enabled=dictionary();s->colors=dictionary();
-    s->supported=supported(props,sizeof(props)/sizeof(props[0]));
-    if (!s->queue || !s->configurations || !s->handlers || !s->enabled || !s->colors || !s->supported) {
-        CFRelease(stream);return Unavailable;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    const uint32_t stream_count=4u;
+#else
+    const uint32_t stream_count=1u;
+#endif
+    static const char *const qnames[4]={
+        "org.unixnu.nezha.camera.main","org.unixnu.nezha.camera.front",
+        "org.unixnu.nezha.camera.ultra","org.unixnu.nezha.camera.tele"
+    };
+    NezhaFigObject created[4]={NULL,NULL,NULL,NULL};
+    NezhaFigObject device=NULL;
+    NezhaFigStatus status=0;
+    for (uint32_t si=0;si<stream_count;++si) {
+        status=nezha_fig_capture24_create_stream(allocator,&stream_table,&created[si]);
+        if (status) {
+            for (uint32_t j=0;j<si;++j) CFRelease(created[j]);
+            return status;
+        }
+        struct Stream *s=stream_of(created[si]);
+        s->sensor_id=si;
+        s->self_obj=created[si];
+        s->backend=*backend;s->formats=CFRetain(formats);
+        s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
+        s->multiple_output_enabled=true;
+        s->max_integration_time=66666.0;s->ae_max_gain=64.0;s->ae_min_gain=1.0;
+        af_reset_window(&s->af);
+        s->queue=dispatch_queue_create(qnames[si],DISPATCH_QUEUE_SERIAL);
+        s->configurations=dictionary();s->handlers=dictionary();s->enabled=dictionary();s->colors=dictionary();
+        s->supported=supported(props,sizeof(props)/sizeof(props[0]));
+        if (!s->queue || !s->configurations || !s->handlers || !s->enabled || !s->colors || !s->supported) {
+            for (uint32_t j=0;j<=si;++j) CFRelease(created[j]);
+            return Unavailable;
+        }
+        dispatch_queue_set_specific(s->queue,&queue_key,s,NULL);
+        nezha_camera_preview_init(&s->preview);
     }
-    dispatch_queue_set_specific(s->queue,&queue_key,s,NULL);
-    nezha_camera_preview_init(&s->preview);
     status=nezha_fig_capture24_create_device(allocator,&device_table,&device);
-    if (status) { CFRelease(stream);return status; }
+    if (status) {
+        for (uint32_t j=0;j<stream_count;++j) CFRelease(created[j]);
+        return status;
+    }
     struct Device *d=device_of(device);
-    d->streams=CFArrayCreate(NULL,(const void **)&stream,1,&kCFTypeArrayCallBacks);
-    d->stream=d->streams ? stream : NULL;
+    d->streams=CFArrayCreate(NULL,(const void **)created,(CFIndex)stream_count,&kCFTypeArrayCallBacks);
+    d->stream=d->streams ? created[0] : NULL;
     d->supported=supported(device_props,sizeof(device_props)/sizeof(device_props[0]));
-    CFRelease(stream);
+    for (uint32_t j=0;j<stream_count;++j) CFRelease(created[j]);
     if (!d->streams || !d->supported) { CFRelease(device);return Unavailable; }
     if (backend->bind_stream) {
         status=backend->bind_stream(backend->context,d->stream);
         if (status) { CFRelease(device);return status; }
-        s->bound=true;
+        stream_of(d->stream)->bound=true;
     }
     *out=device;return 0;
 }
@@ -1174,8 +1262,9 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
     const struct NezhaCameraPreviewFrame *frame,const uint8_t *raw,size_t bytes,
     uint64_t completed_time,CFDictionaryRef metadata)
 {
-    if (!s || !frame || frame->width!=4096 || frame->height!=3072 || frame->stride!=5120 ||
-        frame->bayer!=3 || frame->black!=64 || frame->white!=1023 || bytes!=15728640 ||
+    if (!s || !frame || (frame->width!=4096 && frame->width!=4080) || frame->height!=3072 ||
+        frame->stride<(frame->width/4u*5u) || frame->bayer>3u || frame->black!=64 || frame->white!=1023 ||
+        bytes!=(size_t)frame->stride*(size_t)frame->height ||
         !raw || !completed_time || !metadata || CFGetTypeID(metadata)!=CFDictionaryGetTypeID()) return Invalid;
     __block NezhaFigStatus result=Unavailable;
     serial(s,^{

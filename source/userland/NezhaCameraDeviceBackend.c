@@ -73,10 +73,17 @@ static void try_setup_ring_locked(void)
     teardown_ring_locked();
     if (reader.fd<0) return;
     memset(&reader.caps,0,sizeof(reader.caps));
-    (void)ioctl(reader.fd,NEZHA_CAMERA_QUERY_CAPS_IOCTL,&reader.caps);
-    if (reader.selected_sensor!=NEZHA_CAM_SENSOR_WIDE) {
+    if (ioctl(reader.fd,NEZHA_CAMERA_QUERY_CAPS_IOCTL,&reader.caps)==0 &&
+        reader.caps.active_sensor!=reader.selected_sensor &&
+        (reader.caps.sensor_mask & (1u<<reader.selected_sensor))) {
         struct nezha_camera_sensor_select sel={.sensor_id=reader.selected_sensor,.mode_index=0};
-        (void)ioctl(reader.fd,NEZHA_CAMERA_SELECT_SENSOR_IOCTL,&sel);
+        if (ioctl(reader.fd,NEZHA_CAMERA_SELECT_SENSOR_IOCTL,&sel)==0) {
+            /* Persist selected_sensor_id across close/reopen so worker starts on that sensor. */
+            (void)close(reader.fd);
+            reader.fd=open("/dev/nezha-camera",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+            if (reader.fd<0) return;
+            (void)ioctl(reader.fd,NEZHA_CAMERA_QUERY_CAPS_IOCTL,&reader.caps);
+        }
     }
     struct nezha_camera_ring_map rm={0};
     if (ioctl(reader.fd,NEZHA_CAMERA_RING_MAP_IOCTL,&rm)==0 &&
@@ -123,7 +130,7 @@ static void frame_ready(void *context)
 
     if (reader.ring_active) {
         struct nezha_camera_ring_frame rf={0};
-        rf.timeout_ms=0; /* non-blocking poll on 16ms dispatch timer */
+        rf.timeout_ms=50; /* wait up to 50ms so kernel ring offer() sees waiter_active=1 */
         if (ioctl(reader.fd,NEZHA_CAMERA_RING_ACQUIRE_IOCTL,&rf)!=0) {
             read_error=errno;
             if (read_error==EAGAIN || read_error==EWOULDBLOCK) { released(NULL); return; }
@@ -358,7 +365,17 @@ static int bind_stream(void *context,NezhaFigObject stream)
     if (!stream) (void)end(NULL);
     __block int result=0;
     dispatch_sync(reader.queue,^{
-        if (stream && reader.stream && reader.stream!=stream) { result=Unavailable;return; }
+        if (stream && reader.stream && reader.stream!=stream && reader.fd>=0) {
+            /* Cleanly hand off hardware reader to the newly active camera stream. */
+            ++reader.reservation;
+            if (reader.timer) {
+                dispatch_source_cancel(reader.timer);
+                dispatch_release(reader.timer);reader.timer=NULL;
+            }
+            teardown_ring_locked();
+            (void)close(reader.fd);
+            reader.fd=-1;
+        }
         reader.stream=stream;
     });
     return result;
@@ -417,13 +434,12 @@ int nezha_camera_device_backend_set_torch(float level)
     if (tfd<0) return Unavailable;
     if (level<0.0f) level=0.0f;
     if (level>1.0f) level=1.0f;
-    unsigned pct=(unsigned)(level*100.0f+0.5f);
-    if (level>0.0f && pct==0u) pct=1u;
-    char buf[16];
-    int n=snprintf(buf,sizeof(buf),"%u\n",pct);
-    const ssize_t wrote=(n>0) ? write(tfd,buf,(size_t)n) : -1;
+    uint32_t permille=(uint32_t)(level*1000.0f+0.5f);
+    if (level>0.0f && permille==0u) permille=50u;
+    if (permille>1000u) permille=1000u;
+    const ssize_t wrote=write(tfd,&permille,sizeof(permille));
     close(tfd);
-    return wrote>0 ? 0 : Unavailable;
+    return wrote==(ssize_t)sizeof(permille) ? 0 : Unavailable;
 }
 
 int nezha_camera_device_backend_bind(void)

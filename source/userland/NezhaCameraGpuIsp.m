@@ -222,17 +222,31 @@ bool nezha_camera_gpu_isp_render_nv12(const struct NezhaCameraPreview *preview,
 
                 const NSUInteger gw = (params.out_width + 1u) / 2u;
                 const NSUInteger gh = (params.out_height + 1u) / 2u;
-                const MTLSize grid = MTLSizeMake(gw, gh, 1);
-                const MTLSize tg = MTLSizeMake(16, 16, 1);
-                [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+                const MTLSize tgs = MTLSizeMake((gw + 7u) / 8u, (gh + 7u) / 8u, 1);
+                const MTLSize tg = MTLSizeMake(8, 8, 1);
+                [enc dispatchThreadgroups:tgs threadsPerThreadgroup:tg];
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
                 if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) {
                     const uint8_t *src = (const uint8_t *)g_isp.out_buf.contents;
-                    memcpy(output->plane[0], src, y_bytes);
-                    memcpy(output->plane[1], src + params.uv_offset, uv_bytes);
-                    g_isp.frames_rendered++;
+                    bool sane = true;
+                    if (g_isp.frames_rendered < 2u) {
+                        uint32_t out_sum = 0, raw_sum = 0;
+                        const size_t mid_y = (size_t)(params.out_height / 2u) * params.y_stride + (params.out_width / 2u);
+                        const size_t mid_r = (size_t)(params.raw_height / 2u) * params.raw_stride + (params.raw_stride / 2u);
+                        for (size_t k = 0; k < 32u && mid_y + k < y_bytes; ++k) out_sum += src[mid_y + k];
+                        for (size_t k = 0; k < 32u && mid_r + k < raw_bytes; ++k) raw_sum += raw[mid_r + k];
+                        if (out_sum == 0u && raw_sum > 256u) {
+                            fprintf(stderr, "nezha-camera-gpu-isp: empty GPU output (raw_sum=%u); falling back to CPU ISP\n", raw_sum);
+                            g_isp.failures = 4u;
+                            sane = false;
+                        }
+                    }
+                    if (sane) {
+                        memcpy(output->plane[0], src, y_bytes);
+                        memcpy(output->plane[1], src + params.uv_offset, uv_bytes);
+                        g_isp.frames_rendered++;
                     const uint64_t t1 = mach_absolute_time();
                     static mach_timebase_info_data_t tb;
                     if (!tb.denom) mach_timebase_info(&tb);
@@ -243,7 +257,8 @@ bool nezha_camera_gpu_isp_render_nv12(const struct NezhaCameraPreview *preview,
                             (double)g_isp.total_gpu_ns / (double)g_isp.frames_rendered / 1e6,
                             params.out_width, params.out_height);
                     }
-                    ok = true;
+                        ok = true;
+                    }
                 } else {
                     g_isp.failures++;
                 }
