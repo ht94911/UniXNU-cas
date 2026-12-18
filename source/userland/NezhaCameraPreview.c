@@ -3,6 +3,10 @@
 #include "../NezhaCameraControl.h"
 #include <string.h>
 
+extern bool nezha_camera_gpu_isp_render_nv12(const struct NezhaCameraPreview *preview,
+    const struct NezhaCameraPreviewFrame *frame, const uint8_t *raw, size_t raw_bytes,
+    const struct NezhaCameraPreviewOutput *output, bool still) __attribute__((weak));
+
 void nezha_camera_preview_init(struct NezhaCameraPreview *preview)
 {
     if (preview != NULL) {
@@ -106,6 +110,15 @@ static bool render(const struct NezhaCameraPreview *preview,
             !fits(output->stride[1], output->height / 2, width, output->capacity[1])) return false;
     } else {
         return false;
+    }
+
+    /* Phase 2 Adreno 840 Metal Compute GPU ISP fast path for full-frame NV12.
+     * Transparently falls back to CPU camera_isp.c when unavailable or sliced. */
+    if ((output->format == NezhaCameraPreviewNv12Full || output->format == NezhaCameraPreviewNv12Video) &&
+        first_row == 0 && end_row == output->height &&
+        nezha_camera_gpu_isp_render_nv12 != NULL &&
+        nezha_camera_gpu_isp_render_nv12(preview, frame, raw, raw_bytes, output, still)) {
+        return true;
     }
 
     struct hakios_camera_frame input;

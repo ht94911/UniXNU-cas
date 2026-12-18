@@ -14,6 +14,8 @@ try:
  run('renderer-host-build',['xcrun','clang','-std=gnu11','-fno-objc-arc','-fblocks','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-O1','-g','-I',user,user/'camera-renderer-host.m','-framework','Foundation','-framework','CoreGraphics','-framework','CoreVideo','-framework','CoreMedia','-framework','IOSurface','-o',host]);host_output=run('renderer-host-run',[host]);assert b'PASS 736 production renderer forwarding cases' in host_output
  preview_host=a.out/'camera-preview-host'
  run('preview-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',user,user/'NezhaCameraPreview.c',root/'source/tests/camera-preview.c',user/'upstream/hakios/camera_isp.c','-o',preview_host]);preview_output=run('preview-host-run',[preview_host]);assert b'600 saturated frames without repeated CCI requests' in preview_output
+ gpu_isp_host=a.out/'camera-gpu-isp-host'
+ run('gpu-isp-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',user,'-I',root/'source',user/'NezhaCameraPreview.c',user/'NezhaCameraGpuIspParams.c',user/'upstream/hakios/camera_isp.c',root/'source/tests/camera-gpu-isp-host.c','-lm','-o',gpu_isp_host]);gpu_isp_out=run('gpu-isp-host-run',[gpu_isp_host]);assert b'PASS camera_gpu_isp_host' in gpu_isp_out
  fixture=root/'source/tests/camera-platform'
  graph_host=a.out/'camera-graph-host'
  graph_units=['NezhaCameraFigProvider.c','NezhaCameraGraphOutput.c','NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraFormats.c','NezhaCameraFactory.c','upstream/hakios/camera_isp.c']
@@ -42,12 +44,26 @@ try:
  run('discovery-host-build',['xcrun','clang','-fno-objc-arc','-fblocks','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-O1',discovery_fixture,'-framework','Foundation','-framework','CoreMedia','-o',discovery_host])
  discovery_output=run('discovery-host-run',[discovery_host]);assert b'24 original calls' in discovery_output
  sdk=run('sdk',['xcrun','--sdk','iphoneos','--show-sdk-path']).decode().strip();out=a.out/'camera-userland';out.mkdir()
- units=['NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraGraphOutput.c','NezhaFigCapture24A446.c','NezhaCameraFigProvider.c','NezhaCameraFormats.c','NezhaCameraFactory.c','NezhaCameraDeviceBackend.c','NezhaCameraSystemVendor.m','NezhaCameraRenderer.m','upstream/hakios/camera_isp.c']
- flags=['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios27.0','-isysroot',sdk,'-std=gnu11','-O2','-fblocks','-fPIC','-Wall','-Wextra','-Werror','-I',user];objects=[]
+ # Compile Adreno 840 Metal Compute ISP shader into precompiled AIR metallib header
+ air=out/'NezhaCameraGpuIsp.air';metallib=out/'NezhaCameraGpuIsp.metallib';mhdr=out/'NezhaCameraGpuIspMetallib.h'
+ run('gpu-isp-metal-compile',['xcrun','-sdk','iphoneos','metal','-O2','-c',user/'NezhaCameraGpuIspShader.metal','-o',air])
+ run('gpu-isp-metallib-link',['xcrun','-sdk','iphoneos','metallib',air,'-o',metallib])
+ mb=metallib.read_bytes();mhdr.write_text('static const unsigned char g_nezha_gpu_isp_metallib[] = {\n'+','.join(str(b) for b in mb)+'\n};\n')
+ units=['NezhaCameraPreview.c','NezhaCameraGpuIspParams.c','NezhaCameraGpuIsp.m','NezhaCameraPixelBuffer.c','NezhaCameraGraphOutput.c','NezhaFigCapture24A446.c','NezhaCameraFigProvider.c','NezhaCameraFormats.c','NezhaCameraFactory.c','NezhaCameraDeviceBackend.c','NezhaCameraSystemVendor.m','NezhaCameraRenderer.m','upstream/hakios/camera_isp.c']
+ flags=['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios27.0','-isysroot',sdk,'-std=gnu11','-O2','-fblocks','-fPIC','-Wall','-Wextra','-Werror','-I',user,'-I',out];objects=[]
  for unit in units:
-  obj=out/(Path(unit).stem+'.o');run('provider-'+Path(unit).stem,[*flags,*(['-Wno-unused-parameter']if unit.startswith('upstream/')else[]),'-c',user/unit,'-o',obj]);objects.append(obj)
- provider=out/'libNezhaCamera27.dylib';run('provider-link',[*flags,'-dynamiclib','-install_name','@rpath/libNezhaCamera27.dylib',*objects,'-framework','CoreFoundation','-framework','CoreMedia','-framework','CoreVideo','-framework','IOSurface','-framework','CoreGraphics','-lobjc','-o',provider])
+  obj=out/(Path(unit).stem+'.o')
+  extra=['-Wno-unused-parameter'] if unit.startswith('upstream/') else (['-fobjc-arc','-DNEZHA_CAMERA_HAS_METALLIB=1'] if unit=='NezhaCameraGpuIsp.m' else [])
+  run('provider-'+Path(unit).stem,[*flags,*extra,'-c',user/unit,'-o',obj]);objects.append(obj)
+ provider=out/'libNezhaCamera27.dylib';run('provider-link',[*flags,'-dynamiclib','-install_name','@rpath/libNezhaCamera27.dylib',*objects,'-framework','Foundation','-framework','Metal','-framework','CoreFoundation','-framework','CoreMedia','-framework','CoreVideo','-framework','IOSurface','-framework','CoreGraphics','-lobjc','-o',provider])
  run('provider-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.camera27',provider]);run('provider-verify',['codesign','--verify','--strict',provider]);detail=subprocess.run(['codesign','-d','--verbose=4',str(provider)],capture_output=True,text=True,check=True).stderr;assert 'Page size=4096' in detail;(out/'signature.txt').write_text(detail)
+ # Build SpringBoard Torch bridge (libNezhaTorchSB27.dylib) and Compass/Barometer bridge (libNezhaMotionCompass27.dylib)
+ torch_sb=out/'libNezhaTorchSB27.dylib'
+ run('torch-sb-build',['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios27.0','-isysroot',sdk,'-O2','-fobjc-arc','-fblocks','-fPIC','-Wall','-Wextra','-Werror','-dynamiclib','-install_name','@rpath/libNezhaTorchSB27.dylib',user/'NezhaTorchSpringBoard.m','-framework','Foundation','-lobjc','-o',torch_sb])
+ run('torch-sb-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.torch-sb27',torch_sb]);run('torch-sb-verify',['codesign','--verify','--strict',torch_sb])
+ motion_compass=out/'libNezhaMotionCompass27.dylib'
+ run('motion-compass-build',['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios27.0','-isysroot',sdk,'-O2','-fobjc-arc','-fblocks','-fPIC','-Wall','-Wextra','-Werror','-dynamiclib','-install_name','@rpath/libNezhaMotionCompass27.dylib',user/'NezhaMotionCompass27.m','-framework','Foundation','-framework','CoreMotion','-framework','CoreLocation','-lobjc','-o',motion_compass])
+ run('motion-compass-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.motion-compass27',motion_compass]);run('motion-compass-verify',['codesign','--verify','--strict',motion_compass])
  run('renderer-assembly',[*flags,'-S',user/'NezhaCameraRenderer.m','-o',out/'Renderer.s'])
  run('provider-assembly',[*flags,'-S',user/'NezhaCameraFigProvider.c','-o',out/'FigProvider.s'])
  run('vendor-assembly',[*flags,'-S',user/'NezhaCameraSystemVendor.m','-o',out/'SystemVendor.s'])

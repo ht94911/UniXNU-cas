@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraDeviceBackend.h"
 #include "NezhaCameraFactory.h"
+#include "NezhaCameraGpuIsp.h"
 #include "upstream/hakios/hakios.camera.h"
 #include "../NezhaCameraControl.h"
 #include <dispatch/dispatch.h>
@@ -13,7 +14,10 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { RawBytes=4096*3072*5/4, FrameBytes=sizeof(struct hakios_camera_frame)+RawBytes };
+extern void nezha_camera_gpu_isp_register_ring_slot(unsigned slot_index, const void *base, size_t bytes) __attribute__((weak));
+extern void nezha_camera_gpu_isp_clear_ring_slots(void) __attribute__((weak));
+
+enum { MaxRawBytes=4096*3072*5/4, FrameBytes=sizeof(struct hakios_camera_frame)+MaxRawBytes };
 enum { Unavailable=-12783 };
 static struct {
     dispatch_source_t timer;
@@ -27,15 +31,19 @@ static struct {
     unsigned recoveries;
     int stopped_error;
     bool bound;
+    /* Phase 2 zero-copy DMA ring state */
+    bool ring_active;
+    struct nezha_camera_ring_map ring_map;
+    uint32_t active_slot;
+    /* Phase 3 multi-sensor & zoom state */
+    uint32_t selected_sensor;
+    struct nezha_camera_caps caps;
 } reader={.fd=-1};
 
 static bool ready(void *context)
 {
     static unsigned reported;
     (void)context;
-    /* HakiOS's vendor discovery tests presence. access(R_OK) uses real
-     * credentials, while the later open is the actual capture permission
-     * check. Registering a device must not begin a hardware reservation. */
     const int exists=access("/dev/nezha-camera",F_OK);
     const int presence_error=exists ? errno:0;
     if (__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<4) {
@@ -51,9 +59,51 @@ static bool ready(void *context)
     return exists==0;
 }
 
+static void teardown_ring_locked(void)
+{
+    if (reader.ring_active) {
+        if (nezha_camera_gpu_isp_clear_ring_slots) nezha_camera_gpu_isp_clear_ring_slots();
+        reader.ring_active=false;
+        memset(&reader.ring_map,0,sizeof(reader.ring_map));
+    }
+}
+
+static void try_setup_ring_locked(void)
+{
+    teardown_ring_locked();
+    if (reader.fd<0) return;
+    memset(&reader.caps,0,sizeof(reader.caps));
+    (void)ioctl(reader.fd,NEZHA_CAMERA_QUERY_CAPS_IOCTL,&reader.caps);
+    if (reader.selected_sensor!=NEZHA_CAM_SENSOR_WIDE) {
+        struct nezha_camera_sensor_select sel={.sensor_id=reader.selected_sensor,.mode_index=0};
+        (void)ioctl(reader.fd,NEZHA_CAMERA_SELECT_SENSOR_IOCTL,&sel);
+    }
+    struct nezha_camera_ring_map rm={0};
+    if (ioctl(reader.fd,NEZHA_CAMERA_RING_MAP_IOCTL,&rm)==0 &&
+        rm.version==NEZHA_CAMERA_RING_VERSION &&
+        rm.slot_count==NEZHA_CAMERA_RING_SLOTS &&
+        rm.slot_bytes>=MaxRawBytes) {
+        reader.ring_map=rm;
+        reader.ring_active=true;
+        if (nezha_camera_gpu_isp_register_ring_slot) {
+            for (unsigned i=0;i<rm.slot_count;++i) {
+                nezha_camera_gpu_isp_register_ring_slot(i,(const void *)(uintptr_t)rm.slot_addr[i],rm.slot_bytes);
+            }
+        }
+        fprintf(stderr,"nezha-camera: zero-copy DMA ring active slots=%u bytes=%u sensor_mask=%#x\n",
+            rm.slot_count,rm.slot_bytes,reader.caps.sensor_mask);
+    }
+}
+
 static void released(void *context)
 {
-    (void)context;
+    const uintptr_t encoded=(uintptr_t)context;
+    if (encoded) {
+        const uint32_t slot=(uint32_t)(encoded-1u);
+        if (reader.fd>=0 && reader.ring_active && slot<NEZHA_CAMERA_RING_SLOTS) {
+            (void)ioctl(reader.fd,NEZHA_CAMERA_RING_RELEASE_IOCTL,&slot);
+        }
+    }
     __atomic_store_n(&reader.busy,0u,__ATOMIC_RELEASE);
 }
 
@@ -61,22 +111,61 @@ static void frame_ready(void *context)
 {
     const char *failure_step="read";
     int status=0;
+    ssize_t bytes=0;
+    int read_error=0;
     if ((uintptr_t)context!=reader.reservation || reader.fd<0 || !reader.stream ||
         __atomic_exchange_n(&reader.busy,1u,__ATOMIC_ACQ_REL)) return;
-    const ssize_t bytes=read(reader.fd,reader.frame,FrameBytes);
-    const int read_error=bytes<0 ? errno:0;
-    if (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) { released(NULL);return; }
+
     struct hakios_camera_frame header;
-    if (bytes!=FrameBytes) goto failed;
+    const uint8_t *raw_ptr=NULL;
+    size_t raw_bytes=0;
+    void *release_ctx=NULL;
+
+    if (reader.ring_active) {
+        struct nezha_camera_ring_frame rf={0};
+        rf.timeout_ms=0; /* non-blocking poll on 16ms dispatch timer */
+        if (ioctl(reader.fd,NEZHA_CAMERA_RING_ACQUIRE_IOCTL,&rf)!=0) {
+            read_error=errno;
+            if (read_error==EAGAIN || read_error==EWOULDBLOCK) { released(NULL); return; }
+            failure_step="ring-acquire";
+            goto failed;
+        }
+        if (rf.slot_index>=NEZHA_CAMERA_RING_SLOTS) { failure_step="ring-slot"; goto failed; }
+        header=rf.header;
+        raw_ptr=(const uint8_t *)(uintptr_t)reader.ring_map.slot_addr[rf.slot_index];
+        raw_bytes=(size_t)header.stride*(size_t)header.height;
+        if (!raw_ptr || raw_bytes==0 || raw_bytes>reader.ring_map.slot_bytes) {
+            uint32_t s=rf.slot_index;
+            (void)ioctl(reader.fd,NEZHA_CAMERA_RING_RELEASE_IOCTL,&s);
+            failure_step="ring-geom";
+            goto failed;
+        }
+        reader.active_slot=rf.slot_index;
+        release_ctx=(void *)(uintptr_t)(rf.slot_index+1u);
+        bytes=(ssize_t)(sizeof(header)+raw_bytes);
+    } else {
+        bytes=read(reader.fd,reader.frame,FrameBytes);
+        read_error=bytes<0 ? errno:0;
+        if (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) { released(NULL); return; }
+        if (bytes!=FrameBytes) goto failed;
+        memcpy(&header,reader.frame,sizeof(header));
+        raw_ptr=reader.frame+sizeof(header);
+        raw_bytes=(size_t)header.stride*(size_t)header.height;
+    }
+
     failure_step="header";
-    memcpy(&header,reader.frame,sizeof(header));
     if (memcmp(header.magic,HAKIOS_CAMERA_MAGIC,8) || header.header_bytes!=sizeof(header) ||
-        header.width!=4096 || header.height!=3072 || header.stride!=5120 || header.format!=1 ||
-        header.bayer!=3 || header.black!=64 || header.sequence<=reader.last_sequence ||
+        header.width<4 || header.width>16384 || (header.width & 3u) ||
+        header.height<4 || header.height>16384 || (header.height & 1u) ||
+        header.stride<(header.width/4u*5u) || header.format!=1 ||
+        header.bayer>3u || header.black!=64 || header.sequence<=reader.last_sequence ||
         header.time<=reader.last_time) goto failed;
     reader.last_sequence=header.sequence;reader.last_time=header.time;
     reader.recoveries=0;
-    const struct NezhaCameraPreviewFrame geometry={4096,3072,5120,3,64,1023};
+
+    const struct NezhaCameraPreviewFrame geometry={
+        header.width,header.height,header.stride,header.bayer,header.black,1023
+    };
     failure_step="metadata";
     const char *names[]={"FrameSequence","ExposureLines","LineNanoseconds","AnalogGainQ8",
         "GainUnity","GainMaximum","FrameLengthLines","MinimumFrameLengthLines",
@@ -84,7 +173,6 @@ static void frame_ready(void *context)
     const uint32_t controls[]={header.exposure_lines,header.line_ns,header.gain,header.gain_unity,
         header.gain_max,header.frame_lines,header.frame_lines_min,header.frame_lines_max,header.margin};
     CFMutableDictionaryRef metadata=CFDictionaryCreateMutable(NULL,0,
-
         &kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
     if (!metadata) goto failed;
     const bool has_frame_controls=header.exposure_lines && header.line_ns && header.gain &&
@@ -126,12 +214,12 @@ static void frame_ready(void *context)
         }
     }
     failure_step="enqueue";
-    status=nezha_camera_fig_stream_enqueue(reader.stream,&geometry,reader.frame+sizeof(header),
-
-        RawBytes,header.time,metadata,released,NULL);
+    status=nezha_camera_fig_stream_enqueue(reader.stream,&geometry,raw_ptr,
+        raw_bytes,header.time,metadata,released,release_ctx);
     CFRelease(metadata);
     if (!status) return;
 failed:
+    if (release_ctx) released(release_ctx);
     {
         static unsigned reports;
         if (__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<12)
@@ -144,14 +232,12 @@ failed:
         dispatch_release(reader.timer);
         reader.timer=NULL;
     }
+    teardown_ring_locked();
     if (reader.fd>=0) {
         if (close(reader.fd)) reader.stopped_error=Unavailable;
         reader.fd=-1;
     }
-    released(NULL);
-    /* Bounded transient recovery: if the capture stream is still active,
-     * reopen the native node up to 3 times with a 150 ms backoff instead of
-     * leaving the viewfinder permanently frozen. */
+    if (!release_ctx) released(NULL);
     if (reader.stream && !reader.stopped_error && reader.recoveries<3u) {
         const unsigned attempt=++reader.recoveries;
         const uintptr_t expected_res=reader.reservation;
@@ -165,8 +251,9 @@ failed:
                 fprintf(stderr,"nezha-camera: transient reader reopen failed attempt=%u errno=%d\n",attempt,errno);
                 return;
             }
+            try_setup_ring_locked();
             reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
-            if (!reader.timer) { close(reader.fd);reader.fd=-1;return; }
+            if (!reader.timer) { teardown_ring_locked();close(reader.fd);reader.fd=-1;return; }
             ++reader.reservation;
             reader.last_sequence=reader.last_time=0;
             dispatch_set_context(reader.timer,(void *)reader.reservation);
@@ -196,10 +283,11 @@ static int begin(void *context)
                 fprintf(stderr,"nezha-camera: native open status=%d errno=%d\n",Unavailable,error);
             result=Unavailable;return;
         }
+        try_setup_ring_locked();
         if (__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<4)
-            fprintf(stderr,"nezha-camera: native open status=0 errno=0\n");
+            fprintf(stderr,"nezha-camera: native open status=0 errno=0 ring=%u\n",(unsigned)reader.ring_active);
         reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
-        if (!reader.timer) { close(reader.fd);reader.fd=-1;result=Unavailable;return; }
+        if (!reader.timer) { teardown_ring_locked();close(reader.fd);reader.fd=-1;result=Unavailable;return; }
         ++reader.reservation;
         reader.last_sequence=reader.last_time=0;
         dispatch_set_context(reader.timer,(void *)reader.reservation);
@@ -216,13 +304,15 @@ static int end(void *context)
     dispatch_sync(reader.queue,^{
         static unsigned reports;
         if (__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<12)
-            fprintf(stderr,"nezha-camera: reader end fd=%d timer=%u sequence=%llu error=%d\n",
-                reader.fd,(unsigned)(reader.timer!=NULL),(unsigned long long)reader.last_sequence,reader.stopped_error);
+            fprintf(stderr,"nezha-camera: reader end fd=%d timer=%u ring=%u sequence=%llu error=%d\n",
+                reader.fd,(unsigned)(reader.timer!=NULL),(unsigned)reader.ring_active,
+                (unsigned long long)reader.last_sequence,reader.stopped_error);
         ++reader.reservation;
         if (reader.timer) {
             dispatch_source_cancel(reader.timer);
             dispatch_release(reader.timer);reader.timer=NULL;
         }
+        teardown_ring_locked();
         if (reader.fd>=0 && close(reader.fd)) reader.stopped_error=Unavailable;
         reader.fd=-1;
     });
@@ -272,6 +362,68 @@ static int bind_stream(void *context,NezhaFigObject stream)
         reader.stream=stream;
     });
     return result;
+}
+
+int nezha_camera_device_backend_select_sensor(uint32_t sensor_id)
+{
+    if (sensor_id>=NEZHA_CAM_SENSOR_COUNT || !reader.bound) return Unavailable;
+    __block int result=0;
+    dispatch_sync(reader.queue,^{
+        if (reader.selected_sensor==sensor_id) return;
+        reader.selected_sensor=sensor_id;
+        if (reader.fd>=0) {
+            /* Cleanly switch active sensor by stopping stream, selecting new sensor, and reopening. */
+            ++reader.reservation;
+            if (reader.timer) {
+                dispatch_source_cancel(reader.timer);
+                dispatch_release(reader.timer);reader.timer=NULL;
+            }
+            teardown_ring_locked();
+            (void)close(reader.fd);
+            reader.fd=open("/dev/nezha-camera",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+            if (reader.fd<0) { result=Unavailable; return; }
+            try_setup_ring_locked();
+            reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
+            if (!reader.timer) { teardown_ring_locked();close(reader.fd);reader.fd=-1;result=Unavailable;return; }
+            ++reader.reservation;
+            reader.last_sequence=reader.last_time=0;
+            dispatch_set_context(reader.timer,(void *)reader.reservation);
+            dispatch_source_set_event_handler_f(reader.timer,frame_ready);
+            dispatch_source_set_timer(reader.timer,DISPATCH_TIME_NOW,16*1000000,2*1000000);
+            dispatch_resume(reader.timer);
+        }
+    });
+    return result;
+}
+
+int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio)
+{
+    if (!reader.bound) return Unavailable;
+    if (zoom_ratio<3.0f) zoom_ratio=3.0f;
+    if (zoom_ratio>4.37f) zoom_ratio=4.37f;
+    const uint32_t q16=(uint32_t)(zoom_ratio*65536.0f+0.5f);
+    __block int result=Unavailable;
+    dispatch_sync(reader.queue,^{
+        if (reader.fd<0 || reader.stopped_error) return;
+        struct nezha_camera_zoom_cmd cmd={.target_ratio_q16=q16,.flags=0};
+        if (ioctl(reader.fd,NEZHA_CAMERA_ZOOM_IOCTL,&cmd)==0) result=0;
+    });
+    return result;
+}
+
+int nezha_camera_device_backend_set_torch(float level)
+{
+    int tfd=open("/dev/nezha-torch",O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+    if (tfd<0) return Unavailable;
+    if (level<0.0f) level=0.0f;
+    if (level>1.0f) level=1.0f;
+    unsigned pct=(unsigned)(level*100.0f+0.5f);
+    if (level>0.0f && pct==0u) pct=1u;
+    char buf[16];
+    int n=snprintf(buf,sizeof(buf),"%u\n",pct);
+    const ssize_t wrote=(n>0) ? write(tfd,buf,(size_t)n) : -1;
+    close(tfd);
+    return wrote>0 ? 0 : Unavailable;
 }
 
 int nezha_camera_device_backend_bind(void)

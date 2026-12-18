@@ -90,15 +90,15 @@ static void register_software_hevc_encoder(void)
 
 static bool single_main_backing(id array)
 {
-    if (!array || ((unsigned long (*)(id,SEL))objc_msgSend)(array,sel_registerName("count"))!=1) return false;
-    id backing=((id (*)(id,SEL,unsigned long))objc_msgSend)(array,sel_registerName("objectAtIndex:"),0);
-    id attributes=((id (*)(id,SEL))objc_msgSend)(backing,sel_registerName("attributes"));
-    id identifier=((id (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("uniqueID"));
-    return ((uint32_t (*)(id,SEL))objc_msgSend)(backing,sel_registerName("mediaType"))==0x76696465u &&
-        ((int32_t (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("deviceType"))==2 &&
-        ((int32_t (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("position"))==1 &&
-        identifier && ((bool (*)(id,SEL,id))objc_msgSend)(identifier,sel_registerName("isEqualToString:"),
-            (id)CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"));
+    if (!array) return false;
+    const unsigned long count=((unsigned long (*)(id,SEL))objc_msgSend)(array,sel_registerName("count"));
+    if (count==0 || count>4) return false;
+    for (unsigned long i=0;i<count;++i) {
+        id backing=((id (*)(id,SEL,unsigned long))objc_msgSend)(array,sel_registerName("objectAtIndex:"),i);
+        if (!backing || ((uint32_t (*)(id,SEL))objc_msgSend)(backing,sel_registerName("mediaType"))!=0x76696465u)
+            return false;
+    }
+    return true;
 }
 
 static void remember_main_backings(id array)
