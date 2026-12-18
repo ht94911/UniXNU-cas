@@ -695,14 +695,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             nezha_camera_native_smmu_capture_leave(state.smmu);
             if (dma_st != ArmSmmu4KSuccess) break;
 
+            const bool is_cphy = (desc->phy_type == NezhaPhyCphy3Trio);
             NezhaCamera1080Input aux_input{};
-            aux_input.source = desc->is_cphy ? NezhaCamera1080Cphy : NezhaCamera1080Dphy;
+            aux_input.source = is_cphy ? NezhaCamera1080Cphy : NezhaCamera1080Dphy;
             aux_input.index = desc->csiphy_index;
-            aux_input.lane_count = desc->lanes;
+            aux_input.lane_count = is_cphy ? 3u : 4u;
             aux_input.lanes[0] = 0;
             aux_input.lanes[1] = 1;
             aux_input.lanes[2] = 2;
-            aux_input.lanes[3] = desc->is_cphy ? 0 : 3;
+            aux_input.lanes[3] = is_cphy ? 0 : 3;
             aux_input.epd_mode = false;
             if (!nezha_camera1080_start_rdi0(&state.camss, &aux_input, sp.width, sp.height, plan->frames)) break;
             state.capture.queued[0] = 0;
@@ -752,7 +753,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     NezhaCameraOvxControls ae_req{};
                     if (request->controls->take(request->controls->context, &ae_req)) {
                         const bool ae_ok = nezha_camera_sensor_apply_ae(desc, &sensor_bus,
-                            ae_req.exposure_lines, ae_req.analog_gain_q8, ae_req.frame_lines);
+                            ae_req.exposure_lines, ae_req.gain_q8, ae_req.frame_lines);
                         NezhaCameraOvxControlResult cr{};
                         request->controls->complete(request->controls->context,
                             ae_ok ? NezhaCciOk : NezhaCciIoError, &cr, state.capture.completed_frames);
