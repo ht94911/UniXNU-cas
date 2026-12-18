@@ -46,7 +46,7 @@ def main():
         '-I', str(device / 'components/sm8850/kits'),
         '-I', str(ROOT / 'kits/nezha/cpu'),
         '-I', str(source),
-        '-mgeneral-regs-only', '-Oz', '-fno-sanitize=signed-integer-overflow', '-Wno-unknown-warning-option',
+        '-mgeneral-regs-only', '-Oz', '-fno-sanitize=signed-integer-overflow', '-Wno-unknown-warning-option', '-Wno-deprecated-volatile',
     ]
     rows, objects, errors = [], [], []
     for path in sources:

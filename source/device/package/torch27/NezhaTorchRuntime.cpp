@@ -20,13 +20,18 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
-#include <sys/proc_internal.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-volatile"
+#include <sys/namei.h>
+#pragma clang diagnostic pop
+#include <sys/vnode.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 
 extern "C" int nezha_spmi_bus_acquire(void);
 extern "C" void nezha_spmi_bus_release(void);
 extern "C" void thread_terminate_self(void);
+extern "C" uint64_t proc_getcsflags(proc_t);
 
 namespace {
 
@@ -59,8 +64,8 @@ NezhaTorchCore gCore;
 bool gStarted = false;
 bool gStopping = false;
 bool gWorkerAlive = false;
-volatile uint32_t gWantedLevel = 0;
-volatile uint32_t gWantedSeq = 0;
+uint32_t gWantedLevel = 0;
+uint32_t gWantedSeq = 0;
 uint32_t gAppliedSeq = 0;
 dev_t gTorchDev = 0;
 void *gDevfsNode = nullptr;
@@ -338,7 +343,7 @@ extern "C" void nezha_torch_start(void)
             printf("NEZHA TORCH: cdevsw_add failed\n");
             return;
         }
-        gTorchDev = makedev(major, 0);
+        gTorchDev = makedev(static_cast<uint32_t>(major), 0u);
         gDevfsNode = devfs_make_node(gTorchDev, DEVFS_CHAR, kMobileUid, kMobileGid, 0660, "nezha-torch");
         if (!gDevfsNode) {
             printf("NEZHA TORCH: devfs_make_node failed\n");
