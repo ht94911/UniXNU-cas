@@ -544,3 +544,51 @@ bool nezha_camera_rpmh_release_arc(struct NezhaCameraRpmh *owner, enum NezhaCame
     arc->changed = false;
     return true;
 }
+
+bool nezha_camera_rpmh_acquire_named(struct NezhaCameraRpmh *owner,
+    const uint8_t *db, size_t db_bytes, const char *vrm_name, unsigned millivolts,
+    struct NezhaCameraVrmState *rail)
+{
+    if (!owner || !db || !db_bytes || !vrm_name || !rail || !millivolts || millivolts > VrmVoltageMask) {
+        return false;
+    }
+    QcomRpmhResource res;
+    if (qcom_cmd_db_find(db, db_bytes, vrm_name, &res) != QcomRpmhOk ||
+        (res.address & 0xffff000fu) != 0x40000u) {
+        owner->status = NezhaCameraRpmhInvalid;
+        return false;
+    }
+    *rail = (struct NezhaCameraVrmState){ .address = res.address };
+    if (!read_rail(owner, rail)) return false;
+    rail->original_on = rail->observed_on;
+    rail->original_mv = rail->observed_mv;
+    if (rail->original_mv != millivolts) {
+        rail->voltage_changed = true;
+        if (!transact(owner, rail->address + VrmVoltage, millivolts, NULL)) return false;
+    }
+    if (!rail->original_on) {
+        rail->enable_changed = true;
+        if (!transact(owner, rail->address + VrmEnable, 1u, NULL)) return false;
+    }
+    return true;
+}
+
+bool nezha_camera_rpmh_release_named(struct NezhaCameraRpmh *owner,
+    struct NezhaCameraVrmState *rail)
+{
+    if (!owner || !rail) return false;
+    if (!rail->address) return true;
+    const bool prev_restoring = owner->restoring;
+    owner->restoring = true;
+    bool ok = true;
+    if (rail->enable_changed) {
+        ok = transact(owner, rail->address + VrmEnable, rail->original_on ? 1u : 0u, NULL) && ok;
+        if (ok) rail->enable_changed = false;
+    }
+    if (rail->voltage_changed) {
+        ok = transact(owner, rail->address + VrmVoltage, rail->original_mv, NULL) && ok;
+        if (ok) rail->voltage_changed = false;
+    }
+    owner->restoring = prev_restoring;
+    return ok;
+}

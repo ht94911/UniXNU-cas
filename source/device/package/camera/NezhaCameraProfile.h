@@ -9,7 +9,12 @@
 extern "C" {
 #endif
 
-enum { NezhaCameraProfileCapacity = 128 * 1024, NezhaCameraProfileHeader = 192 };
+enum {
+    NezhaCameraProfileCapacity = 512 * 1024,
+    NezhaCameraProfileLegacyCapacity = 128 * 1024,
+    NezhaCameraProfileHeader = 192,
+    NezhaCameraMultiSensorMax = 4,
+};
 
 struct NezhaCameraProfile {
     const uint8_t *bytes;
@@ -22,20 +27,50 @@ struct NezhaCameraProfile {
     struct NezhaCameraCsiphy24Profile phy;
 };
 
-/* View only: no allocation, register access or sensor writes. Local final
- * packaging supplies stock data after source-only CI. The chosen module
- * still requires a real hardware match before executing its initialization.
- * The buffer is immutable, 4-byte aligned and remains alive with the view. */
+/* Compact 8-byte sensor register write record for N27SEN01 multi-sensor sub-profiles
+ * (Front OV50M, Rear Ultra S5KJN5, Rear Tele S5KHPE). */
+struct NezhaCameraSensorRegWrite {
+    uint16_t reg;
+    uint16_t value;
+    uint16_t delay_ms;
+    uint8_t  val_bytes; /* 1 or 2 */
+    uint8_t  flags;
+};
+
+struct NezhaCameraSensorProfile {
+    const uint8_t *bytes;
+    size_t used_bytes;
+    uint32_t sensor_id;
+    uint16_t chip_id;
+    uint8_t  slave7;
+    uint8_t  val_bytes;
+    uint32_t width, height, stride;
+    uint32_t bayer;
+    uint64_t data_rate;
+    const struct NezhaCameraSensorRegWrite *init_writes;
+    size_t init_count;
+    const struct NezhaCameraSensorRegWrite *mode_writes;
+    size_t mode_count;
+    struct NezhaCameraCsiphy24Profile phy;
+};
+
+/* Returns bitmask of sensors available in a profile blob (N27CAM01..04 -> 0x1,
+ * N27CAM05 multi-sensor pack -> bitmask of valid packed sub-profiles). */
+uint32_t nezha_camera_profile_sensor_mask(const uint8_t *bytes, size_t capacity);
+
+/* Open the Rear Wide (sensor 0) profile — works on both legacy N27CAM01..04
+ * and N27CAM05 multi-sensor containers. */
 bool nezha_camera_profile_open(const uint8_t *bytes, size_t capacity,
     struct NezhaCameraProfile *profile);
 
-/* Materialize the validated initialization followed by mode1 into caller
- * storage. Burst pointers refer to the immutable resource, never to kernel
- * addresses copied from a host. The capture engine retains stream-on. */
+/* Open a Phase 3 auxiliary sensor sub-profile (sensor_id 1=Front, 2=Ultra, 3=Tele)
+ * from an N27CAM05 multi-sensor pack. */
+bool nezha_camera_profile_open_sensor(const uint8_t *bytes, size_t capacity,
+    uint32_t sensor_id, struct NezhaCameraSensorProfile *out);
+
 bool nezha_camera_profile_writes(const struct NezhaCameraProfile *profile,
     struct NezhaCameraOvxModeWrite *out, size_t capacity);
 
-/* Paired resource. Require the measured vendor and a matching revision. */
 bool nezha_camera_profile_revision_writes(const struct NezhaCameraProfile *profile,
     uint8_t vendor, uint8_t revision, struct NezhaCameraOvxModeWrite *out,
     size_t capacity, size_t *count);

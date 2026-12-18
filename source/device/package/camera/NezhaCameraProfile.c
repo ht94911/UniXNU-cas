@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraProfile.h"
+#include <string.h>
 
-/* Local resource format emitted by pack-nezha27-camera-profile.py. The
- * existing native-resource finalization / strict-prelink / HMAC sequence
- * protects these bytes. This is not a second vendor module parser. */
+/* Local resource format emitted by pack-nezha27-camera-profile.py (N27CAM01..04)
+ * and pack-nezha27-multicam-profile.py (N27CAM05 multi-sensor container). */
 _Static_assert(sizeof(struct NezhaCameraPhyRegister) == 16, "PHY resource ABI");
+_Static_assert(sizeof(struct NezhaCameraSensorRegWrite) == 8, "SensorRegWrite ABI");
 
 static uint32_t word(const uint8_t *p)
 {
@@ -31,7 +32,33 @@ static bool valid_record(const uint8_t *p, size_t header, size_t used)
         offset >= header && offset <= used && bytes <= used - offset;
 }
 
-bool nezha_camera_profile_open(const uint8_t *bytes, size_t capacity,
+static bool is_multicam_container(const uint8_t *bytes, size_t capacity)
+{
+    static const uint8_t multi_magic[8] = {'N', '2', '7', 'C', 'A', 'M', '0', '5'};
+    if (!bytes || (uintptr_t)bytes % 4 != 0 || capacity < 64u || capacity > NezhaCameraProfileCapacity) {
+        return false;
+    }
+    return memcmp(bytes, multi_magic, 8u) == 0 && word(bytes + 8u) == 5u;
+}
+
+static bool unwrap_multi_entry(const uint8_t *bytes, size_t capacity, uint32_t sensor_id,
+    const uint8_t **sub_bytes, size_t *sub_len)
+{
+    if (!is_multicam_container(bytes, capacity) || sensor_id >= NezhaCameraMultiSensorMax) {
+        return false;
+    }
+    const uint32_t used = word(bytes + 12u);
+    const uint32_t mask = word(bytes + 16u);
+    if (used < 64u || used > capacity || !(mask & (1u << sensor_id))) return false;
+    const uint32_t off = word(bytes + 24u + sensor_id * 8u);
+    const uint32_t len = word(bytes + 28u + sensor_id * 8u);
+    if (off < 64u || (off & 3u) != 0 || len == 0 || off > used || len > used - off) return false;
+    *sub_bytes = bytes + off;
+    *sub_len = len;
+    return true;
+}
+
+static bool open_wide_v1_4(const uint8_t *bytes, size_t capacity,
     struct NezhaCameraProfile *profile)
 {
     static const uint8_t magic[8] = {'N', '2', '7', 'C', 'A', 'M', '0', '1'};
@@ -74,7 +101,6 @@ bool nezha_camera_profile_open(const uint8_t *bytes, size_t capacity,
             return false;
         }
         next.vendor = (uint8_t)vendor;
-        /* The packer requires exact register equality for both vendors. */
         next.other_vendor = combined ? 7 : 0;
         next.as1_version = 0x41;
     }
@@ -108,8 +134,124 @@ bool nezha_camera_profile_open(const uint8_t *bytes, size_t capacity,
         next.phy.lane_offsets[lane] = word(bytes + 112 + lane * 4u);
     }
     next.phy.settle_count = (uint16_t)word(bytes + 36);
+    next.phy.is_dphy = false;
     *profile = next;
     return true;
+}
+
+bool nezha_camera_profile_open(const uint8_t *bytes, size_t capacity,
+    struct NezhaCameraProfile *profile)
+{
+    if (is_multicam_container(bytes, capacity)) {
+        const uint8_t *sub = NULL;
+        size_t sub_len = 0;
+        if (!unwrap_multi_entry(bytes, capacity, 0u, &sub, &sub_len)) return false;
+        return open_wide_v1_4(sub, sub_len, profile);
+    }
+    return open_wide_v1_4(bytes, capacity, profile);
+}
+
+/* N27SEN01 auxiliary sensor sub-profile layout (header = 128 bytes):
+ *   [0..7]   "N27SEN01"
+ *   [8]      version (1)
+ *   [12]     used_bytes
+ *   [16]     sensor_id (1..3)
+ *   [20]     chip_id (16-bit) | (slave7 << 16) | (val_bytes << 24)
+ *   [24]     width
+ *   [28]     height
+ *   [32]     stride
+ *   [36]     bayer | (is_dphy << 8) | (settle_count << 16)
+ *   [40..47] data_rate (u64)
+ *   [48..55] init_offset, init_count (stride 8)
+ *   [56..63] mode_offset, mode_count (stride 8)
+ *   [64..103] 5 PHY tables (common, reset_enter, reset_exit, lane, rate): off, count (stride 16)
+ *   [104..123] 5 lane offsets (3 used for C-PHY, 5 used for D-PHY)
+ */
+bool nezha_camera_profile_open_sensor(const uint8_t *bytes, size_t capacity,
+    uint32_t sensor_id, struct NezhaCameraSensorProfile *out)
+{
+    static const uint8_t sen_magic[8] = {'N', '2', '7', 'S', 'E', 'N', '0', '1'};
+    if (!out || sensor_id == 0 || sensor_id >= NezhaCameraMultiSensorMax) return false;
+    const uint8_t *sub = NULL;
+    size_t sub_len = 0;
+    if (!unwrap_multi_entry(bytes, capacity, sensor_id, &sub, &sub_len)) return false;
+    if (sub_len < 128u || memcmp(sub, sen_magic, 8u) != 0 || word(sub + 8u) != 1u) return false;
+    const uint32_t used = word(sub + 12u);
+    if (used < 128u || used > sub_len || word(sub + 16u) != sensor_id) return false;
+
+    const uint32_t id_pack = word(sub + 20u);
+    const uint32_t flags_pack = word(sub + 36u);
+    const uint8_t val_bytes = (uint8_t)((id_pack >> 24) & 0xffu);
+    if (val_bytes != 1u && val_bytes != 2u) return false;
+
+    struct NezhaCameraSensorProfile p;
+    memset(&p, 0, sizeof(p));
+    p.bytes = sub;
+    p.used_bytes = used;
+    p.sensor_id = sensor_id;
+    p.chip_id = (uint16_t)(id_pack & 0xffffu);
+    p.slave7 = (uint8_t)((id_pack >> 16) & 0x7fu);
+    p.val_bytes = val_bytes;
+    p.width = word(sub + 24u);
+    p.height = word(sub + 28u);
+    p.stride = word(sub + 32u);
+    p.bayer = flags_pack & 0x3u;
+    p.phy.is_dphy = ((flags_pack >> 8) & 1u) != 0;
+    p.phy.settle_count = (uint16_t)((flags_pack >> 16) & 0xffffu);
+    p.data_rate = (uint64_t)word(sub + 40u) | ((uint64_t)word(sub + 44u) << 32);
+    if (!p.width || !p.height || !p.stride || !p.data_rate || !p.phy.settle_count) return false;
+
+    const uint32_t init_off = word(sub + 48u), init_cnt = word(sub + 52u);
+    const uint32_t mode_off = word(sub + 56u), mode_cnt = word(sub + 60u);
+    if (!range(init_off, init_cnt, 8u, 128u, used) || !range(mode_off, mode_cnt, 8u, 128u, used)) {
+        return false;
+    }
+    p.init_writes = (const struct NezhaCameraSensorRegWrite *)(sub + init_off);
+    p.init_count = init_cnt;
+    p.mode_writes = (const struct NezhaCameraSensorRegWrite *)(sub + mode_off);
+    p.mode_count = mode_cnt;
+    for (size_t i = 0; i < init_cnt; ++i) {
+        if (p.init_writes[i].reg == 0x0100u || (p.init_writes[i].val_bytes != 1u && p.init_writes[i].val_bytes != 2u)) return false;
+    }
+    for (size_t i = 0; i < mode_cnt; ++i) {
+        if (p.mode_writes[i].reg == 0x0100u || (p.mode_writes[i].val_bytes != 1u && p.mode_writes[i].val_bytes != 2u)) return false;
+    }
+
+    struct NezhaCameraPhyTable *tables[] = {
+        &p.phy.common, &p.phy.reset_enter, &p.phy.reset_exit, &p.phy.lane, &p.phy.rate
+    };
+    for (unsigned t = 0; t < 5u; ++t) {
+        const uint32_t toff = word(sub + 64u + t * 8u);
+        const uint32_t tcnt = word(sub + 68u + t * 8u);
+        if (!range(toff, tcnt, 16u, 128u, used)) return false;
+        tables[t]->registers = (const struct NezhaCameraPhyRegister *)(sub + toff);
+        tables[t]->count = tcnt;
+    }
+    if (p.phy.is_dphy) {
+        for (unsigned i = 0; i < 5u; ++i) p.phy.dphy_lane_offsets[i] = word(sub + 104u + i * 4u);
+    } else {
+        for (unsigned i = 0; i < 3u; ++i) p.phy.lane_offsets[i] = word(sub + 104u + i * 4u);
+    }
+    *out = p;
+    return true;
+}
+
+uint32_t nezha_camera_profile_sensor_mask(const uint8_t *bytes, size_t capacity)
+{
+    uint32_t mask = 0u;
+    struct NezhaCameraProfile wide;
+    if (nezha_camera_profile_open(bytes, capacity, &wide)) {
+        mask |= (1u << 0);
+    }
+    if (is_multicam_container(bytes, capacity)) {
+        for (uint32_t id = 1u; id < NezhaCameraMultiSensorMax; ++id) {
+            struct NezhaCameraSensorProfile sp;
+            if (nezha_camera_profile_open_sensor(bytes, capacity, id, &sp)) {
+                mask |= (1u << id);
+            }
+        }
+    }
+    return mask;
 }
 
 static bool write_tables(const struct NezhaCameraProfile *profile, unsigned initial_descriptor,
@@ -139,7 +281,7 @@ bool nezha_camera_profile_writes(const struct NezhaCameraProfile *profile,
     struct NezhaCameraOvxModeWrite *out, size_t capacity)
 {
     struct NezhaCameraProfile verified;
-    return profile != NULL && nezha_camera_profile_open(profile->bytes, profile->used_bytes, &verified) &&
+    return profile != NULL && open_wide_v1_4(profile->bytes, profile->used_bytes, &verified) &&
         verified.vendor == 0 && write_tables(&verified, 48, verified.initialization_count, out, capacity);
 }
 
@@ -150,7 +292,7 @@ bool nezha_camera_profile_revision_writes(const struct NezhaCameraProfile *profi
     if (count == NULL) return false;
     *count = 0;
     struct NezhaCameraProfile verified;
-    if (profile == NULL || !nezha_camera_profile_open(profile->bytes, profile->used_bytes, &verified) ||
+    if (profile == NULL || !open_wide_v1_4(profile->bytes, profile->used_bytes, &verified) ||
         verified.vendor == 0 || vendor == 0 || (vendor != verified.vendor && vendor != verified.other_vendor) ||
         revision < verified.as1_version ||
         revision == UINT8_MAX) {
@@ -158,7 +300,9 @@ bool nezha_camera_profile_revision_writes(const struct NezhaCameraProfile *profi
     }
     const bool as1 = revision == verified.as1_version;
     const size_t initial_count = as1 ? verified.alternate_initialization_count : verified.initialization_count;
-    if (!write_tables(&verified, as1 ? 192 : 48, initial_count, out, capacity)) return false;
+    if (!write_tables(&verified, as1 ? 192 : 48, initial_count, out, capacity)) {
+        return false;
+    }
     *count = initial_count + verified.mode_count;
     return true;
 }

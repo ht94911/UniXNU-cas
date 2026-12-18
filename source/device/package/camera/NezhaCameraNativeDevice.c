@@ -167,6 +167,28 @@ static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_
     lck_mtx_unlock(&camera_mutex);
 }
 
+static bool take_zoom(void *context,uint32_t *target_ratio_q16)
+{
+    (void)context;
+    lck_mtx_lock(&camera_mutex);
+    const bool take=opened && !failure && optical_zoom_pending;
+    if (take) {
+        *target_ratio_q16=optical_zoom_target_q16;
+        optical_zoom_pending=false;
+    }
+    lck_mtx_unlock(&camera_mutex);
+    return take;
+}
+
+static void update_zoom_state(void *context,bool ready,uint32_t actual_ratio_q16)
+{
+    (void)context;
+    lck_mtx_lock(&camera_mutex);
+    optical_zoom_ready=ready;
+    if (ready) optical_zoom_actual_q16=actual_ratio_q16;
+    lck_mtx_unlock(&camera_mutex);
+}
+
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
@@ -694,19 +716,27 @@ bool nezha_camera_native_node(vnode_t node)
 bool nezha_camera_native_device_init(const uint8_t *profile,size_t profile_bytes,
     const uint8_t *database,size_t database_bytes,bool AF_readonly_probe)
 {
-    if (made || !profile || profile_bytes!=NezhaCameraProfileCapacity || !database || database_bytes!=0x20000)
+    if (made || !profile ||
+        (profile_bytes!=NezhaCameraProfileCapacity && profile_bytes!=NezhaCameraProfileLegacyCapacity) ||
+        !database || database_bytes!=0x20000)
         return false;
-    struct NezhaCameraProfile parsed;
-    if (!nezha_camera_profile_open(profile,profile_bytes,&parsed) ||
-        parsed.width!=4096 || parsed.height!=3072) return false;
+    const uint32_t mask=nezha_camera_profile_sensor_mask(profile,profile_bytes);
+    if (!(mask & (1u<<NEZHA_CAM_SENSOR_WIDE))) return false;
+    available_sensor_mask=mask;
+    selected_sensor_id=NEZHA_CAM_SENSOR_WIDE;
     staging=(uint8_t *)IOMallocData(FrameBytes);
     if (!staging) return false;
     static const struct NezhaCameraFrameConsumer consumer={NULL,continuing,delivered};
-    static const struct NezhaCameraNativeControlConsumer controls={NULL,take_controls,completed_controls,readback_controls,take_focus,update_focus_state};
+    static const struct NezhaCameraNativeControlConsumer controls={
+        NULL,take_controls,completed_controls,readback_controls,
+        take_focus,update_focus_state,take_zoom,update_zoom_state
+    };
     request=(struct NezhaCameraNativeCaptureRequest){.profile=profile,.profile_bytes=profile_bytes,
+        .sensor_id=NEZHA_CAM_SENSOR_WIDE,.mode_index=0,
         .isolated_sensor_votes=true,.slot=80,.bank=10,.asid=0xfc00,.cci_queue_words=NezhaCameraCciCanoeQueue0Words,
         .command_database=database,.database_bytes=database_bytes,.checkpoint=checkpoint,.consumer=&consumer,.controls=&controls,
         .AF_readonly_probe=AF_readonly_probe,.AF_enable=true};
+    printf("NEZHA CAMERA: native device initialized sensor_mask=%#x (ring=3x15MiB)\n",mask);
     const int major=cdevsw_add(-1,&device_methods);
     camera_dev=major>=0 ? makedev(major,0):0;
     made=major>=0 && devfs_make_node(camera_dev,DEVFS_CHAR,MobileUid,MobileGid,0600,"nezha-camera")!=NULL;

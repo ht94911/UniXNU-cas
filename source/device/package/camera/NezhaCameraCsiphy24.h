@@ -23,6 +23,10 @@ struct NezhaCameraCsiphy24Profile {
     struct NezhaCameraPhyTable common, reset_enter, reset_exit, lane, rate;
     unsigned lane_offsets[3];
     uint16_t settle_count;
+    /* Phase 3: 4-lane D-PHY support (CSIPHY2 Front OV50M & CSIPHY4 Ultra S5KJN5).
+     * When is_dphy is false (zero-initialized), retains 3-trio C-PHY (CSIPHY0/3). */
+    bool is_dphy;
+    unsigned dphy_lane_offsets[5]; /* 4 data lanes + 1 clock lane */
 };
 
 struct NezhaCameraCsiphy24Io {

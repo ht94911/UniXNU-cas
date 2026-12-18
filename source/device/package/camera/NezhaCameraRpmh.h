@@ -100,6 +100,14 @@ bool nezha_camera_rpmh_release_arc(struct NezhaCameraRpmh *owner, enum NezhaCame
 bool nezha_camera_rpmh_preserve_boot_arc(struct NezhaCameraRpmh *owner,
     enum NezhaCameraArcRail rail, unsigned level);
 
+/* Phase 3 multi-sensor named VRM rail helper (resolves exact CMD-DB VRM
+ * resource e.g. "L6N_E1", "L3M_E1", "L5N_E1" and saves/restores cleanly). */
+bool nezha_camera_rpmh_acquire_named(struct NezhaCameraRpmh *owner,
+    const uint8_t *db, size_t db_bytes, const char *vrm_name, unsigned millivolts,
+    struct NezhaCameraVrmState *state);
+bool nezha_camera_rpmh_release_named(struct NezhaCameraRpmh *owner,
+    struct NezhaCameraVrmState *state);
+
 #ifdef __cplusplus
 }
 #endif
