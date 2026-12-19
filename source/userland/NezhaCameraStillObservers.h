@@ -12,6 +12,7 @@ static int32_t still_capture(id self,SEL selector,id settings,id capture,id asse
     const bool report=__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16;
     if (report) fprintf(stderr,"nezha-camera: original still device-request entered ticks=%llu settings=%u capture=%u asset=%u\n",
         (unsigned long long)mach_absolute_time(),(unsigned)(settings!=NULL),(unsigned)(capture!=NULL),(unsigned)(asset!=NULL));
+#if defined(__APPLE__) && TARGET_OS_IPHONE
     if (settings && nezha_camera_device_backend_set_torch) {
         SEL s_fm = sel_registerName("flashMode");
         if (((BOOL (*)(id,SEL,SEL))objc_msgSend)(settings, sel_registerName("respondsToSelector:"), s_fm)) {
@@ -25,6 +26,7 @@ static int32_t still_capture(id self,SEL selector,id settings,id capture,id asse
             }
         }
     }
+#endif
     const int32_t status=((int32_t (*)(id,SEL,id,id,id))original_still_capture)(self,selector,settings,capture,asset);
     if (report) fprintf(stderr,"nezha-camera: original still device-request returned ticks=%llu status=%d\n",
         (unsigned long long)mach_absolute_time(),status);
