@@ -392,11 +392,12 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         if (fll>sd->frame_lines_max) fll=sd->frame_lines_max;
         uint32_t exp=controls.exposure_lines < 4u ? 4u : controls.exposure_lines;
         if (exp>fll-10u) exp=fll-10u;
-        uint32_t gain=controls.analog_gain_q8 < sd->gain_unity ? sd->gain_unity : controls.analog_gain_q8;
+        uint32_t gain=controls.gain_q8 < sd->gain_unity ? sd->gain_unity : controls.gain_q8;
         if (gain>sd->gain_max) gain=sd->gain_max;
+        if (gain>0xffffu) gain=0xffffu;
         plan.exposure_lines=exp;
         plan.frame_lines=fll;
-        plan.analog_gain_q8=gain;
+        plan.analog_gain_q8=(uint16_t)gain;
     }
     lck_mtx_lock(&camera_mutex);
     int error=0;

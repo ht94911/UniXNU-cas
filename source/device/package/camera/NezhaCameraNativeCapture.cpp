@@ -847,7 +847,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                 NezhaCameraOvxControlReadback init_rb{};
                 init_rb.exposure_lines = init_exp;
                 init_rb.frame_lines = init_fll;
-                init_rb.analog_gain_q8 = init_gain;
+                init_rb.analog_gain_q8 = (uint16_t)init_gain;
                 init_rb.digital_gain_q10 = 1024u;
                 init_rb.bytes_read = 11u;
                 request->controls->readback(request->controls->context, &init_rb, 0u);
@@ -900,7 +900,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                             NezhaCameraOvxControlReadback rb{};
                             rb.exposure_lines = ae_req.exposure_lines;
                             rb.frame_lines = ae_req.frame_lines;
-                            rb.analog_gain_q8 = ae_req.gain_q8;
+                            rb.analog_gain_q8 = (uint16_t)ae_req.gain_q8;
                             rb.digital_gain_q10 = 1024u;
                             rb.bytes_read = 11u;
                             request->controls->readback(request->controls->context, &rb, state.capture.completed_frames);
