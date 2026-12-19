@@ -706,6 +706,9 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"ExposureBias")) value=number(s->exposure_bias);
         else if (key_is(key,"DeviceOrientation")) value=number(s->device_orientation);
         else if (key_is(key,"FlashMode")) value=number(s->flash_mode);
+        else if (key_is(key,"HasFlash") || key_is(key,"FlashAvailable") || key_is(key,"TorchAvailable"))
+            value=CFRetain(s->sensor_id!=1u ? kCFBooleanTrue : kCFBooleanFalse);
+        else if (key_is(key,"MaxTorchLevel")) value=number(s->sensor_id!=1u ? 1.0 : 0.0);
         else if (key_is(key,"TorchMode")) value=number(s->torch_mode);
         else if (key_is(key,"TorchLevel")) value=number(s->torch_level);
         else if (key_is(key,"MaxIntegrationTime")) value=number(s->max_integration_time);
@@ -1090,6 +1093,8 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"AFWindowParams","Collection","ReadWrite"},{"AutoFocusMode","Number","ReadWrite"},
         {"MultipleOutputSupportEnabled","Boolean","ReadWrite"},
         {"ExposureBias","Number","ReadWrite"},{"DeviceOrientation","Number","ReadWrite"},
+        {"HasFlash","Boolean","ReadOnly"},{"FlashAvailable","Boolean","ReadOnly"},
+        {"TorchAvailable","Boolean","ReadOnly"},{"MaxTorchLevel","Number","ReadOnly"},
         {"FlashMode","Number","ReadWrite"},{"TorchMode","Number","ReadWrite"},{"TorchLevel","Number","ReadWrite"},
         {"HighCurrentTorchEnabled","Boolean","ReadWrite"},
         {"LockAENow","Boolean","WriteOnly"},{"UnlockAENow","Boolean","WriteOnly"},
