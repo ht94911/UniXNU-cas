@@ -1016,6 +1016,7 @@ static void hook_absolute_altitude(Class c)
 		dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 1000000000ull, 100000000ull);
 		dispatch_source_set_event_handler(t, ^{
 			state_t s = snapshot();
+			if (s.pressure_kpa <= 0) { sample_once(); s = snapshot(); }
 			double gps, unc, baro = s.pressure_kpa > 0 ? 44330.0 * (1 - pow(s.pressure_kpa / 101.325, 0.1903)) : NAN;
 			bool fix = gps_altitude(&gps, &unc);
 			double alt;
@@ -1186,43 +1187,38 @@ static void hook_location_manager(void)
 		static double baro_alt_lp = NAN;
 		CLLocation *(^make_baro_loc)(void) = ^CLLocation *(void) {
 			state_t s = snapshot();
+			if (s.pressure_kpa <= 0) { sample_once(); s = snapshot(); }
 			if (s.pressure_kpa <= 30.0 || s.pressure_kpa >= 120.0) return nil;
 			double alt = 44330.0 * (1.0 - pow(s.pressure_kpa / 101.325, 0.190294957));
 			if (isnan(baro_alt_lp)) baro_alt_lp = alt;
 			else baro_alt_lp += 0.25 * (alt - baro_alt_lp);
-			/* Use valid verticalAccuracy (3.0m) so Compass renders Elevation; large
-			 * horizontalAccuracy marks position as approximate when no GNSS fix exists. */
 			return [[CLLocation alloc] initWithCoordinate:CLLocationCoordinate2DMake(31.2304, 121.4737)
 			                                     altitude:baro_alt_lp
-			                           horizontalAccuracy:65.0
+			                           horizontalAccuracy:15.0
 			                             verticalAccuracy:3.0
 			                                    timestamp:[NSDate date]];
 		};
-		put_class(c, "locationServicesEnabled", ^BOOL(id self) { (void)self; return YES; }, "B@:");
-		put_class(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
-		put(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
-		put(c, "accuracyAuthorization", ^long(id self) { (void)self; return 0; }, "q@:");
-		Method orig_set_del_m = class_getInstanceMethod(c, @selector(setDelegate:));
-		IMP orig_set_del = orig_set_del_m ? method_getImplementation(orig_set_del_m) : NULL;
-		put(c, "setDelegate:", ^void(CLLocationManager *self, id del) {
-			if (orig_set_del) ((void (*)(id, SEL, id))orig_set_del)(self, @selector(setDelegate:), del);
-			if (del != nil) {
-				__weak CLLocationManager *wm = self;
-				__weak id wd = del;
-				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150000000ull), dispatch_get_main_queue(), ^{
-					CLLocationManager *m = wm;
-					id d = wd;
-					if (m == nil || d == nil) return;
-					if ([d respondsToSelector:@selector(locationManagerDidChangeAuthorization:)]) {
-						[d locationManagerDidChangeAuthorization:m];
-					}
-					if ([d respondsToSelector:@selector(locationManager:didChangeAuthorizationStatus:)]) {
-						[d locationManager:m didChangeAuthorizationStatus:kCLAuthorizationStatusAuthorizedWhenInUse];
-					}
-				});
-			}
-		}, "v@:@");
-		put(c, "startUpdatingLocation", ^void(CLLocationManager *self) {
+		void (^notify_auth)(CLLocationManager *, id) = ^(CLLocationManager *m, id d) {
+			if (m == nil || d == nil) return;
+			__weak CLLocationManager *wm = m;
+			__weak id wd = d;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120000000ull), dispatch_get_main_queue(), ^{
+				CLLocationManager *sm = wm;
+				id sd = wd;
+				if (sm == nil || sd == nil) return;
+				if ([sd respondsToSelector:@selector(locationManagerDidChangeAuthorization:)]) {
+					[sd locationManagerDidChangeAuthorization:sm];
+				}
+				if ([sd respondsToSelector:@selector(locationManager:didChangeAuthorizationStatus:)]) {
+					[sd locationManager:sm didChangeAuthorizationStatus:kCLAuthorizationStatusAuthorizedWhenInUse];
+				}
+				CLLocation *loc = make_baro_loc();
+				if (loc != nil && [sd respondsToSelector:@selector(locationManager:didUpdateLocations:)]) {
+					[sd locationManager:sm didUpdateLocations:@[loc]];
+				}
+			});
+		};
+		void (^start_loc_stream)(CLLocationManager *) = ^(CLLocationManager *self) {
 			HKHeadBox *b = objc_getAssociatedObject(self, loc_key);
 			if (b == nil) { b = [[HKHeadBox alloc] init]; objc_setAssociatedObject(self, loc_key, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 			if (b->timer) dispatch_source_cancel(b->timer);
@@ -1243,6 +1239,67 @@ static void hook_location_manager(void)
 			});
 			b->timer = t;
 			dispatch_resume(t);
+		};
+
+		/* Class + instance location services & authorization hooks (iOS 17-27 Compass.app
+		 * checks both class-level bundle auth and instance-level status/accuracy). */
+		put_class(c, "locationServicesEnabled", ^BOOL(id self) { (void)self; return YES; }, "B@:");
+		put(c, "locationServicesEnabled", ^BOOL(id self) { (void)self; return YES; }, "B@:");
+		put_class(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
+		put_class(c, "authorizationStatusForBundleIdentifier:", ^int(id self, id bid) { (void)self; (void)bid; return 4; }, "i@:@");
+		put_class(c, "authorizationStatusForBundlePath:", ^int(id self, id bp) { (void)self; (void)bp; return 4; }, "i@:@");
+		put_class(c, "_authorizationStatusForBundleIdentifier:bundle:", ^int(id self, id bid, id b) { (void)self; (void)bid; (void)b; return 4; }, "i@:@@");
+		put(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
+		put(c, "_authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
+		put(c, "accuracyAuthorization", ^long(id self) { (void)self; return 0; }, "q@:");
+		put(c, "isAuthorizedForWidgetUpdates", ^BOOL(id self) { (void)self; return YES; }, "B@:");
+
+		/* Hook setDelegate: AND initWithEffectiveBundle*:delegate:onQueue: (used by Apple Compass.app!) */
+		Method orig_set_del_m = class_getInstanceMethod(c, @selector(setDelegate:));
+		IMP orig_set_del = orig_set_del_m ? method_getImplementation(orig_set_del_m) : NULL;
+		put(c, "setDelegate:", ^void(CLLocationManager *self, id del) {
+			if (orig_set_del) ((void (*)(id, SEL, id))orig_set_del)(self, @selector(setDelegate:), del);
+			notify_auth(self, del);
+		}, "v@:@");
+
+		const char *init_sels[] = {
+			"initWithEffectiveBundlePath:delegate:onQueue:",
+			"initWithEffectiveBundle:delegate:onQueue:",
+			"initWithEffectiveBundleIdentifier:delegate:onQueue:",
+		};
+		for (size_t i = 0; i < sizeof(init_sels) / sizeof(init_sels[0]); i++) {
+			SEL isel = sel_registerName(init_sels[i]);
+			Method im = class_getInstanceMethod(c, isel);
+			if (im) {
+				IMP orig_i = method_getImplementation(im);
+				put(c, init_sels[i], ^id(CLLocationManager *self, id arg1, id del, id q) {
+					id r = ((id (*)(id, SEL, id, id, id))orig_i)(self, isel, arg1, del, q);
+					if (r != nil) notify_auth(r, del);
+					return r;
+				}, "@@:@@@");
+			}
+		}
+
+		put(c, "requestWhenInUseAuthorization", ^void(CLLocationManager *self) {
+			notify_auth(self, self.delegate);
+		}, "v@:");
+		put(c, "requestAlwaysAuthorization", ^void(CLLocationManager *self) {
+			notify_auth(self, self.delegate);
+		}, "v@:");
+		put(c, "requestLocation", ^void(CLLocationManager *self) {
+			CLLocation *loc = make_baro_loc();
+			id<CLLocationManagerDelegate> del = self.delegate;
+			if (loc != nil && [del respondsToSelector:@selector(locationManager:didUpdateLocations:)]) {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					[del locationManager:self didUpdateLocations:@[loc]];
+				});
+			}
+		}, "v@:");
+		put(c, "startUpdatingLocation", ^void(CLLocationManager *self) {
+			start_loc_stream(self);
+		}, "v@:");
+		put(c, "startUpdatingLocationWithPrompt", ^void(CLLocationManager *self) {
+			start_loc_stream(self);
 		}, "v@:");
 		put(c, "stopUpdatingLocation", ^void(id self) {
 			HKHeadBox *b = objc_getAssociatedObject(self, loc_key);

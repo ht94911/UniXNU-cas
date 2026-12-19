@@ -1,13 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * SpringBoard Control Center & Lock Screen flashlight bridge for Xiaomi 17 Ultra (nezha).
- * Combines:
- *  - Direct AVFlashlight hooks (+hasFlashlight, -isAvailable, -isOverheated, -flashlightLevel,
- *    -setFlashlightLevel:withError:, -turnPowerOnWithError:, -turnPowerOff) driving /dev/nezha-torch
- *    directly (proven to physically light the PMH0101 LED in Trial #10).
- *  - SBUIFlashlightController ONE-truth `lit` state (from ios-hyper sb_flashlight.c) so BOTH
- *    Lock Screen AND Control Center toggle ON and OFF reliably without stray _turnPowerOff.
- *  - CCUIFlashlightModuleViewController + CCSModuleSettingsProvider Control Center registration.
+ * - Direct AVFlashlight hooks (+hasFlashlight, -isAvailable, -isOverheated, -flashlightLevel,
+ *   -setFlashlightLevel:withError:, -turnPowerOnWithError:, -turnPowerOff) driving /dev/nezha-torch.
+ * - KVO + SBUIFlashlightController `_level` sync + debounced toggle-OFF guard so Lock Screen
+ *   tap 1 = ON, tap 2 = OFF cleanly without getting stuck ON, and Control Center slider 1..4 works.
+ * - CCUIFlashlightModuleViewController + CCSModuleSettingsProvider Control Center registration.
  * Compiled with -fno-objc-arc.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -22,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NEZHA_TORCH_DEV "/dev/nezha-torch"
@@ -73,6 +72,14 @@ static bool lit = false;
 static unsigned long long lit_level = 4;
 static float av_level = 0.0f;
 static bool av_hooked = false;
+static bool in_sb_hook = false;
+static uint64_t last_toggle_ns = 0;
+
+static uint64_t
+now_uptime_ns(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
 static bool
 direct_torch_write(uint32_t permille)
@@ -83,26 +90,6 @@ direct_torch_write(uint32_t permille)
 	ssize_t w = write(fd, &permille, sizeof(permille));
 	close(fd);
 	return w == (ssize_t)sizeof(permille);
-}
-
-static void
-drive_hardware(bool on, unsigned long long lvl)
-{
-	if (on) {
-		if (lvl < 1) lvl = 1;
-		if (lvl > 4) lvl = 4;
-		uint32_t pm = (uint32_t)(lvl * 250u);
-		bool ok = direct_torch_write(pm);
-		lit = true;
-		lit_level = lvl;
-		av_level = (float)pm / 1000.0f;
-		fl_say("hw ON lvl=%llu pm=%u ok=%d", lvl, pm, (int)ok);
-	} else {
-		bool ok = direct_torch_write(0u);
-		lit = false;
-		av_level = 0.0f;
-		fl_say("hw OFF ok=%d", (int)ok);
-	}
 }
 
 static id
@@ -119,6 +106,60 @@ shared_controller(void)
 	return cls != Nil ? MSG(id, Class, SEL)(cls, sel_registerName("sharedInstance")) : nil;
 }
 
+static void
+sync_controller_ui_state(unsigned long long target_level)
+{
+	id ctrl = shared_controller();
+	if (ctrl != nil) {
+		Ivar lv = class_getInstanceVariable(object_getClass(ctrl), "_level");
+		if (lv != NULL) {
+			const char *enc = ivar_getTypeEncoding(lv);
+			if (enc && (enc[0] == 'Q' || enc[0] == 'q' || enc[0] == 'L' || enc[0] == 'l')) {
+				*(unsigned long long *)((char *)ctrl + ivar_getOffset(lv)) = target_level;
+			}
+		}
+		Ivar av_iv = class_getInstanceVariable(object_getClass(ctrl), "_available");
+		if (av_iv != NULL) {
+			const char *enc = ivar_getTypeEncoding(av_iv);
+			if (enc && (enc[0] == 'B' || enc[0] == 'c')) {
+				*(BOOL *)((char *)ctrl + ivar_getOffset(av_iv)) = YES;
+			}
+		}
+		if (class_respondsToSelector(object_getClass(ctrl), sel_registerName("_postLevelChangeNotification:"))) {
+			MSG(void, id, SEL, unsigned long long)(ctrl, sel_registerName("_postLevelChangeNotification:"), target_level);
+		}
+	}
+	id av = (ctrl != nil && controller_flashlight(ctrl) != nil) ? controller_flashlight(ctrl) : own_flashlight;
+	if (av != nil) {
+		id key = (id)CFSTR("flashlightLevel");
+		MSG(void, id, SEL, id)(av, sel_registerName("willChangeValueForKey:"), key);
+		MSG(void, id, SEL, id)(av, sel_registerName("didChangeValueForKey:"), key);
+	}
+}
+
+static void
+drive_hardware(bool on, unsigned long long lvl)
+{
+	last_toggle_ns = now_uptime_ns();
+	if (on) {
+		if (lvl < 1) lvl = 1;
+		if (lvl > 4) lvl = 4;
+		uint32_t pm = (uint32_t)(lvl * 250u);
+		bool ok = direct_torch_write(pm);
+		lit = true;
+		lit_level = lvl;
+		av_level = (float)pm / 1000.0f;
+		fl_say("hw ON lvl=%llu pm=%u ok=%d", lvl, pm, (int)ok);
+		sync_controller_ui_state(lvl);
+	} else {
+		bool ok = direct_torch_write(0u);
+		lit = false;
+		av_level = 0.0f;
+		fl_say("hw OFF ok=%d", (int)ok);
+		sync_controller_ui_state(0);
+	}
+}
+
 /* ---- AVFlashlight direct hooks ---- */
 static BOOL hk_yes(__unused id self, __unused SEL cmd) { return YES; }
 static BOOL hk_no(__unused id self, __unused SEL cmd) { return NO; }
@@ -127,15 +168,17 @@ static float hk_av_level(__unused id self, __unused SEL cmd) { return lit ? av_l
 static BOOL
 hk_av_set_level(__unused id self, __unused SEL cmd, float level, id *outError)
 {
-	if (level < 0.0f) level = 0.0f;
-	if (level > 1.0f) level = 1.0f;
-	if (level <= 0.001f) {
-		drive_hardware(false, 0);
-	} else {
-		unsigned long long lvl = (unsigned long long)(level * 4.0f + 0.5f);
-		if (lvl < 1) lvl = 1;
-		if (lvl > 4) lvl = 4;
-		drive_hardware(true, lvl);
+	if (!in_sb_hook) {
+		if (level < 0.0f) level = 0.0f;
+		if (level > 1.0f) level = 1.0f;
+		if (level <= 0.001f) {
+			drive_hardware(false, 0);
+		} else {
+			unsigned long long lvl = (unsigned long long)(level * 4.0f + 0.5f);
+			if (lvl < 1) lvl = 1;
+			if (lvl > 4) lvl = 4;
+			drive_hardware(true, lvl);
+		}
 	}
 	if (outError) *outError = nil;
 	return YES;
@@ -144,7 +187,9 @@ hk_av_set_level(__unused id self, __unused SEL cmd, float level, id *outError)
 static BOOL
 hk_av_turn_on(__unused id self, __unused SEL cmd, id *outError)
 {
-	drive_hardware(true, lit_level ? lit_level : 4);
+	if (!in_sb_hook) {
+		drive_hardware(true, lit_level ? lit_level : 4);
+	}
 	if (outError) *outError = nil;
 	return YES;
 }
@@ -152,7 +197,9 @@ hk_av_turn_on(__unused id self, __unused SEL cmd, id *outError)
 static void
 hk_av_turn_off(__unused id self, __unused SEL cmd)
 {
-	drive_hardware(false, 0);
+	if (!in_sb_hook) {
+		drive_hardware(false, 0);
+	}
 }
 
 static void
@@ -200,7 +247,7 @@ give_controller_a_flashlight(void)
 	});
 }
 
-/* ---- SBUIFlashlightController hooks (ONE truth `lit`) ---- */
+/* ---- SBUIFlashlightController hooks (ONE truth `lit` + toggle-OFF guard) ---- */
 static IMP orig_level, orig_set_level, orig_on_for, orig_off_for, orig_off_power;
 
 static unsigned long long
@@ -213,29 +260,49 @@ my_level(id self, SEL cmd)
 static void
 my_set_level(id self, SEL cmd, unsigned long long level)
 {
-	fl_say("SB setLevel %llu (was %s)", level, lit ? "on" : "off");
+	uint64_t dt = now_uptime_ns() - last_toggle_ns;
+	fl_say("SB setLevel %llu (was %s lvl=%llu dt=%llums)", level, lit ? "on" : "off", lit_level, (unsigned long long)(dt / 1000000ULL));
+	in_sb_hook = true;
 	if (level == 0) {
 		drive_hardware(false, 0);
+		if (orig_set_level) ((void (*)(id, SEL, unsigned long long))orig_set_level)(self, cmd, 0);
+	} else if (lit && level == lit_level && dt > 350000000ULL) {
+		/* Lock Screen quick-action re-pressed while already ON at same level -> toggle OFF */
+		drive_hardware(false, 0);
+		if (orig_set_level) ((void (*)(id, SEL, unsigned long long))orig_set_level)(self, cmd, 0);
 	} else {
-		drive_hardware(true, level <= 4 ? level : 4);
+		unsigned long long clamped = level <= 4 ? level : 4;
+		drive_hardware(true, clamped);
+		if (orig_set_level) ((void (*)(id, SEL, unsigned long long))orig_set_level)(self, cmd, clamped);
 	}
-	if (orig_set_level) ((void (*)(id, SEL, unsigned long long))orig_set_level)(self, cmd, level);
+	in_sb_hook = false;
 }
 
 static void
 my_on_for(id self, SEL cmd, id reason)
 {
-	fl_say("SB turnOnForReason");
-	drive_hardware(true, lit_level ? lit_level : 4);
-	if (orig_on_for) ((void (*)(id, SEL, id))orig_on_for)(self, cmd, reason);
+	uint64_t dt = now_uptime_ns() - last_toggle_ns;
+	fl_say("SB turnOnForReason (was %s dt=%llums)", lit ? "on" : "off", (unsigned long long)(dt / 1000000ULL));
+	in_sb_hook = true;
+	if (lit && dt > 350000000ULL) {
+		/* Lock Screen button pressed again while light is already ON -> toggle OFF */
+		drive_hardware(false, 0);
+		if (orig_off_for) ((void (*)(id, SEL, id))orig_off_for)(self, sel_registerName("turnFlashlightOffForReason:"), reason);
+	} else {
+		drive_hardware(true, lit_level ? lit_level : 4);
+		if (orig_on_for) ((void (*)(id, SEL, id))orig_on_for)(self, cmd, reason);
+	}
+	in_sb_hook = false;
 }
 
 static void
 my_off_for(id self, SEL cmd, id reason)
 {
 	fl_say("SB turnOffForReason");
+	in_sb_hook = true;
 	drive_hardware(false, 0);
 	if (orig_off_for) ((void (*)(id, SEL, id))orig_off_for)(self, cmd, reason);
+	in_sb_hook = false;
 }
 
 static void
@@ -253,11 +320,13 @@ my_tapped(id self, SEL cmd, id button, id event)
 {
 	(void)self; (void)cmd; (void)button; (void)event;
 	bool want_on = !lit;
+	in_sb_hook = true;
 	drive_hardware(want_on, want_on ? (lit_level ? lit_level : 4) : 0);
 	id controller = shared_controller();
 	if (controller && orig_set_level) {
 		((void (*)(id, SEL, unsigned long long))orig_set_level)(controller, sel_registerName("setLevel:"), want_on ? lit_level : 0);
 	}
+	in_sb_hook = false;
 }
 
 static void
