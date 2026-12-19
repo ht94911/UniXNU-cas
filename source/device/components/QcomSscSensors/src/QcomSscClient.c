@@ -428,6 +428,10 @@ int qssc_client_receive(QsscClient *c,uint32_t node,uint32_t port,const uint8_t 
                 c->pending[at]=(QsscPending){k,e->ticks,v,proximity};c->pending_count++;
             }else if(result<0)return fail(c,result);
         }else if(e->id==QsscErrorEvent&&((k==QsscMagCal&&c->ops.optional_mag_cal)||(k==QsscAccelCal&&c->ops.optional_accel_cal))){
+#ifdef KERNEL
+            { extern int printf(const char *, ...); uint32_t ec=0; (void)qssc_decode_error(e,&ec);
+              printf("NEZHA SENSORS: optional cal kind=%u error-event ecode=%u\n", k, ec); }
+#endif
             c->stream[k].present=false;c->stream[k].enabled=false;c->stream[k].phase=QsscMissing;c->stream[k].error=0;
         }else if(e->id==QsscFlushEvent&&k<QSSC_OUTPUT_COUNT&&c->stream[k].flush_pending&&c->stream[k].flush_sent){
             c->stream[k].flush_complete=true;

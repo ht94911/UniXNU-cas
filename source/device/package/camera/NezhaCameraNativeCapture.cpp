@@ -760,6 +760,36 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                         }
                         writes_ok = nezha_camera_i2c_gpio_write(&gpio_i2c, desc->slave7, burst, blen);
                         if (writes_ok && tail_delay) wait(nullptr, tail_delay);
+                    } else if ((desc->bus_type == NezhaBusCci0Master0 || desc->bus_type == NezhaBusCci0Master1) &&
+                               (vb == 1u || vb == 2u)) {
+                        const unsigned master = (desc->bus_type == NezhaBusCci0Master0) ? 0u : 1u;
+                        const uint16_t start_reg = tbl[w].reg;
+                        uint8_t burst[256];
+                        size_t blen = 0u;
+                        uint16_t expect_reg = start_reg;
+                        uint16_t tail_delay = 0u;
+                        const size_t w_start = w;
+                        while (w < cnt && tbl[w].val_bytes == vb && tbl[w].reg == expect_reg &&
+                               blen + vb <= sizeof(burst)) {
+                            if (vb == 2u) {
+                                burst[blen++] = (uint8_t)(tbl[w].value >> 8);
+                                burst[blen++] = (uint8_t)(tbl[w].value & 0xffu);
+                            } else {
+                                burst[blen++] = (uint8_t)(tbl[w].value & 0xffu);
+                            }
+                            expect_reg = (uint16_t)(expect_reg + vb);
+                            tail_delay = tbl[w].delay_ms;
+                            ++w;
+                            if (tail_delay != 0u) break;
+                        }
+                        if (w - w_start >= 2u) {
+                            NezhaCameraCciObservation obs{};
+                            writes_ok = nezha_camera_cci_write_burst(bus_ctx.cci, master, desc->slave7,
+                                start_reg, burst, blen, NezhaCameraCciCanoeQueue0Words, &obs) == NezhaCciOk;
+                        } else {
+                            writes_ok = aux_write(&bus_ctx, desc->slave7, tbl[w_start].reg, tbl[w_start].value, vb);
+                        }
+                        if (writes_ok && tail_delay) wait(nullptr, tail_delay);
                     } else {
                         writes_ok = aux_write(&bus_ctx, desc->slave7, tbl[w].reg, tbl[w].value, vb);
                         if (writes_ok && tbl[w].delay_ms) wait(nullptr, tbl[w].delay_ms);

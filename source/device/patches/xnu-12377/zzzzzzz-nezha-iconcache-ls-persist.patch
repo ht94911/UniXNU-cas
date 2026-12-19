@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8563,6 +8563,161 @@
+@@ -8563,6 +8563,185 @@
  	vnode_put(vp);
  	return error;
  }
@@ -152,6 +152,30 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		kfree_data(fpath, 512);
 +	}
 +}
++static void
++nezha_mg_cache_clean_once(proc_t p, user_addr_t scratch, vfs_context_t ctx)
++{
++	/* One-time PID-1 unlink of stale MobileGestalt cache before launchd starts
++	 * MobileGestaltHelper so Apple regenerates a clean 0644 plist from our patched
++	 * ADT (/product/camera/flash = 1 -> camera-flash = YES system-wide). */
++	static const char marker[] = "/private/var/ngpu/mg-flash-clean-1";
++	static const char cache_path[] =
++	    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
++	vnode_t mvp = NULLVP;
++	if (vnode_lookup(marker, 0, &mvp, ctx) == 0) {
++		vnode_put(mvp);
++		printf("NEZHA MG_CACHE: preserved (clean marker present)\n");
++		return;
++	}
++	struct unlink_args req = { .path = scratch };
++	int32_t res = 0;
++	int uerr = copyout(cache_path, req.path, sizeof(cache_path));
++	if (uerr == 0) {
++		uerr = unlink(p, &req, &res);
++	}
++	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++	printf("NEZHA MG_CACHE: early unlink rc=%d\n", uerr);
++}
 +static bool
 +nezha_ls_store_should_preserve(uint32_t force_drop, uint8_t prev_state, unsigned total_files, uint64_t max_bytes)
 +{
@@ -163,13 +187,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  native_ls_store_drop(proc_t p, user_addr_t scratch)
  {
-@@ -8581,15 +8736,52 @@
+@@ -8581,15 +8760,53 @@
  	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
  		                              "/private/var/containers/Data/System"};
  	static const char prefix[] = "com.apple.LaunchServices-";
 +	static const char state_path[] = "/private/var/ngpu/ls-persist-state";
  	vfs_context_t ctx = vfs_context_current();
 +	nezha_iconcache_clean_once(p, scratch, ctx);
++	nezha_mg_cache_clean_once(p, scratch, ctx);
  	char (*containers)[64] = kalloc_data(128 * 64, Z_WAITOK);
  	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
  	char *path = kalloc_data(256, Z_WAITOK);
@@ -216,7 +241,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
  		unsigned count = 0;
  		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
-@@ -8612,5 +8804,9 @@
+@@ -8612,5 +8829,9 @@
  			}
  		}
  	}
