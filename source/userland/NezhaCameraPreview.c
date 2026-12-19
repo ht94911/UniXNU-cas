@@ -73,10 +73,17 @@ bool nezha_camera_preview_auto_exposure(struct NezhaCameraPreview *preview,
     const uint32_t normal_max=2u*f->frame_lines_min;
     preview->processing.max_frame_lines=f->frame_lines_max<normal_max ?
         f->frame_lines_max:normal_max;
+    static unsigned asked_wait_frames = 0;
     if (preview->processing.asked &&
         (f->exposure_lines!=preview->processing.asked_lines ||
          f->gain!=preview->processing.asked_gain ||
-         f->frame_lines!=preview->processing.asked_frame_lines)) return false;
+         f->frame_lines!=preview->processing.asked_frame_lines)) {
+        if (++asked_wait_frames < 10u) return false;
+        preview->processing.asked=false;
+        asked_wait_frames=0;
+    } else {
+        asked_wait_frames=0;
+    }
     if (!isp_ae(&preview->processing,f,statistics,command)) return false;
     command->b=nezha_camera_control_gain_q8(command->b);
     if(!command->c)command->c=f->frame_lines_min;

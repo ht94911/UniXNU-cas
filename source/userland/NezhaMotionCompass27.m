@@ -341,14 +341,9 @@ out:
 		*q = cal_q;
 		return true;
 	}
-	if (cal_bbox_init) {
-		double span_xy = fmax(cal_max[0] - cal_min[0], cal_max[1] - cal_min[1]);
-		if (span_xy >= 25.0) {
-			for (int k = 0; k < 3; k++) m[k] = raw[k] - 0.5 * (cal_min[k] + cal_max[k]);
-			*q = 1;
-			return true;
-		}
-	}
+	/* Never output partial bounding-box center (min+max)/2: on a tilted phone with large
+	 * hard-iron bias (-300 uT) it jumps wildly as min/max expands. Use only converged 3D
+	 * sphere fit (cal_q >= 1) or real SEE mag_cal bias (hub_status >= 1). */
 	return false;
 }
 
@@ -1127,6 +1122,65 @@ static void hook_location_manager(void)
 		HKHeadBox *b = objc_getAssociatedObject(self, head_key);
 		return b != nil && b->last != nil ? b->last : heading_now(self.headingOrientation);
 	}, "@@:");
+
+	/* Compass.app displays Elevation (海拔) from CLLocationManager's CLLocation.altitude
+	 * (not CMAltimeter alone). Provide live ISA barometric altitude from bosch_bmp5
+	 * (hw.sensors.pressure) so Compass.app shows live Elevation even indoors without GPS. */
+	if (strcmp(me, "Compass") == 0) {
+		static const void *loc_key = &loc_key;
+		static double baro_alt_lp = NAN;
+		CLLocation *(^make_baro_loc)(void) = ^CLLocation *(void) {
+			state_t s = snapshot();
+			if (s.pressure_kpa <= 30.0 || s.pressure_kpa >= 120.0) return nil;
+			double alt = 44330.0 * (1.0 - pow(s.pressure_kpa / 101.325, 0.190294957));
+			if (isnan(baro_alt_lp)) baro_alt_lp = alt;
+			else baro_alt_lp += 0.25 * (alt - baro_alt_lp);
+			/* Use valid verticalAccuracy (3.0m) so Compass renders Elevation; large
+			 * horizontalAccuracy marks position as approximate when no GNSS fix exists. */
+			return [[CLLocation alloc] initWithCoordinate:CLLocationCoordinate2DMake(31.2304, 121.4737)
+			                                     altitude:baro_alt_lp
+			                           horizontalAccuracy:65.0
+			                             verticalAccuracy:3.0
+			                                    timestamp:[NSDate date]];
+		};
+		put_class(c, "locationServicesEnabled", ^BOOL(id self) { (void)self; return YES; }, "B@:");
+		put_class(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
+		put(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
+		put(c, "startUpdatingLocation", ^void(CLLocationManager *self) {
+			HKHeadBox *b = objc_getAssociatedObject(self, loc_key);
+			if (b == nil) { b = [[HKHeadBox alloc] init]; objc_setAssociatedObject(self, loc_key, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+			if (b->timer) dispatch_source_cancel(b->timer);
+			if (!b->on) want(0.1);
+			b->on = true;
+			__weak CLLocationManager *weak = self;
+			dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+			dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 500000000ull, 50000000ull);
+			dispatch_source_set_event_handler(t, ^{
+				CLLocationManager *m = weak;
+				if (m == nil) return;
+				CLLocation *loc = make_baro_loc();
+				if (loc == nil) return;
+				id<CLLocationManagerDelegate> del = m.delegate;
+				if ([del respondsToSelector:@selector(locationManager:didUpdateLocations:)]) {
+					[del locationManager:m didUpdateLocations:@[loc]];
+				}
+			});
+			b->timer = t;
+			dispatch_resume(t);
+		}, "v@:");
+		put(c, "stopUpdatingLocation", ^void(id self) {
+			HKHeadBox *b = objc_getAssociatedObject(self, loc_key);
+			if (b == nil) return;
+			if (b->timer) { dispatch_source_cancel(b->timer); b->timer = nil; }
+			if (b->on) unwant();
+			b->on = false;
+		}, "v@:");
+		put(c, "location", ^id(CLLocationManager *self) {
+			(void)self;
+			return make_baro_loc();
+		}, "@@:");
+		say("Compass.app CLLocationManager barometric elevation bridge active (bosch_bmp5)");
+	}
 }
 
 /* ------------------------------------------------------------------ start */

@@ -618,8 +618,12 @@ static id hk_get_labels(id self, SEL sel)
 static double (*orig_btn_zoom)(id, SEL, double, long);
 static double hk_btn_zoom(id self, SEL sel, double label, long device)
 {
-    if (!nezha_front_open && nezha_back_cam_device(device)) return label * 2.0;
-    return orig_btn_zoom(self, sel, label, device);
+    double r = orig_btn_zoom(self, sel, label, device);
+    double out = (!nezha_front_open && nezha_back_cam_device(device)) ? (label * 2.0) : r;
+    static unsigned btn_logs;
+    if (observations && __atomic_fetch_add(&btn_logs, 1u, __ATOMIC_RELAXED) < 30u)
+        fprintf(observations, "nezha-camera-discovery: zoom-btn label=%.2fx dev=%ld %.2f -> %.2f\n", label, device, r, out);
+    return out;
 }
 
 static void (*orig_fig_set_zoom)(id, SEL, double);
@@ -638,12 +642,62 @@ static double hk_opening_zoom(id self, double factor)
 
 static void hk_fig_set_zoom(id self, SEL sel, double factor)
 {
-    orig_fig_set_zoom(self, sel, hk_opening_zoom(self, factor));
+    double out = hk_opening_zoom(self, factor);
+    static unsigned zset_logs;
+    if (observations && __atomic_fetch_add(&zset_logs, 1u, __ATOMIC_RELAXED) < 30u)
+        fprintf(observations, "nezha-camera-discovery: setVideoZoomFactor %.3f -> %.3f (pos=%ld)\n", factor, out, nezha_pos_of(self));
+    orig_fig_set_zoom(self, sel, out);
 }
 
 static void hk_fig_ramp_zoom(id self, SEL sel, double factor, float rate)
 {
-    orig_fig_ramp_zoom(self, sel, hk_opening_zoom(self, factor), rate);
+    double out = hk_opening_zoom(self, factor);
+    static unsigned zramp_logs;
+    if (observations && __atomic_fetch_add(&zramp_logs, 1u, __ATOMIC_RELAXED) < 30u)
+        fprintf(observations, "nezha-camera-discovery: rampToVideoZoomFactor %.3f -> %.3f rate=%.1f (pos=%ld)\n", factor, out, rate, nezha_pos_of(self));
+    orig_fig_ramp_zoom(self, sel, out, rate);
+}
+
+static BOOL (*orig_has_flash)(id, SEL);
+static BOOL hk_has_flash(id self, SEL sel)
+{
+    if (nezha_pos_of(self) == 1) return YES;
+    return orig_has_flash ? orig_has_flash(self, sel) : NO;
+}
+
+static BOOL (*orig_flash_avail)(id, SEL);
+static BOOL hk_flash_avail(id self, SEL sel)
+{
+    if (nezha_pos_of(self) == 1) return YES;
+    return orig_flash_avail ? orig_flash_avail(self, sel) : NO;
+}
+
+static BOOL (*orig_has_torch)(id, SEL);
+static BOOL hk_has_torch(id self, SEL sel)
+{
+    if (nezha_pos_of(self) == 1) return YES;
+    return orig_has_torch ? orig_has_torch(self, sel) : NO;
+}
+
+static BOOL (*orig_torch_avail)(id, SEL);
+static BOOL hk_torch_avail(id self, SEL sel)
+{
+    if (nezha_pos_of(self) == 1) return YES;
+    return orig_torch_avail ? orig_torch_avail(self, sel) : NO;
+}
+
+static BOOL (*orig_cap_back_flash)(id, SEL);
+static BOOL hk_cap_back_flash(id self, SEL sel)
+{
+    (void)self; (void)sel;
+    return YES;
+}
+
+static BOOL (*orig_cap_flash_mode_dev)(id, SEL, long, long);
+static BOOL hk_cap_flash_mode_dev(id self, SEL sel, long mode, long device)
+{
+    if (nezha_back_cam_device(device)) return YES;
+    return orig_cap_flash_mode_dev ? orig_cap_flash_mode_dev(self, sel, mode, device) : NO;
 }
 
 static id (*orig_input_init)(id, SEL, id, id *);
@@ -680,12 +734,19 @@ static void install_camera_app_zoom_hooks(void)
     if ((orig_get_zooms = (id (*)(id, SEL))nezha_swap_method("CAMZoomControl", "_zoomFactors", (IMP)hk_get_zooms))) ++hooked;
     if ((orig_get_labels = (id (*)(id, SEL))nezha_swap_method("CAMZoomControl", "_displayZoomFactors", (IMP)hk_get_labels))) ++hooked;
     if ((orig_btn_zoom = (double (*)(id, SEL, double, long))nezha_swap_method("CAMViewfinderViewController", "_zoomFactorForSelectButtonDisplayZoomFactor:device:", (IMP)hk_btn_zoom))) ++hooked;
-    if ((orig_fig_set_zoom = (void (*)(id, SEL, double))nezha_swap_method("AVCaptureFigVideoDevice", "_setVideoZoomFactor:", (IMP)hk_fig_set_zoom))) ++hooked;
-    if ((orig_fig_ramp_zoom = (void (*)(id, SEL, double, float))nezha_swap_method("AVCaptureFigVideoDevice", "_rampToVideoZoomFactor:withRate:", (IMP)hk_fig_ramp_zoom))) ++hooked;
+    if ((orig_fig_set_zoom = (void (*)(id, SEL, double))nezha_swap_method("AVCaptureFigVideoDevice", "setVideoZoomFactor:", (IMP)hk_fig_set_zoom))) ++hooked;
+    if ((orig_fig_ramp_zoom = (void (*)(id, SEL, double, float))nezha_swap_method("AVCaptureFigVideoDevice", "rampToVideoZoomFactor:withRate:", (IMP)hk_fig_ramp_zoom))) ++hooked;
     if ((orig_input_init = (id (*)(id, SEL, id, id *))nezha_swap_method("AVCaptureDeviceInput", "initWithDevice:error:", (IMP)hk_input_init))) ++hooked;
+    /* Rear hardware flash & torch hooks so Camera.app uses rear LED flash (not Retina Screen Flash) */
+    orig_has_flash = (BOOL (*)(id, SEL))nezha_swap_method("AVCaptureFigVideoDevice", "hasFlash", (IMP)hk_has_flash);
+    orig_flash_avail = (BOOL (*)(id, SEL))nezha_swap_method("AVCaptureFigVideoDevice", "isFlashAvailable", (IMP)hk_flash_avail);
+    orig_has_torch = (BOOL (*)(id, SEL))nezha_swap_method("AVCaptureFigVideoDevice", "hasTorch", (IMP)hk_has_torch);
+    orig_torch_avail = (BOOL (*)(id, SEL))nezha_swap_method("AVCaptureFigVideoDevice", "isTorchAvailable", (IMP)hk_torch_avail);
+    orig_cap_back_flash = (BOOL (*)(id, SEL))nezha_swap_method("CAMCaptureCapabilities", "isBackFlashSupported", (IMP)hk_cap_back_flash);
+    orig_cap_flash_mode_dev = (BOOL (*)(id, SEL, long, long))nezha_swap_method("CAMCaptureCapabilities", "isFlashSupportedForMode:device:", (IMP)hk_cap_flash_mode_dev);
     nezha_zoom_hooks_installed = true;
     if (observations)
-        fprintf(observations, "nezha-camera-discovery: Camera.app triple-lens zoom hooks installed (%d/8: 0.5x / 1x / 3.2x .. 20x)\n", hooked);
+        fprintf(observations, "nezha-camera-discovery: Camera.app triple-lens zoom + rear-flash hooks installed (%d/8: 0.5x / 1x / 3.2x .. 20x)\n", hooked);
 }
 
 static void image_arrived(const struct mach_header *header,intptr_t slide)
@@ -695,7 +756,7 @@ static void image_arrived(const struct mach_header *header,intptr_t slide)
         fputs("nezha-camera-discovery: exact GPU051 function constant required getter installed\n",observations);
     }
     if (observers_installed && connection_observer_installed &&
-        (!original_camera_client || (session_observers_installed && camera_ui_observers_installed && preview_observers_installed && photo_observer_installed))) return;
+        (!original_camera_client || (session_observers_installed && camera_ui_observers_installed && preview_observers_installed && photo_observer_installed && nezha_zoom_hooks_installed))) return;
     if (matches_uuid((const struct mach_header_64 *)header,av_uuid)) {av_present=true;av_slide=slide;}
     if (matches_uuid((const struct mach_header_64 *)header,camera_ui_uuid)) {camera_ui_present=true;camera_ui_slide=slide;}
     install_camera_ui_observers();

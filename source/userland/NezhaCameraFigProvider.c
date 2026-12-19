@@ -877,10 +877,19 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                     crop=disp / opt;
                 }
                 if (crop < 1.0) crop=1.0;
-                s->preview.processing.zoom=(float)crop;
                 if (target != s->active_rear_sensor) {
+                    const uint32_t prev_sensor=s->active_rear_sensor;
                     s->active_rear_sensor=target;
+                    /* Reset ISP/AE/AWB/LSC/AF state on physical sensor switch so the new sensor
+                     * never inherits stale asked_lines/asked_gain (which froze Wide 1x AE!). */
+                    nezha_camera_preview_init(&s->preview);
+                    s->preview.processing.zoom=(float)crop;
+                    af_reset_session(&s->af);
+                    fprintf(stderr,"nezha-camera: rear zoom=%.2f sensor %u -> %u (crop=%.2f)\n",
+                        n,prev_sensor,target,crop);
                     (void)nezha_camera_device_backend_select_sensor(target);
+                } else {
+                    s->preview.processing.zoom=(float)crop;
                 }
             } else {
                 s->preview.processing.zoom=(float)n;

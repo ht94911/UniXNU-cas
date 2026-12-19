@@ -435,6 +435,10 @@ int nezha_camera_device_backend_select_sensor(uint32_t sensor_id)
                 dispatch_release(reader.timer);reader.timer=NULL;
             }
             teardown_ring_locked();
+            {
+                struct nezha_camera_sensor_select sel={.sensor_id=sensor_id,.mode_index=0};
+                (void)ioctl(reader.fd,NEZHA_CAMERA_SELECT_SENSOR_IOCTL,&sel);
+            }
             (void)close(reader.fd);
             reader.fd=open("/dev/nezha-camera",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
             if (reader.fd<0) { result=Unavailable; return; }

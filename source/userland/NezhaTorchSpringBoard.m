@@ -51,9 +51,10 @@ fl_say(const char *format, ...)
 		n = sizeof(line) - 2;
 	}
 	line[n++] = '\n';
+	(void)write(STDERR_FILENO, line, (size_t)n);
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	if (fd >= 0) {
-		write(fd, line, (size_t)n);
+		(void)write(fd, line, (size_t)n);
 		close(fd);
 	}
 }
@@ -98,24 +99,48 @@ shared_controller(void)
 
 static unsigned long long lit_level = 4;
 
-/* the light on (power + level) or off (level 0 + power off) through an AVFlashlight */
+static bool
+direct_torch_write(uint32_t permille)
+{
+	if (permille > 1000u) permille = 1000u;
+	int fd = open("/dev/nezha-torch", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) return false;
+	ssize_t w = write(fd, &permille, sizeof(permille));
+	close(fd);
+	return w == (ssize_t)sizeof(permille);
+}
+
+/* the light on (power + level) or off (level 0 + power off) through AVFlashlight, with direct /dev/nezha-torch fallback */
 static void
 av_power_lvl(id av, bool on, unsigned long long lvl)
 {
 	id error = nil;
 
-	if (av == nil) {
-		return;
-	}
 	if (on) {
 		float f = (lvl >= 1 && lvl <= 4) ? ((float)lvl / 4.0f) : 1.0f;
-		BOOL p = MSG(BOOL, id, SEL, id *)(av, sel_registerName("turnPowerOnWithError:"), &error);
-		BOOL l = MSG(BOOL, id, SEL, float, id *)(av, sel_registerName("setFlashlightLevel:withError:"), f, &error);
-		fl_say("on lvl=%llu (power %d, level %d)", lvl, p, l);
+		uint32_t pm = (uint32_t)(f * 1000.0f + 0.5f);
+		if (pm < 150u) pm = 150u;
+		BOOL p = NO, l = NO;
+		if (av != nil) {
+			p = MSG(BOOL, id, SEL, id *)(av, sel_registerName("turnPowerOnWithError:"), &error);
+			l = MSG(BOOL, id, SEL, float, id *)(av, sel_registerName("setFlashlightLevel:withError:"), f, &error);
+		}
+		bool fb = false;
+		if (!p || !l) {
+			fb = direct_torch_write(pm);
+		}
+		fl_say("on lvl=%llu pm=%u (av=%p power=%d level=%d direct=%d)", lvl, pm, av, p, l, (int)fb);
 	} else {
-		MSG(BOOL, id, SEL, float, id *)(av, sel_registerName("setFlashlightLevel:withError:"), 0.0f, &error);
-		MSG(void, id, SEL)(av, sel_registerName("turnPowerOff"));
-		fl_say("off");
+		BOOL l = NO;
+		if (av != nil) {
+			l = MSG(BOOL, id, SEL, float, id *)(av, sel_registerName("setFlashlightLevel:withError:"), 0.0f, &error);
+			MSG(void, id, SEL)(av, sel_registerName("turnPowerOff"));
+		}
+		bool fb = false;
+		if (!av || !l) {
+			fb = direct_torch_write(0u);
+		}
+		fl_say("off (av=%p level=%d direct=%d)", av, l, (int)fb);
 	}
 }
 
@@ -140,6 +165,16 @@ give_controller_a_flashlight(void)
 
 		dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
 		av = objc_getClass("AVFlashlight");
+		if (av != Nil) {
+			Class meta = object_getClass((id)av);
+			SEL has_sel = sel_registerName("hasFlashlight");
+			Method hm = class_getClassMethod(av, has_sel);
+			if (hm != NULL) {
+				method_setImplementation(hm, (IMP)my_available);
+			} else if (meta != Nil) {
+				class_addMethod(meta, has_sel, (IMP)my_available, "B@:");
+			}
+		}
 		light = av != Nil ? MSG(id, id, SEL)(MSG(id, Class, SEL)(av, sel_registerName("alloc")), sel_registerName("init")) : nil;
 		if (light == nil) {
 			fl_say("no AVFlashlight could be made");
@@ -308,96 +343,63 @@ take_controller(int tries)
 #include <sys/stat.h>
 
 #define NEZHA_MG_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+#define NEZHA_MG_MARKER "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/.nezha-flash-v3"
 
+/*
+ * MobileGestaltHelper runs inside apply-protobox where chown(16) and chmod(15) are DENIED.
+ * Creating a temp file + rename broke com.apple.MobileGestalt.plist to 0600 (EACCES for
+ * Camera and SpringBoard!). Instead, like ios-hyper init.c mg_cache_fresh(), unlink a
+ * broken/stale cache ONCE synchronously BEFORE MobileGestaltHelper's main() runs so Apple's
+ * own MobileGestaltHelper rebuilds a clean 0644 plist directly from our patched ADT
+ * (/device-tree/product/camera/flash = <uint32 1>, setting camera-flash = YES system-wide).
+ */
 static void
-patch_mg_camera_flash_cache(void)
+refresh_mg_cache_if_needed(void)
 {
 	struct stat st;
-	for (int t = 0; t < 20; t++) {
-		if (stat(NEZHA_MG_CACHE, &st) == 0 && st.st_size > 0) break;
-		sleep(1);
-	}
-	FILE *f = fopen(NEZHA_MG_CACHE, "rb");
-	if (!f) { fl_say("mg_patch: cannot open MobileGestalt cache"); return; }
-	fseek(f, 0, SEEK_END);
-	long sz = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	if (sz <= 0 || sz > 4 * 1024 * 1024) { fclose(f); return; }
-	void *buf = malloc((size_t)sz);
-	if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return; }
-	fclose(f);
-
-	CFDataRef data = CFDataCreate(NULL, (const UInt8 *)buf, sz);
-	free(buf);
-	if (!data) return;
-	CFMutableDictionaryRef root = (CFMutableDictionaryRef)CFPropertyListCreateWithData(
-	    NULL, data, kCFPropertyListMutableContainersAndLeaves, NULL, NULL);
-	CFRelease(data);
-	if (!root || CFGetTypeID(root) != CFDictionaryGetTypeID()) {
-		if (root) CFRelease(root);
-		return;
-	}
-	CFMutableDictionaryRef extra = (CFMutableDictionaryRef)CFDictionaryGetValue(root, CFSTR("CacheExtra"));
-	if (!extra || CFGetTypeID(extra) != CFDictionaryGetTypeID()) {
-		extra = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		CFDictionarySetValue(root, CFSTR("CacheExtra"), extra);
-		CFRelease(extra);
-		extra = (CFMutableDictionaryRef)CFDictionaryGetValue(root, CFSTR("CacheExtra"));
-	}
-	static const char *const keys[] = {
-		"jdLgKT+0BZmGrzd9J0cuPA", /* camera-flash */
-		"fUYSJmSZeU7UMGndrs71RA", /* RearFacingCameraFlash */
-		"y5WU3Pz7t1j730daBHqegg", /* FlashlightCapability */
-	};
-	bool changed = false;
-	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-		CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
-		CFTypeRef cur = CFDictionaryGetValue(extra, k);
-		if (cur != kCFBooleanTrue) {
-			CFDictionarySetValue(extra, k, kCFBooleanTrue);
-			changed = true;
-		}
-		CFRelease(k);
-	}
-	if (!changed) {
-		fl_say("mg_patch: CacheExtra camera-flash already enabled");
-		CFRelease(root);
-		return;
-	}
-	CFDataRef out = CFPropertyListCreateData(NULL, root, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
-	CFRelease(root);
-	if (!out) return;
-	char tmp[sizeof(NEZHA_MG_CACHE) + 16];
-	snprintf(tmp, sizeof(tmp), "%s.nezha", NEZHA_MG_CACHE);
-	FILE *wf = fopen(tmp, "wb");
-	if (wf) {
-		fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), wf);
-		fclose(wf);
-		chown(tmp, st.st_uid, st.st_gid);
-		chmod(tmp, st.st_mode & 0777);
-		if (rename(tmp, NEZHA_MG_CACHE) == 0) {
-			fl_say("mg_patch: enabled camera-flash + RearFacingCameraFlash in MobileGestalt CacheExtra!");
-		} else {
-			unlink(tmp);
+	bool need_unlink = false;
+	if (stat(NEZHA_MG_CACHE, &st) == 0) {
+		if ((st.st_mode & 0044) != 0044) {
+			need_unlink = true;
+		} else if (access(NEZHA_MG_MARKER, F_OK) != 0) {
+			need_unlink = true;
 		}
 	}
-	CFRelease(out);
+	if (need_unlink) {
+		if (unlink(NEZHA_MG_CACHE) == 0) {
+			fl_say("mg_refresh: unlinked stale/unreadable MobileGestalt cache so Apple rebuilds from ADT flash=1");
+		}
+	}
+	if (access(NEZHA_MG_MARKER, F_OK) != 0) {
+		int mfd = open(NEZHA_MG_MARKER, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		if (mfd >= 0) {
+			(void)write(mfd, "1\n", 2);
+			close(mfd);
+		}
+	}
 }
 
 static void
 ensure_cc_flashlight_module(void)
 {
 	Class cls = objc_getClass("CCSModuleSettingsProvider");
-	id provider = cls ? MSG(id, Class, SEL)(cls, sel_registerName("sharedProvider")) : nil;
+	if (!cls || !class_getClassMethod(cls, sel_registerName("sharedProvider"))) return;
+	id provider = MSG(id, Class, SEL)(cls, sel_registerName("sharedProvider"));
 	if (!provider) return;
+	if (!class_respondsToSelector(object_getClass(provider), sel_registerName("orderedUserEnabledModuleIdentifiers")) ||
+	    !class_respondsToSelector(object_getClass(provider), sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:"))) {
+		return;
+	}
 	id list = MSG(id, id, SEL)(provider, sel_registerName("orderedUserEnabledModuleIdentifiers"));
 	id fl_id = (id)CFSTR("com.apple.control-center.FlashlightModule");
 	if (list && !MSG(BOOL, id, SEL, id)(list, sel_registerName("containsObject:"), fl_id)) {
 		id changed = MSG(id, id, SEL)(list, sel_registerName("mutableCopy"));
-		MSG(void, id, SEL, id, unsigned long)(changed, sel_registerName("insertObject:atIndex:"), fl_id, 0);
-		MSG(void, id, SEL, id)(provider, sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:"), changed);
-		MSG(void, id, SEL)(changed, sel_registerName("release"));
-		fl_say("added FlashlightModule to Control Center orderedUserEnabledModuleIdentifiers");
+		if (changed) {
+			MSG(void, id, SEL, id, unsigned long)(changed, sel_registerName("insertObject:atIndex:"), fl_id, 0);
+			MSG(void, id, SEL, id)(provider, sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:"), changed);
+			MSG(void, id, SEL)(changed, sel_registerName("release"));
+			fl_say("added FlashlightModule to Control Center orderedUserEnabledModuleIdentifiers");
+		}
 	}
 }
 
@@ -410,15 +412,22 @@ hakios_sb_flashlight_init(void)
 	}
 	const char *prog = getprogname();
 	if (prog && strcmp(prog, "MobileGestaltHelper") == 0) {
-		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-			patch_mg_camera_flash_cache();
-		});
+		refresh_mg_cache_if_needed();
 		return;
 	}
 	if (!prog || strcmp(prog, "SpringBoard") != 0) {
 		return;
 	}
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+	/* Hook +[AVFlashlight hasFlashlight] early if AVFoundation is already mapped */
+	Class av = objc_getClass("AVFlashlight");
+	if (av != Nil) {
+		Method hm = class_getClassMethod(av, sel_registerName("hasFlashlight"));
+		if (hm != NULL) method_setImplementation(hm, (IMP)my_available);
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		ensure_cc_flashlight_module();
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		ensure_cc_flashlight_module();
 	});
 	take_controller(0);

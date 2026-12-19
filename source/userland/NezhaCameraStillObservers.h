@@ -17,8 +17,10 @@ static int32_t still_capture(id self,SEL selector,id settings,id capture,id asse
         SEL s_fm = sel_registerName("flashMode");
         if (((BOOL (*)(id,SEL,SEL))objc_msgSend)(settings, sel_registerName("respondsToSelector:"), s_fm)) {
             int fm = ((int (*)(id,SEL))objc_msgSend)(settings, s_fm);
+            fprintf(stderr,"nezha-camera: still capture flashMode=%d\n", fm);
             if (fm >= 1) {
-                (void)nezha_camera_device_backend_set_torch(0.85f);
+                (void)nezha_camera_device_backend_set_torch(0.90f);
+                usleep(60000);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350LL * 1000000LL),
                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                         (void)nezha_camera_device_backend_set_torch(0.0f);
