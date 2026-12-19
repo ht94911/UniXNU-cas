@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 /* HakiOS inject_media.c supplies the image-arrival method installation.
@@ -461,6 +462,129 @@ static bool uuid_matches(const struct mach_header_64 *header)
     return false;
 }
 
+
+/* ---- FigFlashlightLocal + FigCaptureThermalMonitor hooks for /dev/nezha-torch ----
+ * Control Center, Lock Screen, and AVFlashlight talk over XPC to com.apple.coremedia.flashlight
+ * (FigFlashlightLocal inside cameracaptured). Adapted from ios-hyper/components/camera/src/inject_capture.c. */
+static bool nezha_fl_installed = false;
+static int nezha_fl_fd = -1;
+static Class nezha_fl_device_cls = Nil, nezha_fl_stream_cls = Nil;
+static Ivar nezha_fl_device_ivar = NULL, nezha_fl_stream_ivar = NULL;
+typedef int (*nezha_fl_create_fn)(id, SEL);
+static nezha_fl_create_fn nezha_fl_orig_create = NULL;
+
+static void nezha_fl_console(const char *msg)
+{
+    int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+    if (fd >= 0) {
+        (void)write(fd, msg, strlen(msg));
+        close(fd);
+    }
+}
+
+static void nezha_fl_set_permille(uint32_t permille)
+{
+    if (permille > 1000u) permille = 1000u;
+    if (nezha_fl_fd < 0) nezha_fl_fd = open("/dev/nezha-torch", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (nezha_fl_fd >= 0) {
+        (void)write(nezha_fl_fd, &permille, sizeof(permille));
+    }
+}
+
+static id nezha_fl_stream_props(id self, SEL _cmd)
+{
+    (void)self; (void)_cmd;
+    static CFDictionaryRef empty = NULL;
+    if (!empty) empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    return (id)empty;
+}
+
+static int nezha_fl_stream_set(id self, SEL _cmd, id key, id value)
+{
+    (void)self; (void)_cmd;
+    if (key && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+        CFEqual((CFTypeRef)key, CFSTR("TorchLevel"))) {
+        float level = 0.0f;
+        if (value && CFGetTypeID((CFTypeRef)value) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &level);
+        }
+        if (level < 0.0f) level = 0.0f;
+        if (level > 1.0f) level = 1.0f;
+        uint32_t pm = (uint32_t)(level * 1000.0f + 0.5f);
+        if (level > 0.0f && pm == 0u) pm = 50u;
+        nezha_fl_set_permille(pm);
+    }
+    return 0;
+}
+
+static long nezha_fl_zero(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
+
+static BOOL nezha_fl_resolve(Class cls, SEL _cmd, SEL sel)
+{
+    (void)_cmd;
+    return class_addMethod(cls, sel, (IMP)nezha_fl_zero, "q@:");
+}
+
+static Class nezha_fl_make_class(const char *name, bool is_stream)
+{
+    Class made = objc_allocateClassPair(objc_getClass("NSObject"), name, 0);
+    if (!made) return objc_getClass(name);
+    if (is_stream) {
+        class_addMethod(made, sel_registerName("supportedProperties"), (IMP)nezha_fl_stream_props, "@@:");
+        class_addMethod(made, sel_registerName("setProperty:value:"), (IMP)nezha_fl_stream_set, "i@:@@");
+    }
+    class_addMethod(object_getClass((id)made), sel_registerName("resolveInstanceMethod:"), (IMP)nezha_fl_resolve, "B@::");
+    objc_registerClassPair(made);
+    return made;
+}
+
+static int nezha_fl_create_device_and_stream(id self, SEL _cmd)
+{
+    if (nezha_fl_fd < 0) nezha_fl_fd = open("/dev/nezha-torch", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (nezha_fl_fd < 0) {
+        return nezha_fl_orig_create ? nezha_fl_orig_create(self, _cmd) : -1;
+    }
+    id dev = class_createInstance(nezha_fl_device_cls, 0);
+    id strm = class_createInstance(nezha_fl_stream_cls, 0);
+    object_setIvarWithStrongDefault(self, nezha_fl_device_ivar, dev);
+    object_setIvarWithStrongDefault(self, nezha_fl_stream_ivar, strm);
+    ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName("release"));
+    ((void (*)(id, SEL))objc_msgSend)(strm, sel_registerName("release"));
+    nezha_fl_console("NEZHA TORCH DAEMON: FigFlashlightLocal bound to /dev/nezha-torch\n");
+    return 0;
+}
+
+static BOOL nezha_fl_available(id self, SEL _cmd) { (void)self; (void)_cmd; return YES; }
+static BOOL nezha_fl_overheated(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+static float nezha_fl_max_level(id self, SEL _cmd) { (void)self; (void)_cmd; return 1.0f; }
+
+static void install_flashlight_daemon(void)
+{
+    if (nezha_fl_installed) return;
+    Class local = objc_getClass("FigFlashlightLocal");
+    if (!local) return;
+    nezha_fl_fd = open("/dev/nezha-torch", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (nezha_fl_fd < 0) return;
+    nezha_fl_device_ivar = class_getInstanceVariable(local, "_device");
+    nezha_fl_stream_ivar = class_getInstanceVariable(local, "_stream");
+    if (!nezha_fl_device_ivar || !nezha_fl_stream_ivar) return;
+    Method m = class_getInstanceMethod(local, sel_registerName("_createDeviceAndStream"));
+    if (!m) return;
+    nezha_fl_device_cls = nezha_fl_make_class("NezhaFlashlightDevice", false);
+    nezha_fl_stream_cls = nezha_fl_make_class("NezhaFlashlightStream", true);
+    nezha_fl_orig_create = (nezha_fl_create_fn)method_getImplementation(m);
+    method_setImplementation(m, (IMP)nezha_fl_create_device_and_stream);
+    Method ma = class_getInstanceMethod(local, sel_registerName("isAvailable"));
+    if (ma) method_setImplementation(ma, (IMP)nezha_fl_available);
+    Method mo = class_getInstanceMethod(local, sel_registerName("isOverheated"));
+    if (mo) method_setImplementation(mo, (IMP)nezha_fl_overheated);
+    Class therm = objc_getClass("FigCaptureThermalMonitor");
+    Method mt = therm ? class_getInstanceMethod(therm, sel_registerName("maxTorchLevel")) : NULL;
+    if (mt) method_setImplementation(mt, (IMP)nezha_fl_max_level);
+    nezha_fl_installed = true;
+    nezha_fl_console("NEZHA TORCH DAEMON: installed FigFlashlightLocal + FigCaptureThermalMonitor hooks\n");
+}
+
 static void image_added(const struct mach_header *header,intptr_t slide)
 {
     (void)nezha_camera_renderer_install(header,slide);
@@ -473,6 +597,7 @@ static void image_added(const struct mach_header *header,intptr_t slide)
         capture_present=true;capture_slide=slide;
     }
     if (!capture_present) return;
+    install_flashlight_daemon();
     install_still_observers();
     install_photo_observers();
     if (!source_vtable)

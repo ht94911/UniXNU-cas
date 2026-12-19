@@ -1,23 +1,51 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* SpringBoard Control Center & Lock Screen flashlight bridge for Xiaomi 17 Ultra (nezha).
- * Hooks BOTH AVFlashlight (underlying hardware facade) AND SBUIFlashlightController
- * to drive /dev/nezha-torch (binary uint32_t 0..1000 permille). */
+ * Combines direct /dev/nezha-torch control with ios-hyper's proven SM8850 iOS 27
+ * SBUIFlashlightController (_main_configureWithFlashlight:) + CCUIFlashlightModuleViewController
+ * + AVFlashlight hooks so Control Center & Lock Screen flashlight always appear and work. */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #define NEZHA_TORCH_DEV "/dev/nezha-torch"
+#define MSG(ret, ...) ((ret (*)(__VA_ARGS__))objc_msgSend)
+
 static uint32_t gTorchLevel = 0;   /* 0..4 discrete SpringBoard level */
 static float gAvLevel = 0.0f;      /* 0.0..1.0 continuous AVFlashlight level */
+static bool gLit = false;
 static bool gTorchAvailable = false;
 static bool gHookedAV = false;
 static bool gHookedSB = false;
+static bool gHookedCC = false;
+static id gOwnFlashlight = nil;
+
+static void sb_console(const char *fmt, ...)
+{
+    static int count = 0;
+    if (count++ > 60) return;
+    char buf[320];
+    int n = snprintf(buf, sizeof(buf), "NEZHA TORCH SB: ");
+    va_list ap;
+    va_start(ap, fmt);
+    n += vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
+    buf[n++] = '\n';
+    int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+    if (fd >= 0) {
+        (void)write(fd, buf, (size_t)n);
+        close(fd);
+    }
+}
 
 static bool nezha_torch_write_permille(uint32_t permille)
 {
@@ -39,6 +67,7 @@ static bool nezha_torch_probe_device(void)
     if (r == (ssize_t)sizeof(cur)) {
         if (cur > 1000u) cur = 1000u;
         gAvLevel = (float)cur / 1000.0f;
+        gLit = (cur > 0u);
         gTorchLevel = cur == 0 ? 0u : (cur <= 250 ? 1u : cur <= 500 ? 2u : cur <= 750 ? 3u : 4u);
     }
     return true;
@@ -59,6 +88,19 @@ static bool replace_method(Class cls, const char *name, IMP mine, IMP *orig)
 static bool replace_class_method(Class cls, const char *name, IMP mine, IMP *orig)
 {
     return cls ? replace_method(object_getClass((id)cls), name, mine, orig) : false;
+}
+
+static id shared_sb_controller(void)
+{
+    Class cls = objc_getClass("SBUIFlashlightController");
+    return cls ? MSG(id, Class, SEL)(cls, sel_registerName("sharedInstance")) : nil;
+}
+
+static id controller_flashlight(id controller)
+{
+    if (!controller) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(controller), "_flashlight");
+    return ivar ? object_getIvar(controller, ivar) : nil;
 }
 
 /* ---- AVFlashlight hooks ---- */
@@ -99,17 +141,17 @@ static BOOL hk_av_setLevel(id self, SEL _cmd, float level, NSError **outError)
     bool ok = nezha_torch_write_permille(permille);
     if (ok) {
         gAvLevel = (float)permille / 1000.0f;
+        gLit = (permille > 0u);
         gTorchLevel = permille == 0 ? 0u : (permille <= 250 ? 1u : permille <= 500 ? 2u : permille <= 750 ? 3u : 4u);
     }
     if (outError) *outError = nil;
-    fprintf(stderr, "nezha-torch-sb: AVFlashlight setLevel=%.2f permille=%u ok=%u\n",
-        level, permille, (unsigned)ok);
+    sb_console("AV setLevel=%.2f permille=%u ok=%u", level, permille, (unsigned)ok);
     return ok ? YES : NO;
 }
 
 static BOOL hk_av_turnOn(id self, SEL _cmd, NSError **outError)
 {
-    float target = gAvLevel > 0.05f ? gAvLevel : 0.75f;
+    float target = gAvLevel > 0.05f ? gAvLevel : 1.0f;
     return hk_av_setLevel(self, _cmd, target, outError);
 }
 
@@ -119,7 +161,8 @@ static void hk_av_turnOff(id self, SEL _cmd)
     (void)nezha_torch_write_permille(0u);
     gAvLevel = 0.0f;
     gTorchLevel = 0u;
-    fprintf(stderr, "nezha-torch-sb: AVFlashlight turnPowerOff\n");
+    gLit = false;
+    sb_console("AV turnPowerOff");
 }
 
 /* ---- SBUIFlashlightController hooks ---- */
@@ -141,50 +184,129 @@ static BOOL hk_isOverheated(id self, SEL _cmd)
 static unsigned long long hk_level(id self, SEL _cmd)
 {
     (void)self; (void)_cmd;
-    return gTorchLevel;
+    return gLit ? (gTorchLevel ? gTorchLevel : 1u) : 0u;
 }
 
 static void hk_setLevel(id self, SEL _cmd, unsigned long long level)
 {
     if (level > 4) level = 4;
     uint32_t permille = (uint32_t)(level * 250u);
+    gLit = (level != 0);
     if (nezha_torch_write_permille(permille)) {
         gTorchLevel = (uint32_t)level;
         gAvLevel = (float)permille / 1000.0f;
     }
-    fprintf(stderr, "nezha-torch-sb: SB setLevel=%llu permille=%u\n", level, permille);
+    sb_console("SB setLevel=%llu permille=%u", level, permille);
     if (orig_setLevel) ((void (*)(id, SEL, unsigned long long))orig_setLevel)(self, _cmd, level);
 }
 
 static void hk_turnOn(id self, SEL _cmd, id reason)
 {
     uint32_t target = gTorchLevel > 0 ? gTorchLevel : 4u;
+    gLit = true;
     if (nezha_torch_write_permille(target * 250u)) {
         gTorchLevel = target;
         gAvLevel = (float)(target * 250u) / 1000.0f;
     }
-    fprintf(stderr, "nezha-torch-sb: SB turnOn target=%u\n", target);
+    sb_console("SB turnOn target=%u", target);
     if (orig_turnOn) ((void (*)(id, SEL, id))orig_turnOn)(self, _cmd, reason);
 }
 
 static void hk_turnOff(id self, SEL _cmd, id reason)
 {
+    gLit = false;
     (void)nezha_torch_write_permille(0u);
     gTorchLevel = 0u;
     gAvLevel = 0.0f;
-    fprintf(stderr, "nezha-torch-sb: SB turnOff\n");
+    sb_console("SB turnOff");
     if (orig_turnOff) ((void (*)(id, SEL, id))orig_turnOff)(self, _cmd, reason);
 }
 
 static void hk_turnPowerOff(id self, SEL _cmd)
 {
-    if (gTorchLevel > 0) return; /* Swallow stray power-off while user-lit */
+    if (gLit) return; /* Swallow stray power-off while user-lit */
     if (orig_turnPowerOff) ((void (*)(id, SEL))orig_turnPowerOff)(self, _cmd);
+}
+
+/* ---- Control Center Flashlight Module hooks (CCUIFlashlightModuleViewController) ---- */
+static IMP orig_cc_tapped, orig_cc_avail, orig_cc_willAppear;
+
+static void hk_cc_tapped(id self, SEL _cmd, id button, id event)
+{
+    (void)self; (void)_cmd; (void)button; (void)event;
+    gLit = !gLit;
+    uint32_t permille = gLit ? 1000u : 0u;
+    (void)nezha_torch_write_permille(permille);
+    gTorchLevel = gLit ? 4u : 0u;
+    gAvLevel = gLit ? 1.0f : 0.0f;
+    sb_console("CC buttonTapped -> lit=%u", (unsigned)gLit);
+    id ctrl = shared_sb_controller();
+    if (ctrl && orig_setLevel) {
+        ((void (*)(id, SEL, unsigned long long))orig_setLevel)(ctrl, sel_registerName("setLevel:"), gTorchLevel);
+    }
+}
+
+static void hk_cc_avail(id self, SEL _cmd, BOOL available)
+{
+    (void)available;
+    if (orig_cc_avail) ((void (*)(id, SEL, BOOL))orig_cc_avail)(self, _cmd, YES);
+}
+
+static void hk_cc_willAppear(id self, SEL _cmd, BOOL animated)
+{
+    if (orig_cc_willAppear) ((void (*)(id, SEL, BOOL))orig_cc_willAppear)(self, _cmd, animated);
+    if (orig_cc_avail) ((void (*)(id, SEL, BOOL))orig_cc_avail)(self, sel_registerName("flashlightAvailabilityDidChange:"), YES);
+}
+
+static void hook_cc_module_when_loaded(int tries)
+{
+    if (gHookedCC) return;
+    Class cc = objc_getClass("CCUIFlashlightModuleViewController");
+    if (cc && replace_method(cc, "buttonTapped:forEvent:", (IMP)hk_cc_tapped, &orig_cc_tapped)) {
+        (void)replace_method(cc, "flashlightAvailabilityDidChange:", (IMP)hk_cc_avail, &orig_cc_avail);
+        (void)replace_method(cc, "viewWillAppear:", (IMP)hk_cc_willAppear, &orig_cc_willAppear);
+        gHookedCC = true;
+        sb_console("hooked CCUIFlashlightModuleViewController at try=%d", tries);
+        return;
+    }
+    if (tries < 600) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{ hook_cc_module_when_loaded(tries + 1); });
+    }
+}
+
+static void give_controller_a_flashlight(const char *phase)
+{
+    id ctrl = shared_sb_controller();
+    if (!ctrl) {
+        sb_console("no SBUIFlashlightController at %s", phase);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+        Class av = objc_getClass("AVFlashlight");
+        id light = av ? MSG(id, id, SEL)(MSG(id, Class, SEL)(av, sel_registerName("alloc")), sel_registerName("init")) : nil;
+        if (!light) {
+            sb_console("AVFlashlight alloc/init failed at %s", phase);
+            return;
+        }
+        BOOL avail = MSG(BOOL, id, SEL)(light, sel_registerName("isAvailable"));
+        sb_console("AVFlashlight created at %s avail=%d", phase, (int)avail);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gOwnFlashlight = light; /* kept for lifetime of SpringBoard */
+            if (controller_flashlight(ctrl) == nil &&
+                class_respondsToSelector(object_getClass(ctrl), sel_registerName("_main_configureWithFlashlight:"))) {
+                MSG(void, id, SEL, id)(ctrl, sel_registerName("_main_configureWithFlashlight:"), light);
+                sb_console("configured SBUIFlashlightController with AVFlashlight=%p", controller_flashlight(ctrl));
+            }
+        });
+    });
 }
 
 static void install_hooks(const char *phase)
 {
     if (!gHookedAV) {
+        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
         Class av = objc_getClass("AVFlashlight");
         if (av) {
             unsigned n = 0;
@@ -196,7 +318,7 @@ static void install_hooks(const char *phase)
             n += replace_method(av, "turnPowerOnWithError:", (IMP)hk_av_turnOn, &orig_av_turnOn);
             n += replace_method(av, "turnPowerOff", (IMP)hk_av_turnOff, &orig_av_turnOff);
             gHookedAV = true;
-            fprintf(stderr, "nezha-torch-sb: hooked AVFlashlight (%u methods) at %s\n", n, phase);
+            sb_console("hooked AVFlashlight (%u methods) at %s", n, phase);
         }
     }
     if (!gHookedSB) {
@@ -211,7 +333,7 @@ static void install_hooks(const char *phase)
             n += replace_method(sb, "turnFlashlightOffForReason:", (IMP)hk_turnOff, &orig_turnOff);
             n += replace_method(sb, "_turnPowerOff", (IMP)hk_turnPowerOff, &orig_turnPowerOff);
             gHookedSB = true;
-            fprintf(stderr, "nezha-torch-sb: hooked SBUIFlashlightController (%u methods) at %s\n", n, phase);
+            sb_console("hooked SBUIFlashlightController (%u methods) at %s", n, phase);
         }
     }
 }
@@ -220,10 +342,17 @@ __attribute__((constructor))
 static void nezha_torch_sb_init(void)
 {
     gTorchAvailable = nezha_torch_probe_device();
-    fprintf(stderr, "nezha-torch-sb: init available=%u level=%u\n",
-        (unsigned)gTorchAvailable, gTorchLevel);
+    sb_console("init available=%u level=%u", (unsigned)gTorchAvailable, gTorchLevel);
     if (!gTorchAvailable) return;
     install_hooks("ctor");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(), ^{ install_hooks("2s"); });
+        dispatch_get_main_queue(), ^{
+            install_hooks("2s");
+            hook_cc_module_when_loaded(0);
+        });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            install_hooks("12s");
+            give_controller_a_flashlight("12s");
+        });
 }

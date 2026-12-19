@@ -771,7 +771,15 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             else if (s->stills) result=-12781;
             else {
                 s->stills=1;result=0;
-                if (s->sensor_id!=1u && s->flash_mode==1.0) {
+                double req_flash=s->flash_mode;
+                if (value && CFGetTypeID(value)==CFDictionaryGetTypeID()) {
+                    CFTypeRef fm=CFDictionaryGetValue((CFDictionaryRef)value,CFSTR("FlashMode"));
+                    double n=0.0;
+                    if (fm && CFGetTypeID(fm)==CFNumberGetTypeID() &&
+                        CFNumberGetValue((CFNumberRef)fm,kCFNumberDoubleType,&n) && isfinite(n))
+                        req_flash=n;
+                }
+                if (s->sensor_id!=1u && req_flash>=1.0) {
                     const float restore_lvl=(s->torch_mode==1.0 && s->torch_level>0.0) ? (float)s->torch_level : 0.0f;
                     (void)nezha_camera_device_backend_set_torch(0.85f);
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350LL*1000000LL),
