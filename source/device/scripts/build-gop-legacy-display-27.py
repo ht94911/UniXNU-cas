@@ -952,10 +952,15 @@ gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
      gop / 'NativeGOPPresenter.o', gop_late])
+acm_source = ROOT / 'kits/nezha/NezhaMiniAcm.cpp'
+compile_cpp(acm_source, OUT / 'NezhaMiniAcm.o')
+acm_late = OUT / 'NezhaMiniAcm.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NezhaMiniAcm.cpp',
+     OUT / 'NezhaMiniAcm.o', acm_late])
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late])
+     OUT / 'KeyStoreProbe.o', keyevents_late, acm_late])
 require(keystore_inputs == keystore_check.check_inputs(keystore_module, keystore_source, keystore_lock),
         'Selected KeyStore source changed during the build')
 keystore_report = keystore_check.check_objects(ROOT, llvm, keystore_inputs)
@@ -966,7 +971,7 @@ keystore_report.update(initial_normal_object_sha256=initial_keyevents_object,
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source,
-           ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           ROOT / 'scripts' / ABI_PATH.name, keystore_source, acm_source, ROOT / 'kits/nezha/NezhaMiniAcmCore.h', ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'scripts' / ABI_PATH.name]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),

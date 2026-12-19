@@ -8,6 +8,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSSymbol.h>
 #include <kern/task.h>
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
@@ -534,6 +535,48 @@ extern "C" void nezha_power27_probe(void);
 extern "C" void nezha27_camera_probe_start(void);
 extern "C" void nezha27_iris_vpu_start(void);
 extern void native_keystore_probe(void);
+extern "C" void nezha_mini_acm_static_init(void) __asm__("__GLOBAL__sub_I_NezhaMiniAcm.cpp");
+extern "C" IOService *nezha_mini_acm_allocate(void);
+static IOService *activeMiniAcm;
+static void nezha_mini_acm_probe(void) {
+    unsigned enabled = 1;
+    PE_parse_boot_argn("nezha-acm", &enabled, sizeof(enabled));
+    if (!enabled || activeMiniAcm) return;
+    const OSSymbol *sym = OSSymbol::withCString("AppleCredentialManager");
+    bool absent = sym && !OSMetaClass::getMetaClassWithName(sym);
+    OSSafeReleaseNULL(sym);
+    if (!absent) {
+        IOLog("NEZHA MINI ACM: AppleCredentialManager already present; skipping\n");
+        return;
+    }
+    IOService *provider = IOService::getResourceService();
+    if (!provider) {
+        IOLog("NEZHA MINI ACM: no resource service\n");
+        return;
+    }
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        IOLog("NEZHA MINI ACM: preModLoad failed\n");
+        return;
+    }
+    nezha_mini_acm_static_init();
+    int meta_rc = OSMetaClass::postModLoad(handle);
+    if (meta_rc) {
+        IOLog("NEZHA MINI ACM: postModLoad failed rc=%d\n", meta_rc);
+        return;
+    }
+    IOService *service = nezha_mini_acm_allocate();
+    bool initialized = service && service->init();
+    bool attached = initialized && service->attach(provider);
+    bool started = attached && service->start(provider);
+    if (!started) {
+        if (attached) service->detach(provider);
+        OSSafeReleaseNULL(service);
+        IOLog("NEZHA MINI ACM: failed to start AppleCredentialManager\n");
+        return;
+    }
+    activeMiniAcm = service;
+}
 extern void native_touch_probe(void);
 extern void sheng_cpufreq_probe(void);
 extern void sheng_gpu_power_probe(void);
@@ -549,6 +592,7 @@ void native_legacy_display_late_probe(void) {
     IOLog("NEZHA LATE INIT: enter keystore\n");
     // NEZHA_GPU_STARTUP_DIAG_END
     native_keystore_probe();
+    nezha_mini_acm_probe();
     // NEZHA_GPU_STARTUP_DIAG_BEGIN
     IOLog("NEZHA LATE INIT: keystore returned; enter input\n");
     // NEZHA_GPU_STARTUP_DIAG_END
