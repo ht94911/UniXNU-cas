@@ -96,7 +96,17 @@ void write(void *cookie, uint32_t offset, uint32_t value)
 
 void wait(void *, unsigned ms) { IOSleep(ms); }
 void wait_frames(void *, unsigned ms) { nezha_camera_native_irq_wait(state.irq, ms); }
-void wait_us(void *, unsigned us) { IODelay(us); }
+void wait_us(void *, unsigned us)
+{
+    if (us == 0u) return;
+    if (us >= 50u) { IODelay(us); return; }
+    uint64_t ticks = 0;
+    nanoseconds_to_absolutetime((uint64_t)us * 1000ULL, &ticks);
+    const uint64_t deadline = mach_absolute_time() + ticks;
+    while (mach_absolute_time() < deadline) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
 
 /* Four samples distinguish loss during the first APPS request from loss
  * during teardown. These are read-only versions/statuses, not frame
@@ -697,7 +707,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
 
             /* Acquire sensor control bus (QUP2 GPIO I2C or CCI0 Master 0). */
             if (desc->bus_type == NezhaBusQup2Gpio) {
-                if (!nezha_camera_i2c_gpio_acquire(&gpio_i2c, &gpio_io, wait_us, desc->sda_gpio, desc->scl_gpio, 2u)) break;
+                if (!nezha_camera_i2c_gpio_acquire(&gpio_i2c, &gpio_io, wait_us, desc->sda_gpio, desc->scl_gpio, 1u)) break;
             } else {
                 drive_gpio(desc->sda_gpio, false, true);
                 drive_gpio(desc->scl_gpio, false, true);
@@ -717,16 +727,53 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             printf("NEZHA CAMERA AUX: %s chip-id OK got=%#x init=%zu mode=%zu\n",
                 desc->name, chip_id, sp.init_count, sp.mode_count);
             aux_step = 10;
+            const uint64_t init_t0 = mach_absolute_time();
             bool writes_ok = true;
-            for (size_t w = 0; w < sp.init_count && writes_ok; ++w) {
-                writes_ok = aux_write(&bus_ctx, desc->slave7, sp.init_writes[w].reg,
-                    sp.init_writes[w].value, sp.init_writes[w].val_bytes);
-                if (writes_ok && sp.init_writes[w].delay_ms) wait(nullptr, sp.init_writes[w].delay_ms);
-            }
-            for (size_t w = 0; w < sp.mode_count && writes_ok; ++w) {
-                writes_ok = aux_write(&bus_ctx, desc->slave7, sp.mode_writes[w].reg,
-                    sp.mode_writes[w].value, sp.mode_writes[w].val_bytes);
-                if (writes_ok && sp.mode_writes[w].delay_ms) wait(nullptr, sp.mode_writes[w].delay_ms);
+            auto run_write_table = [&](const NezhaCameraSensorRegWrite *tbl, size_t cnt) {
+                size_t w = 0;
+                while (w < cnt && writes_ok) {
+                    if ((w & 63u) == 0u && !client_continuing(const_cast<NezhaCameraNativeCaptureRequest *>(request))) {
+                        writes_ok = false;
+                        break;
+                    }
+                    const uint8_t vb = tbl[w].val_bytes;
+                    if (desc->bus_type == NezhaBusQup2Gpio && (vb == 1u || vb == 2u)) {
+                        uint8_t burst[66];
+                        const uint16_t start_reg = tbl[w].reg;
+                        burst[0] = (uint8_t)(start_reg >> 8);
+                        burst[1] = (uint8_t)(start_reg & 0xffu);
+                        size_t blen = 2u;
+                        uint16_t expect_reg = start_reg;
+                        uint16_t tail_delay = 0u;
+                        while (w < cnt && tbl[w].val_bytes == vb && tbl[w].reg == expect_reg &&
+                               blen + vb <= sizeof(burst)) {
+                            if (vb == 2u) {
+                                burst[blen++] = (uint8_t)(tbl[w].value >> 8);
+                                burst[blen++] = (uint8_t)(tbl[w].value & 0xffu);
+                            } else {
+                                burst[blen++] = (uint8_t)(tbl[w].value & 0xffu);
+                            }
+                            expect_reg = (uint16_t)(expect_reg + vb);
+                            tail_delay = tbl[w].delay_ms;
+                            ++w;
+                            if (tail_delay != 0u) break;
+                        }
+                        writes_ok = nezha_camera_i2c_gpio_write(&gpio_i2c, desc->slave7, burst, blen);
+                        if (writes_ok && tail_delay) wait(nullptr, tail_delay);
+                    } else {
+                        writes_ok = aux_write(&bus_ctx, desc->slave7, tbl[w].reg, tbl[w].value, vb);
+                        if (writes_ok && tbl[w].delay_ms) wait(nullptr, tbl[w].delay_ms);
+                        ++w;
+                    }
+                }
+            };
+            run_write_table(sp.init_writes, sp.init_count);
+            run_write_table(sp.mode_writes, sp.mode_count);
+            {
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - init_t0, &ns);
+                printf("NEZHA CAMERA AUX: %s init_done ok=%u ms=%u\n",
+                    desc->name, (unsigned)writes_ok, (unsigned)(ns / 1000000ULL));
             }
             if (!writes_ok) break;
 
