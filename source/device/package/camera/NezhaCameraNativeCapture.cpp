@@ -1257,8 +1257,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             break;
         }
         state.dma_touched = true;
-        const NezhaCamera1080Input input = pattern ? NezhaCamera1080Input{NezhaCamera1080Tpg, 2, 0, {}, false} :
-            NezhaCamera1080Input{NezhaCamera1080Cphy, 0, 3, {0, 1, 2, 0}, state.profile.epd_mode};
+        const NezhaCamera1080Input input = pattern ? NezhaCamera1080Input{NezhaCamera1080Tpg, 2, 0, {}, false, false} :
+            NezhaCamera1080Input{NezhaCamera1080Cphy, 0, 3, {0, 1, 2, 0}, state.profile.epd_mode, false};
         const NezhaCameraMainMode mode{NezhaCameraOvx10500uId, width, height,
             state.writes, writes, input};
         NezhaCameraStandbyControls initial{};
