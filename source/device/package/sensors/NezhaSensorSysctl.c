@@ -99,6 +99,15 @@ void nezha_sensor_sysctl_update(const QsscSample *s)
         }
         g_snap.mag_status = (int32_t)s->status;
         g_snap.has_mag_raw = s->has_raw;
+#ifndef NEZHA_SENSOR_SYSCTL_HOST
+        static int32_t last_cal_status = -1;
+        if ((int32_t)s->status >= 1 && (int32_t)s->status != last_cal_status) {
+            last_cal_status = (int32_t)s->status;
+            printf("NEZHA SENSORS MAG_CAL: active status=%d cal=(%d,%d,%d) raw=(%d,%d,%d) mUT\n",
+                last_cal_status, g_snap.mag_mut[0], g_snap.mag_mut[1], g_snap.mag_mut[2],
+                g_snap.mag_raw_mut[0], g_snap.mag_raw_mut[1], g_snap.mag_raw_mut[2]);
+        }
+#endif
     } else if (s->kind == QsscPressure) {
         // SEE pressure is hPa (1 hPa = 100 Pa) in Q16.16.
         int32_t pa = q16_scale_round(s->value[0], 100LL, 1LL);

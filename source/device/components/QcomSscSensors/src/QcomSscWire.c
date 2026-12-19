@@ -166,9 +166,12 @@ int qssc_encode_request(QsscUid u,uint32_t id,bool wakeup,uint32_t batch_us,cons
  size_t payload_bytes,uint16_t transaction,uint8_t *out,size_t capacity,size_t *bytes){
     if(!out||!bytes||(!payload&&payload_bytes)||payload_bytes>64)return QsscArgument;
     uint8_t pb[160],request[100],qmi[QSSC_REQUEST_BYTES];size_t at=0,rn=0;
-    // Standard request batching; zero latency is explicitly no batching.
-    uint8_t batch[8];batch[0]=8;size_t bn=1+put_varint(batch+1,batch_us);
-    request[rn++]=0x0a;request[rn++]=(uint8_t)bn;memcpy(request+rn,batch,bn);rn+=bn;
+    // Standard request batching; omit on empty on-change requests (e.g. mag_cal,
+    // which rejects batching with SNS_STD_ERROR_INVALID_VALUE on SM8850 SEE).
+    if (!(id == QsscOnChangeRequest && batch_us == 0 && payload_bytes == 0)) {
+        uint8_t batch[8];batch[0]=8;size_t bn=1+put_varint(batch+1,batch_us);
+        request[rn++]=0x0a;request[rn++]=(uint8_t)bn;memcpy(request+rn,batch,bn);rn+=bn;
+    }
     if(payload_bytes){request[rn++]=0x12;request[rn++]=(uint8_t)payload_bytes;memcpy(request+rn,payload,payload_bytes);rn+=payload_bytes;}
     pb[at++]=0x0a;pb[at++]=18;pb[at++]=9;wr64(pb+at,u.low);at+=8;pb[at++]=17;wr64(pb+at,u.high);at+=8;
     pb[at++]=0x15;wr32(pb+at,id);at+=4;

@@ -221,10 +221,17 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         if (!(available_sensor_mask & (1u<<sel->sensor_id))) {
             error=ENODEV;
         } else {
+            const uint32_t prev_sid=selected_sensor_id;
             selected_sensor_id=sel->sensor_id;
             selected_mode_index=sel->mode_index;
             request.sensor_id=sel->sensor_id;
             request.mode_index=sel->mode_index;
+            if (prev_sid!=sel->sensor_id) {
+                control_pending=false;
+                control_inflight=false;
+                controls_observed=false;
+                printf("NEZHA CAMERA: select sensor %u -> %u (mode=%u)\n", prev_sid, sel->sensor_id, sel->mode_index);
+            }
         }
         lck_mtx_unlock(&camera_mutex);
         return error;

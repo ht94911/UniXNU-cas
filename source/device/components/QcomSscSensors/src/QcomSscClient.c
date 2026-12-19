@@ -123,7 +123,7 @@ static int prepare(QsscClient *c,unsigned k,unsigned id){
             if(!selected){s->error=QsscUnsupported;s->phase=QsscFailed;
                 if(state(c,k,false,s->error))return fail(c,QsscConsumer);return QsscNoData;}bits=selected;
             r=qssc_encode_stream(s->uid,bits,s->wakeup,s->batch_us,c->transaction,c->tx,sizeof c->tx,&c->tx_bytes);}
-    }else r=qssc_encode_request(s->uid,id,s->wakeup,id==QsscOnChangeRequest?s->batch_us:0,0,0,c->transaction,c->tx,sizeof c->tx,&c->tx_bytes);
+    }else r=qssc_encode_request(s->uid,id,(k==QsscMagCal&&id==QsscOnChangeRequest)?true:s->wakeup,(id==QsscOnChangeRequest&&k!=QsscMagCal)?s->batch_us:0,0,0,c->transaction,c->tx,sizeof c->tx,&c->tx_bytes);
     if(r)return fail(c,r);c->queued=true;return QsscOkay;
 }
 static bool wanted(const QsscClient *c,unsigned k){return !c->stopped&&(!c->paused||c->stream[k].wakeup)&&c->stream[k].interval_us&&!c->stream[k].error;}
