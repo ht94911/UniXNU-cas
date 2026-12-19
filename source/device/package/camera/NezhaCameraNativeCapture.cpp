@@ -496,14 +496,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             const vm_offset_t ga = ml_io_map(NezhaCameraGpioPhysical, NezhaCameraGpioBytes);
             if (ga) state.gpio_window = {ga - NezhaCameraGpioOffset, NezhaCameraGpioBytes + NezhaCameraGpioOffset};
         }
-        if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x6000), 0x6000};
+        /* SM8850 cambistmclkcc (0x1760000, range 0..0x5010): MCLK0..7 live in page 0x1764000 at 0x1c stride! */
+        if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x1000), 0x1000};
         if (!state.gpio_window.address || !state.mclk_window.address ||
-            (desc->mclk_index + 1u) * 0x1000u > state.mclk_window.bytes) {
+            desc->mclk_index > 7u || (desc->mclk_index * 0x1cu) + 0x1cu > state.mclk_window.bytes) {
             state.used = false; return false;
         }
 
         const NezhaCameraRegisterIo gpio_io{&state.gpio_window, read, write, wait};
-        RegisterWindow mclk_slice{state.mclk_window.address + (desc->mclk_index * 0x1000u), 0x1000u};
+        RegisterWindow mclk_slice{state.mclk_window.address + (desc->mclk_index * 0x1cu), 0x1cu};
         const NezhaCameraRegisterIo mclk_io{&mclk_slice, read, write, wait};
         const NezhaCameraRegisterIo phy_reg{&state.aux_phy_window[desc->csiphy_index], read, write, wait};
 
@@ -683,11 +684,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
 
             /* Probe exact chip ID, apply init + mode register tables. */
             uint16_t chip_id = 0;
+            aux_step = 9;
             if (!nezha_camera_sensor_probe_id(desc, &sensor_bus, &chip_id)) {
                 printf("NEZHA CAMERA: aux sensor %s chip-id mismatch got=%#x want=%#x\n",
                     desc->name, chip_id, desc->chip_id_expected);
                 break;
             }
+            printf("NEZHA CAMERA AUX: %s chip-id OK got=%#x init=%zu mode=%zu\n",
+                desc->name, chip_id, sp.init_count, sp.mode_count);
+            aux_step = 10;
             bool writes_ok = true;
             for (size_t w = 0; w < sp.init_count && writes_ok; ++w) {
                 writes_ok = aux_write(&bus_ctx, desc->slave7, sp.init_writes[w].reg,
@@ -840,6 +845,21 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         (void)restore_vfe_bus(state);
         if (sem_active) (void)nezha_sem1218s_park_and_shutdown(&sem_bus, &sem_state);
         if (gpio_i2c.acquired) (void)nezha_camera_i2c_gpio_release(&gpio_i2c);
+        /* Gate off MCLK CBCR and hold sensor reset LOW before releasing rails. */
+        if (aux_step >= 7u) {
+            const uint32_t br_off = mclk_io.read(mclk_io.context, 0x18u);
+            if (br_off != UINT32_MAX && (br_off & 1u)) {
+                mclk_io.write(mclk_io.context, 0x18u, br_off & ~1u);
+            }
+            const uint32_t rst_off = desc->reset_gpio * NezhaCameraGpioStride;
+            const uint32_t ro = gpio_io.read(gpio_io.context, rst_off + 4u);
+            if (ro != UINT32_MAX) gpio_io.write(gpio_io.context, rst_off + 4u, ro & ~2u);
+            if (desc->power_gpio) {
+                const uint32_t pwr_off = desc->power_gpio * NezhaCameraGpioStride;
+                const uint32_t po = gpio_io.read(gpio_io.context, pwr_off + 4u);
+                if (po != UINT32_MAX) gpio_io.write(gpio_io.context, pwr_off + 4u, po & ~2u);
+            }
+        }
         for (unsigned r = rails_held; r != 0; --r) {
             (void)nezha_camera_rpmh_release_named(state.rpmh, &aux_rails[r - 1u]);
         }
@@ -925,7 +945,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             if (address) state.gpio_window = {address - NezhaCameraGpioOffset,
                 NezhaCameraGpioBytes + NezhaCameraGpioOffset};
         }
-        if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x6000), 0x6000};
+        if (!state.mclk_window.address) state.mclk_window = {ml_io_map(0x1764000, 0x1000), 0x1000};
         if (!state.gpio_window.address || !state.mclk_window.address) {
             result->status = !state.gpio_window.address ? NezhaCameraGpioPhysical : 0x1764000;
             return false;

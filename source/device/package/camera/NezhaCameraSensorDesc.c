@@ -89,9 +89,9 @@ static const struct NezhaCameraSensorDescriptor kSensors[NEZHA_CAM_SENSOR_COUNT]
             { "B1B_E0", 3400u, 1u },
             { "B2B_E0", 3296u, 1u },
             { "L5M_E1", 1800u, 1u }, /* VIO */
-            { "L6N_E1", 2800u, 1u }, /* VANA */
-            { "L1N_E1", 1200u, 1u }, /* VDIG */
-            { "L4N_E1", 1800u, 2u }, /* VAF/aux */
+            { "L6N_E1", 2840u, 1u }, /* VANA (DT 2840mV) */
+            { "L1N_E1", 1160u, 1u }, /* VDIG (DT 1160mV) */
+            { "L4N_E1", 2840u, 2u }, /* VAF (DT 2840mV) */
         },
     },
     /* 2: Rear Ultra-Wide — S5KJN5 50MP + AK7316 AF (QUP2 SE0 GPIO 0/1 + CSIPHY4 4-lane D-PHY) */
@@ -133,11 +133,11 @@ static const struct NezhaCameraSensorDescriptor kSensors[NEZHA_CAM_SENSOR_COUNT]
         .rail_count       = 6u,
         .rails            = {
             { "B2B_E0", 3296u, 1u },
-            { "L3M_E1", 2900u, 1u }, /* VAF */
-            { "L5M_E1", 1800u, 1u }, /* VIO */
-            { "L6M_E1", 2800u, 1u }, /* CUSTOM2 */
-            { "L4M_E1", 2200u, 1u }, /* VANA */
-            { "L2M_E1", 1104u, 2u }, /* VDIG */
+            { "L3M_E1", 3200u, 1u }, /* VAF (DT 3200mV) */
+            { "L5M_E1", 1800u, 1u }, /* VIO (DT 1800mV) */
+            { "L6M_E1", 1800u, 1u }, /* CUSTOM2 (DT 1800mV) */
+            { "L4M_E1", 2200u, 1u }, /* VANA (DT 2200mV) */
+            { "L2M_E1", 1000u, 2u }, /* VDIG (DT 1000mV) */
         },
     },
     /* 3: Rear Telephoto — S5KHPE 200MP + SEM1218S 75-100mm Continuous Optical Zoom (CCI0 M0 + CSIPHY3 3-trio C-PHY) */
@@ -180,8 +180,8 @@ static const struct NezhaCameraSensorDescriptor kSensors[NEZHA_CAM_SENSOR_COUNT]
         .rails            = {
             { "B2B_E0", 3296u, 1u },
             { "L5M_E1", 1800u, 1u }, /* VIO */
-            { "L3N_E1", 2800u, 2u }, /* CUSTOM1 (2.2->2.65->2.8V) */
-            { "L5N_E1", 3300u, 3u }, /* VAF/SEM1218S (2.2->2.65->3.3V) */
+            { "L3N_E1", 2800u, 2u }, /* CUSTOM1 (DT max 2800mV) */
+            { "L5N_E1", 3304u, 3u }, /* VAF/SEM1218S (DT max 3304mV) */
         },
     },
 };
@@ -199,7 +199,7 @@ uint32_t nezha_camera_csiphy_phys(uint32_t csiphy_index)
 
 uint32_t nezha_camera_mclk_offset(uint32_t mclk_index)
 {
-    return 0x4000u + mclk_index * 0x1000u;
+    return 0x4000u + mclk_index * 0x1cu;
 }
 
 bool nezha_camera_sensor_probe_id(const struct NezhaCameraSensorDescriptor *desc,

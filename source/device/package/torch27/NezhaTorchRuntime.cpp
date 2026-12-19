@@ -278,14 +278,14 @@ bool allowedTorchCaller(vfs_context_t ctx)
     if (!ctx) return false;
     uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
     if (uid == 0) return true;
-    if (uid != kMobileUid) return false;
     proc_t p = vfs_context_proc(ctx);
     if (!p || !(proc_getcsflags(p) & CS_VALID)) return false;
     char name[64] = {};
     proc_name(proc_pid(p), name, sizeof(name));
     return strcmp(name, "SpringBoard") == 0 ||
            strcmp(name, "cameracaptured") == 0 ||
-           strcmp(name, "mediaserverd") == 0;
+           strcmp(name, "mediaserverd") == 0 ||
+           strcmp(name, "Camera") == 0;
 }
 
 } // namespace
@@ -344,7 +344,7 @@ extern "C" void nezha_torch_start(void)
             return;
         }
         gTorchDev = makedev(static_cast<uint32_t>(major), 0u);
-        gDevfsNode = devfs_make_node(gTorchDev, DEVFS_CHAR, kMobileUid, kMobileGid, 0660, "nezha-torch");
+        gDevfsNode = devfs_make_node(gTorchDev, DEVFS_CHAR, kMobileUid, kMobileGid, 0666, "nezha-torch");
         if (!gDevfsNode) {
             printf("NEZHA TORCH: devfs_make_node failed\n");
             return;
