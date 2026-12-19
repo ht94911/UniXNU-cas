@@ -38,9 +38,9 @@ extern int nezha_camera_device_backend_select_sensor(uint32_t sensor_id);
 extern int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio);
 extern int nezha_camera_device_backend_set_torch(float level);
 #else
-static inline int nezha_camera_device_backend_select_sensor(uint32_t sensor_id) { (void)sensor_id; return 0; }
-static inline int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio) { (void)zoom_ratio; return 0; }
-static inline int nezha_camera_device_backend_set_torch(float level) { (void)level; return 0; }
+static inline __attribute__((unused)) int nezha_camera_device_backend_select_sensor(uint32_t sensor_id) { (void)sensor_id; return 0; }
+static inline __attribute__((unused)) int nezha_camera_device_backend_set_optical_zoom(float zoom_ratio) { (void)zoom_ratio; return 0; }
+static inline __attribute__((unused)) int nezha_camera_device_backend_set_torch(float level) { (void)level; return 0; }
 #endif
 
 struct Stream {
