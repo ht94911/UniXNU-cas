@@ -157,8 +157,16 @@ bool hostReadBatteryTemp(void *, int *temp_c10)
     return true;
 }
 
-int torchOpen(dev_t, int, int, struct proc *)
+int torchOpen(dev_t, int, int, struct proc *p)
 {
+    static unsigned open_logs = 0;
+    if (open_logs < 8u) {
+        ++open_logs;
+        char cname[32] = {};
+        if (p) proc_name(proc_pid(p), cname, sizeof(cname));
+        printf("NEZHA TORCH: open #%u by %s(pid=%d) broken=%u\n",
+            open_logs, cname[0] ? cname : "?", p ? proc_pid(p) : -1, (unsigned)gCore.broken);
+    }
     return gCore.broken ? ENXIO : 0;
 }
 

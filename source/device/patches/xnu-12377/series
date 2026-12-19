@@ -57,3 +57,5 @@ zzzzzz-nezha-arm64-fast-pri.patch
 zzzzzz-nezha-cputop.patch
 zzzzzzz-nezha-bindfs-voluuid.patch
 zzzzzzz-nezha-iconcache-ls-persist.patch
+zzzzzzzz-nezha-hw-drivers-dyld.patch
+zzzzzzzz-nezha-torch-shutdown.patch

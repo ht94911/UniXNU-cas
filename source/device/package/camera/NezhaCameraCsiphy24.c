@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraCsiphy24.h"
 
-/* Semantics from Qualcomm cam_csiphy_core.c. Register values are supplied
- * by the local stock module extractor, preserving the board's revision.
- * Supports both 3-trio C-PHY (CSIPHY0 Wide, CSIPHY3 Tele) and 4-lane D-PHY
- * (CSIPHY2 Front, CSIPHY4 Ultra). */
+/* Semantics from Qualcomm cam_csiphy_core.c & stock-cam_csiphy_2_4_0_hwreg.h.
+ * Supports both 3-trio C-PHY (CSIPHY0 Wide, CSIPHY3 Tele: lanes 1/3/5 at
+ * 0x200/0x600/0xA00) and 4-lane D-PHY (CSIPHY2 Front, CSIPHY4 Ultra: data
+ * lanes 0/2/4/6 at 0x000/0x400/0x800/0xC00 + clock lane 7 at 0xE00). */
 enum {
     PhyDefault = 1, PhySettleLow = 4, PhySettleHigh = 8,
     PhyDphy = 16, PhyCphy = 32, PhyDphyCombo = 128, PhyCdr = 2048,
     PhyLaneEnable = 0x1014, PhyRefgenStatus = 0x1184,
     PhyRefgenReady = 1 << 7,
     MainCphyMask = (1 << 1) | (1 << 3) | (1 << 5),
-    Dphy4LaneMask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4),
+    Dphy4LaneMask = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7),
 };
 
 static bool table_valid(struct NezhaCameraPhyTable table, bool lane)
@@ -38,19 +38,19 @@ static bool profile_valid(const struct NezhaCameraCsiphy24Io *io,
         io->registers.wait_ms == NULL || io->wait_us == NULL || profile == NULL ||
         profile->settle_count == 0 ||
         !table_valid(profile->common, false) || !table_valid(profile->reset_enter, false) ||
-        !table_valid(profile->reset_exit, false) || !table_valid(profile->lane, true) ||
-        !table_valid(profile->rate, true)) {
+        !table_valid(profile->reset_exit, false) || !table_valid(profile->lane, true)) {
         return false;
     }
     if (profile->is_dphy) {
         for (unsigned i = 0; i < 5u; ++i) {
-            if ((profile->dphy_lane_offsets[i] & 0x1ffu) != 0 || profile->dphy_lane_offsets[i] > 0xa00u) {
+            if ((profile->dphy_lane_offsets[i] & 0x1ffu) != 0 || profile->dphy_lane_offsets[i] > 0xe00u) {
                 return false;
             }
         }
         return true;
     }
-    return profile->lane_offsets[0] == 0x200 && profile->lane_offsets[1] == 0x600 &&
+    return table_valid(profile->rate, true) &&
+        profile->lane_offsets[0] == 0x200 && profile->lane_offsets[1] == 0x600 &&
         profile->lane_offsets[2] == 0xa00;
 }
 
@@ -61,7 +61,7 @@ static void apply(const struct NezhaCameraCsiphy24Io *io, struct NezhaCameraPhyT
     for (size_t i = 0; i < table.count; ++i) {
         const struct NezhaCameraPhyRegister *entry = &table.registers[i];
         if (is_dphy) {
-            if (entry->kind == PhyCphy) continue;
+            if (entry->kind == PhyCphy || entry->kind == PhyDphyCombo) continue;
         } else {
             if (entry->kind == PhyDphy || entry->kind == PhyDphyCombo) continue;
         }
@@ -107,11 +107,18 @@ bool nezha_camera_csiphy24_start(const struct NezhaCameraCsiphy24Io *io,
     state->lanes_enabled = true;
     io->registers.write(io->registers.context, PhyLaneEnable, lane_mask);
     if (is_dphy) {
+        /* Program all 4 D-PHY data lanes (0x000, 0x400, 0x800, 0xC00) and the
+         * primary clock lane (0xE00), then apply stock csiphy_2ph_v2_4_0_clk_ln_reg
+         * edge-case settings on the clock lane. Never apply C-PHY rate table to D-PHY! */
         for (unsigned lane = 0; lane < 5u; ++lane) {
             const unsigned offset = profile->dphy_lane_offsets[lane];
             apply(io, profile->lane, offset, profile->settle_count, true, false);
-            apply(io, profile->rate, offset, profile->settle_count, true, false);
         }
+        const unsigned clk_off = profile->dphy_lane_offsets[4];
+        io->registers.write(io->registers.context, clk_off + 0x0028u, 0x04u); /* CLK_EN_SEL */
+        io->registers.write(io->registers.context, clk_off + 0x0000u, 0x80u);
+        io->registers.write(io->registers.context, clk_off + 0x000cu, 0xffu);
+        io->registers.write(io->registers.context, clk_off + 0x0038u, 0x1fu);
     } else {
         for (unsigned lane = 0; lane < 3u; ++lane) {
             const unsigned offset = profile->lane_offsets[lane];

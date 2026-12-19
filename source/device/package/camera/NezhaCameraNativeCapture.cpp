@@ -814,6 +814,17 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             aux_step = 8;
             aux_ok = (result->status == NezhaFramesOk);
         } while (false);
+        if (!aux_ok && aux_step >= 10u) {
+            printf("NEZHA CAMERA AUX DIAG: %s csid_top=%#x rx=%#x rdi0=%#x buf=%#x phy_en=%#x phy_ref=%#x phy_st0=%#x\n",
+                desc->name,
+                state.reg[Csid].read(state.reg[Csid].context, 0x180u),
+                state.reg[Csid].read(state.reg[Csid].context, 0x1b0u),
+                state.reg[Csid].read(state.reg[Csid].context, 0x224u),
+                state.reg[Csid].read(state.reg[Csid].context, 0x1a0u),
+                phy_reg.read(phy_reg.context, 0x1014u),
+                phy_reg.read(phy_reg.context, 0x1184u),
+                phy_reg.read(phy_reg.context, 0x1138u));
+        }
         printf("NEZHA CAMERA AUX: %s csiphy=%u step=%u ok=%u status=%u frames=%u\n",
             desc->name, desc->csiphy_index, aux_step, (unsigned)aux_ok,
             result->status, state.capture.completed_frames);

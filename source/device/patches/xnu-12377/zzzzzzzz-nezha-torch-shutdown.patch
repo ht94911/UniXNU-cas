@@ -1,7 +1,6 @@
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
-@@ -185,7 +185,8 @@
-  * shutdown must join that owner while Data is still mounted; the later
+@@ -186,6 +186,7 @@
   * power-plane systemWillShutdown notification follows VFS unmount. */
  extern int nezha_power27_prepare_shutdown(void);
  extern void nezha_ls_store_mark_shutdown_health(void);
@@ -9,7 +8,7 @@
  
  int
  reboot_kernel(int howto, char *message)
-@@ -269,6 +270,9 @@
+@@ -270,6 +271,9 @@
  
  		/* The existing worker performs its one drain and closes the existing
  		 * logger. Do not repeat it here or unmount beneath a running owner. */

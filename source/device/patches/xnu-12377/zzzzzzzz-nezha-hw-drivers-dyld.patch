@@ -31,35 +31,41 @@
  		error = E2BIG;
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1723,6 +1723,27 @@
+@@ -1723,6 +1723,33 @@
  	return false;
  }
  
 +static bool
 +nezha_hw_drivers_dyld_owner(proc_t p)
 +{
-+	if (!p || proc_original_ppid(p) != 1 || !(proc_getcsflags(p) & CS_VALID)) {
++	if (!p || !(proc_getcsflags(p) & CS_VALID)) {
 +		return false;
++	}
++	char comm[32] = {0};
++	proc_name(proc_getpid(p), comm, sizeof(comm));
++	if (!strcmp(comm, "SpringBoard") ||
++	    !strcmp(comm, "Compass") ||
++	    !strcmp(comm, "Weather") ||
++	    !strcmp(comm, "NezhaSensors")) {
++		return true;
 +	}
 +	struct cs_blob *blob = csvnode_get_blob(p->p_textvp, p->p_textoff);
 +	const char *identity = blob ? csblob_get_identity(blob) : NULL;
-+	if (!identity) {
-+		return false;
-+	}
-+	return !strcmp(identity, "com.apple.springboard") ||
-+	       !strcmp(identity, "com.apple.SpringBoard") ||
-+	       !strcmp(identity, "com.apple.compass") ||
-+	       !strcmp(identity, "com.apple.Compass") ||
-+	       !strcmp(identity, "com.apple.weather") ||
-+	       !strcmp(identity, "com.apple.Weather") ||
-+	       !strcmp(identity, "com.nezha.NezhaSensors") ||
-+	       !strcmp(identity, "org.unixnu.NezhaSensors");
++	return identity && (
++	    !strcmp(identity, "com.apple.springboard") ||
++	    !strcmp(identity, "com.apple.SpringBoard") ||
++	    !strcmp(identity, "com.apple.compass") ||
++	    !strcmp(identity, "com.apple.Compass") ||
++	    !strcmp(identity, "com.apple.weather") ||
++	    !strcmp(identity, "com.apple.Weather") ||
++	    !strcmp(identity, "com.nezha.NezhaSensors") ||
++	    !strcmp(identity, "org.unixnu.NezhaSensors"));
 +}
 +
  /*
   * __mac_syscall: Perform a MAC policy system call
   *
-@@ -1793,7 +1814,7 @@
+@@ -1793,7 +1820,7 @@
  
  done:
  	if (error == 0 && uap->call == 90 && !strcmp(target, "AMFI") &&
