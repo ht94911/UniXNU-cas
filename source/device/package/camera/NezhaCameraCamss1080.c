@@ -207,7 +207,7 @@ bool nezha_camera1080_start_rdi0(const struct NezhaCamera1080Io *io,
     io->write_csid(io->context, CsidRxConfig0, rx);
     /* Stock mode1 advertises EPDEnabled. cam_ife_csid_ver2_enable_csi2
      * propagates that mode contract at cfg1 bit8 independently of PHY. */
-    io->write_csid(io->context, CsidRxConfig1, 1u | (input->epd_mode ? CsidRxEpd : 0u));
+    io->write_csid(io->context, CsidRxConfig1, 1u | (1u << 6) | (1u << 13) | (input->epd_mode ? CsidRxEpd : 0u));
     io->write_csid(io->context, CsidRdi0Control, 0);
     io->write_csid(io->context, CsidRdi0Config0, raw10_vc0);
     io->write_csid(io->context, CsidRdi0Config1, CsidRdi0MipiPacking);

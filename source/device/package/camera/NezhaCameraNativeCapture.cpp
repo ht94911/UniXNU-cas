@@ -523,6 +523,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
 
         NezhaCameraVrmState aux_rails[6]{};
         unsigned rails_held = 0;
+        NezhaCameraVrmState aux_phy_extra[2]{};
+        unsigned phy_extra_held = 0;
         NezhaCameraAuxCsiphyClocks aux_phy_clk{};
         bool aux_mx_arc = false;
         unsigned aux_step = 0;
@@ -614,6 +616,28 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                 }
             }
             if (!phy_rails_ok) break;
+            /* SM8850 CSIPHY2 (Front) & CSIPHY4 (Ultra-Wide) use L3D_E0 (0.88V) for csi-vdd-0p9
+             * (CSIPHY0/1/3 use L3I_E0); CSIPHY4 also needs L9B_E0 (1.2V) and CPAS_AON_CAM_SEL0
+             * (cpas + 0x1e0) bits 0 & 8 cleared to route PHY4 to main CSID0 instead of AON! */
+            if (desc->csiphy_index == 2u || desc->csiphy_index == 4u) {
+                if (!nezha_camera_rpmh_acquire_named(state.rpmh, request->command_database,
+                        request->database_bytes, "L3D_E0", 880u, &aux_phy_extra[phy_extra_held])) {
+                    break;
+                }
+                ++phy_extra_held;
+            }
+            if (desc->csiphy_index == 4u) {
+                if (nezha_camera_rpmh_acquire_named(state.rpmh, request->command_database,
+                        request->database_bytes, "L9B_E0", 1200u, &aux_phy_extra[phy_extra_held])) {
+                    ++phy_extra_held;
+                }
+                const uint32_t aon_before = state.reg[Cpas].read(state.reg[Cpas].context, 0x1e0u);
+                if (aon_before != UINT32_MAX && (aon_before & 0x101u) != 0u) {
+                    state.reg[Cpas].write(state.reg[Cpas].context, 0x1e0u, aon_before & ~0x101u);
+                }
+                const uint32_t aon_after = state.reg[Cpas].read(state.reg[Cpas].context, 0x1e0u);
+                printf("NEZHA CAMERA AUX: csiphy4 CPAS_AON_SEL0 %#x -> %#x\n", aon_before, aon_after);
+            }
             aux_step = 4;
             if (nezha_camera_camcc_select_cci0_rate(&state.reg[Camcc], &result->resources.top, 37500000) != NezhaCameraCamccOk ||
                 nezha_camera_camcc_enable_cci0(&state.reg[Camcc], &result->resources.top) != NezhaCameraCamccOk) break;
@@ -811,19 +835,23 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     }
                 }
             }
-            aux_step = 8;
-            aux_ok = (result->status == NezhaFramesOk);
+            aux_ok = (result->status == NezhaFramesOk && state.capture.completed_frames > 0u);
         } while (false);
-        if (!aux_ok && aux_step >= 10u) {
-            printf("NEZHA CAMERA AUX DIAG: %s csid_top=%#x rx=%#x rdi0=%#x buf=%#x phy_en=%#x phy_ref=%#x phy_st0=%#x\n",
-                desc->name,
+        if (state.capture.completed_frames == 0u && aux_step >= 6u) {
+            printf("NEZHA CAMERA AUX DIAG: %s step=%u csid_top=%#x rx=%#x rdi0=%#x buf=%#x pkts=%#x crc=%#x phy_en=%#x phy_rst=%#x phy_ref=%#x phy_st0=%#x ln0=%#x clk=%#x\n",
+                desc->name, aux_step,
                 state.reg[Csid].read(state.reg[Csid].context, 0x180u),
                 state.reg[Csid].read(state.reg[Csid].context, 0x1b0u),
                 state.reg[Csid].read(state.reg[Csid].context, 0x224u),
                 state.reg[Csid].read(state.reg[Csid].context, 0x1a0u),
+                state.reg[Csid].read(state.reg[Csid].context, 0x8c0u),
+                state.reg[Csid].read(state.reg[Csid].context, 0x8c8u),
                 phy_reg.read(phy_reg.context, 0x1014u),
+                phy_reg.read(phy_reg.context, 0x1000u),
                 phy_reg.read(phy_reg.context, 0x1184u),
-                phy_reg.read(phy_reg.context, 0x1138u));
+                phy_reg.read(phy_reg.context, 0x1138u),
+                phy_reg.read(phy_reg.context, 0x00c0u),
+                phy_reg.read(phy_reg.context, 0x0ec0u));
         }
         printf("NEZHA CAMERA AUX: %s csiphy=%u step=%u ok=%u status=%u frames=%u\n",
             desc->name, desc->csiphy_index, aux_step, (unsigned)aux_ok,
@@ -886,6 +914,9 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         }
         (void)nezha_camera_capture_resources_stop(&state.resources_io, &state.clear, nullptr,
             &result->resources, true, true);
+        for (unsigned pe = phy_extra_held; pe != 0u; --pe) {
+            (void)nezha_camera_rpmh_release_named(state.rpmh, &aux_phy_extra[pe - 1u]);
+        }
         for (unsigned pr = 2u; pr != 0u; --pr) {
             (void)nezha_camera_rpmh_release_phy(state.rpmh, (enum NezhaCameraPhyRail)(pr - 1u));
         }

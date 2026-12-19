@@ -29,9 +29,21 @@
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1926,7 +1926,8 @@
+ 	 * sandbox refuses the read, and a page size of -1 refused every IOSurface it was to draw into.
+ 	 */
+ 	const bool page_size_read = namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE && req->newptr == USER_ADDR_NULL;
+-	if (!from_kernel && !page_size_read) {
++	const bool nezha_sensor_read = req->newptr == USER_ADDR_NULL && strncmp(namestring, "hw.sensors.", 11) == 0;
++	if (!from_kernel && !page_size_read && !nezha_sensor_read) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1723,6 +1723,33 @@
+@@ -1723,6 +1723,34 @@
  	return false;
  }
  
@@ -59,13 +71,14 @@
 +	    !strcmp(identity, "com.apple.weather") ||
 +	    !strcmp(identity, "com.apple.Weather") ||
 +	    !strcmp(identity, "com.nezha.NezhaSensors") ||
-+	    !strcmp(identity, "org.unixnu.NezhaSensors"));
++	    !strcmp(identity, "org.unixnu.NezhaSensors") ||
++	    !strcmp(identity, "org.unixnu.nezha.sensors27.test"));
 +}
 +
  /*
   * __mac_syscall: Perform a MAC policy system call
   *
-@@ -1793,7 +1820,7 @@
+@@ -1793,7 +1821,7 @@
  
  done:
  	if (error == 0 && uap->call == 90 && !strcmp(target, "AMFI") &&
