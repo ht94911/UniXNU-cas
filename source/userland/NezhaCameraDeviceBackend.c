@@ -136,7 +136,7 @@ static void frame_ready(void *context)
             read_error=errno;
             if (read_error==EAGAIN || read_error==EWOULDBLOCK) {
                 if ((reader.selected_sensor==2u || reader.selected_sensor==3u) &&
-                    reader.last_sequence==0 && ++reader.aux_empty_ticks>=80u) {
+                    reader.last_sequence==0 && ++reader.aux_empty_ticks>=140u) {
                     fprintf(stderr,"nezha-camera: aux sensor %u ring timed out (0 frames) — falling back to Wide (0)\n",
                         reader.selected_sensor);
                     reader.selected_sensor=0u;

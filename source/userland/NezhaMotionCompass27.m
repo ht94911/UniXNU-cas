@@ -256,7 +256,60 @@ static void cal_fit(double t)
 	double r2 = a[3][4] + b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
 	if (r2 <= 0) return;
 	double r = sqrt(r2), e2 = 0;
-	for (int k = 0; k < 3; k++) if (hi[k] - lo[k] < 0.7 * r) return;     /* not turned enough about every axis yet */
+	bool full3d = (hi[0] - lo[0] >= 0.65 * r) && (hi[1] - lo[1] >= 0.65 * r) && (hi[2] - lo[2] >= 0.65 * r);
+	if (!full3d) {
+		/* Horizontal 2D circle least-squares fit when phone rotated flat (cancels huge -340uT Z bias!) */
+		if (cal_q >= 2 || hi[0] - lo[0] < 45.0 || hi[1] - lo[1] < 45.0 || n < 8) return;
+		double m3[3][4] = { { 0 } };
+		double sum_z = 0.0;
+		for (int i = 0; i < CAL_BINS; i++) {
+			if (!cal_have[i]) continue;
+			double x = cal_raw[i][0], y = cal_raw[i][1], z = cal_raw[i][2];
+			double v[3] = { 2.0 * x, 2.0 * y, 1.0 };
+			double rhs = x * x + y * y;
+			for (int row = 0; row < 3; row++) {
+				for (int col = 0; col < 3; col++) m3[row][col] += v[row] * v[col];
+				m3[row][3] += v[row] * rhs;
+			}
+			sum_z += z;
+		}
+		for (int col = 0; col < 3; col++) {
+			int piv = col;
+			for (int row = col + 1; row < 3; row++)
+				if (fabs(m3[row][col]) > fabs(m3[piv][col])) piv = row;
+			if (fabs(m3[piv][col]) < 1e-9) return;
+			for (int k = col; k < 4; k++) { double tmp = m3[col][k]; m3[col][k] = m3[piv][k]; m3[piv][k] = tmp; }
+			double pv = m3[col][col];
+			for (int k = col; k < 4; k++) m3[col][k] /= pv;
+			for (int row = 0; row < 3; row++) {
+				if (row == col) continue;
+				double f = m3[row][col];
+				for (int k = col; k < 4; k++) m3[row][k] -= f * m3[col][k];
+			}
+		}
+		double bx = m3[0][3], by = m3[1][3];
+		double r2d = m3[2][3] + bx * bx + by * by;
+		if (r2d <= 100.0) return;
+		double rxy = sqrt(r2d), e2d = 0.0;
+		for (int i = 0; i < CAL_BINS; i++) {
+			if (!cal_have[i]) continue;
+			double dx = cal_raw[i][0] - bx, dy = cal_raw[i][1] - by;
+			double e = sqrt(dx * dx + dy * dy) - rxy;
+			e2d += e * e;
+		}
+		double rms2d = sqrt(e2d / n);
+		if (rxy < 18.0 || rxy > 120.0 || rms2d > 0.16 * rxy) return;
+		/* Estimate Z bias from mean Z assuming downward northern-hemisphere vertical component (-38 uT in +Z up). */
+		cal_b[0] = bx; cal_b[1] = by; cal_b[2] = (sum_z / n) + 38.0;
+		cal_r = sqrt(rxy * rxy + 38.0 * 38.0);
+		cal_rms = rms2d;
+		cal_q = 1;
+		cal_fit_t = t;
+		cal_check_n = 30;
+		say("compass: 2D circle calibrated from %d dirs: centre %.1f %.1f %.1f uT, rxy %.1f uT, rms %.1f",
+		    n, cal_b[0], cal_b[1], cal_b[2], rxy, rms2d);
+		return;
+	}
 	for (int i = 0; i < CAL_BINS; i++) {
 		if (!cal_have[i]) continue;
 		double d[3] = { cal_raw[i][0] - b[0], cal_raw[i][1] - b[1], cal_raw[i][2] - b[2] };
@@ -264,7 +317,7 @@ static void cal_fit(double t)
 		e2 += e * e;
 	}
 	double rms = sqrt(e2 / n);
-	if (r < 25 || r > 75 || rms > 0.08 * r) return;
+	if (r < 20 || r > 120 || rms > 0.14 * r) return;
 	int q = n >= 14 && rms < 0.04 * r ? 3 : n >= 11 && rms < 0.06 * r ? 2 : 1;
 	if (q < cal_q && t - cal_fit_t < 60) return;    /* (a worse fit does not replace a recent better one) */
 	bool told = cal_q != q || fabs(b[0] - cal_b[0]) + fabs(b[1] - cal_b[1]) + fabs(b[2] - cal_b[2]) > 3;
@@ -978,7 +1031,7 @@ static void hook_absolute_altitude(Class c)
 			if (!box->told) { box->told = true; say("CMAltimeter: absolute altitude given (%s)", isfinite(baro) ? "GPS + barometer" : "GPS"); }
 			HKAbsAltData *d = [HKAbsAltData alloc];
 			d->alt = alt;
-			d->acc = fix ? unc : 30;
+			d->acc = fix ? unc : 5.0;
 			d->prec = isfinite(baro) ? 0.5 : unc;
 			d->ts = s.t;
 			[q addOperationWithBlock:^{ ((void (^)(id, NSError *))handler)(d, nil); }];
@@ -1000,6 +1053,8 @@ static void hook_altimeter(void)
 	Class c = objc_getClass("CMAltimeter");
 	if (c == Nil) return;
 	put_class(c, "isRelativeAltitudeAvailable", ^BOOL(id self) { (void)self; return YES; }, "B@:");
+	put_class(c, "authorizationStatus", ^long(id self) { (void)self; return 3; }, "q@:");
+	put(c, "authorizationStatus", ^long(id self) { (void)self; return 3; }, "q@:");
 	hook_absolute_altitude(c);
 	put(c, "init", ^id(id self) {
 		struct objc_super sup = { self, [NSObject class] };
@@ -1146,6 +1201,27 @@ static void hook_location_manager(void)
 		put_class(c, "locationServicesEnabled", ^BOOL(id self) { (void)self; return YES; }, "B@:");
 		put_class(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
 		put(c, "authorizationStatus", ^int(id self) { (void)self; return 4; }, "i@:");
+		put(c, "accuracyAuthorization", ^long(id self) { (void)self; return 0; }, "q@:");
+		Method orig_set_del_m = class_getInstanceMethod(c, @selector(setDelegate:));
+		IMP orig_set_del = orig_set_del_m ? method_getImplementation(orig_set_del_m) : NULL;
+		put(c, "setDelegate:", ^void(CLLocationManager *self, id del) {
+			if (orig_set_del) ((void (*)(id, SEL, id))orig_set_del)(self, @selector(setDelegate:), del);
+			if (del != nil) {
+				__weak CLLocationManager *wm = self;
+				__weak id wd = del;
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150000000ull), dispatch_get_main_queue(), ^{
+					CLLocationManager *m = wm;
+					id d = wd;
+					if (m == nil || d == nil) return;
+					if ([d respondsToSelector:@selector(locationManagerDidChangeAuthorization:)]) {
+						[d locationManagerDidChangeAuthorization:m];
+					}
+					if ([d respondsToSelector:@selector(locationManager:didChangeAuthorizationStatus:)]) {
+						[d locationManager:m didChangeAuthorizationStatus:kCLAuthorizationStatusAuthorizedWhenInUse];
+					}
+				});
+			}
+		}, "v@:@");
 		put(c, "startUpdatingLocation", ^void(CLLocationManager *self) {
 			HKHeadBox *b = objc_getAssociatedObject(self, loc_key);
 			if (b == nil) { b = [[HKHeadBox alloc] init]; objc_setAssociatedObject(self, loc_key, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
