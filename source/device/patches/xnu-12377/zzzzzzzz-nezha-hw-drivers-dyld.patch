@@ -36,7 +36,7 @@
  	 */
  	const bool page_size_read = namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE && req->newptr == USER_ADDR_NULL;
 -	if (!from_kernel && !page_size_read) {
-+	const bool nezha_sensor_read = req->newptr == USER_ADDR_NULL && strncmp(namestring, "hw.sensors.", 11) == 0;
++	const bool nezha_sensor_read = !from_kernel && namestring != NULL && req->newptr == USER_ADDR_NULL && strncmp(namestring, "hw.sensors.", 11) == 0;
 +	if (!from_kernel && !page_size_read && !nezha_sensor_read) {
  		error = mac_system_check_sysctlbyname(kauth_cred_get(),
  		    namestring,

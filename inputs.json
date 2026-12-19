@@ -1704,7 +1704,7 @@
     "source/device/patches/xnu-12377/zzzzzz-nezha-vtpv-kobj-map-grant.patch": "3f39d44bf331d926bb56976df5208c9e582e1923cca50f705ff2a1a2ede073bc",
     "source/device/patches/xnu-12377/zzzzzzz-nezha-bindfs-voluuid.patch": "1978138588ee135fd44450598b1464e7609bc7173c08e7b1fa9e8aa6822efac6",
     "source/device/patches/xnu-12377/zzzzzzz-nezha-iconcache-ls-persist.patch": "4f4a1569adaed9e39cc92e1186b1bdcfc7df602386db47a328795151a981a32f",
-    "source/device/patches/xnu-12377/zzzzzzzz-nezha-hw-drivers-dyld.patch": "a2c62bbdf2e441388e6d630b4829467e7f0dea5800ee76ee3c0e48b61fe450fc",
+    "source/device/patches/xnu-12377/zzzzzzzz-nezha-hw-drivers-dyld.patch": "8b6d9cd3d92b1add871f168ce9816a453fc6ab73df208da86c6b84bb73431bf6",
     "source/device/patches/xnu-12377/zzzzzzzz-nezha-torch-shutdown.patch": "a05d445f830e6dd135bc57a1044ea0476a2a5343b6d7fc053f50b8e12f33554a",
     "source/device/patches/xnu/nezha-cpu-idle.patch": "b7a764e7d8994d6390f54cf592a7d1ca2f711e8c97215136a9840949fd11e5e3",
     "source/device/patches/xnu/nezha-gpu-prelaunch-prefs.patch": "a7839f7d81024e74bc3a41c83f2cdfb7d64222c8916483b33ec8c1fd862eb240",
