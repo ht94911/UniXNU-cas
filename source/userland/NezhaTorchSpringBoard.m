@@ -78,6 +78,7 @@ fl_replace(Class cls, const char *name, IMP mine, IMP *orig)
 	return true;
 }
 
+static BOOL my_available(id self, SEL cmd);
 static id own_flashlight;               /* the AVFlashlight made here (kept: retained by hand) */
 static bool lit;
 
