@@ -838,9 +838,10 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             const double max_z=(s->sensor_id==3u) ? 15.0 : 8.0;
             if (!isfinite(n) || n<1.0 || n>max_z) { result=Unsupported;return; }
             if (s->sensor_id==3u) {
-                /* Map Telephoto 1.0x..1.456x (equivalent 3.0x..4.37x) to SEM1218S optical zoom */
-                const double eq=n*3.0;
-                const double opt=eq<3.0 ? 3.0 : (eq>4.37 ? 4.37 : eq);
+                /* Xiaomi 17 Ultra Telephoto S5KHPE + SEM1218S continuous optical zoom:
+                 * 75-100mm vs 23mm Wide = 3.26x-4.35x optical (stream-local 1.0..1.334x). */
+                const double eq=n*3.26;
+                const double opt=eq<3.26 ? 3.26 : (eq>4.35 ? 4.35 : eq);
                 (void)nezha_camera_device_backend_set_optical_zoom((float)opt);
                 const double rem=eq/opt;
                 s->preview.processing.zoom=(float)(rem<1.0 ? 1.0 : rem);

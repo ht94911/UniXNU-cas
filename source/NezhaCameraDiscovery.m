@@ -215,12 +215,67 @@ static id engine_init(id self,SEL selector,id power,id controller,long options)
     return engine;
 }
 
+
+static BOOL nezha_cap_yes(id self,SEL _cmd) { (void)self;(void)_cmd;return YES; }
+static BOOL nezha_cap_back_yes(id self,SEL _cmd,long position) { (void)self;(void)_cmd;return position==0 ? YES : NO; }
+static double nezha_cap_superwide_zoom(id self,SEL _cmd) { (void)self;(void)_cmd;return 0.6; }
+static double nezha_cap_telephoto_zoom(id self,SEL _cmd) { (void)self;(void)_cmd;return 3.2; }
+static BOOL nezha_cap_replace(Class cls,const char *name,const char *expected_prefix,IMP replacement)
+{
+    if (!cls || !name) return NO;
+    SEL sel=sel_registerName(name);
+    Method m=class_getInstanceMethod(cls,sel);
+    if (!m) return NO;
+    const char *enc=method_getTypeEncoding(m);
+    if (expected_prefix && (!enc || strncmp(enc,expected_prefix,strlen(expected_prefix))!=0)) return NO;
+    method_setImplementation(m,replacement);
+    return YES;
+}
+static void nezha_install_multicam_capabilities(Class capabilities)
+{
+    if (!capabilities) return;
+    unsigned hooked=0;
+    const char *yes_sels[]={
+        "isBackTelephotoSupported","isBackTripleCameraSupported","isBackDualSupported",
+        "isBackSuperWideSupported","isFrontCameraSupported","isBackFlashSupported",
+        "isBackTorchSupported","isTripleCameraSupported","isTelephotoSupported",
+        "backTelephotoSupported","backTripleCameraSupported","backSuperWideSupported",
+        "isZoomControlSupported","isOpticalZoomSupported",
+    };
+    for (unsigned i=0;i<sizeof(yes_sels)/sizeof(yes_sels[0]);++i)
+        if (nezha_cap_replace(capabilities,yes_sels[i],"B",(IMP)nezha_cap_yes)) ++hooked;
+    const char *pos_sels[]={
+        "isFlashSupportedForDevicePosition:","isTorchSupportedForDevicePosition:",
+    };
+    for (unsigned i=0;i<sizeof(pos_sels)/sizeof(pos_sels[0]);++i)
+        if (nezha_cap_replace(capabilities,pos_sels[i],"B",(IMP)nezha_cap_back_yes)) ++hooked;
+    const char *sw_sels[]={
+        "superWideDisplayZoomFactor","backSuperWideDisplayZoomFactor",
+        "superWideSwitchOverZoomFactor","superWideToWideSwitchOverZoomFactor",
+    };
+    for (unsigned i=0;i<sizeof(sw_sels)/sizeof(sw_sels[0]);++i)
+        if (nezha_cap_replace(capabilities,sw_sels[i],"d",(IMP)nezha_cap_superwide_zoom)) ++hooked;
+    const char *tele_sels[]={
+        "telephotoDisplayZoomFactor","backTelephotoDisplayZoomFactor",
+        "backDualCameraSwitchOverZoomFactor","wideToTelephotoSwitchOverZoomFactor",
+    };
+    for (unsigned i=0;i<sizeof(tele_sels)/sizeof(tele_sels[0]);++i)
+        if (nezha_cap_replace(capabilities,tele_sels[i],"d",(IMP)nezha_cap_telephoto_zoom)) ++hooked;
+    fprintf(observations,"nezha-camera-discovery: Xiaomi 17 Ultra CAMCaptureCapabilities overrides hooked=%u (0.6x/1x/3.2x-4.3x + flash)\n",hooked);
+}
+
 static id engine_device(id self,SEL selector,NSString *type,long position)
 {
     static unsigned reported;
-    const bool report=__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<16;
+    const bool report=__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<24;
     if (report) fprintf(observations,"nezha-camera-discovery: original engine device entered type=%s position=%ld\n",type.UTF8String ?: "<absent>",position);
     id device=((id (*)(id,SEL,id,long))original_engine_device)(self,selector,type,position);
+    if (!device && position==1 && type &&
+        ([type isEqualToString:@"AVCaptureDeviceTypeBuiltInTripleCamera"] ||
+         [type isEqualToString:@"AVCaptureDeviceTypeBuiltInDualWideCamera"] ||
+         [type isEqualToString:@"AVCaptureDeviceTypeBuiltInDualCamera"])) {
+        device=((id (*)(id,SEL,id,long))original_engine_device)(self,selector,@"AVCaptureDeviceTypeBuiltInWideAngleCamera",position);
+    }
     if (report) fprintf(observations,"nezha-camera-discovery: original engine device returned object=%u\n",(unsigned)(device!=nil));
     return device;
 }
@@ -505,6 +560,7 @@ static void install_camera_ui_observers(void)
         *rows[i].original=method_getImplementation(methods[i]);
         method_setImplementation(methods[i],rows[i].replacement);
     }
+    nezha_install_multicam_capabilities(capabilities);
     camera_ui_observers_installed=true;
     fputs("nezha-camera-discovery: original CameraUI selection/engine observers installed\n",observations);
 }
