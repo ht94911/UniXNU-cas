@@ -37,6 +37,7 @@ static struct {
     uint32_t active_slot;
     /* Phase 3 multi-sensor & zoom state */
     uint32_t selected_sensor;
+    unsigned aux_empty_ticks;
     struct nezha_camera_caps caps;
 } reader={.fd=-1};
 
@@ -162,7 +163,17 @@ static void frame_ready(void *context)
     } else {
         bytes=read(reader.fd,reader.frame,FrameBytes);
         read_error=bytes<0 ? errno:0;
-        if (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) { released(NULL); return; }
+        if (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+            if ((reader.selected_sensor==2u || reader.selected_sensor==3u) &&
+                reader.last_sequence==0 && ++reader.aux_empty_ticks>=250u) {
+                fprintf(stderr,"nezha-camera: aux sensor %u timed out (0 frames in 4s) — falling back to Wide (0)\n",
+                    reader.selected_sensor);
+                reader.selected_sensor=0u;
+                reader.aux_empty_ticks=0u;
+                goto failed;
+            }
+            released(NULL); return;
+        }
         if (bytes!=FrameBytes) goto failed;
         memcpy(&header,reader.frame,sizeof(header));
         raw_ptr=reader.frame+sizeof(header);
@@ -178,6 +189,7 @@ static void frame_ready(void *context)
         header.time<=reader.last_time) goto failed;
     reader.last_sequence=header.sequence;reader.last_time=header.time;
     reader.recoveries=0;
+    reader.aux_empty_ticks=0;
 
     const struct NezhaCameraPreviewFrame geometry={
         header.width,header.height,header.stride,header.bayer,header.black,1023
@@ -256,6 +268,12 @@ failed:
     if (!release_ctx) released(NULL);
     if (reader.stream && !reader.stopped_error && reader.recoveries<3u) {
         const unsigned attempt=++reader.recoveries;
+        if (attempt>=2u && (reader.selected_sensor==2u || reader.selected_sensor==3u)) {
+            fprintf(stderr,"nezha-camera: aux sensor %u failed recovery — falling back to Wide (0)\n",
+                reader.selected_sensor);
+            reader.selected_sensor=0u;
+            reader.aux_empty_ticks=0u;
+        }
         const uintptr_t expected_res=reader.reservation;
         fprintf(stderr,"nezha-camera: scheduling transient reader recovery attempt=%u/3\n",attempt);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150LL*1000000LL),reader.queue,^{
@@ -397,6 +415,8 @@ int nezha_camera_device_backend_select_sensor(uint32_t sensor_id)
     dispatch_sync(reader.queue,^{
         if (reader.selected_sensor==sensor_id) return;
         reader.selected_sensor=sensor_id;
+        reader.aux_empty_ticks=0;
+        reader.recoveries=0;
         if (reader.fd>=0) {
             /* Cleanly switch active sensor by stopping stream, selecting new sensor, and reopening. */
             ++reader.reservation;

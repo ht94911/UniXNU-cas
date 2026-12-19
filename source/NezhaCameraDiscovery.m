@@ -509,6 +509,185 @@ static void install_camera_ui_observers(void)
     fputs("nezha-camera-discovery: original CameraUI selection/engine observers installed\n",observations);
 }
 
+
+/* ---- Xiaomi 17 Ultra Camera.app triple-lens zoom hooks (ported from ios-hyper inject_camera_app.c) ---- */
+#include <math.h>
+#include <mach/mach_time.h>
+
+static bool nezha_zoom_hooks_installed = false;
+static volatile bool nezha_front_open = false;
+static bool nezha_opening_done = false;
+static double nezha_launch_sec = 0.0;
+
+static double nezha_now_sec(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e9;
+}
+
+static long nezha_pos_of(id dev)
+{
+    if (!dev) return 0;
+    return ((long (*)(id, SEL))objc_msgSend)(dev, sel_registerName("position"));
+}
+
+static bool nezha_back_cam_device(long device)
+{
+    static long (*pos_for)(long);
+    static bool looked;
+    if (!looked) {
+        looked = true;
+        pos_for = (long (*)(long))dlsym(RTLD_DEFAULT, "CAMCaptureDevicePositionForDevice");
+    }
+    if (pos_for) return pos_for(device) == 0;
+    return !(device == 1 || (device >= 8 && device <= 13));
+}
+
+static long nezha_arr_count(id a)
+{
+    return a ? ((long (*)(id, SEL))objc_msgSend)(a, sel_registerName("count")) : 0;
+}
+
+static double nezha_arr_dbl(id a, long idx)
+{
+    id obj = ((id (*)(id, SEL, long))objc_msgSend)(a, sel_registerName("objectAtIndex:"), idx);
+    return obj ? ((double (*)(id, SEL))objc_msgSend)(obj, sel_registerName("doubleValue")) : 0.0;
+}
+
+static id nezha_num_array(const double *vals, long n)
+{
+    id objs[8];
+    Class num_cls = objc_getClass("NSNumber");
+    Class arr_cls = objc_getClass("NSArray");
+    SEL s_num = sel_registerName("numberWithDouble:");
+    for (long i = 0; i < n && i < 8; ++i)
+        objs[i] = ((id (*)(Class, SEL, double))objc_msgSend)(num_cls, s_num, vals[i]);
+    return ((id (*)(Class, SEL, const id *, long))objc_msgSend)(
+        arr_cls, sel_registerName("arrayWithObjects:count:"), objs, n);
+}
+
+static bool nezha_triple_for(id zooms, double *most)
+{
+    long n = nezha_arr_count(zooms);
+    double first = n > 0 ? nezha_arr_dbl(zooms, 0) : 0.0;
+    *most = n > 0 ? nezha_arr_dbl(zooms, n - 1) : 0.0;
+    if (nezha_front_open || fabs(first - 1.0) > 1e-6 || *most <= 10.0) return false;
+    return n == 2 || (n == 3 && fabs(nezha_arr_dbl(zooms, 1) - 2.0) < 1e-6);
+}
+
+static double (*orig_disp_mult)(id, SEL);
+static double hk_disp_mult(id self, SEL sel)
+{
+    if (nezha_pos_of(self) == 1) return 0.5;
+    return orig_disp_mult(self, sel);
+}
+
+static double (*orig_max_zoom)(id, SEL, long, long, long, long, bool);
+static double hk_max_zoom(id self, SEL sel, long mode, long device, long vcfg, long stab, bool resolve)
+{
+    double r = orig_max_zoom(self, sel, mode, device, vcfg, stab, resolve);
+    if (nezha_back_cam_device(device) && r > 0.0 && r < 40.0) return 40.0;
+    return r;
+}
+
+static id (*orig_get_zooms)(id, SEL);
+static id hk_get_zooms(id self, SEL sel)
+{
+    id zooms = orig_get_zooms(self, sel);
+    double most = 0.0;
+    if (nezha_triple_for(zooms, &most)) {
+        double tz[4] = { 1.0, 2.0, 6.4, most };
+        return nezha_num_array(tz, 4);
+    }
+    return zooms;
+}
+
+static id (*orig_get_labels)(id, SEL);
+static id hk_get_labels(id self, SEL sel)
+{
+    id zooms = orig_get_zooms(self, sel_registerName("_zoomFactors"));
+    double most = 0.0;
+    if (nezha_triple_for(zooms, &most)) {
+        double tl[4] = { 0.5, 1.0, 3.2, most / 2.0 };
+        return nezha_num_array(tl, 4);
+    }
+    return orig_get_labels(self, sel);
+}
+
+static double (*orig_btn_zoom)(id, SEL, double, long);
+static double hk_btn_zoom(id self, SEL sel, double label, long device)
+{
+    if (!nezha_front_open && nezha_back_cam_device(device)) return label * 2.0;
+    return orig_btn_zoom(self, sel, label, device);
+}
+
+static void (*orig_fig_set_zoom)(id, SEL, double);
+static void (*orig_fig_ramp_zoom)(id, SEL, double, float);
+
+static double hk_opening_zoom(id self, double factor)
+{
+    long pos = nezha_pos_of(self);
+    if (pos == 1 || pos == 2) nezha_front_open = (pos == 2);
+    if (!nezha_opening_done && pos == 1 && (nezha_now_sec() - nezha_launch_sec) < 10.0) {
+        nezha_opening_done = true;
+        if (factor < 1.5) return 2.0;
+    }
+    return factor;
+}
+
+static void hk_fig_set_zoom(id self, SEL sel, double factor)
+{
+    orig_fig_set_zoom(self, sel, hk_opening_zoom(self, factor));
+}
+
+static void hk_fig_ramp_zoom(id self, SEL sel, double factor, float rate)
+{
+    orig_fig_ramp_zoom(self, sel, hk_opening_zoom(self, factor), rate);
+}
+
+static id (*orig_input_init)(id, SEL, id, id *);
+static id hk_input_init(id self, SEL sel, id device, id *error)
+{
+    if (device) {
+        long pos = nezha_pos_of(device);
+        if (pos == 1 || pos == 2) nezha_front_open = (pos == 2);
+    }
+    return orig_input_init(self, sel, device, error);
+}
+
+static IMP nezha_swap_method(const char *cls_name, const char *sel_name, IMP mine)
+{
+    Class c = objc_getClass(cls_name);
+    if (!c) return NULL;
+    SEL s = sel_registerName(sel_name);
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) return NULL;
+    IMP orig = method_getImplementation(m);
+    if (!class_addMethod(c, s, mine, method_getTypeEncoding(m)))
+        method_setImplementation(m, mine);
+    return orig;
+}
+
+static void install_camera_app_zoom_hooks(void)
+{
+    if (!original_camera_client || nezha_zoom_hooks_installed) return;
+    if (!objc_getClass("CAMZoomControl") || !objc_getClass("CAMCaptureCapabilities")) return;
+    nezha_launch_sec = nezha_now_sec();
+    int hooked = 0;
+    if ((orig_disp_mult = (double (*)(id, SEL))nezha_swap_method("AVCaptureFigVideoDevice", "displayVideoZoomFactorMultiplier", (IMP)hk_disp_mult))) ++hooked;
+    if ((orig_max_zoom = (double (*)(id, SEL, long, long, long, long, bool))nezha_swap_method("CAMCaptureCapabilities", "maximumZoomFactorForMode:device:videoConfiguration:videoStabilizationStrength:shouldResolveDevice:", (IMP)hk_max_zoom))) ++hooked;
+    if ((orig_get_zooms = (id (*)(id, SEL))nezha_swap_method("CAMZoomControl", "_zoomFactors", (IMP)hk_get_zooms))) ++hooked;
+    if ((orig_get_labels = (id (*)(id, SEL))nezha_swap_method("CAMZoomControl", "_displayZoomFactors", (IMP)hk_get_labels))) ++hooked;
+    if ((orig_btn_zoom = (double (*)(id, SEL, double, long))nezha_swap_method("CAMViewfinderViewController", "_zoomFactorForSelectButtonDisplayZoomFactor:device:", (IMP)hk_btn_zoom))) ++hooked;
+    if ((orig_fig_set_zoom = (void (*)(id, SEL, double))nezha_swap_method("AVCaptureFigVideoDevice", "_setVideoZoomFactor:", (IMP)hk_fig_set_zoom))) ++hooked;
+    if ((orig_fig_ramp_zoom = (void (*)(id, SEL, double, float))nezha_swap_method("AVCaptureFigVideoDevice", "_rampToVideoZoomFactor:withRate:", (IMP)hk_fig_ramp_zoom))) ++hooked;
+    if ((orig_input_init = (id (*)(id, SEL, id, id *))nezha_swap_method("AVCaptureDeviceInput", "initWithDevice:error:", (IMP)hk_input_init))) ++hooked;
+    nezha_zoom_hooks_installed = true;
+    if (observations)
+        fprintf(observations, "nezha-camera-discovery: Camera.app triple-lens zoom hooks installed (%d/8: 0.5x / 1x / 3.2x .. 20x)\n", hooked);
+}
+
 static void image_arrived(const struct mach_header *header,intptr_t slide)
 {
     if (original_camera_client && !metal_required_installed && nezha_camera_metal_install(header,slide)) {
@@ -537,6 +716,7 @@ static void image_arrived(const struct mach_header *header,intptr_t slide)
             fputs("nezha-camera-discovery: original LS connection observer installed\n",observations);
         }
     }
+    install_camera_app_zoom_hooks();
     if (observers_installed) return;
     Class video=objc_getClass("AVCaptureFigVideoDevice"),device=objc_getClass("AVCaptureDevice");
     struct {Class type;bool class_method;const char *selector,*encoding;uintptr_t address;IMP replacement;IMP *original;} rows[]={

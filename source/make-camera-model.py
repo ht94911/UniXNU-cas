@@ -107,8 +107,6 @@ def main_camera_model(multi_camera: bool = True):
     if multi_camera:
         devices.extend([
             _make_device('Front Camera', 4096, 3072, has_af=False, has_flash=False, has_torch=False),
-            _make_device('Back Ultra Wide Camera', 4096, 3072, has_af=True, has_flash=True, has_torch=True),
-            _make_device('Back Telephoto Camera', 4080, 3072, has_af=True, has_flash=True, has_torch=True),
         ])
     return {
         'AVCaptureDeviceCommonSettings': {

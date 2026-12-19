@@ -45,6 +45,8 @@ static inline int nezha_camera_device_backend_set_torch(float level) { (void)lev
 
 struct Stream {
     uint32_t sensor_id;
+    uint32_t active_rear_sensor;
+    double requested_zoom;
     NezhaFigObject self_obj;
     dispatch_queue_t queue;
     struct NezhaCameraFigBackend backend;
@@ -561,7 +563,8 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
     if (s->invalid) return Unavailable;
     if (graph && s->running) return 0;
     if (!s->collecting) {
-        (void)nezha_camera_device_backend_select_sensor(s->sensor_id);
+        const uint32_t target = (s->sensor_id == 0u) ? s->active_rear_sensor : s->sensor_id;
+        (void)nezha_camera_device_backend_select_sensor(target);
         if (s->backend.bind_stream && s->self_obj)
             (void)s->backend.bind_stream(s->backend.context,s->self_obj);
         NezhaFigStatus result=s->backend.begin(s->backend.context);
@@ -687,10 +690,13 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
             value=number(fn[sid]);
         } else if (key_is(key,"PixelSize")) value=number(3.2);
         else if (key_is(key,"MaxZoomFactor")) {
-            static const double mz[4]={8.0,4.0,4.0,15.0};
-            value=number(mz[sid]);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            value=number(sid==0u ? 40.0 : 4.0);
+#else
+            value=number(8.0);
+#endif
         }
-        else if (key_is(key,"ZoomFactor")) value=number((double)s->preview.processing.zoom);
+        else if (key_is(key,"ZoomFactor")) value=number(s->requested_zoom >= 1.0 ? s->requested_zoom : (double)s->preview.processing.zoom);
         else if (key_is(key,"ColorSpace")) value=number(0);
         else if (key_is(key,"SupportedColorSpaces")) {
             CFNumberRef srgb=number(0);
@@ -846,19 +852,44 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             double n;
             if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
-            const double max_z=(s->sensor_id==3u) ? 15.0 : 8.0;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            const double max_z=(s->sensor_id==0u) ? 40.0 : 4.0;
             if (!isfinite(n) || n<1.0 || n>max_z) { result=Unsupported;return; }
-            if (s->sensor_id==3u) {
-                /* Xiaomi 17 Ultra Telephoto S5KHPE + SEM1218S continuous optical zoom:
-                 * 75-100mm vs 23mm Wide = 3.26x-4.35x optical (stream-local 1.0..1.334x). */
-                const double eq=n*3.26;
-                const double opt=eq<3.26 ? 3.26 : (eq>4.35 ? 4.35 : eq);
-                (void)nezha_camera_device_backend_set_optical_zoom((float)opt);
-                const double rem=eq/opt;
-                s->preview.processing.zoom=(float)(rem<1.0 ? 1.0 : rem);
+            s->requested_zoom=n;
+            if (s->sensor_id==0u) {
+                /* Xiaomi 17 Ultra unified Back Camera (display = n / 2.0):
+                 *   n < 1.90  (0.5x..0.95x): Ultra-Wide S5KJN5 (sensor 2), digital crop = n
+                 *   1.90..6.30 (1.0x..3.15x): Wide OVX10500U (sensor 0), digital crop = n / 2.0
+                 *   >= 6.30   (3.2x..20.0x): Tele S5KHPE (sensor 3) + SEM1218S 3.26x..4.35x optical! */
+                uint32_t target=0u;
+                double crop=1.0;
+                if (n < 1.90) {
+                    target=2u;
+                    crop=n;
+                } else if (n < 6.30) {
+                    target=0u;
+                    crop=n / 2.0;
+                } else {
+                    target=3u;
+                    const double disp=n / 2.0;
+                    const double opt=disp < 3.26 ? 3.26 : (disp > 4.35 ? 4.35 : disp);
+                    (void)nezha_camera_device_backend_set_optical_zoom((float)opt);
+                    crop=disp / opt;
+                }
+                if (crop < 1.0) crop=1.0;
+                s->preview.processing.zoom=(float)crop;
+                if (target != s->active_rear_sensor) {
+                    s->active_rear_sensor=target;
+                    (void)nezha_camera_device_backend_select_sensor(target);
+                }
             } else {
                 s->preview.processing.zoom=(float)n;
             }
+#else
+            if (!isfinite(n) || n<1.0 || n>8.0) { result=Unsupported;return; }
+            s->requested_zoom=n;
+            s->preview.processing.zoom=(float)n;
+#endif
             result=0;
             return;
         }
@@ -1126,7 +1157,7 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"MemoryPoolID","Number","ReadWrite"},
         {"SupportedSynchronizedStreamsGroups","Collection","ReadOnly"}};
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    const uint32_t stream_count=4u;
+    const uint32_t stream_count=2u;
 #else
     const uint32_t stream_count=1u;
 #endif
@@ -1145,6 +1176,12 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         }
         struct Stream *s=stream_of(created[si]);
         s->sensor_id=si;
+        s->active_rear_sensor=0u;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        s->requested_zoom=(si==0u) ? 2.0 : 1.0;
+#else
+        s->requested_zoom=1.0;
+#endif
         s->self_obj=created[si];
         s->backend=*backend;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
