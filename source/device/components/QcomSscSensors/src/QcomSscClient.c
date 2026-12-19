@@ -313,7 +313,7 @@ static int sample(QsscClient *c,unsigned k,const QsscEvent *e,const QsscVector *
             // and SEE-calibrated field whenever mag_cal bias is available.
             b=bias_for(c,k,e->ticks);
             if(b&&b->status>=1){a.status=b->status;}
-            else{b=0;if(c->ops.optional_mag_cal&&a.status==0)a.status=1;}
+            else{b=0;a.status=0;}
         }else if((k==QsscAccel||k==QsscGyro)&&a.status&&!optional_cal_absent(c,k)){
             b=bias_for(c,k,e->ticks);
             if(!b){unsigned j=cal_index_for_sensor(k);

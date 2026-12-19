@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7069,6 +7069,28 @@
+@@ -7069,6 +7069,29 @@
  		}
  	}
  
@@ -10,7 +10,8 @@
 +		const char *hw_lib_env = NULL;
 +		const size_t nlen = imgp->ip_ndp->ni_cnd.cn_namelen;
 +		const char *nptr = imgp->ip_ndp->ni_cnd.cn_nameptr;
-+		if (nlen == sizeof("SpringBoard") - 1 && !memcmp(nptr, "SpringBoard", nlen)) {
++		if ((nlen == sizeof("SpringBoard") - 1 && !memcmp(nptr, "SpringBoard", nlen)) ||
++		    (nlen == sizeof("MobileGestaltHelper") - 1 && !memcmp(nptr, "MobileGestaltHelper", nlen))) {
 +			hw_lib_env = "DYLD_INSERT_LIBRARIES=/System/Library/MediaCapture/libNezhaTorchSB27.dylib";
 +		} else if ((nlen == sizeof("Compass") - 1 && !memcmp(nptr, "Compass", nlen)) ||
 +		           (nlen == sizeof("Weather") - 1 && !memcmp(nptr, "Weather", nlen)) ||
@@ -43,7 +44,7 @@
  		    name,
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1723,6 +1723,34 @@
+@@ -1723,6 +1723,36 @@
  	return false;
  }
  
@@ -56,6 +57,7 @@
 +	char comm[32] = {0};
 +	proc_name(proc_getpid(p), comm, sizeof(comm));
 +	if (!strcmp(comm, "SpringBoard") ||
++	    !strcmp(comm, "MobileGestaltHelper") ||
 +	    !strcmp(comm, "Compass") ||
 +	    !strcmp(comm, "Weather") ||
 +	    !strcmp(comm, "NezhaSensors")) {
@@ -66,6 +68,7 @@
 +	return identity && (
 +	    !strcmp(identity, "com.apple.springboard") ||
 +	    !strcmp(identity, "com.apple.SpringBoard") ||
++	    !strcmp(identity, "com.apple.MobileGestaltHelper") ||
 +	    !strcmp(identity, "com.apple.compass") ||
 +	    !strcmp(identity, "com.apple.Compass") ||
 +	    !strcmp(identity, "com.apple.weather") ||

@@ -377,8 +377,26 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
     }
     if (input->command!=HAKIOS_CAMERA_EXPOSURE || input->bytes || input->d) return EINVAL;
     struct NezhaCameraOvxControls controls={input->a,input->c,input->b};
-    struct NezhaCameraOvxControlPlan plan;
-    if (!nezha_camera_ovx10500u_control_plan(&controls,&plan)) return EINVAL;
+    struct NezhaCameraOvxControlPlan plan={0};
+    lck_mtx_lock(&camera_mutex);
+    const uint32_t cur_sid=selected_sensor_id;
+    lck_mtx_unlock(&camera_mutex);
+    if (cur_sid==NEZHA_CAM_SENSOR_WIDE) {
+        if (!nezha_camera_ovx10500u_control_plan(&controls,&plan)) return EINVAL;
+    } else {
+        const struct NezhaCameraSensorDescriptor *sd=nezha_camera_sensor_desc(cur_sid);
+        if (!sd) return EINVAL;
+        uint32_t fll=controls.frame_lines ? controls.frame_lines : sd->frame_lines_min;
+        if (fll<sd->frame_lines_min) fll=sd->frame_lines_min;
+        if (fll>sd->frame_lines_max) fll=sd->frame_lines_max;
+        uint32_t exp=controls.exposure_lines < 4u ? 4u : controls.exposure_lines;
+        if (exp>fll-10u) exp=fll-10u;
+        uint32_t gain=controls.analog_gain_q8 < sd->gain_unity ? sd->gain_unity : controls.analog_gain_q8;
+        if (gain>sd->gain_max) gain=sd->gain_max;
+        plan.exposure_lines=exp;
+        plan.frame_lines=fll;
+        plan.analog_gain_q8=gain;
+    }
     lck_mtx_lock(&camera_mutex);
     int error=0;
     if (!opened || !worker_active) error=ENXIO;
@@ -429,9 +447,25 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
             completed.reserved[2]=observed_controls.analog_gain_q8;
             completed.reserved[3]=observed_controls.frame_lines;
             completed.reserved[4]=controls_observed_after;
-            if (!control_pending)
-                (void)nezha_camera_frame_exposure(&completed,&observed_controls,
-                    controls_observed_after,sequence);
+            if (!control_pending) {
+                if (selected_sensor_id==NEZHA_CAM_SENSOR_WIDE) {
+                    (void)nezha_camera_frame_exposure(&completed,&observed_controls,
+                        controls_observed_after,sequence);
+                } else {
+                    const struct NezhaCameraSensorDescriptor *sd=nezha_camera_sensor_desc(selected_sensor_id);
+                    if (sd) {
+                        completed.exposure_lines=observed_controls.exposure_lines;
+                        completed.line_ns=sd->line_ns;
+                        completed.gain=observed_controls.analog_gain_q8;
+                        completed.gain_unity=256u;
+                        completed.gain_max=sd->gain_max;
+                        completed.frame_lines=observed_controls.frame_lines;
+                        completed.frame_lines_min=sd->frame_lines_min;
+                        completed.frame_lines_max=sd->frame_lines_max;
+                        completed.margin=10u;
+                    }
+                }
+            }
         }
     }
     if (use_ring) {
@@ -500,9 +534,12 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
         if (!complete) return !continuing(NULL);
     }
     wakeup(&frame_ready);
-    if (sequence==1)
-        printf("NEZHA CAMERA: native first frame sequence=%u bytes=%u ticks=%llu\n",
-            sequence,(unsigned)bytes,(unsigned long long)ticks);
+    if (sequence==1) {
+        const size_t mid=(bytes>16u) ? (bytes/2u) : 0u;
+        printf("NEZHA CAMERA: native first frame sensor=%u seq=%u %ux%u bayer=%u bytes=%u px0=%02x,%02x,%02x,%02x mid=%02x,%02x,%02x,%02x\n",
+            selected_sensor_id,sequence,layout->width,layout->height,completed.bayer,(unsigned)bytes,
+            frame[0],frame[1],frame[2],frame[3],frame[mid],frame[mid+1],frame[mid+2],frame[mid+3]);
+    }
     return true;
 }
 

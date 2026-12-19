@@ -132,13 +132,12 @@ int nezha_sensor_sysctl_format_mag(char *buf, size_t cap)
     SNAP_LOCK();
     snap = g_snap;
     SNAP_UNLOCK();
-    if (snap.has_mag_raw) {
-        return snprintf(buf, cap, "%d %d %d %d %d %d %d",
-                        snap.mag_mut[0], snap.mag_mut[1], snap.mag_mut[2], snap.mag_status,
-                        snap.mag_raw_mut[0], snap.mag_raw_mut[1], snap.mag_raw_mut[2]);
-    }
-    return snprintf(buf, cap, "%d %d %d %d",
-                    snap.mag_mut[0], snap.mag_mut[1], snap.mag_mut[2], snap.mag_status);
+    const int32_t rx = snap.has_mag_raw ? snap.mag_raw_mut[0] : snap.mag_mut[0];
+    const int32_t ry = snap.has_mag_raw ? snap.mag_raw_mut[1] : snap.mag_mut[1];
+    const int32_t rz = snap.has_mag_raw ? snap.mag_raw_mut[2] : snap.mag_mut[2];
+    return snprintf(buf, cap, "%d %d %d %d %d %d %d",
+                    snap.mag_mut[0], snap.mag_mut[1], snap.mag_mut[2], snap.mag_status,
+                    rx, ry, rz);
 }
 
 int32_t nezha_sensor_sysctl_get_pressure_pa(void)

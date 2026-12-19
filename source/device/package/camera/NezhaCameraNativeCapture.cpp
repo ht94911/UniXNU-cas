@@ -836,6 +836,22 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             state.capture.rdi_started = true;
             state.capture.stream_may_be_on = true;
 
+            /* Apply sane indoor initial exposure & gain BEFORE stream-on so S5KJN5 /
+             * S5KHPE / OV50M never start pitch-black, and publish readback so userland
+             * AE runs continuously at 30 FPS on every auxiliary sensor. */
+            const uint32_t init_fll = desc->frame_lines_min ? desc->frame_lines_min : 3488u;
+            const uint32_t init_exp = (init_fll > 1600u) ? 1500u : (init_fll / 2u);
+            const uint32_t init_gain = 1024u; /* 4.0x analog gain (Q8) */
+            (void)nezha_camera_sensor_apply_ae(desc, &sensor_bus, init_exp, init_gain, init_fll);
+            if (request->controls && request->controls->readback) {
+                NezhaCameraOvxControlReadback init_rb{};
+                init_rb.exposure_lines = init_exp;
+                init_rb.frame_lines = init_fll;
+                init_rb.analog_gain_q8 = init_gain;
+                init_rb.digital_gain_q10 = 1024u;
+                init_rb.bytes_read = 11u;
+                request->controls->readback(request->controls->context, &init_rb, 0u);
+            }
             if (!nezha_camera_sensor_set_stream(desc, &sensor_bus, true)) break;
             sensor_streaming = true;
 
@@ -880,6 +896,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                         NezhaCameraOvxControlResult cr{};
                         request->controls->complete(request->controls->context,
                             ae_ok ? NezhaCciOk : NezhaCciIoError, &cr, state.capture.completed_frames);
+                        if (ae_ok && request->controls->readback) {
+                            NezhaCameraOvxControlReadback rb{};
+                            rb.exposure_lines = ae_req.exposure_lines;
+                            rb.frame_lines = ae_req.frame_lines;
+                            rb.analog_gain_q8 = ae_req.gain_q8;
+                            rb.digital_gain_q10 = 1024u;
+                            rb.bytes_read = 11u;
+                            request->controls->readback(request->controls->context, &rb, state.capture.completed_frames);
+                        }
                     }
                 }
             }
@@ -984,6 +1009,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         }
         if (state.irq) (void)nezha_camera_native_irq_retire(&state.irq);
         (void)nezha_camera_native_rpmh_close(&state.rpmh);
+        result->frames.frames = state.capture.completed_frames;
+        result->work = state.work;
         result->cleaned = true;
         result->passed = aux_ok || state.cancelled;
         __atomic_store_n(&state.running, false, __ATOMIC_RELEASE);
