@@ -75,7 +75,7 @@ static const struct NezhaCameraSensorDescriptor kSensors[NEZHA_CAM_SENSOR_COUNT]
         .csiphy_index     = 2u,
         .phy_type         = NezhaPhyDphy4Lane,
         .lane_assign      = 0x3210u,
-        .default_settle   = 36u,
+        .default_settle   = 42u,
         .actuator_type    = NezhaActuatorNone,
         .actuator_slave7  = 0u,
         .line_ns          = 9800u,
@@ -121,7 +121,7 @@ static const struct NezhaCameraSensorDescriptor kSensors[NEZHA_CAM_SENSOR_COUNT]
         .csiphy_index     = 4u,
         .phy_type         = NezhaPhyDphy4Lane,
         .lane_assign      = 0x3210u,
-        .default_settle   = 36u,
+        .default_settle   = 42u,
         .actuator_type    = NezhaActuatorAk7316,
         .actuator_slave7  = 0x0cu,
         .line_ns          = 9500u,
@@ -157,7 +157,7 @@ static const struct NezhaCameraSensorDescriptor kSensors[NEZHA_CAM_SENSOR_COUNT]
         .chip_id_reg      = 0x0000u,
         .chip_id_expected = 0x1b7eu,
         .stream_reg       = 0x0100u,
-        .stream_on_val    = 0x0100u,
+        .stream_on_val    = 0x0102u,
         .stream_off_val   = 0x0000u,
         .mclk_index       = 3u,
         .mclk_gpio        = 92u,
@@ -223,6 +223,10 @@ bool nezha_camera_sensor_set_stream(const struct NezhaCameraSensorDescriptor *de
     const struct NezhaCameraSensorBusIo *bus, bool enable)
 {
     if (!desc || !bus || !bus->write_reg16) return false;
+    /* Samsung S5KJN5 / S5KHPE require selecting page 0x4000 via 0xfcfc before writing 0x0100. */
+    if (desc->val_width == NezhaRegVal16) {
+        if (!bus->write_reg16(bus->context, desc->slave7, 0xfcfcu, 0x4000u, 2u)) return false;
+    }
     const uint16_t val = enable ? desc->stream_on_val : desc->stream_off_val;
     return bus->write_reg16(bus->context, desc->slave7, desc->stream_reg, val, (uint8_t)desc->val_width);
 }

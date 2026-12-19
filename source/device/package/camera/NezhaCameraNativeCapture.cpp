@@ -679,25 +679,25 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                 }
                 const uint32_t c = gpio_io.read(gpio_io.context, off);
                 const uint32_t ext = (c & (1u << 11)) ? (1u << 12) : 0u;
-                const uint32_t cfg = func1 ? (1u << 2) : (1u << 9);
+                const uint32_t cfg = func1 ? ((1u << 2) | (1u << 6)) : (1u << 9);
                 gpio_io.write(gpio_io.context, off, (c & ~0x13ffu) | cfg | ext);
             };
             drive_gpio(desc->reset_gpio, false, false);
             if (desc->power_gpio) { drive_gpio(desc->power_gpio, true, false); wait(nullptr, 2); }
-            /* Start MCLK RCG at 19.2MHz XO (matching NezhaCameraMainPins start_mclk). */
+            /* Start MCLK RCG at 19.2MHz XO (matching ios-hyper camera_sm8850.c mclk()):
+             * force root on -> set XO div1 -> update -> enable CBCR -> wait CLK_OFF clear. */
             {
+                mclk_io.write(mclk_io.context, 0x0u, mclk_io.read(mclk_io.context, 0x0u) | 2u);
+                const uint32_t cfg = mclk_io.read(mclk_io.context, 0x4u);
+                mclk_io.write(mclk_io.context, 0x4u, (cfg & ~0x371fu) | 1u);
+                mclk_io.write(mclk_io.context, 0x0u, mclk_io.read(mclk_io.context, 0x0u) | 1u);
+                for (unsigned ms = 0; ms < 50u && (mclk_io.read(mclk_io.context, 0x0u) & 1u); ++ms) {
+                    wait(nullptr, 1);
+                }
                 const uint32_t br = mclk_io.read(mclk_io.context, 0x18u);
                 if ((br & 1u) == 0u) mclk_io.write(mclk_io.context, 0x18u, br | 1u);
                 for (unsigned ms = 0; ms < 50u && (mclk_io.read(mclk_io.context, 0x18u) & (1u << 31)); ++ms) {
                     wait(nullptr, 1);
-                }
-                const uint32_t cfg = mclk_io.read(mclk_io.context, 0x4u);
-                if ((cfg & 0x371fu) != 1u) {
-                    mclk_io.write(mclk_io.context, 0x4u, (cfg & ~0x371fu) | 1u);
-                    mclk_io.write(mclk_io.context, 0x0u, mclk_io.read(mclk_io.context, 0x0u) | 1u);
-                    for (unsigned ms = 0; ms < 50u && (mclk_io.read(mclk_io.context, 0x0u) & 1u); ++ms) {
-                        wait(nullptr, 1);
-                    }
                 }
             }
             drive_gpio(desc->mclk_gpio, false, true);
@@ -826,7 +826,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             aux_input.lanes[1] = 1;
             aux_input.lanes[2] = 2;
             aux_input.lanes[3] = is_cphy ? 0 : 3;
-            aux_input.epd_mode = false;
+            aux_input.epd_mode = (desc->sensor_id == NEZHA_CAM_SENSOR_TELE);
+            aux_input.vc_full_width = (desc->val_width == NezhaRegVal16);
             if (!nezha_camera1080_start_rdi0(&state.camss, &aux_input, sp.width, sp.height, plan->frames)) break;
             state.capture.queued[0] = 0;
             state.capture.queued[1] = 1;
@@ -885,8 +886,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             aux_ok = (result->status == NezhaFramesOk && state.capture.completed_frames > 0u);
         } while (false);
         if (state.capture.completed_frames == 0u && aux_step >= 6u) {
-            printf("NEZHA CAMERA AUX DIAG: %s step=%u csid_top=%#x rx=%#x rdi0=%#x buf=%#x pkts=%#x crc=%#x phy_en=%#x phy_rst=%#x phy_ref=%#x phy_st0=%#x ln0=%#x clk=%#x\n",
-                desc->name, aux_step,
+            uint16_t fcnt = 0xffffu;
+            if (sensor_streaming) {
+                const uint16_t fcreg = (desc->val_width == NezhaRegVal16) ? 0x0004u : 0x0100u;
+                (void)sensor_bus.read_reg16(sensor_bus.context, desc->slave7, fcreg, &fcnt, (uint8_t)desc->val_width);
+            }
+            printf("NEZHA CAMERA AUX DIAG: %s step=%u fcnt=%#x mclk=%#x aon=%#x csid_top=%#x rx=%#x rdi0=%#x buf=%#x pkts=%#x crc=%#x phy_en=%#x phy_rst=%#x phy_ref=%#x phy_st0=%#x ln0=%#x clk=%#x\n",
+                desc->name, aux_step, fcnt,
+                mclk_io.read(mclk_io.context, 0x18u),
+                state.reg[Cpas].read(state.reg[Cpas].context, 0x1e0u),
                 state.reg[Csid].read(state.reg[Csid].context, 0x180u),
                 state.reg[Csid].read(state.reg[Csid].context, 0x1b0u),
                 state.reg[Csid].read(state.reg[Csid].context, 0x224u),
@@ -936,6 +944,10 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             const uint32_t br_off = mclk_io.read(mclk_io.context, 0x18u);
             if (br_off != UINT32_MAX && (br_off & 1u)) {
                 mclk_io.write(mclk_io.context, 0x18u, br_off & ~1u);
+            }
+            const uint32_t cmd_off = mclk_io.read(mclk_io.context, 0x0u);
+            if (cmd_off != UINT32_MAX && (cmd_off & 2u)) {
+                mclk_io.write(mclk_io.context, 0x0u, cmd_off & ~2u);
             }
             const uint32_t rst_off = desc->reset_gpio * NezhaCameraGpioStride;
             const uint32_t ro = gpio_io.read(gpio_io.context, rst_off + 4u);

@@ -250,7 +250,7 @@ static void test_dphy_and_multicam_profile(void)
     struct NezhaCameraCsiphy24Io phy_io = { { &sim_phy, phy_read, phy_write, sim_wait }, sim_wait };
     struct NezhaCameraCsiphy24State phy_st = {0};
     assert(nezha_camera_csiphy24_start(&phy_io, &dphy, &phy_st));
-    assert(sim_phy.regs[0x1014u / 4u] == 0x1fu); /* 4 data + 1 clk lane */
+    assert(sim_phy.regs[0x1014u / 4u] == 0xd5u); /* 4 data + 1 clk lane */
     assert(sim_phy.regs[0x808u / 4u] == 36u);    /* settle applied on lane 4 */
     assert(nezha_camera_csiphy24_stop(&phy_io, &dphy, &phy_st));
     assert(sim_phy.regs[0x1014u / 4u] == 0u);

@@ -211,10 +211,12 @@ bool nezha_camera_profile_open_sensor(const uint8_t *bytes, size_t capacity,
     p.mode_writes = (const struct NezhaCameraSensorRegWrite *)(sub + mode_off);
     p.mode_count = mode_cnt;
     for (size_t i = 0; i < init_cnt; ++i) {
-        if (p.init_writes[i].reg == 0x0100u || (p.init_writes[i].val_bytes != 1u && p.init_writes[i].val_bytes != 2u)) return false;
+        if ((p.init_writes[i].val_bytes != 1u && p.init_writes[i].val_bytes != 2u) ||
+            (p.init_writes[i].val_bytes == 1u && p.init_writes[i].reg == 0x0100u)) return false;
     }
     for (size_t i = 0; i < mode_cnt; ++i) {
-        if (p.mode_writes[i].reg == 0x0100u || (p.mode_writes[i].val_bytes != 1u && p.mode_writes[i].val_bytes != 2u)) return false;
+        if ((p.mode_writes[i].val_bytes != 1u && p.mode_writes[i].val_bytes != 2u) ||
+            (p.mode_writes[i].val_bytes == 1u && p.mode_writes[i].reg == 0x0100u)) return false;
     }
 
     struct NezhaCameraPhyTable *tables[] = {

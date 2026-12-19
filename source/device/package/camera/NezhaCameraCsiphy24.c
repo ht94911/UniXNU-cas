@@ -107,12 +107,29 @@ bool nezha_camera_csiphy24_start(const struct NezhaCameraCsiphy24Io *io,
     state->lanes_enabled = true;
     io->registers.write(io->registers.context, PhyLaneEnable, lane_mask);
     if (is_dphy) {
-        /* Program all 4 D-PHY data lanes (0x000, 0x400, 0x800, 0xC00) and the
-         * primary clock lane (0xE00), then apply stock csiphy_2ph_v2_4_0_clk_ln_reg
-         * edge-case settings on the clock lane. Never apply C-PHY rate table to D-PHY! */
+        /* Genuine SM8850 CSIPHY v2.4.0 2-phase D-PHY lane table (matching
+         * cam_csiphy_2_4_0_hwreg.h & ios-hyper camera_sm8850.c phy_2ph).
+         * Never program C-PHY 3-phase lane registers onto a D-PHY sensor! */
+        static const struct { uint16_t off; uint8_t val; uint8_t is_settle; uint16_t delay_us; } dphy_2ph[] = {
+            { 0x0094u, 0x00u, 0u, 0u },   { 0x00a0u, 0x00u, 0u, 0u },
+            { 0x0090u, 0x0fu, 0u, 0u },   { 0x0098u, 0x08u, 0u, 0u },
+            { 0x0094u, 0x07u, 0u, 209u }, { 0x0030u, 0x00u, 0u, 0u },
+            { 0x0000u, 0x8cu, 0u, 0u },   { 0x0038u, 0xfeu, 0u, 0u },
+            { 0x002cu, 0x01u, 0u, 0u },   { 0x0034u, 0x0fu, 0u, 0u },
+            { 0x001cu, 0x0au, 0u, 0u },   { 0x0014u, 0x60u, 0u, 0u },
+            { 0x003cu, 0xb8u, 0u, 0u },   { 0x0004u, 0x0cu, 0u, 0u },
+            { 0x0020u, 0x00u, 0u, 0u },   { 0x0008u, 0x2au, 1u, 0u },
+            { 0x0010u, 0x52u, 0u, 0u },   { 0x0094u, 0x00u, 0u, 0u },
+            { 0x005cu, 0x00u, 0u, 0u },   { 0x0060u, 0x00u, 0u, 0u },
+            { 0x0064u, 0x00u, 0u, 0u },
+        };
         for (unsigned lane = 0; lane < 5u; ++lane) {
             const unsigned offset = profile->dphy_lane_offsets[lane];
-            apply(io, profile->lane, offset, profile->settle_count, true, false);
+            for (unsigned r = 0; r < sizeof(dphy_2ph) / sizeof(dphy_2ph[0]); ++r) {
+                const uint32_t v = dphy_2ph[r].is_settle ? (profile->settle_count & 0xffu) : dphy_2ph[r].val;
+                io->registers.write(io->registers.context, offset + dphy_2ph[r].off, v);
+                if (dphy_2ph[r].delay_us) io->wait_us(io->registers.context, dphy_2ph[r].delay_us);
+            }
         }
         const unsigned clk_off = profile->dphy_lane_offsets[4];
         io->registers.write(io->registers.context, clk_off + 0x0028u, 0x04u); /* CLK_EN_SEL */
@@ -126,6 +143,17 @@ bool nezha_camera_csiphy24_start(const struct NezhaCameraCsiphy24Io *io,
             apply(io, profile->rate, offset, profile->settle_count, false, false);
         }
     }
+    static const uint16_t irq_mask_regs[] = {
+        0x102cu, 0x1030u, 0x1034u, 0x1038u, 0x103cu, 0x1040u,
+        0x1044u, 0x1048u, 0x104cu, 0x1050u, 0x1054u,
+    };
+    static const uint8_t irq_mask_vals[] = {
+        0xffu, 0xffu, 0xfbu, 0xffu, 0x7fu, 0xffu, 0xffu, 0xefu, 0xffu, 0xffu, 0xffu,
+    };
+    for (unsigned i = 0; i < sizeof(irq_mask_regs) / sizeof(irq_mask_regs[0]); ++i) {
+        io->registers.write(io->registers.context, irq_mask_regs[i], irq_mask_vals[i]);
+    }
+    io->wait_us(io->registers.context, 100u);
     apply(io, profile->reset_exit, 0, profile->settle_count, is_dphy, false);
     return io->registers.read(io->registers.context, PhyLaneEnable) == lane_mask;
 }

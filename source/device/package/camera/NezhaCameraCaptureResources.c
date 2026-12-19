@@ -22,12 +22,21 @@ static bool crm_ready(const struct NezhaCameraRegisterIo *io)
 }
 
 static bool clocks_start(const struct NezhaCameraCaptureResourceIo *io,
-    struct NezhaCameraCaptureResources *state)
+    bool high_rate_aux, struct NezhaCameraCaptureResources *state)
 {
     static const enum NezhaCameraCrmClock clocks[] = {
         NezhaCameraCrmCphyRx, NezhaCameraCrmCsid, NezhaCameraCrmTfe0,
     };
-    static const uint32_t minimum[] = {266666667, 266666667, 360280000};
+    const uint32_t minimum[3] = {
+        high_rate_aux ? 400000000u : 266666667u,
+        high_rate_aux ? 300000000u : 266666667u,
+        360280000u,
+    };
+    const uint32_t ceiling[3] = {
+        high_rate_aux ? 500000000u : 400000000u,
+        480000000u,
+        480000000u,
+    };
     const struct NezhaCameraCrmParent parent = {(void *)io->camcc, nezha_camera_crm_canoe_parent_rate};
     state->step = NezhaResourcesCrmClock;
     for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
@@ -37,13 +46,11 @@ static bool clocks_start(const struct NezhaCameraCaptureResourceIo *io,
         if (state->status != NezhaCameraCrmOk) {
             return false;
         }
-        /* The next possible firmware bin is allowed up to the LOW_SVS
-         * floor already taken for the 300 MHz fast AHB. */
         unsigned n = 0;
         while (n < plan.count && plan.rate[n] < minimum[i]) {
             ++n;
         }
-        if (n == plan.count || plan.rate[n] > (i == 2 ? 480000000u : 400000000u)) {
+        if (n == plan.count || plan.rate[n] > ceiling[i]) {
             state->status = NezhaCameraCrmNoRate;
             return false;
         }
@@ -69,7 +76,7 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
      * LOW_SVS on MMCX/MXC. These selected roots do not require MX. */
     for (unsigned i = 0; i < 2; ++i) {
         state->detail = i;
-        if (!nezha_camera_rpmh_acquire_arc(io->rpmh, (enum NezhaCameraArcRail)i, 64)) {
+        if (!nezha_camera_rpmh_acquire_arc(io->rpmh, (enum NezhaCameraArcRail)i, profile ? 64u : 256u)) {
             state->status = io->rpmh->status;
             return false;
         }
@@ -104,7 +111,7 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
         state->status = NezhaCameraCrmReadback;
         return false;
     }
-    if (!clocks_start(io, state)) return false;
+    if (!clocks_start(io, profile == NULL, state)) return false;
     state->detail = 0;
     if (profile) {
         state->step = NezhaResourcesCciClock;

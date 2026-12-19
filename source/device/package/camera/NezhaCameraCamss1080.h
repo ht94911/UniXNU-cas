@@ -22,6 +22,7 @@ struct NezhaCamera1080Input {
     /* Lane positions as consumed by the CSID, after PHY routing. */
     uint8_t lanes[4];
     bool epd_mode;
+    bool vc_full_width;
 };
 
 struct NezhaCamera1080Io {
