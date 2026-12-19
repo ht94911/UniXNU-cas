@@ -113,27 +113,8 @@ static bool gpu_setup_locked(void)
 
 static id<MTLBuffer> acquire_raw_buffer_locked(const uint8_t *raw, size_t raw_bytes)
 {
-    // 1. Zero-copy path: check if `raw` matches a registered kernel DMA ring slot.
-    for (unsigned i = 0; i < NEZHA_CAMERA_RING_SLOTS; ++i) {
-        NezhaRingMetalSlot *slot = &g_isp.ring_slots[i];
-        if (slot->base == raw && raw_bytes <= slot->bytes) {
-            if (slot->mtl_buf) return slot->mtl_buf;
-            if (!slot->nocopy_failed && (((uintptr_t)raw & 4095u) == 0u)) {
-                size_t aligned = (slot->bytes + 4095u) & ~(size_t)4095u;
-                id<MTLBuffer> nb = [g_isp.device newBufferWithBytesNoCopy:(void *)raw
-                                                                   length:aligned
-                                                                  options:MTLResourceStorageModeShared
-                                                              deallocator:nil];
-                if (nb) {
-                    slot->mtl_buf = nb;
-                    return nb;
-                }
-                slot->nocopy_failed = true;
-            }
-            break;
-        }
-    }
-    // 2. Fallback path: shared staging MTLBuffer (when legacy read() is used or no-copy refused).
+    /* Use normal MTLResourceStorageModeShared buffer (Adreno 840 Metal UMD does not
+     * support newBufferWithBytesNoCopy: on mach_vm_map DMA regions). */
     if (!g_isp.raw_staging_buf || g_isp.raw_staging_len < raw_bytes) {
         size_t alloc_len = (raw_bytes + 4095u) & ~(size_t)4095u;
         g_isp.raw_staging_buf = [g_isp.device newBufferWithLength:alloc_len

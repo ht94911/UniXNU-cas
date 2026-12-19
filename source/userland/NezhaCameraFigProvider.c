@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraFigProvider.h"
+#include "NezhaCameraFormats.h"
 #include "NezhaCameraRenderer.h"
 #include <Block.h>
 #include <dispatch/dispatch.h>
@@ -56,7 +57,7 @@ struct Stream {
     uint64_t delivered[3], first_time[3], last_time[3];
     struct NezhaAfState af;
     double min_fps, max_fps, max_allowed_fps;
-    double exposure_bias, device_orientation, flash_mode, torch_level;
+    double exposure_bias, device_orientation, flash_mode, torch_mode, torch_level;
     double max_integration_time, ae_max_gain, ae_min_gain, memory_pool_id;
     double ae_metering_mode, max_frame_coalescing, ae_stability;
     bool multiple_output_enabled, high_current_torch, face_detection;
@@ -705,6 +706,7 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"ExposureBias")) value=number(s->exposure_bias);
         else if (key_is(key,"DeviceOrientation")) value=number(s->device_orientation);
         else if (key_is(key,"FlashMode")) value=number(s->flash_mode);
+        else if (key_is(key,"TorchMode")) value=number(s->torch_mode);
         else if (key_is(key,"TorchLevel")) value=number(s->torch_level);
         else if (key_is(key,"MaxIntegrationTime")) value=number(s->max_integration_time);
         else if (key_is(key,"AEMaxGain")) value=number(s->ae_max_gain);
@@ -764,7 +766,17 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             if (value && CFGetTypeID(value)!=CFDictionaryGetTypeID()) result=Invalid;
             else if (!s->running || !s->output[2].running) result=Unavailable;
             else if (s->stills) result=-12781;
-            else { s->stills=1;result=0; }
+            else {
+                s->stills=1;result=0;
+                if (s->sensor_id!=1u && s->flash_mode==1.0) {
+                    const float restore_lvl=(s->torch_mode==1.0 && s->torch_level>0.0) ? (float)s->torch_level : 0.0f;
+                    (void)nezha_camera_device_backend_set_torch(0.85f);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350LL*1000000LL),
+                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                            (void)nezha_camera_device_backend_set_torch(restore_lvl);
+                        });
+                }
+            }
             static unsigned requests;
             if (__atomic_fetch_add(&requests,1u,__ATOMIC_RELAXED)<16)
                 fprintf(stderr,"nezha-camera: still request payload=%s status=%d sequence=%llu generation=%u pending=%u\n",
@@ -876,7 +888,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             return;
         }
         if (key_is(key,"ExposureBias") || key_is(key,"DeviceOrientation") || key_is(key,"FlashMode") ||
-            key_is(key,"TorchLevel") || key_is(key,"MaxIntegrationTime") || key_is(key,"AEMaxGain") ||
+            key_is(key,"TorchMode") || key_is(key,"TorchLevel") || key_is(key,"MaxIntegrationTime") || key_is(key,"AEMaxGain") ||
             key_is(key,"AEMinGain") || key_is(key,"MemoryPoolID") || key_is(key,"AEStability") ||
             key_is(key,"MaxFrameCoalescingDuration")) {
             double n;
@@ -886,13 +898,15 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             else if (key_is(key,"DeviceOrientation")) s->device_orientation=n;
             else if (key_is(key,"FlashMode")) {
                 s->flash_mode=n;
-                if (s->sensor_id==0u) {
-                    if (n==1.0) (void)nezha_camera_device_backend_set_torch(0.5f);
-                    else if (n==0.0 && s->torch_level<=0.0) (void)nezha_camera_device_backend_set_torch(0.0f);
+            } else if (key_is(key,"TorchMode")) {
+                s->torch_mode=n;
+                if (s->sensor_id!=1u) {
+                    if (n==1.0) (void)nezha_camera_device_backend_set_torch(s->torch_level>0.0 ? (float)s->torch_level : 0.6f);
+                    else if (n==0.0) (void)nezha_camera_device_backend_set_torch(0.0f);
                 }
             } else if (key_is(key,"TorchLevel")) {
                 s->torch_level=n;
-                if (s->sensor_id==0u) (void)nezha_camera_device_backend_set_torch((float)n);
+                if (s->sensor_id!=1u) (void)nezha_camera_device_backend_set_torch((float)n);
             }
             else if (key_is(key,"MaxIntegrationTime")) s->max_integration_time=n;
             else if (key_is(key,"AEMaxGain")) s->ae_max_gain=n;
@@ -1075,7 +1089,7 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"AFWindowParams","Collection","ReadWrite"},{"AutoFocusMode","Number","ReadWrite"},
         {"MultipleOutputSupportEnabled","Boolean","ReadWrite"},
         {"ExposureBias","Number","ReadWrite"},{"DeviceOrientation","Number","ReadWrite"},
-        {"FlashMode","Number","ReadWrite"},{"TorchLevel","Number","ReadWrite"},
+        {"FlashMode","Number","ReadWrite"},{"TorchMode","Number","ReadWrite"},{"TorchLevel","Number","ReadWrite"},
         {"HighCurrentTorchEnabled","Boolean","ReadWrite"},
         {"LockAENow","Boolean","WriteOnly"},{"UnlockAENow","Boolean","WriteOnly"},
         {"LockAWBNow","Boolean","WriteOnly"},{"UnlockAWBNow","Boolean","WriteOnly"},
@@ -1118,7 +1132,16 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         struct Stream *s=stream_of(created[si]);
         s->sensor_id=si;
         s->self_obj=created[si];
-        s->backend=*backend;s->formats=CFRetain(formats);
+        s->backend=*backend;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (si==0u) s->formats=CFRetain(formats);
+        else if (si==1u) s->formats=nezha_camera_formats_for_size(4096u,3072u,78.0);
+        else if (si==2u) s->formats=nezha_camera_formats_for_size(4096u,3072u,115.0);
+        else s->formats=nezha_camera_formats_for_size(4080u,3072u,28.5);
+        if (!s->formats) s->formats=CFRetain(formats);
+#else
+        s->formats=CFRetain(formats);
+#endif
         s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
         s->multiple_output_enabled=true;
         s->max_integration_time=66666.0;s->ae_max_gain=64.0;s->ae_min_gain=1.0;

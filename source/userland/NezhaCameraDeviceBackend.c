@@ -139,16 +139,25 @@ static void frame_ready(void *context)
         }
         if (rf.slot_index>=NEZHA_CAMERA_RING_SLOTS) { failure_step="ring-slot"; goto failed; }
         header=rf.header;
-        raw_ptr=(const uint8_t *)(uintptr_t)reader.ring_map.slot_addr[rf.slot_index];
+        const uint8_t *slot_ptr=(const uint8_t *)(uintptr_t)reader.ring_map.slot_addr[rf.slot_index];
         raw_bytes=(size_t)header.stride*(size_t)header.height;
-        if (!raw_ptr || raw_bytes==0 || raw_bytes>reader.ring_map.slot_bytes) {
+        if (!slot_ptr || raw_bytes==0 || raw_bytes>reader.ring_map.slot_bytes || raw_bytes>MaxRawBytes) {
             uint32_t s=rf.slot_index;
             (void)ioctl(reader.fd,NEZHA_CAMERA_RING_RELEASE_IOCTL,&s);
             failure_step="ring-geom";
             goto failed;
         }
+        /* Copy sequentially (~1.5ms) from uncached WC DMA ring into L1/L2-cached RAM
+         * and immediately release the DMA slot so capture never stalls and ISP/AF/AE
+         * runs at full cached 30 FPS instead of 4-6 FPS on WC memory. */
+        memcpy(reader.frame+sizeof(header),slot_ptr,raw_bytes);
+        {
+            uint32_t s=rf.slot_index;
+            (void)ioctl(reader.fd,NEZHA_CAMERA_RING_RELEASE_IOCTL,&s);
+        }
         reader.active_slot=rf.slot_index;
-        release_ctx=(void *)(uintptr_t)(rf.slot_index+1u);
+        raw_ptr=reader.frame+sizeof(header);
+        release_ctx=NULL;
         bytes=(ssize_t)(sizeof(header)+raw_bytes);
     } else {
         bytes=read(reader.fd,reader.frame,FrameBytes);

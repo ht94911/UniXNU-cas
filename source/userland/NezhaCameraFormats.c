@@ -3,9 +3,10 @@
 #include <CoreMedia/CoreMedia.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 
 /* FormatDescription and scaler keys follow HakiOS f128f1d camera_device.c.
- * Actual dimensions/rate/CFA/binning are nezha's stock OVX mode1. The
+ * Actual dimensions/rate/CFA/binning are nezha's stock sensor modes. The
  * 24A446 source parser's crop keys were checked in the selected cache. */
 static bool put_number(CFMutableDictionaryRef d, CFStringRef key, double value)
 {
@@ -22,7 +23,7 @@ static CFMutableDictionaryRef dictionary(void)
         &kCFTypeDictionaryValueCallBacks);
 }
 
-static CFDictionaryRef output_format(void)
+static CFDictionaryRef output_format(uint32_t width, uint32_t height)
 {
     CFMutableDictionaryRef d=dictionary();
     if (!d) return NULL;
@@ -39,8 +40,8 @@ static CFDictionaryRef output_format(void)
     if (!formats) { CFRelease(d);return NULL; }
     CFDictionarySetValue(d,CFSTR("SupportedPixelFormats"),formats);
     CFRelease(formats);
-    if (!put_number(d,CFSTR("NativeWidth"),4096) ||
-        !put_number(d,CFSTR("NativeHeight"),3072) ||
+    if (!put_number(d,CFSTR("NativeWidth"),(double)width) ||
+        !put_number(d,CFSTR("NativeHeight"),(double)height) ||
         !put_number(d,CFSTR("MaxDownscaleFactor"),32) ||
         !put_number(d,CFSTR("MaxScaleFactor"),1) ||
         !put_number(d,CFSTR("MinScaleFactor"),1.0/32) ||
@@ -50,17 +51,24 @@ static CFDictionaryRef output_format(void)
     return d;
 }
 
-CFArrayRef nezha_camera_main_formats(void)
+CFArrayRef nezha_camera_formats_for_size(uint32_t width, uint32_t height, double fov)
 {
     CFMutableDictionaryRef d=dictionary(),outputs=dictionary();
     CMVideoFormatDescriptionRef description=NULL;
-    CFDictionaryRef output=output_format();
+    CFDictionaryRef output=output_format(width,height);
     CFArrayRef result=NULL;
     if (!d || !outputs || !output ||
-        CMVideoFormatDescriptionCreate(NULL,0x34323066,4096,3072,NULL,&description) || !description)
+        CMVideoFormatDescriptionCreate(NULL,0x34323066,(int32_t)width,(int32_t)height,NULL,&description) || !description)
         goto done;
     CFDictionarySetValue(d,CFSTR("FormatDescription"),description);
-    CFDictionarySetValue(d,CFSTR("Name"),CFSTR("nezha-main-4096x3072-30"));
+    {
+        char name_buf[64];
+        snprintf(name_buf,sizeof(name_buf),"nezha-sensor-%ux%u-30",width,height);
+        CFStringRef name=CFStringCreateWithCString(NULL,name_buf,kCFStringEncodingUTF8);
+        if (!name) goto done;
+        CFDictionarySetValue(d,CFSTR("Name"),name);
+        CFRelease(name);
+    }
     CFDictionarySetValue(d,CFSTR("VideoIsBinned"),kCFBooleanTrue);
     static const char *const dimensions[]={"SensorWidth","SensorHeight","VideoMaxWidth","VideoMaxHeight",
         "SensorCropWidth","SensorCropHeight","PreGDCSensorCropWidth","PreGDCSensorCropHeight",
@@ -69,7 +77,7 @@ CFArrayRef nezha_camera_main_formats(void)
     for (unsigned i=0;i<sizeof(dimensions)/sizeof(dimensions[0]);++i) {
         CFStringRef key=CFStringCreateWithCString(NULL,dimensions[i],kCFStringEncodingUTF8);
         if (!key) goto done;
-        const bool ok=put_number(d,key,(i&1) ? 3072:4096);
+        const bool ok=put_number(d,key,(i&1) ? (double)height:(double)width);
         CFRelease(key);
         if (!ok) goto done;
     }
@@ -82,7 +90,7 @@ CFArrayRef nezha_camera_main_formats(void)
         !put_number(d,CFSTR("VideoRawBitDepth"),10) ||
         !put_number(d,CFSTR("VideoBinningFactorHorizontal"),2) ||
         !put_number(d,CFSTR("VideoBinningFactorVertical"),2) ||
-        !put_number(d,CFSTR("VideoFieldOfView"),72.8)) goto done;
+        !put_number(d,CFSTR("VideoFieldOfView"),fov)) goto done;
     CFDictionarySetValue(d,CFSTR("Experimental"),kCFBooleanFalse);
     CFDictionarySetValue(outputs,CFSTR("PrimaryScaler"),output);
     CFDictionarySetValue(outputs,CFSTR("SecondaryScaler"),output);
@@ -95,4 +103,9 @@ done:
     if (outputs) CFRelease(outputs);
     if (d) CFRelease(d);
     return result;
+}
+
+CFArrayRef nezha_camera_main_formats(void)
+{
+    return nezha_camera_formats_for_size(4096u,3072u,72.8);
 }
