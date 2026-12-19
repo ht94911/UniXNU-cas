@@ -279,17 +279,41 @@ static void cal_fit(double t)
 }
 
 /* a raw sample (uT): kept by direction, refitted; true when *m (out) is the field by our calibration, *q its quality */
+static double cal_min[3], cal_max[3];
+static bool cal_bbox_init = false;
+
 static bool cal_sample(const double raw[3], const double hub_m[3], int hub_status, double t, double m[3], int *q)
 {
 	if (raw[0] == cal_last_raw[0] && raw[1] == cal_last_raw[1] && raw[2] == cal_last_raw[2]) goto out;
 	memcpy(cal_last_raw, raw, sizeof(cal_last_raw));
+	if (!cal_bbox_init) {
+		for (int k = 0; k < 3; k++) { cal_min[k] = raw[k]; cal_max[k] = raw[k]; }
+		cal_bbox_init = true;
+	} else {
+		for (int k = 0; k < 3; k++) {
+			if (raw[k] < cal_min[k]) cal_min[k] = raw[k];
+			if (raw[k] > cal_max[k]) cal_max[k] = raw[k];
+		}
+	}
 	double c[3];
-	if (cal_q >= 1) memcpy(c, cal_b, sizeof(c));
-	else if (hub_status >= 1) for (int k = 0; k < 3; k++) c[k] = raw[k] - hub_m[k];   /* the hub's centre, for the bins */
-	else goto out;
+	if (cal_q >= 1) {
+		memcpy(c, cal_b, sizeof(c));
+	} else if (hub_status >= 1 && fabs(raw[0] - hub_m[0]) + fabs(raw[1] - hub_m[1]) + fabs(raw[2] - hub_m[2]) > 5.0) {
+		for (int k = 0; k < 3; k++) c[k] = raw[k] - hub_m[k];
+	} else {
+		/* Bootstrap centre from running bounding box (min+max)/2 so 26-bin sphere fit
+		 * works even without SEE mag_cal and handles large hard-iron bias (-300 uT). */
+		double span = 0.0;
+		for (int k = 0; k < 3; k++) {
+			c[k] = 0.5 * (cal_min[k] + cal_max[k]);
+			double s = cal_max[k] - cal_min[k];
+			if (s > span) span = s;
+		}
+		if (span < 12.0) goto out;
+	}
 	double d[3] = { raw[0] - c[0], raw[1] - c[1], raw[2] - c[2] };
 	double dn = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-	if (dn > 10 && dn < 150) {
+	if (dn > 6 && dn < 150) {
 		int best = 0;
 		double bd = -2;
 		for (int i = 0; i < CAL_BINS; i++) {
@@ -312,10 +336,20 @@ static bool cal_sample(const double raw[3], const double hub_m[3], int hub_statu
 		}
 	}
 out:
-	if (cal_q < 1) return false;
-	for (int k = 0; k < 3; k++) m[k] = raw[k] - cal_b[k];
-	*q = cal_q;
-	return true;
+	if (cal_q >= 1) {
+		for (int k = 0; k < 3; k++) m[k] = raw[k] - cal_b[k];
+		*q = cal_q;
+		return true;
+	}
+	if (cal_bbox_init) {
+		double span_xy = fmax(cal_max[0] - cal_min[0], cal_max[1] - cal_min[1]);
+		if (span_xy >= 25.0) {
+			for (int k = 0; k < 3; k++) m[k] = raw[k] - 0.5 * (cal_min[k] + cal_max[k]);
+			*q = 1;
+			return true;
+		}
+	}
+	return false;
 }
 
 static double wrap180(double d)
@@ -341,7 +375,7 @@ static void update_heading(state_t *s, double dt, int ms)
 	bool have_raw = raw >= 0 && mn > 5;
 	if (fused_h < 0) {
 		if (trust) fused_h = raw;
-		else if (have_raw) fused_h = raw; /* immediate start while hard-iron sphere fit converges */
+		else if (have_raw && s->has_w) fused_h = 0.0; /* gyro-tracked until sphere calibration converges */
 	} else {
 		if (s->has_w && dt > 0 && gn > 1e-3) {
 			/* the turn about "up" (= -gravity), right-handed: counter-clockwise seen from above lowers the heading */
@@ -944,6 +978,7 @@ static void hook_absolute_altitude(Class c)
 			}
 			if (box->have_offset && isfinite(baro)) alt = baro + box->offset;
 			else if (fix) alt = gps;
+			else if (isfinite(baro)) alt = baro; /* bosch_bmp5 barometric elevation without GPS */
 			else return;
 			if (!box->told) { box->told = true; say("CMAltimeter: absolute altitude given (%s)", isfinite(baro) ? "GPS + barometer" : "GPS"); }
 			HKAbsAltData *d = [HKAbsAltData alloc];

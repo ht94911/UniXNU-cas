@@ -134,7 +134,17 @@ static void frame_ready(void *context)
         rf.timeout_ms=50; /* wait up to 50ms so kernel ring offer() sees waiter_active=1 */
         if (ioctl(reader.fd,NEZHA_CAMERA_RING_ACQUIRE_IOCTL,&rf)!=0) {
             read_error=errno;
-            if (read_error==EAGAIN || read_error==EWOULDBLOCK) { released(NULL); return; }
+            if (read_error==EAGAIN || read_error==EWOULDBLOCK) {
+                if ((reader.selected_sensor==2u || reader.selected_sensor==3u) &&
+                    reader.last_sequence==0 && ++reader.aux_empty_ticks>=80u) {
+                    fprintf(stderr,"nezha-camera: aux sensor %u ring timed out (0 frames) — falling back to Wide (0)\n",
+                        reader.selected_sensor);
+                    reader.selected_sensor=0u;
+                    reader.aux_empty_ticks=0u;
+                    goto failed;
+                }
+                released(NULL); return;
+            }
             failure_step="ring-acquire";
             goto failed;
         }

@@ -303,12 +303,123 @@ take_controller(int tries)
 	fl_say("built in (libhakios-sb): Control Center's and the lock screen's flashlight through AVFlashlight");
 }
 
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <sys/stat.h>
+
+#define NEZHA_MG_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+
+static void
+patch_mg_camera_flash_cache(void)
+{
+	struct stat st;
+	for (int t = 0; t < 20; t++) {
+		if (stat(NEZHA_MG_CACHE, &st) == 0 && st.st_size > 0) break;
+		sleep(1);
+	}
+	FILE *f = fopen(NEZHA_MG_CACHE, "rb");
+	if (!f) { fl_say("mg_patch: cannot open MobileGestalt cache"); return; }
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (sz <= 0 || sz > 4 * 1024 * 1024) { fclose(f); return; }
+	void *buf = malloc((size_t)sz);
+	if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return; }
+	fclose(f);
+
+	CFDataRef data = CFDataCreate(NULL, (const UInt8 *)buf, sz);
+	free(buf);
+	if (!data) return;
+	CFMutableDictionaryRef root = (CFMutableDictionaryRef)CFPropertyListCreateWithData(
+	    NULL, data, kCFPropertyListMutableContainersAndLeaves, NULL, NULL);
+	CFRelease(data);
+	if (!root || CFGetTypeID(root) != CFDictionaryGetTypeID()) {
+		if (root) CFRelease(root);
+		return;
+	}
+	CFMutableDictionaryRef extra = (CFMutableDictionaryRef)CFDictionaryGetValue(root, CFSTR("CacheExtra"));
+	if (!extra || CFGetTypeID(extra) != CFDictionaryGetTypeID()) {
+		extra = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFDictionarySetValue(root, CFSTR("CacheExtra"), extra);
+		CFRelease(extra);
+		extra = (CFMutableDictionaryRef)CFDictionaryGetValue(root, CFSTR("CacheExtra"));
+	}
+	static const char *const keys[] = {
+		"jdLgKT+0BZmGrzd9J0cuPA", /* camera-flash */
+		"fUYSJmSZeU7UMGndrs71RA", /* RearFacingCameraFlash */
+		"y5WU3Pz7t1j730daBHqegg", /* FlashlightCapability */
+	};
+	bool changed = false;
+	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+		CFTypeRef cur = CFDictionaryGetValue(extra, k);
+		if (cur != kCFBooleanTrue) {
+			CFDictionarySetValue(extra, k, kCFBooleanTrue);
+			changed = true;
+		}
+		CFRelease(k);
+	}
+	if (!changed) {
+		fl_say("mg_patch: CacheExtra camera-flash already enabled");
+		CFRelease(root);
+		return;
+	}
+	CFDataRef out = CFPropertyListCreateData(NULL, root, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+	CFRelease(root);
+	if (!out) return;
+	char tmp[sizeof(NEZHA_MG_CACHE) + 16];
+	snprintf(tmp, sizeof(tmp), "%s.nezha", NEZHA_MG_CACHE);
+	FILE *wf = fopen(tmp, "wb");
+	if (wf) {
+		fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), wf);
+		fclose(wf);
+		chown(tmp, st.st_uid, st.st_gid);
+		chmod(tmp, st.st_mode & 0777);
+		if (rename(tmp, NEZHA_MG_CACHE) == 0) {
+			fl_say("mg_patch: enabled camera-flash + RearFacingCameraFlash in MobileGestalt CacheExtra!");
+		} else {
+			unlink(tmp);
+		}
+	}
+	CFRelease(out);
+}
+
+static void
+ensure_cc_flashlight_module(void)
+{
+	Class cls = objc_getClass("CCSModuleSettingsProvider");
+	id provider = cls ? MSG(id, Class, SEL)(cls, sel_registerName("sharedProvider")) : nil;
+	if (!provider) return;
+	id list = MSG(id, id, SEL)(provider, sel_registerName("orderedUserEnabledModuleIdentifiers"));
+	id fl_id = (id)CFSTR("com.apple.control-center.FlashlightModule");
+	if (list && !MSG(BOOL, id, SEL, id)(list, sel_registerName("containsObject:"), fl_id)) {
+		id changed = MSG(id, id, SEL)(list, sel_registerName("mutableCopy"));
+		MSG(void, id, SEL, id, unsigned long)(changed, sel_registerName("insertObject:atIndex:"), fl_id, 0);
+		MSG(void, id, SEL, id)(provider, sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:"), changed);
+		MSG(void, id, SEL)(changed, sel_registerName("release"));
+		fl_say("added FlashlightModule to Control Center orderedUserEnabledModuleIdentifiers");
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_sb_flashlight_init(void)
 {
-	if (strcmp(getprogname(), "SpringBoard") != 0 || !torch_on_this_boot()) {
+	if (!torch_on_this_boot()) {
 		return;
 	}
+	const char *prog = getprogname();
+	if (prog && strcmp(prog, "MobileGestaltHelper") == 0) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			patch_mg_camera_flash_cache();
+		});
+		return;
+	}
+	if (!prog || strcmp(prog, "SpringBoard") != 0) {
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		ensure_cc_flashlight_module();
+	});
 	take_controller(0);
 }
