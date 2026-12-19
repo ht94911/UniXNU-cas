@@ -809,8 +809,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             aux_step = 8;
             aux_ok = (result->status == NezhaFramesOk);
         } while (false);
-        printf("NEZHA CAMERA AUX: %s csiphy=%u step=%u ok=%u status=%u frames=%u
-",
+        printf("NEZHA CAMERA AUX: %s csiphy=%u step=%u ok=%u status=%u frames=%u\n",
             desc->name, desc->csiphy_index, aux_step, (unsigned)aux_ok,
             result->status, state.capture.completed_frames);
 
