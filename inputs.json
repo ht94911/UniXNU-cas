@@ -1121,7 +1121,7 @@
     "source/device/package/camera/NezhaCameraMainPins.h": "bb88d9555c96c5a70a003a956ed660d14329e781ae023ef02e265f402e6d4a4a",
     "source/device/package/camera/NezhaCameraNativeCapture.cpp": "35f17396b06dd3caf9a1450fe652d4a785db1d9faae391aa141cd1ff0c48a20d",
     "source/device/package/camera/NezhaCameraNativeCapture.h": "7bf3dff7a5e58295ddb146ced313ef00bfab1f07c49e551f670c34f0410bfe2a",
-    "source/device/package/camera/NezhaCameraNativeDevice.c": "a677f098477b6316074ef8004972d1211224600863be713d31f1cea25e6afeff",
+    "source/device/package/camera/NezhaCameraNativeDevice.c": "08d170e72ffc6e11febcdb89fd8ad49bcc6b93ae413939703117e3a055647920",
     "source/device/package/camera/NezhaCameraNativeDevice.h": "a99bad6aecc579433ac7e01bcca45b021ea3a488698907bb2caae8081abd85b4",
     "source/device/package/camera/NezhaCameraNativeGcc.cpp": "b247ae6e76717ec76ab3be5dc93f4946ac14988e7227ecdb917312e95f731cfb",
     "source/device/package/camera/NezhaCameraNativeGcc.h": "2e2838a7eb929e3c970da7dfb4e038635c5da7700860ed41466b07e47a624208",

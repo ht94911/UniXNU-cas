@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraNativeDevice.h"
+#include "NezhaCameraSensorDesc.h"
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraNativeMemory.h"
 #include "NezhaCameraControl.h"
