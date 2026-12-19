@@ -551,6 +551,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             const NezhaCameraRegisterIo *cci;
         } bus_ctx{desc, &gpio_i2c, &state.reg[Cci]};
 
+        auto cci_recover_if_needed = [](const NezhaCameraRegisterIo *cci, unsigned master,
+                                        enum NezhaCameraCciStatus st, const NezhaCameraCciObservation &obs) -> bool {
+            if (st == NezhaCciOk) return true;
+            if (obs.needs_recovery || st == NezhaCciNack || st == NezhaCciBusy || st == NezhaCciTimeout || st == NezhaCciIoError) {
+                NezhaCameraCciObservation rec{};
+                (void)nezha_camera_cci_recover_master(cci, master, 37500000u, &rec);
+            }
+            return false;
+        };
         auto aux_write = [](void *c, uint8_t slave7, uint16_t reg, uint16_t val, uint8_t val_bytes) -> bool {
             auto *ctx = static_cast<AuxBusCtx *>(c);
             if (ctx->desc->bus_type == NezhaBusQup2Gpio) {
@@ -560,10 +569,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             }
             const unsigned master = (ctx->desc->bus_type == NezhaBusCci0Master0) ? 0u : 1u;
             NezhaCameraCciObservation obs{};
-            if (val_bytes == 2u) {
-                return nezha_camera_cci_write_word(ctx->cci, master, slave7, reg, val, &obs) == NezhaCciOk;
+            const auto st = (val_bytes == 2u)
+                ? nezha_camera_cci_write_word(ctx->cci, master, slave7, reg, val, &obs)
+                : nezha_camera_cci_write_byte(ctx->cci, master, slave7, reg, (uint8_t)val, &obs);
+            if (st != NezhaCciOk) {
+                NezhaCameraCciObservation rec{};
+                (void)nezha_camera_cci_recover_master(ctx->cci, master, 37500000u, &rec);
+                return false;
             }
-            return nezha_camera_cci_write_byte(ctx->cci, master, slave7, reg, (uint8_t)val, &obs) == NezhaCciOk;
+            return true;
         };
         auto aux_read = [](void *c, uint8_t slave7, uint16_t reg, uint16_t *val, uint8_t val_bytes) -> bool {
             auto *ctx = static_cast<AuxBusCtx *>(c);
@@ -577,9 +591,17 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             const unsigned master = (ctx->desc->bus_type == NezhaBusCci0Master0) ? 0u : 1u;
             NezhaCameraCciObservation obs{};
             uint8_t b0 = 0, b1 = 0;
-            if (nezha_camera_cci_read_byte(ctx->cci, master, slave7, reg, &b0, &obs) != NezhaCciOk) return false;
+            if (nezha_camera_cci_read_byte(ctx->cci, master, slave7, reg, &b0, &obs) != NezhaCciOk) {
+                NezhaCameraCciObservation rec{};
+                (void)nezha_camera_cci_recover_master(ctx->cci, master, 37500000u, &rec);
+                return false;
+            }
             if (val_bytes == 1u) { *val = b0; return true; }
-            if (nezha_camera_cci_read_byte(ctx->cci, master, slave7, (uint16_t)(reg + 1u), &b1, &obs) != NezhaCciOk) return false;
+            if (nezha_camera_cci_read_byte(ctx->cci, master, slave7, (uint16_t)(reg + 1u), &b1, &obs) != NezhaCciOk) {
+                NezhaCameraCciObservation rec{};
+                (void)nezha_camera_cci_recover_master(ctx->cci, master, 37500000u, &rec);
+                return false;
+            }
             *val = (uint16_t)(((uint16_t)b0 << 8) | b1);
             return true;
         };
@@ -588,17 +610,28 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         auto sem_write = [](void *c, uint8_t slave7, uint16_t reg, const uint8_t *data, size_t len) -> bool {
             auto *ctx = static_cast<AuxBusCtx *>(c);
             NezhaCameraCciObservation obs{};
-            return nezha_camera_cci_write_burst(ctx->cci, 0u, slave7, reg, data, len,
-                NezhaCameraCciCanoeQueue0Words, &obs) == NezhaCciOk;
+            const auto st = nezha_camera_cci_write_burst(ctx->cci, 0u, slave7, reg, data, len,
+                NezhaCameraCciCanoeQueue0Words, &obs);
+            if (st != NezhaCciOk) {
+                NezhaCameraCciObservation rec{};
+                (void)nezha_camera_cci_recover_master(ctx->cci, 0u, 37500000u, &rec);
+                return false;
+            }
+            return true;
         };
         auto sem_read = [](void *c, uint8_t slave7, uint16_t reg, uint8_t *data, size_t len) -> bool {
             auto *ctx = static_cast<AuxBusCtx *>(c);
             for (size_t i = 0; i < len; ++i) {
                 NezhaCameraCciObservation obs{};
-                if (nezha_camera_cci_read_byte(ctx->cci, 0u, slave7, (uint16_t)(reg + i), &data[i], &obs) != NezhaCciOk) return false;
+                if (nezha_camera_cci_read_byte(ctx->cci, 0u, slave7, (uint16_t)(reg + i), &data[i], &obs) != NezhaCciOk) {
+                    NezhaCameraCciObservation rec{};
+                    (void)nezha_camera_cci_recover_master(ctx->cci, 0u, 37500000u, &rec);
+                    return false;
+                }
             }
             return true;
         };
+        (void)cci_recover_if_needed;
         const NezhaSem1218sBusIo sem_bus{&bus_ctx, sem_write, sem_read, wait};
 
         do {
@@ -807,9 +840,18 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             }
             if (!writes_ok) break;
 
-            /* Initialize SEM1218S continuous optical zoom + AF on Telephoto. */
+            /* Initialize SEM1218S continuous optical zoom + AF on Telephoto.
+             * Always recover CCI0 Master 0 cleanly if SEM1218S probe NACKs so
+             * subsequent sensor AE and stream-on writes never hit NezhaCciBusy. */
+            aux_step = 11;
             if (desc->actuator_type == NezhaActuatorSem1218s) {
                 sem_active = nezha_sem1218s_init(&sem_bus, desc->actuator_slave7, &sem_state);
+                printf("NEZHA CAMERA AUX: %s sem1218s ok=%u slave=%#x\n",
+                    desc->name, (unsigned)sem_active, (unsigned)sem_state.slave7);
+                if (!sem_active) {
+                    NezhaCameraCciObservation rec{};
+                    (void)nezha_camera_cci_recover_master(&state.reg[Cci], 0u, 37500000u, &rec);
+                }
                 if (sem_active && request->controls && request->controls->zoom_state) {
                     request->controls->zoom_state(request->controls->context, true, sem_state.current_ratio_q16);
                 }
@@ -820,12 +862,15 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             }
 
             /* Prepare shared 3x15 MiB DMA pool, SMMU, IRQ, CSID0/RDI0 for sp.width x sp.height. */
+            aux_step = 12;
             uint32_t csid_reset = 0;
             if (!nezha_camera1080_prepare_csid(&state.reg[Csid], &csid_reset)) break;
+            aux_step = 13;
             if (!nezha_camera_native_irq_open(&state.irq, &state.reg[Csid], &state.reg[Vfe], &result->irq_setup)) break;
             unsigned aux_phys_bits = 0;
             if (nezha_camera_native_smmu_prepare(&state.smmu, request->slot, request->bank,
                     request->asid, &aux_phys_bits) != ArmSmmu4KSuccess) break;
+            aux_step = 14;
             if (!nezha_camera_native_memory_prepare(&state.memory, aux_phys_bits, sp.width, sp.height) ||
                 !nezha_camera_native_memory_hold(state.memory)) break;
             if (nezha_camera_native_smmu_bind(state.smmu, state.memory) != ArmSmmu4KSuccess) break;
@@ -836,6 +881,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             if (!acquire_vfe_bus(state)) break;
             state.dma_touched = true;
 
+            aux_step = 15;
             const auto *plan = nezha_camera_native_memory_plan(state.memory);
             if (!plan || plan->frame_count < 2u ||
                 !nezha_camera_rdi1080_pool_layout(sp.width, sp.height, plan->frames, plan->frame_count,
@@ -847,6 +893,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             nezha_camera_native_smmu_capture_leave(state.smmu);
             if (dma_st != ArmSmmu4KSuccess) break;
 
+            aux_step = 16;
             const bool is_cphy = (desc->phy_type == NezhaPhyCphy3Trio);
             NezhaCamera1080Input aux_input{};
             aux_input.source = is_cphy ? NezhaCamera1080Cphy : NezhaCamera1080Dphy;
@@ -869,6 +916,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             /* Apply sane indoor initial exposure & gain BEFORE stream-on so S5KJN5 /
              * S5KHPE / OV50M never start pitch-black, and publish readback so userland
              * AE runs continuously at 30 FPS on every auxiliary sensor. */
+            aux_step = 17;
             const uint32_t init_fll = desc->frame_lines_min ? desc->frame_lines_min : 3488u;
             const uint32_t init_exp = (init_fll > 1600u) ? 1500u : (init_fll / 2u);
             const uint32_t init_gain = 1024u; /* 4.0x analog gain (Q8) */
@@ -884,6 +932,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             }
             if (!nezha_camera_sensor_set_stream(desc, &sensor_bus, true)) break;
             sensor_streaming = true;
+            aux_step = 18;
 
             const NezhaCameraFrameMemoryIo memory_io{&state, frame_acquire, frame_return, frame_fault, frame_next};
             const NezhaCameraFrameConsumer client{const_cast<NezhaCameraNativeCaptureRequest *>(request),

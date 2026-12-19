@@ -137,7 +137,10 @@ static bool optional_cal_absent(const QsscClient *c,unsigned k){
     }
     if(k==QsscMag){
         const QsscStream *cal=&c->stream[QsscMagCal];
-        return c->ops.optional_mag_cal&&cal->lookup_sent&&(cal->error||(cal->lookup_result_received&&!cal->present));
+        /* When optional_mag_cal is enabled, never block QsscMag on QsscMagCal:
+         * SM8850 SEE Calibrated Mag requires accel/gyro/mag streaming first,
+         * otherwise it returns SNS_STD_ERROR_NOT_AVAILABLE (6). */
+        return c->ops.optional_mag_cal&&(cal->error||!cal->enabled||(cal->lookup_result_received&&!cal->present));
     }
     return false;
 }
@@ -166,6 +169,12 @@ static int choose(QsscClient *c){
             if(c->stream[cal].error){
                 if(state(c,k,false,c->stream[cal].error))return fail(c,QsscConsumer);continue;}
             if(!c->stream[cal].enabled)continue;}
+        if(k==QsscMagCal&&c->ops.optional_mag_cal&&!s->enabled){
+            if((wanted(c,QsscAccel)&&!c->stream[QsscAccel].enabled)||
+               (wanted(c,QsscGyro)&&!c->stream[QsscGyro].enabled)||
+               (wanted(c,QsscMag)&&!c->stream[QsscMag].enabled))
+                continue;
+        }
         if(!s->enabled||s->interval_us!=s->configured_interval||s->batch_us!=s->configured_batch||s->wakeup!=s->configured_wakeup)
             return prepare(c,k,(is_cal(k)||k==QsscProximityKind)?QsscOnChangeRequest:QsscStreamRequest);
         if(s->flush_pending&&!s->flush_serial)return fail(c,QsscArgument);

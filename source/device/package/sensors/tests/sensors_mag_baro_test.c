@@ -281,12 +281,7 @@ int main(void)
     il = build_qmi_indication(0x12345678ULL, mag_cal_uid, QsscAttrEvent, rcpt, ev, el, ind);
     assert(qssc_client_receive(&c, 5, 10, ind, il, now, rcpt) == QsscOkay);
 
-    // 3) mag_cal enable
-    assert(qssc_client_poll(&c, now) == QsscOkay);
-    assert(c.tx_kind == QsscMagCal && c.tx_id == QsscOnChangeRequest);
-    ack_pending(&c, &h, &now, &rcpt);
-
-    // 4) mag lookup, attr, enable
+    // 3) mag lookup, attr, enable (optional mag_cal defers OnChangeRequest until mag is streaming!)
     assert(qssc_client_poll(&c, now) == QsscOkay);
     assert(c.tx_kind == QsscMag && c.tx_id == QsscLookupRequest);
     ack_pending(&c, &h, &now, &rcpt);
@@ -309,6 +304,11 @@ int main(void)
 
     assert(qssc_client_poll(&c, now) == QsscOkay);
     assert(c.tx_kind == QsscMag && c.tx_id == QsscStreamRequest);
+    ack_pending(&c, &h, &now, &rcpt);
+
+    // 4) Now that mag is enabled, optional mag_cal subscribes cleanly
+    assert(qssc_client_poll(&c, now) == QsscOkay);
+    assert(c.tx_kind == QsscMagCal && c.tx_id == QsscOnChangeRequest);
     ack_pending(&c, &h, &now, &rcpt);
 
     // 5) pressure lookup, attr (max rate 10Hz < 50Hz requested -> must clamp cleanly!), enable

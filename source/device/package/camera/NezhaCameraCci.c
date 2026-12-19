@@ -87,15 +87,24 @@ static enum NezhaCameraCciStatus run_queue(
     io->write(io->context, CciQueueStart, 1u << (2u * master + queue));
 
     for (unsigned ms = 0; ms <= CciTimeoutMs; ++ms) {
-        const uint32_t status = io->read(io->context, CciIrqStatus);
-        observation->irq = status;
-        if ((status & error) != 0) {
-            clear_status(io, status & handled);
-            return (status & nack) != 0 ? NezhaCciNack : NezhaCciIoError;
-        }
-        if ((status & (report | read_done)) == (report | read_done)) {
-            clear_status(io, status & handled);
-            return NezhaCciOk;
+#ifdef KERNEL
+        /* Fast-path MMIO poll: 400kHz I2C word writes finish in ~120us; spinning
+         * briefly before sleeping 1ms shrinks S5KHPE 17k-write init ~10x. */
+        const unsigned spins = (ms == 0u) ? 512u : 1u;
+#else
+        const unsigned spins = 1u;
+#endif
+        for (unsigned sp = 0; sp < spins; ++sp) {
+            const uint32_t status = io->read(io->context, CciIrqStatus);
+            observation->irq = status;
+            if ((status & error) != 0) {
+                clear_status(io, status & handled);
+                return (status & nack) != 0 ? NezhaCciNack : NezhaCciIoError;
+            }
+            if ((status & (report | read_done)) == (report | read_done)) {
+                clear_status(io, status & handled);
+                return NezhaCciOk;
+            }
         }
         if (ms != CciTimeoutMs) {
             io->wait_ms(io->context, 1);

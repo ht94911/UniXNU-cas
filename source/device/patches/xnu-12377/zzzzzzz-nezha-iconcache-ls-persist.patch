@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8563,6 +8563,185 @@
+@@ -8563,6 +8563,210 @@
  	vnode_put(vp);
  	return error;
  }
@@ -157,9 +157,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +{
 +	/* One-time PID-1 unlink of stale MobileGestalt cache before launchd starts
 +	 * MobileGestaltHelper so Apple regenerates a clean 0644 plist from our patched
-+	 * ADT (/product/camera/flash = 1 -> camera-flash = YES system-wide). */
-+	static const char marker[] = "/private/var/ngpu/mg-flash-clean-1";
-+	static const char cache_path[] =
++	 * ADT (/product/camera/flash = 1 -> camera-flash = YES system-wide).
++	 * Scan EVERY SystemGroup container (UUID dirs + literal fallback) because
++	 * iOS 27 stores mobilegestaltcache under a UUID directory on Data27. */
++	static const char marker[] = "/private/var/ngpu/mg-flash-clean-2";
++	static const char sg_root[] = "/private/var/containers/Shared/SystemGroup";
++	static const char lit_path[] =
 +	    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 +	vnode_t mvp = NULLVP;
 +	if (vnode_lookup(marker, 0, &mvp, ctx) == 0) {
@@ -167,14 +170,36 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		printf("NEZHA MG_CACHE: preserved (clean marker present)\n");
 +		return;
 +	}
-+	struct unlink_args req = { .path = scratch };
-+	int32_t res = 0;
-+	int uerr = copyout(cache_path, req.path, sizeof(cache_path));
-+	if (uerr == 0) {
-+		uerr = unlink(p, &req, &res);
++	char (*groups)[64] = kalloc_data(64 * 64, Z_WAITOK);
++	char *path = kalloc_data(512, Z_WAITOK);
++	unsigned scanned = 0, unlinked = 0;
++	if (groups && path) {
++		unsigned ngroups = 0;
++		if (native_ls_store_names(sg_root, "", groups, 64, &ngroups) == 0) {
++			scanned = ngroups;
++			for (unsigned g = 0; g < ngroups; ++g) {
++				snprintf(path, 512, "%s/%s/Library/Caches/com.apple.MobileGestalt.plist", sg_root, groups[g]);
++				struct unlink_args req = { .path = scratch };
++				int32_t res = 0;
++				if (!copyout(path, req.path, strlen(path) + 1) && !unlink(p, &req, &res)) {
++					unlinked++;
++					printf("NEZHA MG_CACHE: unlinked %s\n", path);
++				}
++			}
++		}
 +	}
++	if (unlinked == 0u) {
++		struct unlink_args req = { .path = scratch };
++		int32_t res = 0;
++		if (!copyout(lit_path, req.path, sizeof(lit_path)) && !unlink(p, &req, &res)) {
++			unlinked++;
++			printf("NEZHA MG_CACHE: unlinked literal %s\n", lit_path);
++		}
++	}
++	if (groups) kfree_data(groups, 64 * 64);
++	if (path) kfree_data(path, 512);
 +	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
-+	printf("NEZHA MG_CACHE: early unlink rc=%d\n", uerr);
++	printf("NEZHA MG_CACHE: scanned=%u unlinked=%u\n", scanned, unlinked);
 +}
 +static bool
 +nezha_ls_store_should_preserve(uint32_t force_drop, uint8_t prev_state, unsigned total_files, uint64_t max_bytes)
@@ -187,7 +212,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  native_ls_store_drop(proc_t p, user_addr_t scratch)
  {
-@@ -8581,15 +8760,53 @@
+@@ -8581,15 +8785,53 @@
  	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
  		                              "/private/var/containers/Data/System"};
  	static const char prefix[] = "com.apple.LaunchServices-";
@@ -241,7 +266,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
  		unsigned count = 0;
  		if (native_ls_store_names(parents[k], "", containers, 128, &count)) {
-@@ -8612,5 +8829,9 @@
+@@ -8612,5 +8854,9 @@
  			}
  		}
  	}
