@@ -107,6 +107,25 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_release_cci0(
 enum NezhaCameraCamccStatus nezha_camera_camcc_release(
     const struct NezhaCameraRegisterIo *io, struct NezhaCameraCamccLease *lease);
 
+
+struct NezhaCameraAuxCsiphyClocks {
+    uint32_t csiphy_index;
+    uint32_t phytimer_rcgr;
+    uint32_t phytimer_cbcr;
+    uint32_t csiphy_cbcr;
+    uint32_t root_before;
+    bool root_owned;
+    bool phytimer_owned;
+    bool csiphy_owned;
+    bool ready;
+};
+
+enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_aux_csiphy(
+    const struct NezhaCameraRegisterIo *io, uint32_t csiphy_index,
+    struct NezhaCameraAuxCsiphyClocks *aux);
+enum NezhaCameraCamccStatus nezha_camera_camcc_release_aux_csiphy(
+    const struct NezhaCameraRegisterIo *io, struct NezhaCameraAuxCsiphyClocks *aux);
+
 #ifdef __cplusplus
 }
 #endif

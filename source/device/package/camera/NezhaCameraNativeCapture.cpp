@@ -522,6 +522,9 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
 
         NezhaCameraVrmState aux_rails[6]{};
         unsigned rails_held = 0;
+        NezhaCameraAuxCsiphyClocks aux_phy_clk{};
+        bool aux_mx_arc = false;
+        unsigned aux_step = 0;
         NezhaCameraI2cGpio gpio_i2c{};
         NezhaSem1218sState sem_state{};
         bool sem_active = false;
@@ -591,8 +594,33 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     average, peak, average, peak, &state.bandwidth, &result->bandwidth_failure) ||
                 !nezha_camera_ife_bandwidth_checked(request->command_database, request->database_bytes,
                     0, 0, 0, 0, &state.clear, &result->bandwidth_failure)) break;
+            /* Pass NULL profile first so CSIPHY2/3/4 MMIO is NOT touched before its CAM_CC clock & MX rail are on! */
+            aux_step = 1;
+            if (desc->csiphy_index == 2u || desc->csiphy_index == 4u) {
+                if (!nezha_camera_rpmh_acquire_arc(state.rpmh, NezhaCameraArcMx, 64)) break;
+                aux_mx_arc = true;
+            }
+            aux_step = 2;
             if (!nezha_camera_capture_resources_start(&state.resources_io, &state.bandwidth,
-                    &sp.phy, &result->resources)) break;
+                    nullptr, &result->resources)) break;
+            /* Acquire PHY rails, CCI0 clock, and the exact CSIPHY2/3/4 CAM_CC timer+rx clocks BEFORE starting CSIPHY! */
+            aux_step = 3;
+            bool phy_rails_ok = true;
+            for (unsigned pr = 0; pr < 2u; ++pr) {
+                if (!nezha_camera_rpmh_acquire_phy(state.rpmh, (enum NezhaCameraPhyRail)pr)) {
+                    phy_rails_ok = false;
+                    break;
+                }
+            }
+            if (!phy_rails_ok) break;
+            aux_step = 4;
+            if (nezha_camera_camcc_select_cci0_rate(&state.reg[Camcc], &result->resources.top, 37500000) != NezhaCameraCamccOk ||
+                nezha_camera_camcc_enable_cci0(&state.reg[Camcc], &result->resources.top) != NezhaCameraCamccOk) break;
+            aux_step = 5;
+            if (nezha_camera_camcc_acquire_aux_csiphy(&state.reg[Camcc], desc->csiphy_index, &aux_phy_clk) != NezhaCameraCamccOk) break;
+            aux_step = 6;
+            if (!nezha_camera_csiphy24_start(&state.phy, &sp.phy, &result->resources.phy)) break;
+            aux_step = 7;
             (void)nezha_camera_cpas_rt0_qos_start(&state.reg[CamnocRt], &result->resources.cpas, &state.rt0_qos);
 
             /* Power up sensor-specific RPMh rails. */
@@ -778,8 +806,13 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     }
                 }
             }
+            aux_step = 8;
             aux_ok = (result->status == NezhaFramesOk);
         } while (false);
+        printf("NEZHA CAMERA AUX: %s csiphy=%u step=%u ok=%u status=%u frames=%u
+",
+            desc->name, desc->csiphy_index, aux_step, (unsigned)aux_ok,
+            result->status, state.capture.completed_frames);
 
         /* Clean teardown for auxiliary sensor. */
         if (sensor_streaming) (void)nezha_camera_sensor_set_stream(desc, &sensor_bus, false);
@@ -811,8 +844,24 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         for (unsigned r = rails_held; r != 0; --r) {
             (void)nezha_camera_rpmh_release_named(state.rpmh, &aux_rails[r - 1u]);
         }
-        (void)nezha_camera_capture_resources_stop(&state.resources_io, &state.clear, &sp.phy,
+        if (result->resources.phy.reset_owned) {
+            (void)nezha_camera_csiphy24_stop(&state.phy, &sp.phy, &result->resources.phy);
+            result->resources.phy.reset_owned = false;
+        }
+        if (aux_phy_clk.ready || aux_phy_clk.csiphy_owned || aux_phy_clk.phytimer_owned || aux_phy_clk.root_owned) {
+            (void)nezha_camera_camcc_release_aux_csiphy(&state.reg[Camcc], &aux_phy_clk);
+        }
+        if (result->resources.top.top_ready) {
+            (void)nezha_camera_camcc_release_cci0(&state.reg[Camcc], &result->resources.top);
+        }
+        (void)nezha_camera_capture_resources_stop(&state.resources_io, &state.clear, nullptr,
             &result->resources, true, true);
+        for (unsigned pr = 2u; pr != 0u; --pr) {
+            (void)nezha_camera_rpmh_release_phy(state.rpmh, (enum NezhaCameraPhyRail)(pr - 1u));
+        }
+        if (aux_mx_arc) {
+            (void)nezha_camera_rpmh_release_arc(state.rpmh, NezhaCameraArcMx);
+        }
         if (state.irq) (void)nezha_camera_native_irq_retire(&state.irq);
         (void)nezha_camera_native_rpmh_close(&state.rpmh);
         result->cleaned = true;

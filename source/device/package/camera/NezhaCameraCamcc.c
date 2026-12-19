@@ -687,3 +687,84 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_release_capture(
     }
     return NezhaCameraCamccOk;
 }
+
+enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_aux_csiphy(
+    const struct NezhaCameraRegisterIo *io, uint32_t csiphy_index,
+    struct NezhaCameraAuxCsiphyClocks *aux)
+{
+    if (!io_valid(io) || !aux) return NezhaCameraCamccInvalid;
+    *aux = (struct NezhaCameraAuxCsiphyClocks){ .csiphy_index = csiphy_index };
+    if (csiphy_index == 0u) { aux->ready = true; return NezhaCameraCamccOk; }
+    /* Exact SM8850 (Canoe) stock-camcc-canoe.c offsets for CSIPHY1..4. */
+    static const struct { uint32_t rcgr, timer_cbcr, phy_cbcr; } tbl[5] = {
+        { 0x20000u, 0x20018u, 0x2001cu },
+        { 0x20024u, 0x2003cu, 0x20040u },
+        { 0x20044u, 0x2005cu, 0x20060u },
+        { 0x20064u, 0x2007cu, 0x20080u },
+        { 0x20084u, 0x2009cu, 0x200a0u },
+    };
+    if (csiphy_index >= 5u) return NezhaCameraCamccInvalid;
+    aux->phytimer_rcgr = tbl[csiphy_index].rcgr;
+    aux->phytimer_cbcr = tbl[csiphy_index].timer_cbcr;
+    aux->csiphy_cbcr = tbl[csiphy_index].phy_cbcr;
+
+    const uint32_t before = io->read(io->context, aux->phytimer_rcgr + 4u);
+    if (before == UINT32_MAX) return NezhaCameraCamccSource;
+    aux->root_before = before & RootFields;
+    if (aux->root_before != 0x100301u) {
+        if (!wait_bits(io, aux->phytimer_rcgr, CamccUpdate, 0)) return NezhaCameraCamccTimeout;
+        const uint32_t cmd0 = io->read(io->context, aux->phytimer_rcgr);
+        const bool forced = (cmd0 & RootForce) == 0;
+        if (forced) {
+            change_bits(io, aux->phytimer_rcgr, RootForce, RootForce);
+            if (!wait_bits(io, aux->phytimer_rcgr, clock_off, 0)) return NezhaCameraCamccTimeout;
+        }
+        change_bits(io, aux->phytimer_rcgr + 4u, RootFields, 0x100301u);
+        change_bits(io, aux->phytimer_rcgr, CamccUpdate, CamccUpdate);
+        if (!wait_bits(io, aux->phytimer_rcgr, CamccUpdate, 0)) return NezhaCameraCamccTimeout;
+        if (forced) change_bits(io, aux->phytimer_rcgr, RootForce, 0);
+        aux->root_owned = true;
+    }
+    const uint32_t t0 = io->read(io->context, aux->phytimer_cbcr);
+    if (t0 == UINT32_MAX) return NezhaCameraCamccSource;
+    if ((t0 & CamccEnable) == 0) {
+        io->write(io->context, aux->phytimer_cbcr, t0 | CamccEnable);
+        if (!wait_bits(io, aux->phytimer_cbcr, clock_off, 0)) return NezhaCameraCamccTimeout;
+        aux->phytimer_owned = true;
+    }
+    const uint32_t p0 = io->read(io->context, aux->csiphy_cbcr);
+    if (p0 == UINT32_MAX) return NezhaCameraCamccSource;
+    if ((p0 & CamccEnable) == 0) {
+        io->write(io->context, aux->csiphy_cbcr, p0 | CamccEnable);
+        if (!wait_bits(io, aux->csiphy_cbcr, clock_off, 0)) return NezhaCameraCamccTimeout;
+        aux->csiphy_owned = true;
+    }
+    aux->ready = true;
+    return NezhaCameraCamccOk;
+}
+
+enum NezhaCameraCamccStatus nezha_camera_camcc_release_aux_csiphy(
+    const struct NezhaCameraRegisterIo *io, struct NezhaCameraAuxCsiphyClocks *aux)
+{
+    if (!io_valid(io) || !aux) return NezhaCameraCamccInvalid;
+    aux->ready = false;
+    if (aux->csiphy_owned) {
+        change_bits(io, aux->csiphy_cbcr, CamccEnable, 0);
+        (void)wait_bits(io, aux->csiphy_cbcr, clock_off, clock_off);
+        aux->csiphy_owned = false;
+    }
+    if (aux->phytimer_owned) {
+        change_bits(io, aux->phytimer_cbcr, CamccEnable, 0);
+        (void)wait_bits(io, aux->phytimer_cbcr, clock_off, clock_off);
+        aux->phytimer_owned = false;
+    }
+    if (aux->root_owned) {
+        if (wait_bits(io, aux->phytimer_rcgr, CamccUpdate, 0)) {
+            change_bits(io, aux->phytimer_rcgr + 4u, RootFields, aux->root_before);
+            change_bits(io, aux->phytimer_rcgr, CamccUpdate, CamccUpdate);
+            (void)wait_bits(io, aux->phytimer_rcgr, CamccUpdate, 0);
+        }
+        aux->root_owned = false;
+    }
+    return NezhaCameraCamccOk;
+}

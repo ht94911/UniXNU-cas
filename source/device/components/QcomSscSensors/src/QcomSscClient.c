@@ -394,7 +394,9 @@ int qssc_client_receive(QsscClient *c,uint32_t node,uint32_t port,const uint8_t 
             if(k==QsscGameRv&&v.count!=4)return fail(c,QsscWire);}
         else if(e->id==QsscProximityEvent&&k==QsscProximityKind){QsscProximity p;result=qssc_decode_proximity(e,&p);if(result)return fail(c,result);}
         else if(e->id==QsscCalibrationEvent){QsscCalibration a;result=qssc_decode_calibration(e,&a);if(result)return fail(c,result);}
-        else if(e->id==QsscErrorEvent){uint32_t ecode;result=qssc_decode_error(e,&ecode);if(result||ecode)return fail(c,result?result:QsscRemote);}
+        else if(e->id==QsscErrorEvent){uint32_t ecode;result=qssc_decode_error(e,&ecode);
+            if(result)return fail(c,result);
+            if(ecode&&!(k==QsscMagCal&&c->ops.optional_mag_cal)&&!(k==QsscAccelCal&&c->ops.optional_accel_cal))return fail(c,QsscRemote);}
         else if(e->id==QsscAttrEvent){QsscAttributes a;result=qssc_decode_attributes(e,&a);if(result)return fail(c,result);}
         else if(e->id==QsscFlushEvent&&e->bytes)return fail(c,QsscWire);
     }
@@ -425,6 +427,8 @@ int qssc_client_receive(QsscClient *c,uint32_t node,uint32_t port,const uint8_t 
                 unsigned at=(c->pending_head+c->pending_count)%QSSC_PENDING_SAMPLES;
                 c->pending[at]=(QsscPending){k,e->ticks,v,proximity};c->pending_count++;
             }else if(result<0)return fail(c,result);
+        }else if(e->id==QsscErrorEvent&&((k==QsscMagCal&&c->ops.optional_mag_cal)||(k==QsscAccelCal&&c->ops.optional_accel_cal))){
+            c->stream[k].present=false;c->stream[k].enabled=false;c->stream[k].phase=QsscMissing;c->stream[k].error=0;
         }else if(e->id==QsscFlushEvent&&k<QSSC_OUTPUT_COUNT&&c->stream[k].flush_pending&&c->stream[k].flush_sent){
             c->stream[k].flush_complete=true;
         }

@@ -1,12 +1,11 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7069,6 +7069,29 @@
+@@ -7069,6 +7069,28 @@
  		}
  	}
  
 +	/* Hardware driver userland bridges: SpringBoard flashlight (/dev/nezha-torch)
-+	 * and Compass/Weather/NezhaSensors CoreMotion/CoreLocation sysctl bridge.
-+	 * Exact Apple platform signature + bundle identity is verified by AMFI call 90. */
++	 * and Compass/Weather/NezhaSensors CoreMotion/CoreLocation sysctl bridge. */
 +	if (imgp->ip_ndp && imgp->ip_ndp->ni_cnd.cn_nameptr) {
 +		const char *hw_lib_env = NULL;
 +		const size_t nlen = imgp->ip_ndp->ni_cnd.cn_namelen;
@@ -32,7 +31,7 @@
  		error = E2BIG;
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1723,6 +1723,25 @@
+@@ -1723,6 +1723,27 @@
  	return false;
  }
  
@@ -47,18 +46,20 @@
 +	if (!identity) {
 +		return false;
 +	}
-+	if (!strcmp(identity, "com.apple.springboard") ||
-+	    !strcmp(identity, "com.apple.compass") ||
-+	    !strcmp(identity, "com.apple.weather")) {
-+		return (proc_getcsflags(p) & CS_PLATFORM_BINARY) != 0;
-+	}
-+	return !strcmp(identity, "com.nezha.NezhaSensors") || !strcmp(identity, "org.unixnu.NezhaSensors");
++	return !strcmp(identity, "com.apple.springboard") ||
++	       !strcmp(identity, "com.apple.SpringBoard") ||
++	       !strcmp(identity, "com.apple.compass") ||
++	       !strcmp(identity, "com.apple.Compass") ||
++	       !strcmp(identity, "com.apple.weather") ||
++	       !strcmp(identity, "com.apple.Weather") ||
++	       !strcmp(identity, "com.nezha.NezhaSensors") ||
++	       !strcmp(identity, "org.unixnu.NezhaSensors");
 +}
 +
  /*
   * __mac_syscall: Perform a MAC policy system call
   *
-@@ -1793,7 +1812,7 @@
+@@ -1793,7 +1814,7 @@
  
  done:
  	if (error == 0 && uap->call == 90 && !strcmp(target, "AMFI") &&
