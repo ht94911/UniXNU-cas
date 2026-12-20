@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraFigProvider.h"
 #include "NezhaIspShared.h"
+#include "NezhaCameraZoom.h"
+#include <time.h>
 #ifdef NEZHA_CAMERA_LIGHT
 #include "NezhaLightClient.h"
 #endif
@@ -36,6 +38,7 @@ struct Stream {
     dispatch_queue_t queue;
     struct NezhaCameraFigBackend backend;
     struct NezhaCameraPreview preview;
+    struct NzZoom zoom;
     struct NezhaCameraGraphOutput output[3];
     CFDictionaryRef configurations, handlers, enabled, colors;
     CFArrayRef formats;
@@ -543,6 +546,25 @@ static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame
     }
 }
 
+static uint64_t zoom_ms(void)
+{
+    struct timespec now={0};
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    return (uint64_t)now.tv_sec*1000 + (unsigned long)now.tv_nsec/1000000;
+}
+static bool request_zoom(struct Stream *s,float x)
+{
+    struct NzZoom next=s->zoom;
+    if (!nz_zoom_request(&next,x,zoom_ms())) return false;
+    if (next.pending!=s->zoom.pending) {
+        unsigned lens=next.pending?next.pending:next.current;
+        uint64_t token=next.pending?next.next:next.token;
+        if (s->backend.route(s->backend.context,lens,token,NULL,NULL)) return false;
+    }
+    s->zoom=next;
+    return true;
+}
+
 static NezhaFigStatus begin(struct Stream *s, bool graph)
 {
     if (s->invalid) return Unavailable;
@@ -551,6 +573,12 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
         NezhaFigStatus result=s->backend.begin(s->backend.context);
         if (result) return result;
         s->collecting=true;
+        unsigned mask=0;
+        uint64_t token=0;
+        if (s->backend.route && !s->backend.route(s->backend.context,0,0,&mask,&token) &&
+            nz_zoom_start(&s->zoom,NzMain,token,mask)) {
+            (void)request_zoom(s,s->preview.processing.zoom);
+        }
     }
     if (graph) {
         const float saved_zoom=s->preview.processing.zoom;
@@ -580,6 +608,10 @@ static NezhaFigStatus stop_on_queue(struct Stream *s)
     if (s->torch_level>0) (void)nz_light_command(NzViewfinderLight,0,0,NULL);
     s->torch_level=0;
 #endif
+    if (s->zoom.token) {
+        s->preview.processing.zoom=s->zoom.requested>=1?s->zoom.requested:1;
+        s->zoom=(struct NzZoom){0};
+    }
     s->running=false;s->stills=0;__atomic_add_fetch(&s->generation,1u,__ATOMIC_RELEASE);
     for (unsigned i=0;i<3;++i) nezha_camera_graph_output_stop(&s->output[i]);
     if (!s->collecting) return 0;
@@ -661,7 +693,7 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"LensFNumber")) value=number(1.67);
         else if (key_is(key,"PixelSize")) value=number(3.2);
         else if (key_is(key,"MaxZoomFactor")) value=number(8.0);
-        else if (key_is(key,"ZoomFactor")) value=number((double)s->preview.processing.zoom);
+        else if (key_is(key,"ZoomFactor")) value=number(s->zoom.token?s->zoom.requested:s->preview.processing.zoom);
         else if (key_is(key,"ColorSpace")) value=number(0);
         else if (key_is(key,"SupportedColorSpaces")) {
             CFNumberRef srgb=number(0);
@@ -807,6 +839,10 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             double n;
             if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
+            if (s->zoom.token) {
+                result=request_zoom(s,(float)n)?0:Unsupported;
+                return;
+            }
             if (!isfinite(n) || n<1.0 || n>8.0) { result=Unsupported;return; }
             s->preview.processing.zoom=(float)n;
             result=0;
@@ -1201,12 +1237,33 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
     const struct NezhaCameraPreviewFrame *frame,const uint8_t *raw,size_t bytes,
     uint64_t completed_time,CFDictionaryRef metadata)
 {
-    if (!s || !frame || frame->width!=4096 || frame->height!=3072 || frame->stride!=5120 ||
-        frame->bayer!=3 || frame->black!=64 || frame->white!=1023 || bytes!=15728640 ||
+    if (!s || !frame || frame->height!=3072 || frame->bayer>3 ||
+        frame->black!=64 || frame->white!=1023 || bytes>15728640 ||
         !raw || !completed_time || !metadata || CFGetTypeID(metadata)!=CFDictionaryGetTypeID()) return Invalid;
     __block NezhaFigStatus result=Unavailable;
     serial(s,^{
         if (!s->running || s->invalid) return;
+        if (s->zoom.token) {
+            double lens=af_dict_number(metadata,"NezhaLens",0);
+            double token=af_dict_number(metadata,"NezhaRouteToken",0);
+            if (!(lens>=1 && lens<=4 && token>=1 && token<=UINT32_MAX) ||
+                lens!=(uint32_t)lens || token!=(uint32_t)token) { result=Invalid; return; }
+            if (nz_zoom_timeout(&s->zoom,zoom_ms()))
+                (void)s->backend.route(s->backend.context,s->zoom.current,s->zoom.token,NULL,NULL);
+            struct NzZoomFrame tagged={(enum NzView)lens,(uint32_t)token,completed_time,
+                frame->width,frame->height,frame->stride,(uint32_t)bytes};
+            struct NzCrop crop;
+            enum NzView previous=s->zoom.current;
+            if (!nz_zoom_frame(&s->zoom,&tagged,&crop)) return;
+            if (s->zoom.current!=previous) {
+                nezha_camera_preview_init(&s->preview);
+                af_reset_session(&s->af);
+            }
+            s->preview.processing.zoom=crop.digital;
+        } else if (frame->width!=4096 || frame->stride!=5120 || frame->bayer!=3 ||
+                   bytes!=15728640 || CFDictionaryGetValue(metadata,CFSTR("NezhaRouteToken"))) {
+            result=Invalid; return;
+        }
         const unsigned generation=s->generation;
         s->preview.graph_generation=generation;
         CFTypeRef frame_sequence=CFDictionaryGetValue(metadata,CFSTR("FrameSequence"));
@@ -1232,7 +1289,7 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
         if (!measured && !nezha_camera_preview_measure(&s->preview,frame,raw,bytes,&statistics)) return;
         struct hakios_camera_frame actual={0};
         const bool complete=frame_controls(metadata,completed_time,&actual);
-        if (s->backend.exposure && complete) {
+        if (s->backend.exposure && complete && (!s->zoom.token || s->zoom.current==NzMain)) {
             struct hakios_camera_command command;
             const struct isp previous=s->preview.processing;
             if (nezha_camera_preview_auto_exposure(&s->preview,&actual,&statistics,&command) &&
@@ -1246,11 +1303,11 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 s->preview.processing.asked_frame_lines=previous.asked_frame_lines;
             }
         }
-        if (s->backend.focus) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata,measured,sharpness,level);
+        if (s->backend.focus && (!s->zoom.token || s->zoom.current==NzMain)) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata,measured,sharpness,level);
         CFDictionaryRef attached=rendered_metadata(s,metadata,frame,&actual,complete,&statistics);
         if (!attached) { result=Unavailable;return; }
         for (unsigned i=0;i<3 && s->running && s->generation==generation;++i) {
-            if (!s->output[i].running || (i==2 && !s->stills)) continue;
+            if (!s->output[i].running || (i==2 && (!s->stills || s->zoom.pending))) continue;
             if (i==2) s->stills=0;
             NezhaFigStatus status=nezha_camera_graph_output_deliver(&s->output[i],&s->preview,frame,raw,bytes,completed_time,attached);
             /* HakiOS reports the first completed output and output_rate

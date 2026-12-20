@@ -24,6 +24,9 @@ struct NezhaCameraFigBackend {
     NezhaFigStatus (*exposure)(void *, const struct hakios_camera_command *);
     /* Optional closed-loop AF command on the same frame descriptor. */
     NezhaFigStatus (*focus)(void *, const struct hakios_camera_command *);
+    /* Query with lens=0. Select returns immediately; only a completed
+     * frame tagged with that token can change the displayed module. */
+    NezhaFigStatus (*route)(void *,uint32_t,uint64_t,uint32_t *,uint64_t *);
 };
 
 /* Create one rear-wide stream for the already qualified main-sensor

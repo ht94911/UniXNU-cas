@@ -1,7 +1,7 @@
-name: nezha iPhone27 Camera163 Metal ISP
+name: nezha iPhone27 Camera164 Metal ISP, zoom and light
 on:
   push:
-    branches: [codex/ios27-camera163-metal-001-20261220]
+    branches: [codex/ios27-camera164-light-001-20261220]
 permissions:
   contents: read
 concurrency:
@@ -33,7 +33,7 @@ jobs:
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
           fi
-      - name: Build and sign the Camera163 Metal ISP helper
+      - name: Build and sign the Camera164 Metal ISP, zoom and light helper
         run: |
           set -euo pipefail
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"

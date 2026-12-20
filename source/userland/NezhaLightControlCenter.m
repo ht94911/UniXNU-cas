@@ -4,6 +4,7 @@
  * never install it in Camera or in a system without an actual light node.
  * The PMIC owner is authoritative even after a thermal shutdown. */
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>

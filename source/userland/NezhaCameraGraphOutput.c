@@ -82,8 +82,9 @@ CVReturn nezha_camera_graph_output_deliver(struct NezhaCameraGraphOutput *output
     }
     /* The capture source moves MetadataDictionary into its sample buffer.
      * Keep completed CPU-output ownership on the pixel buffer itself. */
-    const bool own_full = frame->width==4096 && frame->height==3072 &&
-        frame->stride==5120 && raw_bytes==15728640 &&
+    const bool own_full = frame->height==3072 &&
+        ((frame->width==4096 && frame->stride==5120) || (frame->width==4080 && frame->stride==5104)) &&
+        raw_bytes==(size_t)frame->stride*frame->height &&
         preview->processing.zoom>=1.0f && preview->processing.zoom<=8.0f;
     CVBufferSetAttachment(pixel, CFSTR("NezhaCameraCompletedRaw1x"),
         own_full ? kCFBooleanTrue:kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);

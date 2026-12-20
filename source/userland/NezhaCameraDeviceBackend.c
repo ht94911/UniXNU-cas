@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraDeviceBackend.h"
 #include "NezhaCameraFactory.h"
+#include "NezhaRouteProtocol.h"
+#include "NezhaCameraZoom.h"
 #include "upstream/hakios/hakios.camera.h"
 #include "../NezhaCameraControl.h"
 #include <dispatch/dispatch.h>
@@ -67,16 +69,23 @@ static void frame_ready(void *context)
     const int read_error=bytes<0 ? errno:0;
     if (bytes<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) { released(NULL);return; }
     struct hakios_camera_frame header;
-    if (bytes!=FrameBytes) goto failed;
+    if (bytes<(ssize_t)sizeof(header) || bytes>FrameBytes) goto failed;
     failure_step="header";
     memcpy(&header,reader.frame,sizeof(header));
+    const bool tagged=header.reserved[0]==NZ_ROUTE_TAG;
+    const uint32_t lens=tagged?header.reserved[1]:NzMain;
+    const uint64_t token=tagged?((uint64_t)header.reserved[3]<<32)|header.reserved[2]:0;
+    const uint32_t pitch=lens==NzLong?5104:5120;
+    const uint32_t payload=pitch*3072;
+    if (lens<NzSelfie || lens>NzLong || (tagged && (!token || token>UINT32_MAX)) ||
+        bytes!=(ssize_t)(sizeof(header)+payload)) goto failed;
     if (memcmp(header.magic,HAKIOS_CAMERA_MAGIC,8) || header.header_bytes!=sizeof(header) ||
-        header.width!=4096 || header.height!=3072 || header.stride!=5120 || header.format!=1 ||
-        header.bayer!=3 || header.black!=64 || header.sequence<=reader.last_sequence ||
+        header.width!=(lens==NzLong?4080u:4096u) || header.height!=3072 || header.stride!=pitch || header.format!=1 ||
+        header.bayer>3 || (!tagged && header.bayer!=3) || header.black!=64 || !header.sequence || (!tagged && header.sequence<=reader.last_sequence) ||
         header.time<=reader.last_time) goto failed;
     reader.last_sequence=header.sequence;reader.last_time=header.time;
     reader.recoveries=0;
-    const struct NezhaCameraPreviewFrame geometry={4096,3072,5120,3,64,1023};
+    const struct NezhaCameraPreviewFrame geometry={header.width,3072,pitch,header.bayer,64,1023};
     failure_step="metadata";
     const char *names[]={"FrameSequence","ExposureLines","LineNanoseconds","AnalogGainQ8",
         "GainUnity","GainMaximum","FrameLengthLines","MinimumFrameLengthLines",
@@ -125,10 +134,22 @@ static void frame_ready(void *context)
             }
         }
     }
+    if (tagged) {
+        double l=lens,t=(double)token;
+        CFNumberRef a=CFNumberCreate(NULL,kCFNumberDoubleType,&l);
+        CFNumberRef b=CFNumberCreate(NULL,kCFNumberDoubleType,&t);
+        if (a && b) {
+            CFDictionarySetValue(metadata,CFSTR("NezhaLens"),a);
+            CFDictionarySetValue(metadata,CFSTR("NezhaRouteToken"),b);
+        }
+        if (a) CFRelease(a);
+        if (b) CFRelease(b);
+        if (!a || !b) { CFRelease(metadata); goto failed; }
+    }
     failure_step="enqueue";
     status=nezha_camera_fig_stream_enqueue(reader.stream,&geometry,reader.frame+sizeof(header),
 
-        RawBytes,header.time,metadata,released,NULL);
+        payload,header.time,metadata,released,NULL);
     CFRelease(metadata);
     if (!status) return;
 failed:
@@ -262,6 +283,24 @@ static int focus(void *context,const struct hakios_camera_command *command)
     return result;
 }
 
+static int route(void *ctx,uint32_t lens,uint64_t token,uint32_t *available,uint64_t *active)
+{
+    (void)ctx;
+    __block int result=Unavailable;
+    dispatch_sync(reader.queue,^{
+        if (reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        struct NzRouteCommand cmd={1,lens?NzRouteSelect:NzRouteQuery,lens,0,token};
+        if (ioctl(reader.fd,NZ_ROUTE_IOCTL,&cmd) || cmd.version!=1 ||
+            !cmd.token || cmd.token>UINT32_MAX || !(cmd.available&(1u<<NzMain))) return;
+        if (!lens && cmd.lens!=NzMain) return;
+        if (lens && (cmd.token!=token || cmd.lens!=lens)) return;
+        if (active) *active=cmd.token;
+        if (available) *available=cmd.available;
+        result=0;
+    });
+    return result;
+}
+
 static int bind_stream(void *context,NezhaFigObject stream)
 {
     (void)context;
@@ -281,7 +320,7 @@ int nezha_camera_device_backend_bind(void)
     if (!reader.frame) return Unavailable;
     reader.queue=dispatch_queue_create("org.unixnu.nezha.camera.reader",DISPATCH_QUEUE_SERIAL);
     if (!reader.queue) { free(reader.frame);reader.frame=NULL;return Unavailable; }
-    const struct NezhaCameraFigBackend backend={.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus};
+    const struct NezhaCameraFigBackend backend={.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus,.route=route};
     const int status=nezha_camera_factory_bind(&backend,ready);
     if (status) { dispatch_release(reader.queue);reader.queue=NULL;free(reader.frame);reader.frame=NULL;return status; }
     reader.bound=true;

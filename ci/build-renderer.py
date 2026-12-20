@@ -16,7 +16,7 @@ try:
  run('preview-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',user,user/'NezhaCameraPreview.c',root/'source/tests/camera-preview.c',user/'upstream/hakios/camera_isp.c','-o',preview_host]);preview_output=run('preview-host-run',[preview_host]);assert b'600 saturated frames without repeated CCI requests' in preview_output
  fixture=root/'source/tests/camera-platform'
  graph_host=a.out/'camera-graph-host'
- graph_units=['NezhaCameraFigProvider.c','NezhaCameraGraphOutput.c','NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraFormats.c','NezhaCameraFactory.c','upstream/hakios/camera_isp.c']
+ graph_units=['NezhaCameraZoom.c','NezhaCameraFigProvider.c','NezhaCameraGraphOutput.c','NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraFormats.c','NezhaCameraFactory.c','upstream/hakios/camera_isp.c']
  run('graph-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fblocks','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',fixture,'-I',user,*[user/unit for unit in graph_units],root/'source/tests/camera-fig-provider.c','-o',graph_host])
  graph_output=run('graph-host-run',[graph_host]);assert b'complete release passed' in graph_output
  run('graph-AE-host-run',[graph_host,'ae'])
@@ -50,10 +50,17 @@ try:
  run('isp-library',['xcrun','--sdk','iphoneos','metallib',air,'-o',mtlb])
  blob=mtlb.read_bytes();assert blob[:4]==b'MTLB'
  (a.out/'NezhaIspLibrary.h').write_text('static const unsigned char nz_metallib[]={'+','.join(map(str,blob))+'};')
- units=['NezhaIspMetal.m','NezhaIspParams.c','NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraGraphOutput.c','NezhaFigCapture24A446.c','NezhaCameraFigProvider.c','NezhaCameraFormats.c','NezhaCameraFactory.c','NezhaCameraDeviceBackend.c','NezhaCameraSystemVendor.m','NezhaCameraRenderer.m','upstream/hakios/camera_isp.c']
- flags=['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios27.0','-isysroot',sdk,'-std=gnu11','-O2','-fblocks','-fPIC','-Wall','-Wextra','-Werror','-I',user,'-I',a.out,'-DNEZHA_METAL_ISP=1'];objects=[]
+ units=['NezhaCameraZoom.c','NezhaIspMetal.m','NezhaIspParams.c','NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraGraphOutput.c','NezhaFigCapture24A446.c','NezhaCameraFigProvider.c','NezhaCameraFormats.c','NezhaCameraFactory.c','NezhaCameraDeviceBackend.c','NezhaCameraSystemVendor.m','NezhaCameraRenderer.m','upstream/hakios/camera_isp.c']
+ flags=['xcrun','--sdk','iphoneos','clang','-target','arm64e-apple-ios27.0','-isysroot',sdk,'-std=gnu11','-O2','-fblocks','-fPIC','-Wall','-Wextra','-Werror','-I',user,'-I',a.out,'-DNEZHA_METAL_ISP=1','-DNEZHA_CAMERA_LIGHT=1'];objects=[]
  for unit in units:
   obj=out/(Path(unit).stem+'.o');run('provider-'+Path(unit).stem,[*flags,*(['-fobjc-arc'] if unit=='NezhaIspMetal.m' else []),*(['-Wno-unused-parameter']if unit.startswith('upstream/')else[]),'-c',user/unit,'-o',obj]);objects.append(obj)
+ zoom_host=a.out/'camera-zoom-test'
+ run('zoom-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-O2','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',user,user/'NezhaCameraZoom.c',root/'source/tests/camera-zoom.c','-o',zoom_host])
+ assert b'PASS optical' in run('zoom-host-run',[zoom_host])
+ light=out/'libNezhaLight27.dylib'
+ run('light-build', [*flags,'-fobjc-arc','-dynamiclib','-install_name','@rpath/libNezhaLight27.dylib',user/'NezhaLightControlCenter.m','-framework','Foundation','-lobjc','-o',light])
+ run('light-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.light27',light])
+ run('light-verify',['codesign','--verify','--strict',light])
  provider=out/'libNezhaCamera27.dylib';run('provider-link',[*flags,'-dynamiclib','-install_name','@rpath/libNezhaCamera27.dylib',*objects,'-framework','Metal','-framework','Foundation','-framework','CoreFoundation','-framework','CoreMedia','-framework','CoreVideo','-framework','IOSurface','-framework','CoreGraphics','-lobjc','-o',provider])
  run('provider-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.camera27',provider]);run('provider-verify',['codesign','--verify','--strict',provider]);detail=subprocess.run(['codesign','-d','--verbose=4',str(provider)],capture_output=True,text=True,check=True).stderr;assert 'Page size=4096' in detail;(out/'signature.txt').write_text(detail)
  run('renderer-assembly',[*flags,'-S',user/'NezhaCameraRenderer.m','-o',out/'Renderer.s'])
