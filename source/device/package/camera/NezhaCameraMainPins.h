@@ -38,6 +38,9 @@ struct NezhaCameraMainPins {
     uint32_t pin_control[NezhaCameraMainPinCount];
     uint32_t pin_output[NezhaCameraMainPinCount];
     uint32_t mclk_config;
+    /* One saved pin bank per physical module. Index 0 retains the original
+     * wide-camera map, the other values are validated physical IDs. */
+    unsigned module;
     unsigned pins_changed;
     unsigned rails_requested;
     bool reset_held;
@@ -45,6 +48,15 @@ struct NezhaCameraMainPins {
     bool mclk_gate_owned;
     bool running;
 };
+
+/* Caller supplies an exclusive TLMM view covering only the needed
+ * physical pin pages and an MCLK view at the module-specific RCG. */
+bool nz_secondary_hold(const struct NezhaCameraRegisterIo *,unsigned,struct NezhaCameraMainPins *);
+bool nz_secondary_pin(const struct NezhaCameraRegisterIo *,const struct NezhaCameraRegisterIo *,
+    struct NezhaCameraMainPins *,bool clock,bool active);
+bool nz_secondary_bus_mux(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *);
+bool nz_secondary_tele_ldo(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *,bool);
+bool nz_secondary_restore(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *);
 
 /* The owner supplies the stock nezha TLMM and MCLK0 apertures, with MCLK0
  * registers relative to CAMBISTMCLKCC + 0x4000. Acquire the six board pins
