@@ -384,8 +384,17 @@ static void dual_port(void)
     assert(CFNumberGetValue(value,kCFNumberDoubleType,&initial) && initial==2); CFRelease(value);
     assert(!st->base->copy_property(selfie,CFSTR("ZoomFactor"),NULL,&value));
     assert(CFNumberGetValue(value,kCFNumberDoubleType,&initial) && initial==1); CFRelease(value);
-    double native=1.2;
+    double native=1.0;
     CFNumberRef button=CFNumberCreate(NULL,kCFNumberDoubleType,&native);
+    assert(!st->base->set_property(rear,CFSTR("ZoomFactor"),button));
+    CFRelease(button);
+    assert(!st->stream->start(rear) && active_port==2 && !selected_lens);
+    assert(!st->base->copy_property(rear,CFSTR("ZoomFactor"),NULL,&value));
+    assert(CFNumberGetValue(value,kCFNumberDoubleType,&initial) && initial==2); CFRelease(value);
+    assert(!st->stream->stop(rear) && !active_port);
+    puts("PASS back graph reset at 1.0 keeps main, explicit 1.2 selects ultra");
+    native=1.2;
+    button=CFNumberCreate(NULL,kCFNumberDoubleType,&native);
     assert(!st->base->set_property(rear,CFSTR("ZoomFactor"),button) && !selected_lens);
     CFRelease(button);
     assert(!st->stream->start(rear) && active_port==2 && selected_lens==3);

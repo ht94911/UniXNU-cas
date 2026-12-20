@@ -793,6 +793,14 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                 !nz_light_command(NzShutterLight,400,100,NULL)) result=Unavailable;
 #endif
             else { s->stills=1;result=0; }
+#ifdef NEZHA_CAMERA_LIGHT
+            if (!s->backend.front) {
+                struct NzLightRequest state={0};
+                const bool ready=nz_light_command(NzQueryLight,0,0,&state);
+                fprintf(stderr,"nezha-camera: still light mode=%.2f ready=%u active=%u owner=%u status=%d\n",
+                    s->flash_mode,(unsigned)ready,state.active_level,state.owner,result);
+            }
+#endif
             static unsigned requests;
             if (__atomic_fetch_add(&requests,1u,__ATOMIC_RELAXED)<16)
                 fprintf(stderr,"nezha-camera: still request payload=%s status=%d sequence=%llu generation=%u pending=%u\n",
@@ -854,6 +862,12 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             float display;
             const bool logical=!s->backend.front && s->backend.route;
             if (!nz_display_zoom(logical,n,&display)) { result=Unsupported;return; }
+            /* CoreMedia initializes a plain back stream to 1 before
+             * graph start. On 172 this sent each new Camera and scanner
+             * session through the ultra sensor before its first frame.
+             * Only the unconfigured 1.0 reset has this meaning: an
+             * explicit 1.2 control still selects 0.6 even before start. */
+            if (logical && n==1.0 && !s->zoom.token) display=1;
             if (s->zoom.token) {
                 result=request_zoom(s,display)?0:Unsupported;
                 return;
@@ -911,7 +925,13 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n) || !isfinite(n)) { result=Invalid;return; }
             if (key_is(key,"ExposureBias")) s->exposure_bias=n;
             else if (key_is(key,"DeviceOrientation")) s->device_orientation=n;
-            else if (key_is(key,"FlashMode")) s->flash_mode=n;
+            else if (key_is(key,"FlashMode")) {
+                if (n!=0 && n!=1 && n!=2) {result=Unsupported;return;}
+                s->flash_mode=n;
+                static unsigned reported_modes;
+                if (__atomic_fetch_add(&reported_modes,1u,__ATOMIC_RELAXED)<16)
+                    fprintf(stderr,"nezha-camera: requested flash mode=%.0f front=%u\n",n,(unsigned)s->backend.front);
+            }
             else if (key_is(key,"TorchLevel")) {
 #ifdef NEZHA_CAMERA_LIGHT
                 if (n<0 || n>1 || (s->backend.front && n>0)) { result=Unsupported; return; }
