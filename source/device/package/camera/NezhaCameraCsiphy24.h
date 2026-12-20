@@ -36,6 +36,18 @@ struct NezhaCameraCsiphy24State {
     bool lanes_enabled;
 };
 
+/* nezha PHY2 / 4 are four-lane D-PHY and use distinct stock revisions.
+ * No C-PHY rate override may be applied to these lanes. */
+struct NzDphyProfile {
+    struct NezhaCameraPhyTable common, reset_enter, reset_exit, data, clock;
+    unsigned phy, revision, settle_count;
+    bool skew;
+};
+bool nz_dphy_start(const struct NezhaCameraCsiphy24Io *, const struct NzDphyProfile *,
+    struct NezhaCameraCsiphy24State *);
+bool nz_dphy_stop(const struct NezhaCameraCsiphy24Io *, const struct NzDphyProfile *,
+    struct NezhaCameraCsiphy24State *);
+
 /* CSIPHY0 is stopped and owned exclusively. The caller has already taken
  * its two stock rails, CAMCC domain, RX source and PHY timer clocks. Tables
  * come from this phone's actual ctrl_reg_2_4_0_1 and selected mode's rate.
