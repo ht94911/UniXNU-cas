@@ -751,6 +751,10 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             result->status = NezhaFramesOk;
             uint32_t read_controls_after=0;
             bool control_waiting=false;
+            unsigned af_consecutive_errors=0;
+            unsigned control_readback_retries=0;
+            unsigned control_cci_errors=0;
+            unsigned ae_drift_logs=0;
             state.control_request=request;
             state.control_frames=0;
             state.control_frame_status=NezhaFramesOk;
@@ -773,6 +777,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                             const auto fstatus = nezha_camera_ak7316_set_position(
                                 &state.reg[Cci], focus_target, &mv);
                             if (fstatus == NezhaCciOk && mv.position_read) {
+                                af_consecutive_errors = 0;
                                 state.af_current_dac = mv.position_dac;
                                 if (request->controls->focus_state) {
                                     request->controls->focus_state(request->controls->context,
@@ -780,12 +785,21 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                                         mv.position_dac, state.capture.completed_frames);
                                 }
                             } else {
-                                printf("NEZHA CAMERA: AF move failed target=%u status=%u (disabling AF)\n",
-                                    focus_target, (unsigned)fstatus);
-                                state.af_ready = false;
-                                if (request->controls->focus_state) {
-                                    request->controls->focus_state(request->controls->context,
-                                        false, 0, 0, 0, 0);
+                                ++af_consecutive_errors;
+                                if (mv.transfer.needs_recovery) {
+                                    NezhaCameraCciObservation af_rec{};
+                                    (void)nezha_camera_cci_recover_master(&state.reg[Cci], 1, 37500000, &af_rec);
+                                }
+                                printf("NEZHA CAMERA: AF move failed target=%u status=%u err=%u/3\n",
+                                    focus_target, (unsigned)fstatus, af_consecutive_errors);
+                                if (af_consecutive_errors >= 3) {
+                                    printf("NEZHA CAMERA: AF disabled after %u consecutive CCI errors\n",
+                                        af_consecutive_errors);
+                                    state.af_ready = false;
+                                    if (request->controls->focus_state) {
+                                        request->controls->focus_state(request->controls->context,
+                                            false, 0, 0, 0, 0);
+                                    }
                                 }
                             }
                         }
@@ -808,11 +822,22 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                         }
                         result->control_readback_after=state.capture.completed_frames;
                         if (result->control_readback_status!=NezhaCciOk) {
+                            if (result->control_readback.transfer.needs_recovery) {
+                                NezhaCameraCciObservation ae_rec{};
+                                (void)nezha_camera_cci_recover_master(&state.reg[Cci], 1, 37500000, &ae_rec);
+                            }
+                            if (++control_cci_errors < 3 && result->control_readback_verified) {
+                                printf("NEZHA CAMERA: AE readback transient CCI status=%u err=%u/3 (retrying)\n",
+                                    (unsigned)result->control_readback_status, control_cci_errors);
+                                read_controls_after=state.capture.completed_frames+1;
+                                continue;
+                            }
                             state.capture.sensor_transfer=result->control_readback.transfer;
                             state.capture.sensor_status=result->control_readback_status;
                             result->status=NezhaFramesIo;
                             break;
                         }
+                        control_cci_errors=0;
                         if (state.control_frame_status!=NezhaFramesOk) {
                             result->status=state.control_frame_status;
                             break;
@@ -822,9 +847,20 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                             result->control_readback.frame_lines!=result->control_result.plan.frame_lines ||
                             result->control_readback.analog_gain_q8!=result->control_result.plan.analog_gain_q8 ||
                             result->control_readback.digital_gain_q10!=result->control_result.plan.digital_gain_q10)) {
-                            result->status=NezhaFramesIo;
-                            break;
+                            if (control_readback_retries < 3) {
+                                ++control_readback_retries;
+                                read_controls_after=state.capture.completed_frames+1;
+                                continue;
+                            }
+                            if (++ae_drift_logs <= 8) {
+                                printf("NEZHA CAMERA: AE readback drift exp=%u/%u fl=%u/%u ag=%u/%u (continuing)\n",
+                                    result->control_readback.exposure_lines, result->control_result.plan.exposure_lines,
+                                    result->control_readback.frame_lines, result->control_result.plan.frame_lines,
+                                    (unsigned)result->control_readback.analog_gain_q8,
+                                    (unsigned)result->control_result.plan.analog_gain_q8);
+                            }
                         }
+                        control_readback_retries=0;
                         request->controls->readback(request->controls->context,
                             &result->control_readback,result->control_readback_after);
                         control_waiting=false;
@@ -843,16 +879,27 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                         request->controls->complete(request->controls->context,
                             result->control_status, &result->control_result, result->control_completed_before);
                         if (result->control_status != NezhaCciOk) {
+                            if (result->control_result.transfer.needs_recovery) {
+                                NezhaCameraCciObservation ae_rec{};
+                                (void)nezha_camera_cci_recover_master(&state.reg[Cci], 1, 37500000, &ae_rec);
+                            }
+                            if (!result->control_result.group_may_be_held && ++control_cci_errors < 3) {
+                                printf("NEZHA CAMERA: AE apply transient CCI status=%u err=%u/3 (continuing)\n",
+                                    (unsigned)result->control_status, control_cci_errors);
+                                continue;
+                            }
                             state.capture.sensor_transfer = result->control_result.transfer;
                             state.capture.sensor_status = result->control_status;
                             result->status = NezhaFramesIo;
                             break;
                         }
+                        control_cci_errors=0;
                         if (state.control_frame_status!=NezhaFramesOk) {
                             result->status=state.control_frame_status;
                             break;
                         }
                         read_controls_after=state.capture.completed_frames+2;
+                        control_readback_retries=0;
                         control_waiting=true;
                     }
                 }
