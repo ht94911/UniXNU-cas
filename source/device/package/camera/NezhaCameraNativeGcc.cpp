@@ -77,7 +77,11 @@ bool qup_clear(void *cookie,unsigned bits)
 }
 uint32_t qup_read(void *cookie,unsigned off)
 {
-    if (off!=0x232a0 && off!=0x2329c && off!=0x23298 && off!=0x232b4 &&
+    auto clock_field=[](unsigned r) {
+        return r==4 || r==0x14 || (r>=0x1c && r<=0x38 && !(r&3u));
+    };
+    if (!clock_field(off-0x1e014u) && !clock_field(off-0x1e150u) &&
+        off!=0x232a0 && off!=0x2329c && off!=0x23298 && off!=0x232b4 &&
         off!=0x1e140 && off!=0x1e004) return UINT32_MAX;
     if (sm8850_apps_config_lock()) return UINT32_MAX;
     auto *c=static_cast<Sm8850Resources *>(cookie);
