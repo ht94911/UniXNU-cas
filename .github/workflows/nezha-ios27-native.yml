@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 auth033 identityservicesd FP guard + InCallService Mac CI
+name: nezha iPhone27 Store27 upd001 App Store Updates + Delta/updateProduct Mac CI
 on:
   push:
-    branches: [codex/ios27-store27-auth033-userland-ids-dial-20261214]
+    branches: [codex/ios27-store27-upd001-20261221]
   workflow_dispatch:
 permissions:
   contents: read
@@ -72,6 +72,11 @@ jobs:
           set -euo pipefail
           python3 task/ci/test_account_read.py --work "$RUNNER_TEMP/ios27/work/account-read-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-read-test.log"
           python3 task/ci/test_installer_prepare.py --work "$RUNNER_TEMP/ios27/work/installer-prepare-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/installer-prepare-test.log"
+      - name: Verify App Store update eligibility, updateProduct capture, and delta rewrite
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 task/ci/test_app_updates.py --work "$RUNNER_TEMP/ios27/work/app-updates-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/app-updates-test.log"
       - name: Build and verify the arm64e Store compatibility library
         if: ${{ !cancelled() }}
         run: |

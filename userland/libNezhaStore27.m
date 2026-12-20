@@ -576,10 +576,24 @@ rw_kbsync_select_hw_mode(const char *raw_guid, bool force_store_guid, char *out,
 }
 
 static inline bool
+rw_dd_should_rewrite_package_ex(bool is_appstored, bool loopback_enabled,
+    size_t dp_info_len, bool is_delta, uint64_t item_id)
+{
+	return is_appstored && loopback_enabled && (dp_info_len > 0u || is_delta) && item_id > 0ULL;
+}
+
+static inline bool
 rw_dd_should_rewrite_package(bool is_appstored, bool loopback_enabled,
     size_t dp_info_len, uint64_t item_id)
 {
-	return is_appstored && loopback_enabled && dp_info_len > 0u && item_id > 0ULL;
+	return rw_dd_should_rewrite_package_ex(is_appstored, loopback_enabled, dp_info_len, false, item_id);
+}
+
+static inline bool
+rw_appstored_should_clear_missing_sinf(bool is_appstored, bool orig_missing,
+    bool is_placeholder, uint64_t store_item_id)
+{
+	return is_appstored && orig_missing && !is_placeholder && store_item_id > 0ULL;
 }
 
 static inline bool
@@ -1173,6 +1187,26 @@ rw_dd_is_buy_product_path(const char *path)
 	}
 	return strcmp(path, "/WebObjects/MZBuy.woa/wa/buyProduct") == 0 ||
 	    strcmp(path, "/WebObjects/MZFinance.woa/wa/buyProduct") == 0;
+}
+
+static inline bool
+rw_dd_is_update_product_request(const char *host, const char *path)
+{
+	if (host == NULL || path == NULL) {
+		return false;
+	}
+	return rw_dd_str_eq_ci(host, "downloaddispatch.itunes.apple.com") &&
+	    strcmp(path, "/up/updateProduct") == 0;
+}
+
+static inline bool
+rw_dd_is_purchase_capture_target(const char *host, const char *path)
+{
+	if (host == NULL || path == NULL) {
+		return false;
+	}
+	return (rw_dd_is_buy_host(host) && rw_dd_is_buy_product_path(path)) ||
+	    rw_dd_is_update_product_request(host, path);
 }
 
 static inline bool
@@ -4460,7 +4494,7 @@ hook_fetch_media_token(id self, SEL _cmd)
 	if (orig_fetch_media_token == NULL) {
 		return nil;
 	}
-	if (!g_is_appstore) {
+	if (!g_is_appstore && !g_is_appstored) {
 		return orig_fetch_media_token(self, _cmd);
 	}
 	Class mutCls = objc_getClass("AMSMutablePromise");
@@ -4476,9 +4510,10 @@ hook_fetch_media_token(id self, SEL _cmd)
 		if (result != nil) {
 			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
 		} else {
-			/* Wait up to 12s on condvar (monotonic relative on Apple) for storefront apiToken */
+			/* Wait on condvar (12s AppStore, 3s appstored) for storefront apiToken */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-				int64_t end_ms = rw_monotonic_ms() + 12000LL;
+				int64_t wait_ms = g_is_appstore ? 12000LL : 3000LL;
+				int64_t end_ms = rw_monotonic_ms() + wait_ms;
 				pthread_mutex_lock(&g_token_mu);
 				while (g_api_token[0] == '\0') {
 					int64_t rem_ms = end_ms - rw_monotonic_ms();
@@ -4510,7 +4545,11 @@ hook_fetch_media_token(id self, SEL _cmd)
 				pthread_mutex_unlock(&g_token_mu);
 
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
-					id made = rw_make_media_token();
+					bool has_real_tok = false;
+					pthread_mutex_lock(&g_token_mu);
+					has_real_tok = (g_api_token[0] != '\0');
+					pthread_mutex_unlock(&g_token_mu);
+					id made = (g_is_appstore || has_real_tok) ? rw_make_media_token() : nil;
 					if (made != nil) {
 						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
 					} else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
@@ -11821,6 +11860,8 @@ rw_dd_capture_request_headers(id req)
 	bool isBuyHost = rw_dd_is_buy_host(host.UTF8String);
 	NSString *path = reqURL.path;
 	bool isBuyProduct = isBuyHost && path != nil && rw_dd_is_buy_product_path(path.UTF8String);
+	bool isUpdateProduct = path != nil && rw_dd_is_update_product_request(host.UTF8String, path.UTF8String);
+	bool isPurchaseCapture = isBuyProduct || isUpdateProduct;
 	NSDictionary<NSString *, NSString *> *hdrs = urlReq.allHTTPHeaderFields;
 
 	NSString *parsedWinURL = nil;
@@ -11830,10 +11871,12 @@ rw_dd_capture_request_headers(id req)
 	NSString *parsedWinThinNames = nil;
 	NSString *parsedWinBodyKeys = nil;
 	NSDictionary *parsedWinBody = nil;
-	if (isBuyProduct) {
-		NSString *candURL = [NSString stringWithFormat:@"https://%@%@", [host lowercaseString], path];
-		if (rw_dd_redirect_url_allowed(candURL.UTF8String, NULL, 0u)) {
-			parsedWinURL = candURL;
+	if (isPurchaseCapture) {
+		if (isBuyProduct) {
+			NSString *candURL = [NSString stringWithFormat:@"https://%@%@", [host lowercaseString], path];
+			if (rw_dd_redirect_url_allowed(candURL.UTF8String, NULL, 0u)) {
+				parsedWinURL = candURL;
+			}
 		}
 		NSURLComponents *comps = [NSURLComponents componentsWithURL:reqURL resolvingAgainstBaseURL:NO];
 		for (NSURLQueryItem *qi in comps.queryItems) {
@@ -11860,6 +11903,9 @@ rw_dd_capture_request_headers(id req)
 			                                                  options:NSPropertyListImmutable
 			                                                   format:NULL
 			                                                    error:nil];
+			if (pl == nil) {
+				pl = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+			}
 			if ([pl isKindOfClass:[NSDictionary class]]) {
 				NSDictionary *bd = (NSDictionary *)pl;
 				if (bd.count <= 64) {
@@ -11898,8 +11944,8 @@ rw_dd_capture_request_headers(id req)
 	if (isBuyHost) {
 		g_dd_buy_host = [host lowercaseString];
 	}
-	if (isBuyProduct) {
-		if (parsedWinURL.length > 0) {
+	if (isPurchaseCapture) {
+		if (isBuyProduct && parsedWinURL.length > 0) {
 			g_dd_win_buy_url = parsedWinURL;
 		}
 		if (parsedWinGuid.length > 0) {
@@ -11930,20 +11976,20 @@ rw_dd_capture_request_headers(id req)
 		NSString *v = (NSString *)vo;
 		if ([k caseInsensitiveCompare:@"Cookie"] == NSOrderedSame) {
 			rw_dd_merge_cookie_header(g_dd_cookies, v);
-			if (isBuyHost) {
+			if (isBuyHost || isUpdateProduct) {
 				rw_dd_merge_cookie_header(g_dd_buy_cookies, v);
-				if (isBuyProduct && rw_dd_header_value_safe(v.UTF8String, 65536u)) {
+				if (isPurchaseCapture && rw_dd_header_value_safe(v.UTF8String, 65536u)) {
 					g_dd_win_buy_cookie_raw = [v copy];
 				}
 			}
 		} else if ([k caseInsensitiveCompare:@"User-Agent"] == NSOrderedSame) {
-			if (isBuyProduct && rw_dd_header_value_safe(v.UTF8String, 512u)) {
+			if (isPurchaseCapture && rw_dd_header_value_safe(v.UTF8String, 512u)) {
 				g_dd_win_buy_ua = [v copy];
 			}
 		} else if ([k caseInsensitiveCompare:@"X-Token"] == NSOrderedSame) {
 			if (rw_dd_header_value_safe(v.UTF8String, 4096u)) {
 				g_dd_xtoken = [v copy];
-				if (isBuyHost) {
+				if (isBuyHost || isUpdateProduct) {
 					g_dd_buy_xtoken = [v copy];
 				}
 			}
@@ -11972,12 +12018,12 @@ rw_dd_capture_request_headers(id req)
 				g_dd_dsid = parsed;
 			}
 		}
-		if (isBuyProduct && rw_dd_is_cloneable_auth_header(k.UTF8String) &&
+		if (isPurchaseCapture && rw_dd_is_cloneable_auth_header(k.UTF8String) &&
 		    rw_dd_header_value_safe(v.UTF8String, 4096u) &&
 		    (g_dd_win_buy_hdrs.count < 128 || g_dd_win_buy_hdrs[k] != nil)) {
 			rw_dd_set_header_ci(g_dd_win_buy_hdrs, k, [v copy]);
 		}
-		if (isBuyProduct && rw_dd_is_cloneable_buy_header(k.UTF8String) &&
+		if (isPurchaseCapture && rw_dd_is_cloneable_buy_header(k.UTF8String) &&
 		    rw_dd_header_value_safe(v.UTF8String, 4096u) &&
 		    (g_dd_win_buy_all_hdrs.count < 128 || g_dd_win_buy_all_hdrs[k] != nil)) {
 			rw_dd_set_header_ci(g_dd_win_buy_all_hdrs, k, [v copy]);
@@ -12069,7 +12115,8 @@ rw_dd_capture_response_cookies(id result)
 		g_dd_storefront = respSf;
 	}
 	pthread_mutex_unlock(&g_dd_cache_mu);
-	if (isBuyHost && u.path != nil && rw_dd_is_buy_product_path(u.path.UTF8String) &&
+	if (u.host != nil && u.path != nil &&
+	    rw_dd_is_purchase_capture_target(u.host.UTF8String, u.path.UTF8String) &&
 	    [result respondsToSelector:sel_registerName("data")]) {
 		NSData *respBody = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
 		if ([respBody isKindOfClass:[NSData class]] && respBody.length > 0 && respBody.length <= 2 * 1024 * 1024) {
@@ -12736,8 +12783,14 @@ rw_dd_build_cloned_body(NSDictionary *winBuyBody, NSString *itemStr, NSString *e
 	NSMutableDictionary *b = nil;
 	if (winBuyBody.count > 0) {
 		b = [winBuyBody mutableCopy];
-		if (b[@"salableAdamId"] == nil && itemStr.length > 0) {
+		if (itemStr.length > 0) {
 			b[@"salableAdamId"] = itemStr;
+		}
+		if (b[@"productType"] == nil) {
+			b[@"productType"] = @"C";
+		}
+		if (b[@"creditDisplay"] == nil) {
+			b[@"creditDisplay"] = @"";
 		}
 		if (b[@"guid"] == nil && effGuid.length > 0) {
 			b[@"guid"] = effGuid;
@@ -12749,7 +12802,15 @@ rw_dd_build_cloned_body(NSDictionary *winBuyBody, NSString *itemStr, NSString *e
 			b[@"pricingParameters"] = pricingParamOverride;
 		}
 		b[@"needDiv"] = @"0";
-		if (evidStr.length > 0 && b[@"appExtVrsId"] == nil && b[@"externalVersionId"] == nil) {
+		[b removeObjectForKey:@"installedVersionId"];
+		[b removeObjectForKey:@"installedBundleVersion"];
+		[b removeObjectForKey:@"installedVersion"];
+		[b removeObjectForKey:@"isUpdate"];
+		[b removeObjectForKey:@"isDelta"];
+		[b removeObjectForKey:@"delta"];
+		[b removeObjectForKey:@"appExtVrsId"];
+		[b removeObjectForKey:@"externalVersionId"];
+		if (evidStr.length > 0) {
 			b[@"appExtVrsId"] = evidStr;
 		}
 		/* Refresh mtEventTime & clientCorrelationKey to avoid duplicate-tx Error 1004 replay */
@@ -13637,12 +13698,14 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 			if (itemId == 0ULL) {
 				itemId = rw_obj_to_u64(instProps[@"adam_id"]);
 			}
+			uint64_t pkgType = rw_obj_to_u64(pkgProps[@"package_type"]);
+			bool isDelta = (pkgType == 1ULL) || (pkgProps[@"delta_algorithm"] != nil);
 			NSString *baseStr = rw_anisette_configured_url();
 			bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
-			bool willRewrite = rw_dd_should_rewrite_package(g_is_appstored, loopback, dpLen, itemId);
-			rw_log("nezha_store27[appstored]: AppInstallDownloadTask enter item=%llu dp=%zu loopback=%d rewrite=%d pkg_keys=%lu\n",
-			    (unsigned long long)itemId, dpLen, loopback ? 1 : 0, willRewrite ? 1 : 0,
-			    (unsigned long)pkgProps.count);
+			bool willRewrite = rw_dd_should_rewrite_package_ex(g_is_appstored, loopback, dpLen, isDelta, itemId);
+			rw_log("nezha_store27[appstored]: AppInstallDownloadTask enter item=%llu dp=%zu pkg_type=%llu delta=%d loopback=%d rewrite=%d pkg_keys=%lu\n",
+			    (unsigned long long)itemId, dpLen, (unsigned long long)pkgType, isDelta ? 1 : 0,
+			    loopback ? 1 : 0, willRewrite ? 1 : 0, (unsigned long)pkgProps.count);
 
 			if (willRewrite) {
 				uint64_t evid = rw_obj_to_u64(instProps[@"evid"]);
@@ -13685,6 +13748,7 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 						[mut removeObjectForKey:@"bytes_offset"];
 						[mut removeObjectForKey:@"bytes_remaining"];
 						[mut removeObjectForKey:@"delta_algorithm"];
+						mut[@"package_type"] = @0;
 						mut[@"compression"] = @0;
 						mut[@"streaming_zip"] = @0;
 						if (fileSize > 0ULL) {
@@ -13779,6 +13843,8 @@ hook_app_install_inst_main(id self, SEL _cmd)
 				if (mut != nil) {
 					mut[@"sinf"] = cachedSinf;
 					[mut removeObjectForKey:@"dp_info"];
+					[mut removeObjectForKey:@"delta_algorithm"];
+					mut[@"package_type"] = @0;
 					if (mut != pkgPropsObj) {
 						Class pkgCls = object_getClass(pkg);
 						Ivar pvIv = (pkgCls != Nil)
@@ -13804,14 +13870,80 @@ hook_app_install_inst_main(id self, SEL _cmd)
 	}
 }
 
+static BOOL (*orig_ls_rec_missing_sinf)(id, SEL);
+static BOOL (*orig_ls_proxy_missing_sinf)(id, SEL);
+static volatile uint32_t g_missing_sinf_override_cnt = 0u;
+
+static BOOL
+rw_ls_missing_sinf_common(id self, SEL _cmd, BOOL (*orig_fn)(id, SEL))
+{
+	BOOL orig = (orig_fn != NULL) ? orig_fn(self, _cmd) : NO;
+	if (!g_is_appstored || !orig || self == nil) {
+		return orig;
+	}
+	BOOL isPlaceholder = NO;
+	if ([self respondsToSelector:sel_registerName("isPlaceholder")]) {
+		isPlaceholder = ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isPlaceholder"));
+	}
+	uint64_t storeItemId = 0ULL;
+	if ([self respondsToSelector:sel_registerName("iTunesMetadata")]) {
+		id meta = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("iTunesMetadata"));
+		if (meta != nil && [meta respondsToSelector:sel_registerName("storeItemIdentifier")]) {
+			storeItemId = ((uint64_t (*)(id, SEL))objc_msgSend)(meta, sel_registerName("storeItemIdentifier"));
+		}
+	}
+	if (storeItemId == 0ULL && [self respondsToSelector:sel_registerName("itemID")]) {
+		id itemObj = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("itemID"));
+		storeItemId = rw_obj_to_u64(itemObj);
+	}
+	if (rw_appstored_should_clear_missing_sinf(g_is_appstored, orig != NO, isPlaceholder != NO, storeItemId)) {
+		uint32_t n = __atomic_fetch_add(&g_missing_sinf_override_cnt, 1u, __ATOMIC_RELAXED);
+		if (n < 32u) {
+			id bid = [self respondsToSelector:sel_registerName("bundleIdentifier")]
+			    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundleIdentifier"))
+			    : nil;
+			rw_log("nezha_store27[appstored]: cleared applicationMissingRequiredSINF for %s (item=%llu #%u)\n",
+			    [bid isKindOfClass:[NSString class]] ? [(NSString *)bid UTF8String] : "?",
+			    (unsigned long long)storeItemId, (unsigned)(n + 1u));
+		}
+		return NO;
+	}
+	return orig;
+}
+
+static BOOL
+hook_ls_rec_missing_sinf(id self, SEL _cmd)
+{
+	return rw_ls_missing_sinf_common(self, _cmd, orig_ls_rec_missing_sinf);
+}
+
+static BOOL
+hook_ls_proxy_missing_sinf(id self, SEL _cmd)
+{
+	return rw_ls_missing_sinf_common(self, _cmd, orig_ls_proxy_missing_sinf);
+}
+
 static void
 install_appstored_download_hooks(void)
 {
 	static bool done_app_dl = false;
 	static bool done_app_inst = false;
 	static bool done_post_sheet = false;
+	static bool done_ls_sinf = false;
 	if (!g_is_appstored) {
 		return;
+	}
+	if (!done_ls_sinf && (objc_getClass("LSApplicationRecord") != Nil || objc_getClass("LSApplicationProxy") != Nil)) {
+		bool h_rec = rw_hook_method("LSApplicationRecord", "applicationMissingRequiredSINF", false,
+		    (IMP)hook_ls_rec_missing_sinf, (IMP *)&orig_ls_rec_missing_sinf);
+		bool h_proxy = rw_hook_method("LSApplicationProxy", "applicationMissingRequiredSINF", false,
+		    (IMP)hook_ls_proxy_missing_sinf, (IMP *)&orig_ls_proxy_missing_sinf);
+		if (h_rec || h_proxy) {
+			done_ls_sinf = true;
+			rw_record_boot_hooks(RW_GRP_IPA, (h_rec ? 1 : 0) + (h_proxy ? 1 : 0));
+			rw_log("nezha_store27[appstored]: applicationMissingRequiredSINF guard armed (rec=%d proxy=%d)\n",
+			    h_rec ? 1 : 0, h_proxy ? 1 : 0);
+		}
 	}
 	if (!done_post_sheet && objc_getClass("_TtC9appstored28PostPurchaseInstallSheetTask") != Nil) {
 		if (rw_hook_method("_TtC9appstored28PostPurchaseInstallSheetTask", "mainWithCompletionHandler:", false,
