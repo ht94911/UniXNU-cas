@@ -159,19 +159,35 @@ enum NezhaCameraCciStatus nezha_camera_ovx10500u_apply_mode(
             return NezhaCciInvalid;
         }
     }
-    for (size_t i = 0; i < count; ++i) {
+    /* Keep the board's individual 16-bit address writes in order. As
+     * in the 14-command exposure path, share only the queue REPORT.
+     * Reset, group boundaries, delayed commands and firmware bursts
+     * each keep their own completion. Never replay an ambiguous prefix. */
+    for (size_t i = 0; i < count;) {
         const struct NezhaCameraOvxModeWrite *entry = &writes[i];
-        const enum NezhaCameraCciStatus status = entry->burst == NULL ?
-            nezha_camera_cci_write_byte(cci, OvxMaster, OvxSlave, entry->reg, entry->value, transfer) :
-            nezha_camera_cci_write_burst(cci, OvxMaster, OvxSlave, entry->reg, entry->burst,
-                                        entry->burst_bytes, burst_queue_words, transfer);
-        if (status != NezhaCciOk) {
-            return status;
+        struct NezhaCameraCciByteWrite group[16];
+        unsigned n=0;
+        while (burst_queue_words==NezhaCameraCciCanoeQueue0Words &&
+               n<16 && n<count-i && !entry[n].burst && !entry[n].delay_ms &&
+               entry[n].reg>=0x200 && (entry[n].reg<0x3200 || entry[n].reg>0x320f)) {
+            group[n].reg=entry[n].reg;
+            group[n].value=entry[n].value;
+            ++n;
         }
-        ++*applied;
-        if (writes[i].delay_ms != 0) {
-            cci->wait_ms(cci->context, writes[i].delay_ms);
+        enum NezhaCameraCciStatus status;
+        if (n>1) {
+            status=nezha_camera_cci_write_bytes(cci,OvxMaster,OvxSlave,group,n,transfer);
+        } else {
+            n=1;
+            status=entry->burst ?
+                nezha_camera_cci_write_burst(cci,OvxMaster,OvxSlave,entry->reg,entry->burst,
+                    entry->burst_bytes,burst_queue_words,transfer) :
+                nezha_camera_cci_write_byte(cci,OvxMaster,OvxSlave,entry->reg,entry->value,transfer);
         }
+        if (status!=NezhaCciOk) return status;
+        *applied+=n;
+        if (entry->delay_ms) cci->wait_ms(cci->context,entry->delay_ms);
+        i+=n;
     }
     return NezhaCciOk;
 }
