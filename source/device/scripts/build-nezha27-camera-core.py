@@ -68,7 +68,7 @@ def main():
             # Common-resource symbols come from the ordered ALS owner archive.
             sources.extend(kit / ("NezhaCameraNative" + name + ".cpp") for name in ("Smmu", "Rpmh", "Gcc", "Irq", "Capture"))
             sources.append(kit / "NezhaCameraNativeDevice.c")
-            sources.extend(kit / name for name in ("NezhaCameraLens.c","NezhaCameraLensBus.c","NezhaCameraSecondary.c","NezhaCameraLensPower.c","NezhaCameraFlash.c","NezhaCameraLightNode.c"))
+            sources.extend(kit / name for name in ("NezhaCameraLens.c","NezhaCameraAuxProfile.c","NezhaCameraLensBus.c","NezhaCameraSecondary.c","NezhaCameraLensPower.c","NezhaCameraFlash.c","NezhaCameraLightNode.c"))
     elif args.shared_soc is not None:
         parser.error("C2 shared-SMMU adapter requires the native staged build")
     for source in sources:
