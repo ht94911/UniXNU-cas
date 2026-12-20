@@ -1,7 +1,7 @@
-name: nezha iPhone27 Camera155 software HEVC registration and photo delivery
+name: nezha iPhone27 Camera163 Metal ISP
 on:
   push:
-    branches: [codex/ios27-camera162-phase1-still-single-zoom-20261215]
+    branches: [codex/ios27-camera163-metal-001-20261220]
 permissions:
   contents: read
 concurrency:
@@ -25,8 +25,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare the existing encryption tool
-        run: brew install openssl@3 > "$RUNNER_TEMP/camera-userland-setup.log" 2>&1
-      - name: Build and sign the Camera155 software HEVC registration and photo delivery helper
+        run: |
+          set -eu
+          if ! brew --prefix --installed openssl@3 >/dev/null 2>&1; then
+            brew install openssl@3 > "$RUNNER_TEMP/camera-userland-setup.log" 2>&1
+          fi
+          if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      - name: Build and sign the Camera163 Metal ISP helper
         run: |
           set -euo pipefail
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraFigProvider.h"
+#include "NezhaIspShared.h"
 #include "NezhaCameraRenderer.h"
 #include <Block.h>
 #include <dispatch/dispatch.h>
@@ -385,7 +386,8 @@ static void af_start_fine(struct Stream *s)
 }
 
 static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame *frame,
-    const uint8_t *raw, const struct hakios_camera_frame *actual, CFDictionaryRef metadata)
+    const uint8_t *raw, const struct hakios_camera_frame *actual, CFDictionaryRef metadata,
+    bool measured,float sharpness,float level)
 {
     if (!s->backend.focus) return;
     const double pos_d=af_dict_number(metadata,"FocusPosition",-1.0);
@@ -440,8 +442,7 @@ static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame
     struct hakios_camera_frame f_hdr={0};
     f_hdr.width=frame->width; f_hdr.height=frame->height;
     f_hdr.stride=frame->stride; f_hdr.bayer=frame->bayer; f_hdr.black=frame->black;
-    float level=0.0f;
-    float sharpness=isp_sharpness(&f_hdr,raw,af->window[0],af->window[1],af->window[2],af->window[3],&level);
+    if (!measured) sharpness=isp_sharpness(&f_hdr,raw,af->window[0],af->window[1],af->window[2],af->window[3],&level);
     const unsigned needed=(actual && actual->gain_unity && actual->gain>=16u*actual->gain_unity) ? 2u : 1u;
     if (af->state!=AfWatch && needed>1u) {
         af->sum_sharpness+=sharpness; af->sum_level+=level;
@@ -1192,7 +1193,17 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
         for (unsigned i=0;i<3;++i)
             enabled |= s->output[i].running && (i!=2 || s->stills);
         struct isp_stats statistics;
-        if (!enabled || !nezha_camera_preview_measure(&s->preview,frame,raw,bytes,&statistics)) return;
+        if (!enabled) return;
+        bool measured=false;
+        float sharpness=0,level=0;
+#ifdef NEZHA_METAL_ISP
+        const struct NezhaAfState *af=&s->af;
+        bool needFocus=s->backend.focus && af->initialized && !af->now && af->at==af->target &&
+            (af->state!=AfWatch || (!af->locked && af->watch_skip>=2));
+        measured=nz_metal_measure(&s->preview,frame,raw,bytes,needFocus?af->window:NULL,
+            &statistics,&sharpness,&level);
+#endif
+        if (!measured && !nezha_camera_preview_measure(&s->preview,frame,raw,bytes,&statistics)) return;
         struct hakios_camera_frame actual={0};
         const bool complete=frame_controls(metadata,completed_time,&actual);
         if (s->backend.exposure && complete) {
@@ -1209,7 +1220,7 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 s->preview.processing.asked_frame_lines=previous.asked_frame_lines;
             }
         }
-        if (s->backend.focus) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata);
+        if (s->backend.focus) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata,measured,sharpness,level);
         CFDictionaryRef attached=rendered_metadata(s,metadata,frame,&actual,complete,&statistics);
         if (!attached) { result=Unavailable;return; }
         for (unsigned i=0;i<3 && s->running && s->generation==generation;++i) {

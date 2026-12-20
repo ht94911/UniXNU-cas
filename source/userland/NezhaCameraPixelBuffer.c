@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraPixelBuffer.h"
+#include "NezhaIspShared.h"
 #include <dispatch/dispatch.h>
 #include <stdio.h>
 
@@ -136,7 +137,11 @@ static CVReturn pixel_buffer(const struct NezhaCameraPreview *preview,
         output.capacity[0] = CVPixelBufferGetDataSize(pixel);
         valid = true;
     }
-    const bool rendered = valid && (still ?
+    bool rendered=false;
+#ifdef NEZHA_METAL_ISP
+    if (valid) rendered=nz_metal_render(preview,frame,raw,raw_bytes,&output,still);
+#endif
+    if (!rendered) rendered = valid && (still ?
         nezha_camera_still_render(preview, frame, raw, raw_bytes, &output) :
         render_preview(preview, frame, raw, raw_bytes, &output));
     if (rendered) observe_output(preview,&output);
