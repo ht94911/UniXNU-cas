@@ -110,13 +110,18 @@ static bool walk(const struct NzModule *m,const struct NzSensorBus *bus,const ui
     }
     return at==n && bank==0x4000;
 }
+bool nz_sensor_profile_valid(enum NzLens lens,const uint8_t *profile,size_t bytes,unsigned variant)
+{
+    const struct NzModule *m=nz_module(lens);
+    return m && lens!=NzWide && variant<=(lens==NzTele?2u:0u) && walk(m,NULL,profile,bytes,variant);
+}
 bool nz_sensor_prepare(struct NzSensor *s,const struct NzSensorBus *bus,enum NzLens lens,
     const uint8_t *profile,size_t bytes,unsigned variant)
 {
     const struct NzModule *m=nz_module(lens);
     if (!s || s->module || s->needs_reset || !m || lens==NzWide || !bus ||
         !bus->read_id || !bus->write || !bus->delay_us ||
-        variant>(lens==NzTele?2u:0u) || !walk(m,NULL,profile,bytes,variant)) return false;
+        !nz_sensor_profile_valid(lens,profile,bytes,variant)) return false;
     uint16_t id=0;
     if (!bus->read_id(bus->ctx,m,m->chip_reg,&id) || id!=m->chip) return false;
     s->module=m;

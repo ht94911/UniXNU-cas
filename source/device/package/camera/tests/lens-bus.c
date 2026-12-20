@@ -44,4 +44,5 @@ int main(void)
         assert(!b.ops.write(&b,m,msg,4) && f.writes==writes);
     }
     puts("PASS GENI repeated start, 8/16-bit transfers, timeout/abort and bus quarantine");
+    return 0;
 }

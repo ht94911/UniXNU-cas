@@ -54,6 +54,7 @@ struct NzSensor {
     const struct NzModule *module;
     bool standby, streaming, needs_reset;
 };
+bool nz_sensor_profile_valid(enum NzLens,const uint8_t *,size_t,unsigned);
 bool nz_sensor_prepare(struct NzSensor *, const struct NzSensorBus *, enum NzLens,
     const uint8_t *, size_t, unsigned verified_variant);
 bool nz_sensor_stream(struct NzSensor *,const struct NzSensorBus *,bool);
