@@ -3,6 +3,7 @@
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraControl.h"
 #include "NezhaCameraRoute.h"
+#include "NezhaCameraAuxProfile.h"
 #include "NezhaCameraFrameExposure.h"
 #include "userland/upstream/hakios/hakios.camera.h"
 #include <IOKit/IOLib.h>
@@ -47,7 +48,19 @@ static bool made,opened,worker_active,reading,frame_ready,read_wanted;
 static bool restart_blocked;
 static unsigned staging_copies,staging_skipped,completed_reads;
 static int failure;
-static dev_t camera_dev;
+static dev_t camera_dev,front_dev;
+static bool front_made;
+static struct NzAuxProfile aux_profiles[5];
+static uint32_t rear_available;
+static enum NzLens producing;
+static uint64_t producing_token;
+static uint32_t staged_bytes;
+static const struct NezhaCameraNativeControlConsumer *wide_controls;
+static bool switching(void)
+{
+    return route.requested ? (route.target!=producing || route.requested!=producing_token):
+        (route.lens!=producing || route.active!=producing_token);
+}
 static uint64_t last_read;
 static struct NezhaCameraOvxControls pending_controls;
 static bool control_pending,control_inflight;
@@ -73,7 +86,7 @@ static bool continuing(void *context)
 {
     (void)context;
     lck_mtx_lock(&camera_mutex);
-    const bool on=opened && !failure && (!header.sequence || elapsed_ms(last_read)<3000);
+    const bool on=opened && !failure && !switching() && (!header.sequence || elapsed_ms(last_read)<3000);
     lck_mtx_unlock(&camera_mutex);
     return on;
 }
@@ -165,10 +178,20 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         lck_mtx_lock(&camera_mutex);
         int rc=!opened || !worker_active ? ENXIO : failure ? failure :
             nz_route_command(&route,(struct NzRouteCommand *)(void *)data) ? 0 : EINVAL;
+        if (!rc && switching()) {
+            frame_ready=false;read_wanted=true;
+            control_pending=focus_pending=false;
+        }
         lck_mtx_unlock(&camera_mutex);
         return rc;
     }
     if (command!=NEZHA_CAMERA_EXPOSURE_IOCTL) return ENOTTY;
+    lck_mtx_lock(&camera_mutex);
+    bool live=opened && worker_active;
+    bool wide=producing==NzWide && !switching();
+    lck_mtx_unlock(&camera_mutex);
+    if (!live) return ENXIO;
+    if (!wide) return ENODEV;
     if (!data) return EINVAL;
     const struct hakios_camera_command *input=(const void *)data;
     if (input->command==HAKIOS_CAMERA_FOCUS) {
@@ -210,10 +233,13 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
     const uint8_t *frame,size_t bytes,uint64_t ticks,uint32_t sequence)
 {
     (void)context;
-    if (!frame || bytes!=FrameBytes || !ticks || layout->width!=4096 ||
-        layout->height!=3072 || layout->stride!=5120) return false;
+    const struct NzModule *module=nz_module(producing);
+    const unsigned pitch=producing==NzTele?5104:5120;
+    if (!frame || !layout || !module || bytes>FrameBytes || bytes!=pitch*3072u ||
+        !ticks || !sequence || layout->width!=module->width || layout->height!=3072 ||
+        layout->stride!=pitch) return false;
     lck_mtx_lock(&camera_mutex);
-    const bool copy=opened && !reading && read_wanted;
+    const bool copy=opened && !reading && read_wanted && !switching() && ticks>header.time;
     struct hakios_camera_frame completed={0};
     if (copy) {
         /* Copy only for an actual pending read. Preserve an already
@@ -224,8 +250,8 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
         frame_ready=false;
         memcpy(completed.magic,HAKIOS_CAMERA_MAGIC,8);
         completed.header_bytes=sizeof(completed);
-        completed.width=4096;completed.height=3072;completed.stride=5120;
-        completed.format=1;completed.bayer=3;completed.black=64;
+        completed.width=layout->width;completed.height=layout->height;completed.stride=pitch;
+        completed.format=1;completed.bayer=request.aux?request.aux->bayer:3;completed.black=64;
         completed.sequence=sequence;completed.time=ticks;completed.focus=HAKIOS_CAMERA_NO_FOCUS;
         if (af_ready) {
             const bool settled=!af_applied_after || sequence>af_applied_after+1u;
@@ -261,7 +287,11 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
             }
         }
         lck_mtx_lock(&camera_mutex);
-        if (opened && complete) { header=completed;frame_ready=true;read_wanted=false;++staging_copies; }
+        if (opened && complete && !switching() && (!route.requested ||
+            nz_route_complete(&route,producing,producing_token))) {
+            header=completed;staged_bytes=(uint32_t)bytes;
+            frame_ready=true;read_wanted=false;++staging_copies;
+        }
         lck_mtx_unlock(&camera_mutex);
         if (!complete) return !continuing(NULL);
     }
@@ -288,7 +318,34 @@ static void worker(void *argument,wait_result_t wait_result)
         if (native_source_storage_boot_state==5 || native_source_storage_boot_state==6) break;
         IOSleep(50);
     }
-    const bool okay=!continuing(NULL) || (eligible && nezha_camera_native_capture(&request,&result));
+    bool okay=false,initial=true;
+    for (;;) {
+        lck_mtx_lock(&camera_mutex);
+        if (!opened) {lck_mtx_unlock(&camera_mutex);okay=true;break;}
+        producing=route.requested?route.target:route.lens;
+        producing_token=route.requested?route.requested:route.active;
+        request.aux=producing==NzWide?NULL:&aux_profiles[producing];
+        request.controls=request.aux?NULL:wide_controls;
+        request.AF_enable=!request.aux;
+        af_ready=focus_pending=controls_observed=control_inflight=false;
+        if (!initial) control_pending=false;
+        initial=false;
+        af_applied_after=0;
+        frame_ready=false;
+        lck_mtx_unlock(&camera_mutex);
+        okay=eligible && nezha_camera_native_capture(&request,&result);
+        lck_mtx_lock(&camera_mutex);
+        bool reopen=opened && !failure && nezha_camera_native_capture_can_reopen();
+        if (!okay && reopen && route.requested==producing_token && route.target==producing) {
+            route.available&=~(1u<<(unsigned)producing);
+            route.target=0;route.requested=0;
+        }
+        bool again=reopen && switching();
+        lck_mtx_unlock(&camera_mutex);
+        if (!again) break;
+        printf("NEZHA CAMERA: route drained module=%u token=%llu status=%u frames=%u\n",
+            (unsigned)producing,(unsigned long long)producing_token,result.status,result.frames.frames);
+    }
     printf("NEZHA CAMERA: native worker result=%u eligible=%u step=%u status=%u "
         "resources=%u/%u/%u frames=%u sensor=%u writes=%u irq=%#x smmu=%#x cleanup=%u/%u irq-stopped=%u resource-cleanup=%u/%u control-frames=%u\n",
         (unsigned)okay,(unsigned)eligible,result.step,result.status,
@@ -377,7 +434,7 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
 {
     (void)dev;(void)flags;(void)type;(void)process;
     lck_mtx_lock(&camera_mutex);
-    if (!made || opened || worker_active || reading) {
+    if (!made || (dev!=camera_dev && (!front_made || dev!=front_dev)) || opened || worker_active || reading) {
         lck_mtx_unlock(&camera_mutex);return EBUSY;
     }
     if (restart_blocked) {
@@ -391,7 +448,10 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     af_min_dac=af_max_dac=af_current_dac=af_prev_dac=pending_focus_dac=0;af_applied_after=0;
     bzero(&result,sizeof(result));
     /* Additional bits require per-module power, identity and DMA qualification. */
-    route=(struct NzRouteState){.available=1u<<NzWide,.lens=NzWide,.active=1,.issued=1};
+    producing=dev==camera_dev?NzWide:NzFront;
+    producing_token=1;staged_bytes=0;
+    route=(struct NzRouteState){.available=producing==NzFront?1u<<NzFront:rear_available,
+        .lens=producing,.active=1,.issued=1};
     bzero(&header,sizeof(header));last_read=mach_absolute_time();
     lck_mtx_unlock(&camera_mutex);
     thread_t thread=THREAD_NULL;
@@ -442,6 +502,7 @@ static int device_read(dev_t dev,struct uio *uio,int flags)
     }
     if (reading) { lck_mtx_unlock(&camera_mutex);return EBUSY; }
     reading=true;frame_ready=false;
+    const uint32_t payload=staged_bytes;
     struct hakios_camera_frame complete=header;
     if (route.negotiated) {
         /* Only the negotiated reader consumes these slots. Never alias
@@ -454,7 +515,7 @@ static int device_read(dev_t dev,struct uio *uio,int flags)
     }
     lck_mtx_unlock(&camera_mutex);
     int error=uiomove((caddr_t)&complete,(int)sizeof(complete),uio);
-    if (!error) error=uiomove((caddr_t)staging,FrameBytes,uio);
+    if (!error) error=uiomove((caddr_t)staging,(int)payload,uio);
     lck_mtx_lock(&camera_mutex);reading=false;last_read=mach_absolute_time();
     if (!error) ++completed_reads;
     lck_mtx_unlock(&camera_mutex);
@@ -472,7 +533,7 @@ static const struct cdevsw device_methods={
 bool nezha_camera_native_node(vnode_t node)
 {
     return made && node && vnode_ischr(node) && vnode_tag(node)==VT_DEVFS &&
-        vnode_specrdev(node)==camera_dev;
+        (vnode_specrdev(node)==camera_dev || (front_made && vnode_specrdev(node)==front_dev));
 }
 
 bool nezha_camera_native_device_init(const uint8_t *profile,size_t profile_bytes,
@@ -491,9 +552,25 @@ bool nezha_camera_native_device_init(const uint8_t *profile,size_t profile_bytes
         .isolated_sensor_votes=true,.slot=80,.bank=10,.asid=0xfc00,.cci_queue_words=NezhaCameraCciCanoeQueue0Words,
         .command_database=database,.database_bytes=database_bytes,.checkpoint=checkpoint,.consumer=&consumer,.controls=&controls,
         .AF_readonly_probe=AF_readonly_probe,.AF_enable=true};
+    wide_controls=&controls;
+    rear_available=1u<<NzWide;
+    if (nz_aux_open(&aux_profiles[NzUltra],NzUltra,nz_aux_slot(NzUltra),NzAuxSlotBytes,0))
+        rear_available|=1u<<NzUltra;
+    /* A private slot may be packed only after a measured tele selector.
+     * Empty, malformed or multi-match inputs never advertise a long lens. */
+    for (unsigned v=0;v<3;++v) {
+        if (nz_aux_open(&aux_profiles[NzTele],NzTele,nz_aux_slot(NzTele),NzAuxSlotBytes,v)) {
+            rear_available|=1u<<NzTele; break;
+        }
+    }
     const int major=cdevsw_add(-1,&device_methods);
     camera_dev=major>=0 ? makedev(major,0):0;
     made=major>=0 && devfs_make_node(camera_dev,DEVFS_CHAR,MobileUid,MobileGid,0600,"nezha-camera")!=NULL;
     if (!made) { IOFreeData(staging,FrameBytes);staging=NULL; }
+    if (made && nz_aux_open(&aux_profiles[NzFront],NzFront,nz_aux_slot(NzFront),NzAuxSlotBytes,0)) {
+        front_dev=makedev(major,1);
+        front_made=devfs_make_node(front_dev,DEVFS_CHAR,MobileUid,MobileGid,0600,"nezha-camera-front")!=NULL;
+    }
+    printf("NEZHA CAMERA: ports front=%u rear-mask=%#x\n",(unsigned)front_made, rear_available);
     return made;
 }

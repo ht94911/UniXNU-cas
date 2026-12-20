@@ -65,6 +65,8 @@ struct NezhaCameraNativeCaptureRequest {
     bool AF_readonly_probe;
     /* Enable closed-loop AK7316 VCM autofocus using real EEPROM calibration. */
     bool AF_enable;
+    /* NULL selects the original paired OVX path. */
+    const struct NzAuxProfile *aux;
 };
 
 enum NezhaCameraNativeCaptureStep {
