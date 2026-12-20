@@ -176,6 +176,20 @@ int main(void)
 {
     @autoreleasepool {
         observations=tmpfile();assert(observations);
+        NSArray *supplied=@[@1,@2,@16];
+        assert(!nz_steps(supplied,false));
+        nz_video_position=1;
+        NSArray *expectedControls=@[@1.2,@2.0,@4.0,@6.4,@16.0];
+        NSArray *expectedLabels=@[@0.6,@1.0,@2.0,@3.2,@8.0];
+        assert([nz_steps(supplied,false) isEqualToArray:expectedControls]);
+        assert([nz_steps(supplied,true) isEqualToArray:expectedLabels]);
+        assert(supplied.count==3 && !nz_steps(nil,true));
+        NSArray *limited=@[@1,@4];
+        assert(!nz_steps(limited,true));
+        nz_video_position=2;
+        assert(!nz_steps(supplied,true));
+        nz_video_position=0;
+        puts("PASS paired V64 rear zoom stops and front isolation");
         expected_self=(id)@"original-client";
         original_new_sources=(IMP)source_fixture;
         CFArrayRef empty=CFArrayCreate(NULL,NULL,0,&kCFTypeArrayCallBacks);

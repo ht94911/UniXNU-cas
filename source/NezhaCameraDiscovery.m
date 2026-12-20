@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 #include <CoreMedia/CoreMedia.h>
 #include "NezhaCameraDiscovery.h"
+#include "userland/NezhaCameraZoomScale.h"
 #include "NezhaFigCapture24A446.h"
 #include "NezhaCameraMetal.h"
 #include <dlfcn.h>
@@ -141,12 +142,109 @@ static void session_commit(id self,SEL selector)
     if (report) fputs("nezha-camera-discovery: original session commit returned\n",observations);
 }
 
+/* CameraUI 24A446. The two tables are read as a pair. Keep Camera's
+ * own arrays intact and follow the video input actually added to the
+ * capture session, not devices probed while prewarming either side. */
+static bool nz_dial_installed;
+static unsigned nz_video_position;
+static IMP nz_original_steps,nz_original_labels,nz_original_button,nz_original_multiplier;
+static bool nz_rear_video(id device)
+{
+    if (![device respondsToSelector:sel_registerName("uniqueID")]) return false;
+    NSString *uid=((id (*)(id,SEL))objc_msgSend)(device,sel_registerName("uniqueID"));
+    return [uid isEqualToString:@"com.apple.avfoundation.avcapturedevice.built-in_video:0"];
+}
+static void nz_video_input(id input)
+{
+    if (!nz_dial_installed || ![input respondsToSelector:sel_registerName("device")]) return;
+    id device=((id (*)(id,SEL))objc_msgSend)(input,sel_registerName("device"));
+    if (![device respondsToSelector:sel_registerName("position")]) return;
+    NSInteger pos=((NSInteger (*)(id,SEL))objc_msgSend)(device,sel_registerName("position"));
+    if (pos!=1 && pos!=2) return;
+    unsigned selected=pos==1 && nz_rear_video(device)?1:2;
+    __atomic_store_n(&nz_video_position,selected,__ATOMIC_RELEASE);
+    fprintf(observations,"nezha-camera-discovery: zoom video position=%u\n",selected);
+}
+static bool nz_dial_rear(void)
+{
+    return __atomic_load_n(&nz_video_position,__ATOMIC_ACQUIRE)==1;
+}
+static NSArray *nz_steps(NSArray *native,bool labels)
+{
+    if (!nz_dial_rear() || ![native isKindOfClass:[NSArray class]] || native.count<2) return nil;
+    id lo=native.firstObject,hi=native.lastObject;
+    if (![lo isKindOfClass:[NSNumber class]] || ![hi isKindOfClass:[NSNumber class]]) return nil;
+    double bottom=[lo doubleValue],top=[hi doubleValue];
+    if (!isfinite(bottom) || bottom<1 || bottom>1.20001 || !isfinite(top) || top<6.4) return nil;
+    if (top>16) top=16;
+    double scale=labels ? 1.0 : NZ_REAR_MAIN_FACTOR;
+    NSArray *stops=@[@(NZ_REAR_MIN_DISPLAY*scale),@(scale),@(2*scale),@(3.2*scale)];
+    return top>6.40001 ? [stops arrayByAddingObject:@(top*scale/NZ_REAR_MAIN_FACTOR)] : stops;
+}
+static id nz_dial_points(id self,SEL cmd)
+{
+    id steps=((id (*)(id,SEL))nz_original_steps)(self,cmd);
+    return nz_steps(steps,false) ?: steps;
+}
+static id nz_dial_labels(id self,SEL cmd)
+{
+    id steps=((id (*)(id,SEL))nz_original_steps)(self,sel_registerName("_zoomFactors"));
+    return nz_steps(steps,true) ?: ((id (*)(id,SEL))nz_original_labels)(self,cmd);
+}
+static double nz_dial_button(id self,SEL cmd,double label,NSInteger device)
+{
+    double native=((double (*)(id,SEL,double,NSInteger))nz_original_button)(self,cmd,label,device);
+    if (!nz_dial_rear() || !isfinite(label) || label<0.49 || label>NZ_REAR_MAX_DISPLAY) return native;
+    double out=nz_device_zoom(true,label<NZ_REAR_MIN_DISPLAY ? NZ_REAR_MIN_DISPLAY : label);
+    static unsigned reported;
+    if (__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<24)
+        fprintf(observations,"nezha-camera-discovery: button display=%.3f native=%.3f control=%.3f\n",label,native,out);
+    return out;
+}
+static double nz_dial_multiplier(id self,SEL cmd)
+{
+    if (nz_rear_video(self)) return 1.0/NZ_REAR_MAIN_FACTOR;
+    return ((double (*)(id,SEL))nz_original_multiplier)(self,cmd);
+}
+static void nz_install_dial(void)
+{
+    if (nz_dial_installed || !original_camera_client || !camera_ui_observers_installed || !av_present) return;
+    char target[64]={0};size_t length=sizeof(target);
+    if (sysctlbyname("hw.target",target,&length,NULL,0) ||
+        (strcmp(target,"V64") && strcmp(target,"V64AP"))) return;
+    struct { const char *type,*name,*encoding; uintptr_t address; IMP replacement,*saved; } rows[]={
+        {"CAMZoomControl","_zoomFactors","@16@0:8",0x1bea81f00ULL+camera_ui_slide,(IMP)nz_dial_points,&nz_original_steps},
+        {"CAMZoomControl","_displayZoomFactors","@16@0:8",0x1beac3fd8ULL+camera_ui_slide,(IMP)nz_dial_labels,&nz_original_labels},
+        {"CAMViewfinderViewController","_zoomFactorForSelectButtonDisplayZoomFactor:device:","d32@0:8d16q24",0x1beb8bae4ULL+camera_ui_slide,(IMP)nz_dial_button,&nz_original_button},
+        {"AVCaptureFigVideoDevice","displayVideoZoomFactorMultiplier","d16@0:8",0x1ad9384f4ULL+av_slide,(IMP)nz_dial_multiplier,&nz_original_multiplier},
+    };
+    Method methods[4];
+    for (unsigned i=0;i<4;++i) {
+        Class c=objc_getClass(rows[i].type);
+        Method m=c?class_getInstanceMethod(c,sel_registerName(rows[i].name)):NULL;
+        IMP imp=m?method_getImplementation(m):NULL;
+        const char *enc=m?method_getTypeEncoding(m):NULL;
+        if (!imp || !enc || strcmp(enc,rows[i].encoding) ||
+            (uintptr_t)ptrauth_strip(imp,ptrauth_key_function_pointer)!=rows[i].address) {
+            static bool reported;
+            if (!reported) fprintf(observations,"nezha-camera-discovery: dial inactive index=%u encoding=%s\n",i,enc ?: "missing");
+            reported=true;
+            return;
+        }
+        methods[i]=m; *rows[i].saved=imp;
+    }
+    for (unsigned i=0;i<4;++i) method_setImplementation(methods[i],rows[i].replacement);
+    nz_dial_installed=true;
+    fputs("nezha-camera-discovery: V64 rear dial installed\n",observations);
+}
+
 static void session_add(id self,SEL selector,id input)
 {
     static unsigned reported;
     const bool report=__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<8;
     if (report) fprintf(observations,"nezha-camera-discovery: original session add entered input=%u\n",(unsigned)(input!=nil));
     ((void (*)(id,SEL,id))original_session_add)(self,selector,input);
+    nz_video_input(input);
     if (report) fputs("nezha-camera-discovery: original session add returned\n",observations);
 }
 
@@ -520,6 +618,7 @@ static void image_arrived(const struct mach_header *header,intptr_t slide)
     if (matches_uuid((const struct mach_header_64 *)header,av_uuid)) {av_present=true;av_slide=slide;}
     if (matches_uuid((const struct mach_header_64 *)header,camera_ui_uuid)) {camera_ui_present=true;camera_ui_slide=slide;}
     install_camera_ui_observers();
+    nz_install_dial();
     install_session_observers();
     install_preview_observers();
     install_photo_observer();
