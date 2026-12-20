@@ -1747,7 +1747,7 @@
     "source/device/scripts/build-nezha27-audio.py": "c1e810f04956a3424579243576d62101d057b2855c173e4fba878b8c5c2e77fc",
     "source/device/scripts/build-nezha27-baseband.py": "53f63f977e768776f638007a55b548064b2a3ce3df605a00ce8e041fcdf75597",
     "source/device/scripts/build-nezha27-bluetooth.py": "4b4413b796a5b3e8210e55a7fdf2432a2c64aa70827e7a7ef05615c2f8ee94f4",
-    "source/device/scripts/build-nezha27-camera-core.py": "26c3b617f3cd45740f097783e4c6501acbc936402dc2a7c52a8f9f3b8f89488e",
+    "source/device/scripts/build-nezha27-camera-core.py": "ee31940cdbf4cec4598be0248e879b4dd8a57dacb94347dda909d62dc3df1016",
     "source/device/scripts/build-nezha27-haptics.py": "40ee6feb9e2d9ee8045fdad64af578e2100cce7c7519e0788ee62a7652bc89d4",
     "source/device/scripts/build-nezha27-input.py": "21e546f0d8f68f60d9d5c56f75693df4a2d728bce5bafdd41b6c866f931d292d",
     "source/device/scripts/build-nezha27-iris-vpu.py": "5d03a6639a134bc924b09a031a960b07afecf8aa48d1143d061c21deba7b6ed9",

@@ -83,7 +83,7 @@ def main():
                     includes += ["-DNEZHA_CAMERA_NATIVE_CAPTURE=1"]
             if source.suffix == ".cpp":
                 includes += ["-I", str(ROOT / "refer/Adreno740"), "-I", str(ROOT / ".cache/xnu-work/osfmk")]
-            if name in ("NezhaCameraLensBus","NezhaCameraSecondary","NezhaCameraNativeCapture"):
+            if name in ("NezhaCameraQup","NezhaCameraLensBus","NezhaCameraSecondary","NezhaCameraNativeCapture"):
                 includes += ["-I", str(ROOT / "kits/nezha/audio27/upstream")]
             if name in ("NezhaCameraFlash", "NezhaCameraLightNode"):
                 includes += ["-I", str(shared / "kits")]
