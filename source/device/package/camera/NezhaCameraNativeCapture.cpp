@@ -624,9 +624,10 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             if (qup) {
                 if (!nz_qup_start(&state.vote,module->base,&state.lease)) break;
                 if (!nz_qup_timing(&state.vote,&state.lease,&bus)) {
-                    printf("NEZHA CAMERA: secondary timing module=%u proto=%#x clk=%#x scl=%#x\n",
+                    printf("NEZHA CAMERA: secondary timing module=%u proto=%#x clk=%#x scl=%#x if-disable=%#x status=%#x dfs=%#x\n",
                         (unsigned)module->lens,bus.read(bus.context,GENI_FW_REVISION),
-                        bus.read(bus.context,GENI_CLK_CFG),bus.read(bus.context,GENI_SCL_COUNTERS));
+                        bus.read(bus.context,GENI_CLK_CFG),bus.read(bus.context,GENI_SCL_COUNTERS),
+                        bus.read(bus.context,GENI_IF_DISABLE),bus.read(bus.context,0x40),bus.read(bus.context,0x7c));
                     break;
                 }
             } else if (!prepare_cci(state,*result)) break;
