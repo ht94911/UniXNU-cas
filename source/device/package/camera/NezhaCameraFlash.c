@@ -67,7 +67,7 @@ bool nz_light_tick(struct NzLight *l,uint64_t now,int battery)
 {
     if (!l || !l->probed) return false;
     if (!l->armed) return !l->fault;
-    if (!safe(l,battery) || !matches(l,Channels,l->mask,15) || !matches(l,Enable,128,128)) l->fault=true;
+    if (!safe(l,battery) || !matches(l,Channels,(uint8_t)l->mask,15) || !matches(l,Enable,128,128)) l->fault=true;
     if (l->fault || now>=l->deadline) return nz_light_off(l) && !l->fault;
     return true;
 }
@@ -100,11 +100,11 @@ bool nz_light_set(struct NzLight *l,enum NzLightUser user,enum NzEmitter mask,
         if (pulse) l->cooldown=now+1000;
     }
     for (unsigned i=0;i<4;++i) if (mask&(1u<<i)) {
-        if (!change(l,Timer+i,255,pulse?(uint8_t)(128+duration_ms/10):0) ||
-            !change(l,Strobe+i,127,1) || !change(l,Target+i,127,code)) goto fault;
+        if (!change(l,(uint8_t)(Timer+i),255,pulse?(uint8_t)(128+duration_ms/10):0) ||
+            !change(l,(uint8_t)(Strobe+i),127,1) || !change(l,(uint8_t)(Target+i),127,code)) goto fault;
     }
-    if (!change(l,Resolution,mask,pulse?0:mask) || !change(l,Enable,128,128) ||
-        !change(l,Channels,15,mask)) goto fault;
+    if (!change(l,Resolution,(uint8_t)mask,pulse?0:(uint8_t)mask) || !change(l,Enable,128,128) ||
+        !change(l,Channels,15,(uint8_t)mask)) goto fault;
     l->level=level;
     return true;
 fault:
