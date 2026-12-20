@@ -18,21 +18,25 @@
 #define RAW const NZ_DEVICE NzU *raw
 struct NzColor { float r,g,b; };
 
-static inline NzU nzByte(RAW, NzU i)
+static inline __attribute__((always_inline)) NzU nzByte(RAW, NzU i)
 {
     return (raw[i>>2]>>((i&3)*8))&255u;
 }
-static inline NzU nzSample(PARG, RAW, NzU x, NzU y)
+static inline __attribute__((always_inline)) NzU nzSample(PARG, RAW, NzU x, NzU y)
 {
     NzU i=y*p->pitch+(x>>2)*5;
     NzU v=(nzByte(raw,i+(x&3))<<2)|((nzByte(raw,i+4)>>((x&3)*2))&3);
-    return v>p->black?v-p->black:0;
+    /* AIR's unsigned saturation intrinsic is unsupported on the A840
+       frontend. RAW10 and black are both <=1023, so signed subtract
+       followed by signed max has the same range and never overflows. */
+    int linear=(int)v-(int)p->black;
+    return linear>0?(NzU)linear:0u;
 }
-static inline NzU nzCell(PARG, RAW, NzU x, NzU y, NzU k)
+static inline __attribute__((always_inline)) NzU nzCell(PARG, RAW, NzU x, NzU y, NzU k)
 {
     return nzSample(p,raw,x*2+(k&1),y*2+(k>>1));
 }
-static inline float nzLsc(PARG, NzU c, float u, float v)
+static inline __attribute__((always_inline)) float nzLsc(PARG, NzU c, float u, float v)
 {
     if (!p->shading) return 1;
     float gx=u*16, gy=v*12;
@@ -42,23 +46,23 @@ static inline float nzLsc(PARG, NzU c, float u, float v)
     return (p->grid[i]*(1-a)+p->grid[i+1]*a)*(1-b)
           +(p->grid[i+17]*(1-a)+p->grid[i+18]*a)*b;
 }
-static inline float nzTone(PARG, NzU i, float r, float g, float b)
+static inline __attribute__((always_inline)) float nzTone(PARG, NzU i, float r, float g, float b)
 {
     float z=p->matrix[i]*r+p->matrix[i+1]*g+p->matrix[i+2]*b+0.5f;
     NzU j=z<=0?0:z>=4095?4095:(NzU)z;
     return (float)((p->lut[j>>2]>>((j&3)*8))&255u);
 }
-static inline struct NzColor nzColor(PARG, float r, float g, float b, float u, float v)
+static inline __attribute__((always_inline)) struct NzColor nzColor(PARG, float r, float g, float b, float u, float v)
 {
     r*=nzLsc(p,0,u,v); g*=nzLsc(p,1,u,v); b*=nzLsc(p,2,u,v);
     struct NzColor c={nzTone(p,0,r,g,b),nzTone(p,3,r,g,b),nzTone(p,6,r,g,b)};
     return c;
 }
-static inline float nzBlend(PARG, RAW, NzU x0, NzU x1, NzU y, float t, NzU k)
+static inline __attribute__((always_inline)) float nzBlend(PARG, RAW, NzU x0, NzU x1, NzU y, float t, NzU k)
 {
     return (1-t)*nzCell(p,raw,x0,y,k)+t*nzCell(p,raw,x1,y,k);
 }
-static inline struct NzColor nzPreview(PARG, RAW, NzU x, NzU y)
+static inline __attribute__((always_inline)) struct NzColor nzPreview(PARG, RAW, NzU x, NzU y)
 {
     NzU w=p->sw/2,h=p->sh/2;
     float fx=p->left+(x+0.5f)*p->cw/p->width-0.5f;
@@ -70,7 +74,7 @@ static inline struct NzColor nzPreview(PARG, RAW, NzU x, NzU y)
     float g=(nzBlend(p,raw,i,j,k,t,p->red^1)+nzBlend(p,raw,i,j,k,t,p->red^2))*0.5f;
     return nzColor(p,r,g,b,(float)i/(w-1),(float)k/(h-1));
 }
-static inline struct NzColor nzSite(PARG, RAW, NzU x, NzU y)
+static inline __attribute__((always_inline)) struct NzColor nzSite(PARG, RAW, NzU x, NzU y)
 {
     /* Full-resolution stills retain the native site and interpolate other
        colours from a clamped 3x3 neighbourhood, including edge duplicates. */
@@ -91,12 +95,12 @@ static inline struct NzColor nzSite(PARG, RAW, NzU x, NzU y)
     return nzColor(p,own==0?(float)v:(float)r/nr,own==1||own==2?(float)v:(float)g/ng,
         own==3?(float)v:(float)b/nb,(float)x/(p->sw-1),(float)y/(p->sh-1));
 }
-static inline float nzBilerp(float a,float b,float c,float d,float tx,float ty)
+static inline __attribute__((always_inline)) float nzBilerp(float a,float b,float c,float d,float tx,float ty)
 {
     float t=a+tx*(b-a);
     return (float)(NzU)(t+ty*((c+tx*(d-c))-t)+0.5f);
 }
-static inline struct NzColor nzPhoto(PARG, RAW, NzU x, NzU y)
+static inline __attribute__((always_inline)) struct NzColor nzPhoto(PARG, RAW, NzU x, NzU y)
 {
     float fx=2*p->left+(x+0.5f)*(2.0f*p->cw/p->width)-0.5f;
     float fy=2*p->top+(y+0.5f)*(2.0f*p->ch/p->height)-0.5f;
@@ -110,17 +114,17 @@ static inline struct NzColor nzPhoto(PARG, RAW, NzU x, NzU y)
         nzBilerp(a.b,b.b,c.b,d.b,tx,ty)};
     return rgb;
 }
-static inline NzU nzY(PARG,struct NzColor c)
+static inline __attribute__((always_inline)) NzU nzY(PARG,struct NzColor c)
 {
     int r=(int)c.r, g=(int)c.g, b=(int)c.b;
     return ((p->video?16829*r+33039*g+6416*b+(16<<16):19595*r+38470*g+7471*b)+32768)>>16;
 }
-static inline NzU nzChroma(int v)
+static inline __attribute__((always_inline)) NzU nzChroma(int v)
 {
     int a=(v+(128<<18)+(1<<17)-1)>>18;
     return a<0?0:a>255?255:(NzU)a;
 }
-static inline void nzBlock(PARG, RAW, NZ_DEVICE NzPair *plane, NZ_DEVICE NzPair *uv,
+static inline __attribute__((always_inline)) void nzBlock(PARG, RAW, NZ_DEVICE NzPair *plane, NZ_DEVICE NzPair *uv,
     NzU gid, bool photo)
 {
     if (gid>=p->width*p->height/4) return;
@@ -156,7 +160,7 @@ NZ_FN void nz_bgra(PARG NZ_SLOT(0), RAW NZ_SLOT(1), NZ_DEVICE NzU *out NZ_SLOT(2
     out[y*(p->yStride/4)+x]=(NzU)c.b|((NzU)c.g<<8)|((NzU)c.r<<16)|0xff000000u;
 }
 
-static inline float nzGreenBlock(PARG, RAW, NzU x, NzU y)
+static inline __attribute__((always_inline)) float nzGreenBlock(PARG, RAW, NzU x, NzU y)
 {
     NzU sum=0;
     for (NzU j=y;j<y+4;++j)
