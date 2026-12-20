@@ -70,18 +70,26 @@ bool nz_secondary_prepare(struct NzSecondary *s,const struct NzBoardPort *port,s
     s->port=port; s->module=m; s->power=power;
     s->clock=(struct NezhaCameraRegisterIo){s,rd,wr,wait_ms};
     s->ops=(struct NzVoteOps){s,supply,pin,wait_ms};
-    if (!nz_secondary_hold(&port->gpio,lens,&s->pins) ||
-        !nz_lens_power_up(power,&s->ops,lens) || !nz_secondary_bus_mux(&port->gpio,&s->pins) ||
-        !nz_lens_bus_bind(&s->bus,lens,port->i2c_base,&port->i2c,port->wait_us)) {
+    unsigned where=0;
+    if (!nz_secondary_hold(&port->gpio,lens,&s->pins)) where=1;
+    else if (!nz_lens_power_up(power,&s->ops,lens)) where=2;
+    else if (!nz_secondary_bus_mux(&port->gpio,&s->pins)) where=3;
+    else if (!nz_lens_bus_bind(&s->bus,lens,port->i2c_base,&port->i2c,port->wait_us)) where=4;
+    if (where) {
         (void)nz_secondary_shutdown(s,true,true);
+        s->failed_at=where;
         return false;
     }
+    s->failed_at=0;
     s->bound=true;
     if (!nz_sensor_prepare(&s->sensor,&s->bus.ops,lens,program,length,variant)) {
+        unsigned ge=s->bus.geni.error,cc=s->bus.cci.phase,done=s->bus.geni.done;
+        where=s->sensor.needs_reset?6:5;
         /* Leave uncertain CCI or GENI transfers owned until their actual
          * bus completion is observed. No implicit retry or stream-on. */
         if (!s->bus.cci.needs_recovery && !s->bus.geni.timeouts && !geni_i2c_busy(&s->bus.geni))
             (void)nz_secondary_shutdown(s,true,true);
+        s->failed_at=where;s->geni_error=ge;s->cci_phase=cc;s->done=done;
         return false;
     }
     return true;

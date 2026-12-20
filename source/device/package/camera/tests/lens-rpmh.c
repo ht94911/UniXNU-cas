@@ -202,13 +202,28 @@ int main(void)
     assert(nz_lens_vote(&owner,NzFrontD,0) && !rsc.on[10] && rsc.votes==votes+3);
     assert(nz_lens_vote(&owner,NzUltraA,2200) && rsc.on[12]);
     assert(nz_lens_vote(&owner,NzUltraA,0) && !rsc.on[12]);
-    assert(!nz_lens_vote(&owner,NzTeleMotion,2200));
+    for (unsigned id=NzTeleMotion; id<=NzTeleAf; ++id) {
+        unsigned rail=id==NzTeleMotion?15:16;
+        unsigned last=id==NzTeleMotion?2800:3300;
+        votes=rsc.votes;
+        assert(nz_lens_vote(&owner,id,2200) && rsc.on[rail] && rsc.mv[rail]==2200);
+        assert(!nz_lens_vote(&owner,id,last) && !nz_lens_vote(&owner,id,2651));
+        assert(nz_lens_vote(&owner,id,2650) && rsc.mv[rail]==2650);
+        assert(nz_lens_vote(&owner,id,last) && rsc.mv[rail]==last);
+        assert(nz_lens_vote(&owner,id,0) && !rsc.on[rail] && rsc.votes==votes+5);
+    }
+    assert(nz_lens_vote(&owner,NzTeleMotion,2200));
+    rsc.zero_readback=false;
+    rsc.mv[15]=2260;
+    votes=rsc.votes;
+    assert(!nz_lens_vote(&owner,NzTeleMotion,2650) && rsc.votes==votes);
+    rsc.mv[15]=2200;
     assert(nz_lens_vote(&owner,NzTeleMotion,0) && !rsc.on[15]);
     rsc.zero_readback=false;
     rsc.mv[9]=3100;
     votes=rsc.votes;
     assert(!nz_lens_vote(&owner,NzFrontA,2840) && rsc.votes==votes);
     assert(nz_lens_vote(&owner,NzFrontA,0));
-    puts("PASS acknowledged fixed lens votes, off after zero replies, reject unexpected voltage and unverified ramp");
+    puts("PASS acknowledged fixed lens votes, off after zero replies, ordered tele ramps and reject mismatched voltage");
     puts("PASS command database resolution, L3D, individual lens votes, ramp and partial release");
 }

@@ -27,6 +27,7 @@ struct NzSecondary {
     struct NzVoteOps ops;
     struct NzPower *power;
     bool bound;
+    unsigned failed_at,geni_error,cci_phase,done;
 };
 bool nz_secondary_prepare(struct NzSecondary *, const struct NzBoardPort *,struct NzPower *,
     enum NzLens,const uint8_t *,size_t,unsigned);

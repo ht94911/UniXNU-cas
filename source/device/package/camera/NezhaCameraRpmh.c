@@ -285,12 +285,14 @@ static bool acquire_vrm(struct NezhaCameraRpmh *owner, unsigned index, unsigned 
         }
     }
     if (rail->voltage_changed || rail->enable_changed) {
-        /* The fixed-voltage front and ultra sensor rails share the APPS
+        /* The camera supplies on the measured board share the APPS
          * TCS with the main sensor. Require acknowledged voltage and
          * enable writes before considering an all-zero reply unavailable.
-         * PHY supplies and staged actuator ramps require real readback. */
-        const bool fixed_lens=index>=FirstLens+NzFrontAf && index<=FirstLens+NzUltraCustom;
-        const bool isolated=owner->isolated_sensor_votes && (index<FirstPhy || fixed_lens);
+         * The actuator sequence also checks every step against its own
+         * last acknowledged setpoint. Never treat mixed replies as zero. */
+        const bool lens=index>=FirstLens+NzFrontAf && index<=FirstLens+NzTeleAf &&
+            index!=FirstLens+NzTeleLdo;
+        const bool isolated=owner->isolated_sensor_votes && (index<FirstPhy || lens);
         if (isolated) {
             owner->rsc.wait_ms(owner->rsc.context, 2);
         }
@@ -473,11 +475,19 @@ bool nz_lens_vote(struct NezhaCameraRpmh *o,enum NzSupply id,unsigned mv)
         o->lens_mv[id]=mv;
         return acquire_vrm(o,index,mv);
     }
-    if (!read_rail(o,r) || !r->observed_on || r->observed_mv!=old || r->original_on) return false;
+    if (!read_rail(o,r) || r->original_on) return false;
+    const bool unavailable=o->isolated_sensor_votes && r->readback_unavailable &&
+        r->voltage_changed && r->enable_changed && !r->original_mv &&
+        !r->observed_on && !r->observed_mv;
+    if (!unavailable && (!r->observed_on || r->observed_mv!=old)) return false;
     r->voltage_changed=true;
+    if (!transact(o,r->address+VrmVoltage,mv,NULL)) return false;
     o->lens_mv[id]=mv;
-    return transact(o,r->address+VrmVoltage,mv,NULL) && read_rail(o,r) &&
-        r->observed_on && r->observed_mv==mv;
+    if (!read_rail(o,r)) return false;
+    if (unavailable && !r->observed_on && !r->observed_mv) return true;
+    if (!r->observed_on || r->observed_mv!=mv) return false;
+    r->readback_unavailable=false;
+    return true;
 }
 
 bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy)
