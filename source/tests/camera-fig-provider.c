@@ -367,6 +367,13 @@ static void dual_port(void)
     assert(same(value,CFSTR("PortTypeFront")));CFRelease(value);
     assert(!st->base->copy_property(selfie,CFSTR("UniqueID"),NULL,&value));
     assert(same(value,CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1")));CFRelease(value);
+    CFArrayRef backOnly=CFArrayCreate(NULL,(const void **)&rear,1,&kCFTypeArrayCallBacks);
+    CFArrayRef frontOnly=CFArrayCreate(NULL,(const void **)&selfie,1,&kCFTypeArrayCallBacks);
+    assert(!dt->device->request_streams(device,(NezhaFigArray)backOnly,NULL) && !active_port);
+    assert(!dt->device->request_streams(device,(NezhaFigArray)frontOnly,NULL) && !active_port);
+    assert(!dt->device->relinquish_streams(device,(NezhaFigArray)backOnly,NULL) && !active_port);
+    assert(!dt->device->relinquish_streams(device,(NezhaFigArray)frontOnly,NULL) && !active_port);
+    CFRelease(backOnly); CFRelease(frontOnly);
     assert(!st->stream->start(rear) && active_port==2);
     assert(st->stream->start(selfie)==-12781 && active_port==2);
     assert(!st->stream->stop(rear) && !active_port);

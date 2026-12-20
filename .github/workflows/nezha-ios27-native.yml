@@ -1,7 +1,7 @@
-name: nezha iPhone27 Camera167 paired auxiliary streams
+name: nezha iPhone27 Camera168 dual discovery and physical selection
 on:
   push:
-    branches: [codex/ios27-camera167-ports-001-20261221]
+    branches: [codex/ios27-camera168-ports-001-20261221]
 permissions:
   contents: read
 concurrency:
@@ -33,7 +33,7 @@ jobs:
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
           fi
-      - name: Build and sign the Camera167 paired auxiliary streams helper
+      - name: Build and sign the Camera168 dual discovery and physical selection helper
         run: |
           set -euo pipefail
           export PATH="$(brew --prefix openssl@3)/bin:$PATH"

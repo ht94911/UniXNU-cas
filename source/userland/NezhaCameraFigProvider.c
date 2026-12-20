@@ -982,10 +982,12 @@ static NezhaFigStatus device_control(NezhaFigObject o,NezhaFigArray streams,bool
     __block NezhaFigStatus result;
     serial(s,^{
         if (s->invalid) {result=Unavailable;return;}
-        /* HakiOS f128f1d keeps the frame worker across the system's
-         * discovery/reservation churn. Only actual graph Stop, inactive
-         * client, invalidate or finalize shuts down this owned sensor. */
-        result=release ? 0:begin(s,false);
+        /* CMCapture probes rear then front before creating its backing list.
+         * A dual-port reservation must not open the common physical owner.
+         * Acquire on graph start only, after both formats can be inspected. */
+        result=(release || d->front) ? 0:begin(s,false);
+        fprintf(stderr,"nezha-camera: stream reservation front=%u dual=%u release=%u status=%d\n",
+            (unsigned)s->backend.front,(unsigned)(d->front!=NULL),(unsigned)release,result);
         report_lifecycle(release ? "relinquish":"request",s,result);
     });return result;
 }
@@ -1278,6 +1280,16 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 frame->width,frame->height,frame->stride,(uint32_t)bytes};
             struct NzCrop crop;
             enum NzView previous=s->zoom.current;
+            double available=af_dict_number(metadata,"NezhaAvailableLenses",0);
+            if (available>=1 && available<=30 && available==(unsigned)available &&
+                ((unsigned)available&(1u<<(unsigned)lens))) {
+                s->zoom.available&=(unsigned)available;
+                if (s->zoom.pending && !(s->zoom.available&(1u<<s->zoom.pending)) &&
+                    lens==s->zoom.current && token==s->zoom.token) {
+                    s->zoom.pending=0;
+                    if (s->zoom.requested<1.0f && lens==NzMain) s->zoom.requested=1.0f;
+                }
+            }
             bool cancel=false;
             if (!nz_zoom_accept(&s->zoom,&tagged,zoom_ms(),&crop,&cancel)) return;
             if (cancel) (void)s->backend.route(s->backend.context,s->zoom.current,s->zoom.token,NULL,NULL);

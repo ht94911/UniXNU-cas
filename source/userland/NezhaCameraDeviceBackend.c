@@ -71,6 +71,15 @@ static void released(void *context)
     __atomic_store_n(&reader.busy,0u,__ATOMIC_RELEASE);
 }
 
+/* A camera SENSOR control checks exactly one physical ID, and returns
+ * no bytes. Successful selection does not confirm delivery: the token
+ * and Bayer layout must arrive on the first completed RAW frame. */
+static int sensor_command(unsigned lens,uint64_t token)
+{
+    if (lens<NzSelfie || lens>NzLong || token>UINT32_MAX) return EINVAL;
+    struct hakios_camera_command cmd=nz_sensor_command(lens,(uint32_t)token);
+    return ioctl(reader.fd,NEZHA_CAMERA_CONTROL_IOCTL,&cmd)?errno:0;
+}
 static void frame_ready(void *context)
 {
     const char *failure_step="read";
@@ -148,6 +157,11 @@ static void frame_ready(void *context)
         }
     }
     if (tagged) {
+        if (!(header.reserved[4]&(1u<<lens))) {CFRelease(metadata);goto failed;}
+        double available=header.reserved[4];
+        CFNumberRef mask=CFNumberCreate(NULL,kCFNumberDoubleType,&available);
+        if (!mask) {CFRelease(metadata);goto failed;}
+        CFDictionarySetValue(metadata,CFSTR("NezhaAvailableLenses"),mask);CFRelease(mask);
         /* Reopen restores the initial physical lens at token 1. Retain
          * its logical generation when the last acknowledged route was
          * that very lens and no auxiliary stream has been requested. */
@@ -207,14 +221,9 @@ failed:
             /* The new native session resets its route and sequence.
              * Repeat negotiation before accepting a single frame. */
             if (reader.selected_token) {
-                struct NzRouteCommand query={1,NzRouteQuery,0,0,0};
-                bool valid=!ioctl(reader.fd,NZ_ROUTE_IOCTL,&query) && query.version==1 &&
-                    query.lens==reader.port->lens && query.token==1 &&
-                    (query.available&(1u<<reader.selected_lens));
-                if (valid && reader.selected_lens!=reader.port->lens) {
-                    struct NzRouteCommand sel={1,NzRouteSelect,reader.selected_lens,0,reader.selected_token};
-                    valid=!ioctl(reader.fd,NZ_ROUTE_IOCTL,&sel) && sel.token==reader.selected_token;
-                }
+                bool valid=!sensor_command(reader.port->lens,0);
+                if (valid && reader.selected_lens!=reader.port->lens)
+                    valid=!sensor_command(reader.selected_lens,reader.selected_token);
                 reader.recovered_base_token=reader.selected_lens==reader.port->lens?reader.selected_token:0;
                 if (!valid) {
                     close(reader.fd);reader.fd=-1;reader.stopped_error=Unavailable;
@@ -333,19 +342,26 @@ static int route(void *ctx,uint32_t lens,uint64_t token,uint32_t *available,uint
     __block int result=Unavailable;
     dispatch_sync(reader.queue,^{
         if (reader.port!=context || reader.fd<0 || reader.stopped_error || !reader.timer) return;
-        struct NzRouteCommand cmd={1,lens?NzRouteSelect:NzRouteQuery,lens,0,token};
-        int rc=ioctl(reader.fd,NZ_ROUTE_IOCTL,&cmd);
-        fprintf(stderr,"nezha-camera: route op=%u target=%u status=%d errno=%d mask=%#x active=%u token=%llu\n",
-            cmd.op,lens,rc,rc?errno:0,cmd.available,cmd.lens,(unsigned long long)cmd.token);
-        if (rc || cmd.version!=1 ||
-            !cmd.token || cmd.token>UINT32_MAX || !(cmd.available&(1u<<context->lens))) return;
-        if (!lens && cmd.lens!=context->lens) return;
-        if (lens && (cmd.token!=token || cmd.lens!=lens)) return;
-        if (cmd.lens!=reader.port->lens || cmd.token!=reader.recovered_base_token) reader.recovered_base_token=0;
-        reader.selected_token=cmd.token;
-        reader.selected_lens=cmd.lens;
-        if (active) *active=cmd.token;
-        if (available) *available=cmd.available;
+        const unsigned primary=context->lens;
+        unsigned target=lens?lens:primary;
+        if ((lens && !token) || (!lens && token)) return;
+        int error=sensor_command(target,token);
+        unsigned mask=0;
+        if (!error && !lens) {
+            mask=1u<<primary;
+            if (primary==NzMain) {
+                for (unsigned other=NzWideAngle;other<=NzLong;++other)
+                    if (!sensor_command(other,0)) mask|=1u<<other;
+            }
+        }
+        fprintf(stderr,"nezha-camera: route op=%u target=%u errno=%d mask=%#x token=%llu\n",
+            lens?1u:0u,target,error,mask,(unsigned long long)token);
+        if (error) return;
+        reader.recovered_base_token=0;
+        reader.selected_token=token?token:1;
+        reader.selected_lens=target;
+        if (active) *active=reader.selected_token;
+        if (available) *available=mask;
         result=0;
     });
     return result;
