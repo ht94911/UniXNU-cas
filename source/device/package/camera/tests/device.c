@@ -114,8 +114,8 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
   unsigned lens=request->aux?request->aux->lens:NzWide;
   if (runs==1 && route_case!=3) {
    assert(lens==NzWide && request->controls);
-   struct NzRouteCommand select={1,NzRouteSelect,route_case>=4?NzTele:NzUltra,0,2};
-   assert(!methods->d_ioctl(makedev(1,0),NZ_ROUTE_IOCTL,(caddr_t)&select,0,NULL));
+   struct hakios_camera_command select=nz_sensor_command(route_case>=4?NzTele:NzUltra,2);
+   assert(!methods->d_ioctl(makedev(1,0),NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&select,0,NULL));
    assert(!request->consumer->continuing(NULL));
    result->cleaned=true;
    return true;
@@ -216,10 +216,21 @@ int main(int argc,char **argv)
   dev_t dev=makedev(1,route_case==3?1:0);
   assert(!methods->d_open(dev,0,0,NULL));
   assert(methods->d_open(makedev(1,route_case==3?0:1),0,0,NULL)==EBUSY);
-  struct NzRouteCommand q={.version=1};
-  assert(!methods->d_ioctl(dev,NZ_ROUTE_IOCTL,(caddr_t)&q,0,NULL));
-  const unsigned rear=(1u<<NzWide)|(1u<<NzUltra)|(1u<<NzTele);
-  assert(q.available==(route_case==3?(1u<<NzFront):rear) && q.token==1);
+  unsigned primary=route_case==3?NzFront:NzWide;
+  struct hakios_camera_command q=nz_sensor_command(primary,0);
+  assert(methods->d_ioctl(dev,NZ_ROUTE_IOCTL,(caddr_t)&q,0,NULL)==ENOTTY);
+  ++q.d;
+  assert(methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&q,0,NULL)==EINVAL);
+  --q.d;
+  assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&q,0,NULL));
+  unsigned mask=0;
+  for (unsigned i=1;i<=4;++i) {
+      q=nz_sensor_command(i,0);
+      int rc=methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&q,0,NULL);
+      if (!rc) mask|=1u<<i;
+      else assert(rc==ENODEV);
+  }
+  assert(mask==(route_case==3?2u:28u));
   uint8_t *raw=malloc(sizeof(struct hakios_camera_frame)+15728640);assert(raw);
   struct uio out={raw,sizeof(struct hakios_camera_frame)+15728640,0};
   assert(!methods->d_read(dev,&out,0));
@@ -227,6 +238,9 @@ int main(int argc,char **argv)
   unsigned expected=route_case==1?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide;
   assert(h->reserved[0]==NZ_ROUTE_TAG && h->reserved[1]==expected);
   const bool switched=route_case==1 || route_case==4;
+  if (route_case==2) mask&=~(1u<<NzUltra);
+  if (route_case==5) mask&=~(1u<<NzTele);
+  assert(h->reserved[4]==mask);
   assert(h->reserved[2]==(switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));

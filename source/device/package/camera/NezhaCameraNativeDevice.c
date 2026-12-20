@@ -173,27 +173,38 @@ static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
-    if (command==NZ_ROUTE_IOCTL) {
-        if (!data) return EINVAL;
+    if (command!=NEZHA_CAMERA_CONTROL_IOCTL) return ENOTTY;
+    if (!data) return EINVAL;
+    const struct hakios_camera_command *input=(const void *)data;
+    if (input->command==HAKIOS_CAMERA_SENSOR) {
+        if (input->bytes || input->d!=NZ_SENSOR_CONTROL_V1 || input->a<NzFront ||
+            input->a>NzTele || input->b!=(input->c?NzSensorSelect:NzSensorCheck)) return EINVAL;
+        int rc=0;
         lck_mtx_lock(&camera_mutex);
-        int rc=!opened || !worker_active ? ENXIO : failure ? failure :
-            nz_route_command(&route,(struct NzRouteCommand *)(void *)data) ? 0 : EINVAL;
-        if (!rc && switching()) {
-            frame_ready=false;read_wanted=true;
-            control_pending=focus_pending=false;
+        if (!opened || !worker_active || (route.lens==NzFront ? dev!=front_dev : dev!=camera_dev))
+            rc=ENXIO;
+        else if (failure) rc=failure;
+        else if (!(route.available&(1u<<input->a))) rc=ENODEV;
+        else if (input->b==NzSensorCheck) {
+            if (!route.negotiated && (route.active!=1 || input->a!=route.lens)) rc=EINVAL;
+            else route.negotiated=true;
+        } else {
+            struct NzRouteCommand select={1,NzRouteSelect,input->a,0,input->c};
+            if (!nz_route_command(&route,&select)) rc=EINVAL;
+            else if (switching()) {
+                frame_ready=false;read_wanted=true;
+                control_pending=focus_pending=false;
+            }
         }
         lck_mtx_unlock(&camera_mutex);
         return rc;
     }
-    if (command!=NEZHA_CAMERA_EXPOSURE_IOCTL) return ENOTTY;
     lck_mtx_lock(&camera_mutex);
     bool live=opened && worker_active;
     bool wide=producing==NzWide && !switching();
     lck_mtx_unlock(&camera_mutex);
     if (!live) return ENXIO;
     if (!wide) return ENODEV;
-    if (!data) return EINVAL;
-    const struct hakios_camera_command *input=(const void *)data;
     if (input->command==HAKIOS_CAMERA_FOCUS) {
         if (input->bytes || input->b || input->c || input->d || input->a>NezhaCameraAk7316MaxDac)
             return EINVAL;
@@ -511,7 +522,7 @@ static int device_read(dev_t dev,struct uio *uio,int flags)
         complete.reserved[1]=route.lens;
         complete.reserved[2]=(uint32_t)route.active;
         complete.reserved[3]=(uint32_t)(route.active>>32);
-        complete.reserved[4]=0;
+        complete.reserved[4]=route.available;
     }
     lck_mtx_unlock(&camera_mutex);
     int error=uiomove((caddr_t)&complete,(int)sizeof(complete),uio);
