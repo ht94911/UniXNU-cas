@@ -3,6 +3,7 @@
 #define NEZHA_CAMERA_RPMH_H
 
 #include "NezhaCameraMainPins.h"
+#include "NezhaCameraLensPower.h"
 #include "upstream/QcomRpmh.h"
 
 #ifdef __cplusplus
@@ -63,7 +64,8 @@ struct NezhaCameraRpmh {
     void (*vote_acknowledged)(void *context, uint32_t address, uint32_t value, uint32_t ack);
     void *observer_context;
     QcomRscLayout layout;
-    struct NezhaCameraVrmState rail[5];
+    struct NezhaCameraVrmState rail[5+NzSupplies];
+    unsigned lens_mv[NzSupplies];
     struct NezhaCameraPhyRequest phy[2];
     struct NezhaCameraArcState arc[3];
     enum NezhaCameraRpmhStatus status;
@@ -93,6 +95,8 @@ bool nezha_camera_rpmh_release(void *context, enum NezhaCameraMainRail rail);
  * the APPS rail requests, not the combined state of other RPMh masters. */
 bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
     const uint8_t *db, size_t db_bytes);
+bool nz_resolve_lens_supplies(struct NezhaCameraRpmh *,const uint8_t *,size_t,enum NzLens);
+bool nz_lens_vote(struct NezhaCameraRpmh *,enum NzSupply,unsigned millivolts);
 bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy);
 bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail);
 bool nezha_camera_rpmh_release_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail);

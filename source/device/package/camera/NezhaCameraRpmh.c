@@ -9,7 +9,7 @@ enum {
     TcsOffset = 0xd00, CameraTcs = 2, TcsBit = 1 << CameraTcs,
     CommandWrite = 1 << 16, CommandAcknowledged = (1 << 16) | (1 << 8),
     VrmVoltage = 0, VrmEnable = 4, VrmMode = 8, VrmVoltageMask = 0x1fff, VrmEnableMask = 1,
-    FirstPhy = 3,
+    FirstPhy = 3, FirstLens = 5,
 };
 
 static const struct {
@@ -21,6 +21,15 @@ static const struct {
     [NezhaCameraMainVio] = {"L5M_E1", 1800, 1200, 1800},
     [FirstPhy + NezhaCameraPhy1p2] = {"L1D_E0", 1200, 1200, 1256},
     [FirstPhy + NezhaCameraPhy0p9] = {"L3I_E0", 880, 880, 920},
+    [FirstLens+NzFrontAf]={"L4N_E1",2840,2840,2840},
+    [FirstLens+NzFrontA]={"L6N_E1",2840,2840,2840},
+    [FirstLens+NzFrontD]={"L1N_E1",1160,1160,1160},
+    [FirstLens+NzUltraAf]={"L3M_E1",3200,3200,3200},
+    [FirstLens+NzUltraA]={"L4M_E1",2200,2200,2200},
+    [FirstLens+NzUltraD]={"L2M_E1",1000,1000,1000},
+    [FirstLens+NzUltraCustom]={"L6M_E1",1800,1800,1800},
+    [FirstLens+NzTeleMotion]={"L3N_E1",2800,1800,2800},
+    [FirstLens+NzTeleAf]={"L5N_E1",3300,1800,3304},
 };
 static const char *const arc_name[] = {"mmcx.lvl", "mxc.lvl", "mx.lvl"};
 
@@ -305,7 +314,8 @@ static bool release_vrm(struct NezhaCameraRpmh *owner, unsigned index)
     if (!read_rail(owner, rail)) {
         return false;
     }
-    const unsigned target = rail_profile[index].requested_mv;
+    const unsigned target = index>=FirstLens ? owner->lens_mv[index-FirstLens] :
+        rail_profile[index].requested_mv;
     if ((rail->observed_mv != rail->original_mv && rail->observed_mv != target) ||
         (!rail->enable_changed && rail->observed_on != rail->original_on)) {
         owner->status = NezhaCameraRpmhReadback;
@@ -360,7 +370,7 @@ bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
     if (owner == NULL || owner->rsc.read == NULL || owner->capture_resources || owner->unsettled) {
         return false;
     }
-    for (unsigned i = FirstPhy; i < sizeof(rail_profile) / sizeof(rail_profile[0]); ++i) {
+    for (unsigned i = FirstPhy; i < FirstLens; ++i) {
         QcomRpmhResource resource;
         if (qcom_cmd_db_find(db, db_bytes, rail_profile[i].name, &resource) != QcomRpmhOk ||
             (resource.address & 0xffff000fu) != 0x40000u) {
@@ -403,6 +413,65 @@ bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
     }
     owner->capture_resources = true;
     return true;
+}
+
+/* Resolve only the selected physical module, before touching its pins.
+ * A device lacking any secondary supplies can still use the main camera. */
+bool nz_resolve_lens_supplies(struct NezhaCameraRpmh *o,const uint8_t *db,size_t n,enum NzLens lens)
+{
+    if (!o || !db || !o->capture_resources || o->unsettled ||
+        (lens!=NzFront && lens!=NzUltra && lens!=NzTele)) return false;
+    const unsigned first=lens==NzFront?NzFrontAf:lens==NzUltra?NzUltraAf:NzTeleMotion;
+    const unsigned last=lens==NzFront?NzFrontD:lens==NzUltra?NzUltraCustom:NzTeleAf;
+    uint32_t addr[NzSupplies]={0};
+    for (unsigned i=first;i<=last;++i) {
+        QcomRpmhResource res;
+        unsigned slot=FirstLens+i;
+        if (o->lens_mv[i] || o->rail[slot].voltage_changed || o->rail[slot].enable_changed ||
+            qcom_cmd_db_find(db,n,rail_profile[slot].name,&res)!=QcomRpmhOk ||
+            (res.address&0xffff000fu)!=0x40000u || res.address==o->dphy_address ||
+            res.address==o->cphy_address) return false;
+        for (unsigned j=0;j<FirstLens+NzSupplies;++j)
+            if (j!=slot && o->rail[j].address==res.address) return false;
+        for (unsigned j=first;j<i;++j) if (addr[j]==res.address) return false;
+        addr[i]=res.address;
+    }
+    for (unsigned i=first;i<=last;++i) o->rail[FirstLens+i].address=addr[i];
+    return true;
+}
+bool nz_lens_vote(struct NezhaCameraRpmh *o,enum NzSupply id,unsigned mv)
+{
+    if (!o || !o->capture_resources || o->unsettled || (unsigned)id>=NzSupplies || id==NzTeleLdo)
+        return false;
+    if (id<=NzVio) {
+        enum NezhaCameraMainRail rail=id==NzBob1?NezhaCameraMainBob1:
+            id==NzBob2?NezhaCameraMainBob2:NezhaCameraMainVio;
+        return mv ? nezha_camera_rpmh_acquire(o,rail,mv):nezha_camera_rpmh_release(o,rail);
+    }
+    unsigned index=FirstLens+(unsigned)id;
+    struct NezhaCameraVrmState *r=&o->rail[index];
+    if (!r->address) return false;
+    if (!mv) {
+        o->restoring=true;
+        bool ok=release_vrm(o,index);
+        o->restoring=false;
+        if (ok) o->lens_mv[id]=0;
+        return ok;
+    }
+    bool ramp=id==NzTeleMotion || id==NzTeleAf;
+    unsigned old=o->lens_mv[id];
+    unsigned next=ramp?(old==0?2200u:old==2200?2650u:old==2650?rail_profile[index].requested_mv:0u):
+        (old?0u:rail_profile[index].requested_mv);
+    if (mv!=next) return false;
+    if (!old) {
+        o->lens_mv[id]=mv;
+        return acquire_vrm(o,index,mv);
+    }
+    if (!read_rail(o,r) || !r->observed_on || r->observed_mv!=old || r->original_on) return false;
+    r->voltage_changed=true;
+    o->lens_mv[id]=mv;
+    return transact(o,r->address+VrmVoltage,mv,NULL) && read_rail(o,r) &&
+        r->observed_on && r->observed_mv==mv;
 }
 
 bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy)
