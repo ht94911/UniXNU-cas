@@ -554,11 +554,29 @@ static const uint32_t capture_branches[] = {
     0x212bc, 0x2105c, 0x21030, 0x21040, 0x21060, 0x21044,
 };
 
+/* Canoe timer RCGs and branches from camcc-canoe.c fc30e54174d2.
+ * Only the first root and the two PHY-specific gates vary. CSI0 also
+ * owns CSID_CSIPHY_RX at 0x20020, common to all four sensor routes. */
+static uint32_t timer_root(unsigned index)
+{
+    switch (index) {
+    case 0: return 0x20000;
+    case 2: return 0x20044;
+    case 3: return 0x20064;
+    case 4: return 0x20084;
+    default: return 0;
+    }
+}
+static uint32_t capture_branch(unsigned index,unsigned phy)
+{
+    if (index==4 || index==5) return timer_root(phy)+(index==4?0x18u:0x1cu);
+    return capture_branches[index];
+}
 static bool change_root(const struct NezhaCameraRegisterIo *io,
     struct NezhaCameraCaptureClocks *capture, unsigned index, uint32_t fields)
 {
     const unsigned bit = 1u << index;
-    const uint32_t command = capture_roots[index].command;
+    const uint32_t command = index ? capture_roots[index].command : timer_root(capture->owned_phy);
     if (!wait_bits(io, command, CamccUpdate, 0)) {
         return false;
     }
@@ -600,6 +618,8 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
         capture->forced_roots || capture->tfe_owned || capture->retain_owned) {
         return NezhaCameraCamccBusy;
     }
+    if (!timer_root(capture->phy_index)) return NezhaCameraCamccInvalid;
+    capture->owned_phy=capture->phy_index;
     capture->failed_step = 1;
     const uint32_t power = io->read(io->context, CamccTfeStatus);
     const uint32_t control = io->read(io->context, CamccTfeGdsc);
@@ -623,7 +643,7 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
     }
     for (unsigned i = 0; i < 3; ++i) {
         capture->failed_step = i + 2;
-        const uint32_t before = io->read(io->context, capture_roots[i].command + 4);
+        const uint32_t before = io->read(io->context, (i ? capture_roots[i].command : timer_root(capture->owned_phy)) + 4);
         if (before == UINT32_MAX) {
             return NezhaCameraCamccSource;
         }
@@ -637,7 +657,7 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
     }
     for (unsigned i = 0; i < sizeof(capture_branches) / sizeof(capture_branches[0]); ++i) {
         capture->failed_step = i + 5;
-        if (!enable_branch(io, &capture->gates, capture_branches[i], 1u << i, true)) {
+        if (!enable_branch(io, &capture->gates, capture_branch(i,capture->owned_phy), 1u << i, true)) {
             return NezhaCameraCamccTimeout;
         }
     }
@@ -653,12 +673,12 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_release_capture(
     if (!io_valid(io) || capture == NULL) {
         return NezhaCameraCamccInvalid;
     }
-    if (!consumers_quiescent) {
+    if (!consumers_quiescent || !timer_root(capture->owned_phy)) {
         return NezhaCameraCamccBusy;
     }
     capture->ready = false;
     for (unsigned i = sizeof(capture_branches) / sizeof(capture_branches[0]); i != 0; --i) {
-        if (!disable_owned_branch(io, &capture->gates, capture_branches[i - 1], 1u << (i - 1), true)) {
+        if (!disable_owned_branch(io, &capture->gates, capture_branch(i-1,capture->owned_phy), 1u << (i - 1), true)) {
             return NezhaCameraCamccTimeout;
         }
     }

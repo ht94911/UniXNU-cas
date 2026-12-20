@@ -36,6 +36,8 @@ struct NezhaCameraCaptureClocks {
     uint32_t root_before[3];
     unsigned roots, forced_roots, failed_step;
     bool tfe_owned, retain_owned, ready;
+    /* Zero selects the established main path. Never change while held. */
+    unsigned phy_index, owned_phy;
 };
 
 /* Board interface clocks that stock Canoe enables before touching the
