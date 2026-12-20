@@ -7,6 +7,8 @@
 #include <kern/thread.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
+#include <sys/kauth.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
@@ -36,7 +38,7 @@ static int temperature(uint64_t now)
     int32_t v=__atomic_load_n(&nezha_power_battery_centi_c,__ATOMIC_RELAXED);
     return !stamp || stamp>now || now-stamp>10000 || v<0 || v>=4500 ? -1:v/10;
 }
-static void watchdog(void *cookie,wait_result_t result)
+static void nz_light_watchdog(void *cookie,wait_result_t result)
 {
     (void)cookie; (void)result;
     lck_mtx_lock(&light_mutex);
@@ -54,9 +56,20 @@ static void watchdog(void *cookie,wait_result_t result)
     lck_mtx_unlock(&light_mutex);
     thread_terminate_self();
 }
+/* Secondary filter on top of normal device permissions. Never expose
+ * strobe to the Control Center client or raw SPMI access to either. */
+static bool allowed(struct proc *p,unsigned op)
+{
+    if (!p || kauth_getuid()!=501) return false;
+    char name[32]={0};
+    proc_name(proc_pid(p),name,sizeof(name));
+    if (!strcmp(name,"SpringBoard")) return op==NzQueryLight || op==NzSystemLight;
+    return !strcmp(name,"cameracaptured") && op!=NzSystemLight;
+}
 static int light_open(dev_t d,int flags,int type,struct proc *p)
 {
-    (void)flags;(void)type;(void)p;
+    (void)flags;(void)type;
+    if (!allowed(p,NzQueryLight)) return EACCES;
     return __atomic_load_n(&made,__ATOMIC_ACQUIRE) && d==light_dev ? 0:ENXIO;
 }
 static int light_close(dev_t d,int flags,int type,struct proc *p)
@@ -66,11 +79,12 @@ static int light_close(dev_t d,int flags,int type,struct proc *p)
 }
 static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *proc)
 {
-    (void)flags;(void)proc;
+    (void)flags;
     if (!__atomic_load_n(&made,__ATOMIC_ACQUIRE) || d!=light_dev || code!=NZ_LIGHT_IO) return ENOTTY;
     struct NzLightRequest *q=(void *)data;
     if (!q || q->version!=1 || q->op>NzShutterLight || q->level>1000 ||
         (q->op!=NzShutterLight && q->duration_ms)) return EINVAL;
+    if (!allowed(proc,q->op)) return EACCES;
     int err=0;
     lck_mtx_lock(&light_mutex);
     if (retired) err=ENXIO;
@@ -81,7 +95,7 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
         else {
             if (q->level && !watching) {
                 thread_t t=THREAD_NULL;
-                if (kernel_thread_start(watchdog,NULL,&t)!=KERN_SUCCESS) err=EIO;
+                if (kernel_thread_start(nz_light_watchdog,NULL,&t)!=KERN_SUCCESS) err=EIO;
                 else { watching=true; thread_deallocate(t); }
             }
             /* Android minimum: white=0 yellow=6 amber=0. 6/255 of
@@ -108,13 +122,19 @@ static const struct cdevsw methods={
  * mapping cache, derive APIDs from old boots, or share camera open state. */
 void nz_light_publish(const Sm8850SpmiOps *ops)
 {
-    if (made || !ops || sm8850_spmi_v8_init(&light_bus,ops,0) ||
-        !nz_light_probe(&lamp,&light_bus)) return;
+    if (made || !ops || sm8850_spmi_v8_init(&light_bus,ops,0)) return;
+    if (!nz_light_probe(&lamp,&light_bus)) {
+        printf("NEZHA CAMERA: PMH0101 light unavailable owner=%u status=%d\n",
+            (unsigned)lamp.channel.owner,light_bus.last_error);
+        return;
+    }
     int major=cdevsw_add(-1,&methods);
     if (major<0) return;
     light_dev=makedev(major,0);
     if (devfs_make_node(light_dev,DEVFS_CHAR,501,501,0600,"nezha-light"))
         __atomic_store_n(&made,true,__ATOMIC_RELEASE);
+    printf("NEZHA CAMERA: PMH0101 probe=%u APID=%u ready=%u\n",
+        (unsigned)lamp.probed,(unsigned)lamp.channel.apid,(unsigned)made);
 }
 void nz_light_suspend(int sleep)
 {
