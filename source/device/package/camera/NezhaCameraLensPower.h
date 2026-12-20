@@ -19,6 +19,7 @@ struct NzVoteOps {
 };
 struct NzPower {
     unsigned owners[NzSupplies],mv[NzSupplies],held[5],active;
+    unsigned failed_step,failed_mv; /* one-based resource, retained across rollback */
     bool fault;
 };
 bool nz_lens_power_up(struct NzPower *,const struct NzVoteOps *,enum NzLens);

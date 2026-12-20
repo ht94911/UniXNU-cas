@@ -41,6 +41,7 @@ static bool run(struct NzPower *p,const struct NzVoteOps *ops,const struct NzMod
     for (size_t i=0;i<n;++i) {
         unsigned r=seq[i].rail,mv=seq[i].mv,flag=1u<<r;
         if (!mv && !(p->held[lens]&flag)) continue;
+        if (mv) { p->failed_step=r+1; p->failed_mv=mv; }
         if (r>=NzSupplies) {
             if (mv) p->held[lens]|=flag;
             if (!ops->pin(ops->context,m,r==NzClock,mv!=0)) return false;
@@ -85,6 +86,7 @@ bool nz_lens_power_up(struct NzPower *p,const struct NzVoteOps *io,enum NzLens l
         (void)nz_lens_power_down(p,io,lens,true);
         return false;
     }
+    p->failed_step=p->failed_mv=0;
     p->active|=1u<<lens;
     return true;
 }

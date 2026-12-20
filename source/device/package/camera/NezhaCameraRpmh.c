@@ -285,15 +285,21 @@ static bool acquire_vrm(struct NezhaCameraRpmh *owner, unsigned index, unsigned 
         }
     }
     if (rail->voltage_changed || rail->enable_changed) {
-        if (owner->isolated_sensor_votes && index < FirstPhy) {
+        /* The fixed-voltage front and ultra sensor rails share the APPS
+         * TCS with the main sensor. Require acknowledged voltage and
+         * enable writes before considering an all-zero reply unavailable.
+         * PHY supplies and staged actuator ramps require real readback. */
+        const bool fixed_lens=index>=FirstLens+NzFrontAf && index<=FirstLens+NzUltraCustom;
+        const bool isolated=owner->isolated_sensor_votes && (index<FirstPhy || fixed_lens);
+        if (isolated) {
             owner->rsc.wait_ms(owner->rsc.context, 2);
         }
         if (!read_rail(owner, rail)) return false;
-        if (owner->isolated_sensor_votes && index < FirstPhy &&
+        if (isolated && rail->voltage_changed && rail->enable_changed &&
             rail->original_mv == 0 && !rail->original_on && rail->observed_mv == 0 && !rail->observed_on) {
             /* The 009 hardware completed both writes and returned zero
              * for both reads. The ACKs grant this temporary APPS vote;
-             * only a real CCI response can qualify sensor power. */
+             * the sensor ID must still match over CCI or GENI. */
             rail->readback_unavailable = true;
             return true;
         }

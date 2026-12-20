@@ -190,5 +190,25 @@ int main(void)
     assert(nz_lens_vote(&owner,NzTeleAf,0) && !rsc.on[16]);
     assert(nz_lens_vote(&owner,NzTeleMotion,2200) && nz_lens_vote(&owner,NzTeleMotion,2650));
     assert(nz_lens_vote(&owner,NzTeleMotion,0) && !rsc.on[15]);
+    /* Reproduce the APPS reply seen on the isolated sensor consumer.
+     * Do not infer that a zero reply means that the enable was removed. */
+    rsc.zero_readback=true;
+    assert(!nz_lens_vote(&owner,NzFrontD,1160));
+    assert(nz_lens_vote(&owner,NzFrontD,0) && !rsc.on[10]);
+    owner.isolated_sensor_votes=true;
+    unsigned votes=rsc.votes;
+    assert(nz_lens_vote(&owner,NzFrontD,1160) && rsc.on[10]);
+    assert(rsc.votes==votes+2 && owner.rail[5+NzFrontD].readback_unavailable);
+    assert(nz_lens_vote(&owner,NzFrontD,0) && !rsc.on[10] && rsc.votes==votes+3);
+    assert(nz_lens_vote(&owner,NzUltraA,2200) && rsc.on[12]);
+    assert(nz_lens_vote(&owner,NzUltraA,0) && !rsc.on[12]);
+    assert(!nz_lens_vote(&owner,NzTeleMotion,2200));
+    assert(nz_lens_vote(&owner,NzTeleMotion,0) && !rsc.on[15]);
+    rsc.zero_readback=false;
+    rsc.mv[9]=3100;
+    votes=rsc.votes;
+    assert(!nz_lens_vote(&owner,NzFrontA,2840) && rsc.votes==votes);
+    assert(nz_lens_vote(&owner,NzFrontA,0));
+    puts("PASS acknowledged fixed lens votes, off after zero replies, reject unexpected voltage and unverified ramp");
     puts("PASS command database resolution, L3D, individual lens votes, ramp and partial release");
 }
