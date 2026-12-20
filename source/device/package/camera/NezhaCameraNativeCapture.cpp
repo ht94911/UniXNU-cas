@@ -2,6 +2,7 @@
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraAuxProfile.h"
 #include "NezhaCameraSecondary.h"
+#include "NezhaCameraHpe.h"
 #include "NezhaCameraCanoePins.h"
 #include "NezhaCameraNativeGcc.h"
 #include "NezhaCameraNativeIrq.h"
@@ -485,7 +486,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
     const bool pattern = request->test_pattern;
     const auto *aux=request->aux;
     const auto *module=aux?nz_module(aux->lens):nullptr;
-    if (aux && (pattern || !module || aux->lens==NzWide || request->controls || !request->consumer ||
+    const bool hpe=aux && aux->lens==NzTele && aux->variant==2;
+    if (aux && (pattern || !module || aux->lens==NzWide || (request->controls && !hpe) || !request->consumer ||
         request->raw_sample || !nz_sensor_profile_valid(aux->lens,aux->program,aux->bytes,aux->variant)))
         return false;
     const bool qup=module && module->bus==NzQup;
@@ -800,7 +802,12 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             state.writes, writes, input};
         if (module && !nz_secondary_mode(&state.secondary,&mode,&state.capture_io)) break;
         NezhaCameraStandbyControls initial{};
-        state.capture_io.standby_controls = request->controls ? &initial : nullptr;
+        state.capture_io.standby_controls = request->controls && !module ? &initial : nullptr;
+        NezhaCameraOvxControls tele_set{2440,NzHpeFll,512};
+        if (hpe && !nz_hpe_set(&state.secondary.bus,&tele_set,true)) {
+            result->status=NezhaFramesIo;
+            break;
+        }
         const bool started = nezha_camera_main_capture_start(&state.capture_io, &mode,
             nezha_camera_native_memory_plan(state.memory), nezha_camera_native_smmu_context(state.smmu),
             request->slot, request->bank, 100, &state.capture);
@@ -838,6 +845,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             result->status = NezhaFramesOk;
             uint32_t read_controls_after=0;
             bool control_waiting=false;
+            unsigned tele_read_at=2,tele_mismatches=0,tele_reports=0;
             unsigned af_consecutive_errors=0;
             unsigned control_readback_retries=0;
             unsigned control_cci_errors=0;
@@ -854,7 +862,40 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     if (state.copy_service_status != NezhaFramesOk) result->status = state.copy_service_status;
                     break;
                 }
-                if (request->controls && client_continuing(client.context)) {
+                if (hpe && request->controls && client_continuing(client.context)) {
+                    const auto *sink=request->controls;
+                    const unsigned seq=state.capture.completed_frames;
+                    if (tele_read_at && seq>=tele_read_at) {
+                        NezhaCameraOvxControlReadback snap{};
+                        const bool read_ok=nz_hpe_read(&state.secondary.bus,&snap);
+                        const bool match=read_ok && snap.exposure_lines==tele_set.exposure_lines &&
+                            snap.analog_gain_q8==tele_set.gain_q8;
+                        if (tele_reports++<8)
+                            printf("NEZHA CAMERA: HPE controls seq=%u bytes=%u actual=%u/%u/%u match=%u\n",
+                                seq,snap.bytes_read,snap.exposure_lines,snap.analog_gain_q8,
+                                snap.frame_lines,(unsigned)match);
+                        if (!match) {
+                            if (!state.secondary.bus.cci.needs_recovery && ++tele_mismatches<=2) {
+                                tele_read_at=seq+1;
+                                continue;
+                            }
+                            result->status=NezhaFramesIo;
+                            break;
+                        }
+                        sink->readback(sink->context,&snap,seq);
+                        tele_read_at=0;tele_mismatches=0;
+                    } else if (!tele_read_at && sink->take(sink->context,&tele_set)) {
+                        NezhaCameraOvxControlResult applied{};
+                        bool sent=nz_hpe_set(&state.secondary.bus,&tele_set,false);
+                        applied.transfer=state.secondary.bus.cci;
+                        applied.applied_writes=sent?2:0;
+                        sink->complete(sink->context,sent?NezhaCciOk:NezhaCciIoError,&applied,seq);
+                        if (!sent) {result->status=NezhaFramesIo;break;}
+                        tele_read_at=seq+2;
+                    }
+                    continue;
+                }
+                if (!module && request->controls && client_continuing(client.context)) {
                     if (state.af_ready && request->controls->take_focus) {
                         uint16_t focus_target = 0;
                         if (request->controls->take_focus(request->controls->context, &focus_target)) {

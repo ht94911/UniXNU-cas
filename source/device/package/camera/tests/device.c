@@ -121,12 +121,12 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
    return true;
   }
   if (runs==2 && (route_case==2 || route_case==5)) {
-   assert(lens==(route_case==5?NzTele:NzUltra) && !request->controls);
+   assert(lens==(route_case==5?NzTele:NzUltra) && (request->controls!=NULL)==(lens==NzTele));
    result->cleaned=true;
    return false;
   }
   assert(lens==(route_case==1?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide));
-  assert((lens==NzWide)==(request->controls!=NULL));
+  assert((lens==NzWide || lens==NzTele)==(request->controls!=NULL));
   struct NezhaCameraRaw10Layout layout={4096,3072,5120,5120,15728640};
   if (lens==NzTele) {
    assert(request->aux && request->aux->variant==2);

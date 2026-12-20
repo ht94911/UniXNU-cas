@@ -43,4 +43,30 @@ static inline bool nezha_camera_frame_exposure(struct hakios_camera_frame *frame
     return true;
 }
 
+/* SEMCO HPE V2, mode 4. Physical timing: FLL=9760 at 30.05 fps.
+ * The local HAL's normal exposure tuple is FLL/CIT/Q5 gain, two
+ * unshifted timing words and unity Q8 digital gain. Do not copy
+ * OVX group semantics to the Samsung sensor. */
+enum { NzHpeFll=9760, NzHpeMargin=64, NzHpeLineNs=3410, NzHpeMaxGain=4096 };
+static inline bool nz_hpe_valid(uint32_t lines,uint32_t gain,uint32_t frame)
+{
+    return frame==NzHpeFll && lines>=4 && lines<=NzHpeFll-NzHpeMargin &&
+        gain>=256 && gain<=NzHpeMaxGain && !(gain&7);
+}
+
+static inline bool nz_hpe_frame(struct hakios_camera_frame *f,
+    const struct NezhaCameraOvxControlReadback *c,uint32_t after,uint32_t sequence)
+{
+    if (!f || !c || !after || sequence<after || sequence-after<3 || c->bytes_read!=8 ||
+        c->digital_gain_q10!=1024 || !nz_hpe_valid(c->exposure_lines,c->analog_gain_q8,c->frame_lines))
+        return false;
+    f->exposure_lines=c->exposure_lines;
+    f->line_ns=NzHpeLineNs;
+    f->gain=c->analog_gain_q8;
+    f->gain_unity=256;
+    f->gain_max=NzHpeMaxGain;
+    f->frame_lines=f->frame_lines_min=f->frame_lines_max=NzHpeFll;
+    f->margin=NzHpeMargin;
+    return true;
+}
 #endif
