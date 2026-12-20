@@ -16,6 +16,7 @@ extern volatile int32_t nezha_power_battery_centi_c;
 extern volatile uint64_t nezha_power_battery_updated_ms;
 extern uint32_t system_inshutdown;
 extern kern_return_t kernel_thread_start(thread_continue_t,void *,thread_t *);
+extern void thread_terminate_self(void);
 void nz_light_publish(const Sm8850SpmiOps *);
 void nz_light_suspend(int);
 int nz_light_retire(void);

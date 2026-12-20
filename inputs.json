@@ -1114,7 +1114,7 @@
     "source/device/package/camera/NezhaCameraLensBus.h": "a7c1ffd050e8a044234fd400b765636d2a426e46aa4defb05e374baa8b9ec63f",
     "source/device/package/camera/NezhaCameraLensPower.c": "b58d1fb70f83fcd9d9acf05016a16004a7edb9b1c5391dbfb4fc755b46229f81",
     "source/device/package/camera/NezhaCameraLensPower.h": "d3d308717004caa6d5dc4a308f9b29f9f8a5a02d64b4c0212f361153aa8017a7",
-    "source/device/package/camera/NezhaCameraLightNode.c": "e5d156380173b079fc60452fabeabf160f5c62358077cc09cb8106cf1f0b19fb",
+    "source/device/package/camera/NezhaCameraLightNode.c": "8376986b3f52b3813e7353accc0c0aeed7636e396424fa32aad0bca986b9a3a4",
     "source/device/package/camera/NezhaCameraMainCapture.c": "d6f4947f085b0464f13c93464133f18f9f6a5e7376bef9771e586b24e696a84e",
     "source/device/package/camera/NezhaCameraMainCapture.h": "ab38ba4b3c1212ebf9139b39984f0864836b47aef6ec3aff1730262da2f4cadf",
     "source/device/package/camera/NezhaCameraMainPins.c": "1a93f8d9055c153b89d404b29abcd62225983d0735e8c35514136caa90918d4c",
