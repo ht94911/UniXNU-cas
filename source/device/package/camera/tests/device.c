@@ -1,7 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraNativeDevice.h"
 #include "NezhaCameraAuxProfile.h"
+#ifndef NZ_TEST_SLOTS
 const uint8_t nz_aux_slots[3*NzAuxSlotBytes]={0};
+#else
+#include "NezhaRouteProtocol.h"
+static unsigned route_case;
+#endif
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraControl.h"
 #include "userland/upstream/hakios/hakios.camera.h"
@@ -73,7 +78,7 @@ void thread_deallocate(thread_t t) { assert(t==(void *)1); }
 void thread_terminate_self(void) { }
 int cdevsw_add(int wanted,const struct cdevsw *table) { assert(wanted==-1);methods=table;return 1; }
 void *devfs_make_node(dev_t d,int type,uid_t uid,gid_t gid,int mode,const char *path,...)
-{ (void)d;assert(type==1 && uid==501 && gid==501 && mode==0600 && !strcmp(path,"nezha-camera"));return (void *)1; }
+{ (void)d;assert(type==1 && uid==501 && gid==501 && mode==0600 && (!strcmp(path,"nezha-camera") || !strcmp(path,"nezha-camera-front")));return (void *)1; }
 void wakeup(void *p) { assert(p); }
 int msleep(void *channel,lck_mtx_t *lock,int flags,const char *name,const struct timespec *wait)
 {
@@ -104,6 +109,33 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
 {
  ++runs;assert(request->consumer && request->consumer->continuing(NULL));
  capture_consumer=request->consumer;
+#ifdef NZ_TEST_SLOTS
+ if (route_case) {
+  unsigned lens=request->aux?request->aux->lens:NzWide;
+  if (runs==1 && route_case!=3) {
+   assert(lens==NzWide && request->controls);
+   struct NzRouteCommand select={1,NzRouteSelect,NzUltra,0,2};
+   assert(!methods->d_ioctl(makedev(1,0),NZ_ROUTE_IOCTL,(caddr_t)&select,0,NULL));
+   assert(!request->consumer->continuing(NULL));
+   result->cleaned=true;
+   return true;
+  }
+  if (runs==2 && route_case==2) {
+   assert(lens==NzUltra && !request->controls);
+   result->cleaned=true;
+   return false;
+  }
+  assert(lens==(route_case==1?NzUltra:route_case==2?NzWide:NzFront));
+  assert((lens==NzWide)==(request->controls!=NULL));
+  struct NezhaCameraRaw10Layout layout={4096,3072,5120,5120,15728640};
+  capture_raw=malloc(layout.frame_bytes); assert(capture_raw);
+  memset(capture_raw,(int)lens,layout.frame_bytes);
+  copy_source=capture_raw;copy_chunks=0;
+  assert(request->consumer->deliver(NULL,&layout,capture_raw,layout.frame_bytes,100,1));
+  result->cleaned=true;
+  return true;
+ }
+#endif
  assert(request->AF_readonly_probe==expected_AF_readonly);
  assert(request->controls && request->controls->take && request->controls->complete && request->controls->readback);
  struct NezhaCameraOvxControls control;
@@ -174,6 +206,31 @@ int main(int argc,char **argv)
  if(copy_service_failure)restart_allowed=!strcmp(argv[1],"copy-service-reopen");
  assert(nezha_camera_native_device_init(&profile,NezhaCameraProfileCapacity,&database,0x20000,expected_AF_readonly));
  assert(methods && !runs);
+#ifdef NZ_TEST_SLOTS
+ if (argc==2 && !strncmp(argv[1],"route",5)) {
+  route_case=(unsigned)atoi(argv[1]+5);
+  dev_t dev=makedev(1,route_case==3?1:0);
+  assert(!methods->d_open(dev,0,0,NULL));
+  assert(methods->d_open(makedev(1,route_case==3?0:1),0,0,NULL)==EBUSY);
+  struct NzRouteCommand q={.version=1};
+  assert(!methods->d_ioctl(dev,NZ_ROUTE_IOCTL,(caddr_t)&q,0,NULL));
+  assert(q.available==(route_case==3?2u:12u) && q.token==1);
+  uint8_t *raw=malloc(sizeof(struct hakios_camera_frame)+15728640);assert(raw);
+  struct uio out={raw,sizeof(struct hakios_camera_frame)+15728640,0};
+  assert(!methods->d_read(dev,&out,0));
+  const struct hakios_camera_frame *h=(void *)raw;
+  unsigned expected=route_case==1?NzUltra:route_case==2?NzWide:NzFront;
+  assert(h->reserved[0]==NZ_ROUTE_TAG && h->reserved[1]==expected);
+  assert(h->reserved[2]==(route_case==1?2u:1u) && h->reserved[3]==0);
+  assert(h->bayer==(route_case==1?1u:route_case==2?3u:0u));
+  assert(raw[sizeof(*h)]==expected && raw[out.offset-1]==expected);
+  assert(runs==(route_case==1?2u:route_case==2?3u:1u));
+  assert(!methods->d_close(dev,0,0,NULL));
+  free(capture_raw);free(raw);
+  printf("PASS physical lens %u token/geometry/ownership case %u\n",expected,route_case);
+  return 0;
+ }
+#endif
  if(copy_service_failure) {
   assert(methods->d_open(makedev(1,0),0,0,NULL)==0);
   uint8_t *bytes=malloc(sizeof(struct hakios_camera_frame)+15728640);assert(bytes);
