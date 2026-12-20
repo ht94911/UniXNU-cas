@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: MIT
+ * SpringBoard controller contract from ios-hyper 7c86b4b
+ * components/flashlight/sb_flashlight.c. This is a separate library,
+ * never install it in Camera or in a system without an actual light node.
+ * The PMIC owner is authoritative even after a thermal shutdown. */
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <stdlib.h>
+#include <string.h>
+#include "NezhaLightClient.h"
+
+static IMP originalLevel,originalSet,originalOn,originalOff;
+typedef unsigned long long Level;
+static Level readLevel(id self,SEL cmd)
+{
+    struct NzLightRequest q;
+    if (!nz_light_command(NzQueryLight,0,0,&q)) return 0;
+    if (q.owner!=NzSystemLight || !q.active_level) return 0;
+    Level n=((Level (*)(id,SEL))originalLevel)(self,cmd);
+    return n?n:1;
+}
+static void setLevel(id self,SEL cmd,Level n)
+{
+    if (!nz_light_command(NzSystemLight,n?100:0,0,NULL)) n=0;
+    ((void (*)(id,SEL,Level))originalSet)(self,cmd,n);
+}
+static void onReason(id self,SEL cmd,id reason)
+{
+    if (nz_light_command(NzSystemLight,100,0,NULL))
+        ((void (*)(id,SEL,id))originalOn)(self,cmd,reason);
+}
+static void offReason(id self,SEL cmd,id reason)
+{
+    (void)nz_light_command(NzSystemLight,0,0,NULL);
+    ((void (*)(id,SEL,id))originalOff)(self,cmd,reason);
+}
+static Method method(Class c, SEL sel, const char *encoding)
+{
+    Method m=class_getInstanceMethod(c,sel);
+    return m && method_getTypeEncoding(m) && !strcmp(method_getTypeEncoding(m),encoding)?m:NULL;
+}
+static void install(unsigned attempts)
+{
+    Class c=objc_lookUpClass("SBUIFlashlightController");
+    if (!c || !nz_light_command(NzQueryLight,0,0,NULL)) {
+        if (attempts) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),
+            dispatch_get_main_queue(),^{ install(attempts-1); });
+        return;
+    }
+    Method get=method(c,sel_registerName("level"),"Q16@0:8");
+    Method set=method(c,sel_registerName("setLevel:"),"v24@0:8Q16");
+    Method on=method(c,sel_registerName("turnFlashlightOnForReason:"),"v24@0:8@16");
+    Method off=method(c,sel_registerName("turnFlashlightOffForReason:"),"v24@0:8@16");
+    if (!get || !set || !on || !off) return;
+    originalLevel=method_getImplementation(get); originalSet=method_getImplementation(set);
+    originalOn=method_getImplementation(on); originalOff=method_getImplementation(off);
+    method_setImplementation(get,(IMP)readLevel);
+    method_setImplementation(set,(IMP)setLevel);
+    method_setImplementation(on,(IMP)onReason);
+    method_setImplementation(off,(IMP)offReason);
+}
+__attribute__((constructor)) static void start(void)
+{
+    const char *name=getprogname();
+    if (!name || strcmp(name,"SpringBoard")) return;
+    dispatch_async(dispatch_get_main_queue(),^{ install(30); });
+}

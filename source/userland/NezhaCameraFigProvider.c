@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraFigProvider.h"
 #include "NezhaIspShared.h"
+#ifdef NEZHA_CAMERA_LIGHT
+#include "NezhaLightClient.h"
+#endif
 #include "NezhaCameraRenderer.h"
 #include <Block.h>
 #include <dispatch/dispatch.h>
@@ -573,6 +576,10 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
 static NezhaFigStatus stop_on_queue(struct Stream *s)
 {
     if (s->running) for (unsigned i=0;i<3;++i) report_output(s,i);
+#ifdef NEZHA_CAMERA_LIGHT
+    if (s->torch_level>0) (void)nz_light_command(NzViewfinderLight,0,0,NULL);
+    s->torch_level=0;
+#endif
     s->running=false;s->stills=0;__atomic_add_fetch(&s->generation,1u,__ATOMIC_RELEASE);
     for (unsigned i=0;i<3;++i) nezha_camera_graph_output_stop(&s->output[i]);
     if (!s->collecting) return 0;
@@ -670,7 +677,14 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"ExposureBias")) value=number(s->exposure_bias);
         else if (key_is(key,"DeviceOrientation")) value=number(s->device_orientation);
         else if (key_is(key,"FlashMode")) value=number(s->flash_mode);
-        else if (key_is(key,"TorchLevel")) value=number(s->torch_level);
+        else if (key_is(key,"TorchLevel")) {
+#ifdef NEZHA_CAMERA_LIGHT
+            struct NzLightRequest q;
+            if (!nz_light_command(NzQueryLight,0,0,&q) || q.owner!=NzViewfinderLight)
+                s->torch_level=0;
+#endif
+            value=number(s->torch_level);
+        }
         else if (key_is(key,"MaxIntegrationTime")) value=number(s->max_integration_time);
         else if (key_is(key,"AEMaxGain")) value=number(s->ae_max_gain);
         else if (key_is(key,"AEMinGain")) value=number(s->ae_min_gain);
@@ -729,6 +743,11 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             if (value && CFGetTypeID(value)!=CFDictionaryGetTypeID()) result=Invalid;
             else if (!s->running || !s->output[2].running) result=Unavailable;
             else if (s->stills) result=-12781;
+#ifdef NEZHA_CAMERA_LIGHT
+            /* Explicit flash only. Auto is withheld pending AE calibration. */
+            else if (s->flash_mode==1 && s->torch_level==0 &&
+                !nz_light_command(NzShutterLight,400,100,NULL)) result=Unavailable;
+#endif
             else { s->stills=1;result=0; }
             static unsigned requests;
             if (__atomic_fetch_add(&requests,1u,__ATOMIC_RELAXED)<16)
@@ -840,7 +859,14 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             if (key_is(key,"ExposureBias")) s->exposure_bias=n;
             else if (key_is(key,"DeviceOrientation")) s->device_orientation=n;
             else if (key_is(key,"FlashMode")) s->flash_mode=n;
-            else if (key_is(key,"TorchLevel")) s->torch_level=n;
+            else if (key_is(key,"TorchLevel")) {
+#ifdef NEZHA_CAMERA_LIGHT
+                if (n<0 || n>1) { result=Unsupported; return; }
+                if ((n>0 || s->torch_level>0) && !nz_light_command(NzViewfinderLight,
+                    n>0?100:0,0,NULL)) { result=Unavailable; return; }
+#endif
+                s->torch_level=n;
+            }
             else if (key_is(key,"MaxIntegrationTime")) s->max_integration_time=n;
             else if (key_is(key,"AEMaxGain")) s->ae_max_gain=n;
             else if (key_is(key,"AEMinGain")) s->ae_min_gain=n;
