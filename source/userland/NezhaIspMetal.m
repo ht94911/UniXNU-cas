@@ -35,7 +35,10 @@ static bool compute(unsigned kind, const uint8_t *raw, const struct NezhaCameraP
     id<MTLBuffer> y=kind==Measure?meters:view(o->plane[0],(size_t)p->yStride*p->height);
     id<MTLBuffer> uv=(kind==Measure || kind==Bgra)?nil:
         view(o->plane[1],(size_t)p->uvStride*(p->height/2));
-    if (!src || !y || ((kind==Preview || kind==Still) && !uv)) return false;
+    if (!src || !y || ((kind==Preview || kind==Still) && !uv)) {
+        fprintf(stderr,"nezha-camera: ISP import stage=%u raw=%d y=%d uv=%d\n",kind,!!src,!!y,!!uv);
+        return false;
+    }
     id<MTLCommandBuffer> cb=[commands commandBuffer];
     id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
     if (!cb || !enc) return false;
@@ -50,7 +53,11 @@ static bool compute(unsigned kind, const uint8_t *raw, const struct NezhaCameraP
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    return cb.status==MTLCommandBufferStatusCompleted && cb.error==nil;
+    if (cb.status!=MTLCommandBufferStatusCompleted || cb.error) {
+        NSLog(@"nezha-camera: ISP command %u status=%lu %@",kind,(unsigned long)cb.status,cb.error);
+        return false;
+    }
+    return true;
 }
 
 /* Startup-only synthetic data. Include nontrivial Bayer colours, digital
@@ -68,11 +75,18 @@ static bool qualify(uint8_t *mem)
     struct isp_stats meter,old;
     struct hakios_camera_frame h={.width=64,.height=48,.stride=80,.bayer=3,.black=64};
     if (!nz_isp_params(p,&state,&f,3840,NULL,false,win) || !compute(Measure,raw,NULL) ||
-        !nz_isp_reduce(p,meters.contents,&meter,&af,&lum)) return false;
+        !nz_isp_reduce(p,meters.contents,&meter,&af,&lum)) {
+        fprintf(stderr,"nezha-camera: ISP metering dispatch or reduction rejected\n");
+        return false;
+    }
     isp_measure(&state.processing,&h,raw,&old);
     float ref_af=isp_sharpness(&h,raw,0,0,1,1,&ref_lum);
     if (memcmp(meter.hist,old.hist,sizeof(old.hist)) || memcmp(meter.mean,old.mean,sizeof(old.mean))
-        || fabsf(af-ref_af)>0.001f || fabsf(lum-ref_lum)>0.001f) return false;
+        || fabsf(af-ref_af)>0.001f || fabsf(lum-ref_lum)>0.001f) {
+        fprintf(stderr,"nezha-camera: ISP meter mismatch RGB=%.2f/%.2f/%.2f af=%.4f/%.4f luma=%.3f/%.3f\n",
+            meter.mean[0],meter.mean[1],meter.mean[2],(double)af,(double)ref_af,(double)lum,(double)ref_lum);
+        return false;
+    }
     for (unsigned i=Preview;i<Count;++i) {
         struct NezhaCameraPreviewOutput o={
             .format=i==Bgra?NezhaCameraPreviewBgra:i==Still?NezhaCameraPreviewNv12Video:NezhaCameraPreviewNv12Full,
@@ -82,7 +96,11 @@ static bool qualify(uint8_t *mem)
         if (!nz_isp_params(p,&state,&f,3840,&o,i==Still,NULL) || !compute(i,raw,&o)) return false;
         o.plane[0]=expect; o.plane[1]=expect+4096;
         if (!(i==Still?nezha_camera_still_render:nezha_camera_preview_render)(&state,&f,raw,3840,&o)) return false;
-        for (unsigned j=0;j<8192;++j) if (abs((int)actual[j]-(int)expect[j])>1) return false;
+        for (unsigned j=0;j<8192;++j) if (abs((int)actual[j]-(int)expect[j])>1) {
+            fprintf(stderr,"nezha-camera: ISP pixel mismatch stage=%u byte=%u actual=%u expected=%u\n",
+                i,j,actual[j],expect[j]);
+            return false;
+        }
     }
     return true;
 }
@@ -98,7 +116,7 @@ static bool initialize(void)
     NSString *names[Count]={@"nz_measure",@"nz_preview",@"nz_still",@"nz_bgra"};
     for (unsigned i=0;i<Count;++i) {
         id<MTLFunction> f=[lib newFunctionWithName:names[i]];
-        if (!f) return false;
+        if (!f) { NSLog(@"nezha-camera: missing ISP function %@",names[i]); return false; }
         pipelines[i]=[gpu newComputePipelineStateWithFunction:f error:&error];
         if (!pipelines[i] || pipelines[i].maxTotalThreadsPerThreadgroup<NzGroup) {
             NSLog(@"nezha-camera: ISP pipeline %@ %@",names[i],error);

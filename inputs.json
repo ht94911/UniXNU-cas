@@ -1,14 +1,14 @@
 {
   "C_fixture_ObjC_IMP_warning_scoped": true,
   "artifacts_sha256": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
-  "build_sha256": "d23642ab5bb9bdca84c4838e7a20f5b1f2e8fa7cd70b632aa90af830f6bd5ee0",
+  "build_sha256": "8420c26e1f12e7df6b9dd5704ad3a70dbcd36c75860452cfeaf42bd3cce8d2b2",
   "builder_sha256": "2986161340067b886fbf5b26efe8c55b771a0db9c9cade1167870533119eeb37",
   "certificate_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "device_revision": "6e0a28c88ecc94f5203ffd96b6260caae60e6099",
   "device_source_sha256": "2468fe065c24f53d5b946e68fa245e1827f8a74c",
   "discovery_fixture_exact_source_include": true,
   "files": {
-    ".github/workflows/nezha-ios27-native.yml": "d23642ab5bb9bdca84c4838e7a20f5b1f2e8fa7cd70b632aa90af830f6bd5ee0",
+    ".github/workflows/nezha-ios27-native.yml": "8420c26e1f12e7df6b9dd5704ad3a70dbcd36c75860452cfeaf42bd3cce8d2b2",
     "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
     "ci/build-renderer.py": "2986161340067b886fbf5b26efe8c55b771a0db9c9cade1167870533119eeb37",
@@ -80,8 +80,8 @@
     "source/userland/NezhaCameraSystemVendor.m": "dcd1ad30a47df4ce14e844e7eb8292fbdb056023b1a738c4ebfe49d572db3774",
     "source/userland/NezhaFigCapture24A446.c": "35db683c0466feaa171cc0906a91940d2140319ed20d3af0cdb13936f9b1342c",
     "source/userland/NezhaFigCapture24A446.h": "d31d3abe7761aa99f92eaab45357716c6d4c4372e5425658d2a7af80f3894212",
-    "source/userland/NezhaIsp.metal": "c2355349fbf20af72a5a22eadf1693ce4e854ea12d7a308acbedfb158510f3e6",
-    "source/userland/NezhaIspMetal.m": "08d14ae2f76462c91e2b5aea8897961c320f35fba6107d894626af8d97ecc772",
+    "source/userland/NezhaIsp.metal": "399bf057a014bbedbd6e7e9994449c199132723754db63e0269c6d11d2379973",
+    "source/userland/NezhaIspMetal.m": "380f0616ddc0512d769d294f03d9777c0837fb0f8160a54d3d0d35b2cefdd5f6",
     "source/userland/NezhaIspParams.c": "a847471ff64d02ab588d584ee71d57698bc503c39b399deda798739cacf4c0c2",
     "source/userland/NezhaIspShared.h": "69e351092a5173dd997de5b40ca7ae021a1dbf488844137318ca23d7cc2aace0",
     "source/userland/camera-renderer-host.m": "90bdd404ab34ad2cd7158794a39063baf231eb57799ee7ee7af602e8425a7edf",
@@ -114,7 +114,7 @@
   "preceding_successful_CI_head": "095d1902061f1d5d860f8bb76118da48176c441c",
   "preceding_successful_CI_run": 45585025620,
   "private_inputs_uploaded": false,
-  "purpose": "Camera163 RAW10 Metal compute preview, still, metering and focus on Camera162",
+  "purpose": "Camera165 RAW10 Metal compute preview, still, metering and focus on Camera162",
   "schema": 1,
   "software_hevc_registration": true
 }
