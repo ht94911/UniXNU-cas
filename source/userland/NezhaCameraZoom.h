@@ -21,5 +21,6 @@ struct NzCrop {
 bool nz_zoom_start(struct NzZoom *,enum NzView,uint64_t,uint32_t);
 bool nz_zoom_request(struct NzZoom *,float,uint64_t);
 bool nz_zoom_frame(struct NzZoom *,const struct NzZoomFrame *,struct NzCrop *);
+bool nz_zoom_accept(struct NzZoom *,const struct NzZoomFrame *,uint64_t,struct NzCrop *,bool *);
 bool nz_zoom_timeout(struct NzZoom *,uint64_t);
 #endif

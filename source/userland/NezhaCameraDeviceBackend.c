@@ -36,6 +36,9 @@ static struct {
     uintptr_t reservation;
     uint64_t last_sequence,last_time;
     unsigned recoveries;
+    uint64_t selected_token;
+    unsigned selected_lens;
+    uint64_t recovered_base_token;
     int stopped_error;
     bool bound;
 } reader={.fd=-1};
@@ -145,7 +148,12 @@ static void frame_ready(void *context)
         }
     }
     if (tagged) {
-        double l=lens,t=(double)token;
+        /* Reopen restores the initial physical lens at token 1. Retain
+         * its logical generation when the last acknowledged route was
+         * that very lens and no auxiliary stream has been requested. */
+        const uint64_t effective=reader.recovered_base_token && token==1 && lens==reader.port->lens &&
+            reader.selected_lens==lens ? reader.recovered_base_token:token;
+        double l=lens,t=(double)effective;
         CFNumberRef a=CFNumberCreate(NULL,kCFNumberDoubleType,&l);
         CFNumberRef b=CFNumberCreate(NULL,kCFNumberDoubleType,&t);
         if (a && b) {
@@ -196,6 +204,24 @@ failed:
                 fprintf(stderr,"nezha-camera: transient reader reopen failed attempt=%u errno=%d\n",attempt,errno);
                 return;
             }
+            /* The new native session resets its route and sequence.
+             * Repeat negotiation before accepting a single frame. */
+            if (reader.selected_token) {
+                struct NzRouteCommand query={1,NzRouteQuery,0,0,0};
+                bool valid=!ioctl(reader.fd,NZ_ROUTE_IOCTL,&query) && query.version==1 &&
+                    query.lens==reader.port->lens && query.token==1 &&
+                    (query.available&(1u<<reader.selected_lens));
+                if (valid && reader.selected_lens!=reader.port->lens) {
+                    struct NzRouteCommand sel={1,NzRouteSelect,reader.selected_lens,0,reader.selected_token};
+                    valid=!ioctl(reader.fd,NZ_ROUTE_IOCTL,&sel) && sel.token==reader.selected_token;
+                }
+                reader.recovered_base_token=reader.selected_lens==reader.port->lens?reader.selected_token:0;
+                if (!valid) {
+                    close(reader.fd);reader.fd=-1;reader.stopped_error=Unavailable;
+                    fprintf(stderr,"nezha-camera: recovery route rejected, release required\n");
+                    return;
+                }
+            }
             reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
             if (!reader.timer) { close(reader.fd);reader.fd=-1;return; }
             ++reader.reservation;
@@ -235,6 +261,7 @@ static int begin(void *context)
             fprintf(stderr,"nezha-camera: native open status=0 errno=0\n");
         reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
         if (!reader.timer) { close(reader.fd);reader.fd=-1;result=Unavailable;return; }
+        reader.recovered_base_token=reader.selected_token=reader.selected_lens=0;
         reader.port=port;
         reader.stream=port->stream;
         ++reader.reservation;
@@ -307,10 +334,16 @@ static int route(void *ctx,uint32_t lens,uint64_t token,uint32_t *available,uint
     dispatch_sync(reader.queue,^{
         if (reader.port!=context || reader.fd<0 || reader.stopped_error || !reader.timer) return;
         struct NzRouteCommand cmd={1,lens?NzRouteSelect:NzRouteQuery,lens,0,token};
-        if (ioctl(reader.fd,NZ_ROUTE_IOCTL,&cmd) || cmd.version!=1 ||
+        int rc=ioctl(reader.fd,NZ_ROUTE_IOCTL,&cmd);
+        fprintf(stderr,"nezha-camera: route op=%u target=%u status=%d errno=%d mask=%#x active=%u token=%llu\n",
+            cmd.op,lens,rc,rc?errno:0,cmd.available,cmd.lens,(unsigned long long)cmd.token);
+        if (rc || cmd.version!=1 ||
             !cmd.token || cmd.token>UINT32_MAX || !(cmd.available&(1u<<context->lens))) return;
         if (!lens && cmd.lens!=context->lens) return;
         if (lens && (cmd.token!=token || cmd.lens!=lens)) return;
+        if (cmd.lens!=reader.port->lens || cmd.token!=reader.recovered_base_token) reader.recovered_base_token=0;
+        reader.selected_token=cmd.token;
+        reader.selected_lens=cmd.lens;
         if (active) *active=cmd.token;
         if (available) *available=cmd.available;
         result=0;

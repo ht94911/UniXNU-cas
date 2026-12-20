@@ -34,5 +34,13 @@ int main(void)
     assert(deliver(&z,NzLong,4,9,1) && !deliver(&z,NzWideAngle,6,10,1));
     assert(nz_zoom_start(&z,NzSelfie,7,2) && !nz_zoom_request(&z,0.6f,20));
     assert(nz_zoom_request(&z,1.1f,21) && deliver(&z,NzSelfie,7,12,1.1f));
+    assert(nz_zoom_start(&z,NzMain,1,0x1c) && nz_zoom_request(&z,0.6f,0));
+    struct NzZoomFrame a={NzWideAngle,2,101,4096,3072,5120,15728640};
+    struct NzCrop c;bool cancel=true;
+    assert(nz_zoom_accept(&z,&a,3200,&c,&cancel) && !cancel && z.current==NzWideAngle);
+    assert(nz_zoom_request(&z,1.0f,3400));
+    a.timestamp=102;
+    assert(nz_zoom_accept(&z,&a,4999,&c,&cancel) && cancel && !z.pending);
+    assert(nz_zoom_start(&z,NzMain,UINT32_MAX,0x1c) && !nz_zoom_request(&z,0.6f,0));
     puts("PASS optical handoff, crop, timed-out camera, stale frames and front isolation");
 }

@@ -30,7 +30,7 @@ bool nz_zoom_request(struct NzZoom *z,float x,uint64_t ms)
     }
     if (target==z->current) z->pending=0;
     else if (target!=z->pending) {
-        if (z->next==UINT64_MAX) return false;
+        if (z->next>=UINT32_MAX) return false;
         ++z->next;
         z->pending=target;
         z->requested_at=ms;
@@ -62,5 +62,18 @@ bool nz_zoom_frame(struct NzZoom *z,const struct NzZoomFrame *f,struct NzCrop *o
     float crop=z->requested/o->optical;
     o->digital=crop<1?1:crop>8?8:crop;
     o->display=o->optical*o->digital;
+    return true;
+}
+
+/* Hardware may need more than the old-stream timeout to drain a sensor.
+ * A valid first frame from the requested token wins, even if it arrived
+ * late. Cancel only if the old stream actually resumed. */
+bool nz_zoom_accept(struct NzZoom *z,const struct NzZoomFrame *frame,uint64_t now,
+    struct NzCrop *crop,bool *cancel)
+{
+    if (!cancel) return false;
+    *cancel=false;
+    if (!nz_zoom_frame(z,frame,crop)) return false;
+    if (nz_zoom_timeout(z,now)) *cancel=true;
     return true;
 }

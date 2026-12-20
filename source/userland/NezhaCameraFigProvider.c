@@ -698,6 +698,8 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"LensFNumber")) value=number(front||lens==NzWideAngle?2.20:lens==NzLong?2.39:1.67);
         else if (key_is(key,"PixelSize")) value=number(front?1.224:lens==NzWideAngle?1.28:lens==NzLong?2.24:3.2);
         else if (key_is(key,"MaxZoomFactor")) value=number(8.0);
+        else if (key_is(key,"MinZoomFactor"))
+            value=number(!front && (s->zoom.available&(1u<<NzWideAngle)) ? 0.6 : 1.0);
         else if (key_is(key,"ZoomFactor")) value=number(s->zoom.token?s->zoom.requested:s->preview.processing.zoom);
         else if (key_is(key,"ColorSpace")) value=number(0);
         else if (key_is(key,"SupportedColorSpaces")) {
@@ -779,7 +781,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
              * the device/stream still attaches its own capture settings. */
             if (value && CFGetTypeID(value)!=CFDictionaryGetTypeID()) result=Invalid;
             else if (!s->running || !s->output[2].running) result=Unavailable;
-            else if (s->stills) result=-12781;
+            else if (s->stills || s->zoom.pending) result=-12781;
 #ifdef NEZHA_CAMERA_LIGHT
             /* Explicit flash only. Auto is withheld pending AE calibration. */
             else if (!s->backend.front && s->flash_mode==1 && s->torch_level==0 &&
@@ -1071,7 +1073,7 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"FormatDescription","FormatDescription","ReadOnly"},
         {"FocalLength","Number","ReadOnly"},{"LensFNumber","Number","ReadOnly"},
         {"PixelSize","Number","ReadOnly"},{"MaxZoomFactor","Number","ReadOnly"},
-        {"ZoomFactor","Number","ReadWrite"},
+        {"MinZoomFactor","Number","ReadOnly"},{"ZoomFactor","Number","ReadWrite"},
         {"SupportedColorSpaces","Collection","ReadOnly"},{"ColorSpace","Number","ReadWrite"},
         {"FormatIndex","Number","ReadWrite"},{"MinimumFrameRate","Number","ReadWrite"},
         {"MaximumFrameRate","Number","ReadWrite"},{"MaximumAllowedFrameRate","Number","ReadWrite"},
@@ -1272,14 +1274,16 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
             double token=af_dict_number(metadata,"NezhaRouteToken",0);
             if (!(lens>=1 && lens<=4 && token>=1 && token<=UINT32_MAX) ||
                 lens!=(uint32_t)lens || token!=(uint32_t)token) { result=Invalid; return; }
-            if (nz_zoom_timeout(&s->zoom,zoom_ms()))
-                (void)s->backend.route(s->backend.context,s->zoom.current,s->zoom.token,NULL,NULL);
             struct NzZoomFrame tagged={(enum NzView)lens,(uint32_t)token,completed_time,
                 frame->width,frame->height,frame->stride,(uint32_t)bytes};
             struct NzCrop crop;
             enum NzView previous=s->zoom.current;
-            if (!nz_zoom_frame(&s->zoom,&tagged,&crop)) return;
+            bool cancel=false;
+            if (!nz_zoom_accept(&s->zoom,&tagged,zoom_ms(),&crop,&cancel)) return;
+            if (cancel) (void)s->backend.route(s->backend.context,s->zoom.current,s->zoom.token,NULL,NULL);
             if (s->zoom.current!=previous) {
+                fprintf(stderr,"nezha-camera: first valid switched frame lens=%u request=%.3f crop=%.3f\n",
+                    (unsigned)s->zoom.current,(double)s->zoom.requested,(double)crop.digital);
                 nezha_camera_preview_init(&s->preview);
                 af_reset_session(&s->af);
             }
