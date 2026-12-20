@@ -392,7 +392,35 @@ bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
         }
         owner->arc[i].resource = resource;
     }
+    owner->cphy_address=owner->rail[FirstPhy+NezhaCameraPhy0p9].address;
+    QcomRpmhResource dphy;
+    if (qcom_cmd_db_find(db,db_bytes,"L3D_E0",&dphy)==QcomRpmhOk &&
+        (dphy.address & 0xffff000fu)==0x40000u) {
+        bool unique=true;
+        for (unsigned j=0;j<5;++j)
+            if (owner->rail[j].address==dphy.address) unique=false;
+        if (unique) owner->dphy_address=dphy.address;
+    }
     owner->capture_resources = true;
+    return true;
+}
+
+bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy)
+{
+    if (!owner || !owner->capture_resources || owner->unsettled ||
+        (phy!=0 && phy!=2 && phy!=3 && phy!=4)) return false;
+    struct NezhaCameraPhyRequest *r=&owner->phy[NezhaCameraPhy0p9];
+    const bool dphy=phy==2 || phy==4;
+    const uint32_t addr=dphy?owner->dphy_address:owner->cphy_address;
+    if (!addr || r->voltage_changed || r->mode_changed || r->enable_changed) return false;
+    if (addr!=owner->rail[FirstPhy+NezhaCameraPhy0p9].address) {
+        if (r->enabled) return false;
+        /* Disabled rail's retained 880mV shadow is local to that rail.
+         * Do not skip programming the newly selected regulator. */
+        *r=(struct NezhaCameraPhyRequest){0};
+        owner->rail[FirstPhy+NezhaCameraPhy0p9].address=addr;
+    }
+    owner->selected_phy=phy;
     return true;
 }
 
@@ -407,6 +435,8 @@ bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner, enum NezhaCame
      * threshold. Set mode and voltage before enable, as stock reorder. */
     unsigned mode = rail == NezhaCameraPhy1p2 ? 4u : 5u;
     unsigned millivolts = rail_profile[index].requested_mv;
+    if (rail==NezhaCameraPhy0p9 && (owner->selected_phy==2 || owner->selected_phy==4) &&
+        req->millivolts>912) return false;
     if (req->voltage_changed || req->mode_changed || req->enable_changed ||
         (req->millivolts && (req->millivolts < rail_profile[index].min_mv ||
                             req->millivolts > rail_profile[index].max_mv))) {

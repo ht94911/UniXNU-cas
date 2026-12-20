@@ -64,6 +64,13 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
     if (!valid(io, state) || !bandwidth || state->step != NezhaResourcesIdle) {
         return false;
     }
+    if (state->dphy && (profile || (state->dphy->phy!=2 && state->dphy->phy!=4)))
+        return false;
+    if (state->dphy) state->capture.phy_index=state->dphy->phy;
+    if (!state->dphy && state->capture.phy_index!=0 &&
+        !(profile && state->capture.phy_index==3)) return false;
+    if ((profile || state->dphy) &&
+        !nz_select_phy_supply(io->rpmh,state->capture.phy_index)) return false;
     state->step = NezhaResourcesArc;
     /* Stock Canoe: both 300 MHz fast AHB and 80 MHz slow AHB need
      * LOW_SVS on MMCX/MXC. These selected roots do not require MX. */
@@ -75,7 +82,7 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
         }
     }
     state->step = NezhaResourcesPhyRails;
-    if (profile) {
+    if (profile || state->dphy) {
         for (unsigned i = 0; i < 2; ++i) {
             state->detail = i;
             if (!nezha_camera_rpmh_acquire_phy(io->rpmh, (enum NezhaCameraPhyRail)i)) {
@@ -122,7 +129,8 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
     state->status = nezha_camera_cpas_start(io->cpas, &state->cpas);
     if (state->status) { state->detail = state->cpas.failed_offset; return false; }
     state->step = NezhaResourcesPhy;
-    if (profile && !nezha_camera_csiphy24_start(io->phy, profile, &state->phy)) {
+    if ((profile && !nezha_camera_csiphy24_start(io->phy,profile,&state->phy)) ||
+        (state->dphy && !nz_dphy_start(io->phy,state->dphy,&state->phy))) {
         state->status = 1;
         return false;
     }
@@ -156,7 +164,11 @@ bool nezha_camera_capture_resources_stop(const struct NezhaCameraCaptureResource
         return false;
     }
     state->cleanup_step = NezhaResourcesPhy;
-    if (state->phy.reset_owned && !nezha_camera_csiphy24_stop(io->phy, profile, &state->phy)) return false;
+    if (state->phy.reset_owned) {
+        if (state->dphy) {
+            if (profile || !nz_dphy_stop(io->phy,state->dphy,&state->phy)) return false;
+        } else if (!nezha_camera_csiphy24_stop(io->phy,profile,&state->phy)) return false;
+    }
     state->cleanup_step = NezhaResourcesCpas;
     if (state->cpas.acquired && nezha_camera_cpas_restore(io->cpas, &state->cpas) != NezhaCameraCpasOk) return false;
     state->cleanup_step = NezhaResourcesIfeRsc;
@@ -183,7 +195,7 @@ bool nezha_camera_capture_resources_stop(const struct NezhaCameraCaptureResource
     if (state->step >= NezhaResourcesInterface &&
         nezha_camera_interfaces_stop(io->gcc, io->camcc, &state->interfaces, true) != NezhaCameraCamccOk) return false;
     state->cleanup_step = NezhaResourcesPhyRails;
-    if (profile) {
+    if (profile || state->dphy) {
         for (unsigned i = 2; i != 0; --i) {
             if (!nezha_camera_rpmh_release_phy(io->rpmh, (enum NezhaCameraPhyRail)(i - 1))) return false;
         }

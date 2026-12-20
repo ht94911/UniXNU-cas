@@ -72,6 +72,9 @@ struct NezhaCameraRpmh {
     /* Only the isolated CCI identity trial, with no other local camera
      * rail consumers, can test an acknowledged but unreadable vote. */
     bool isolated_sensor_votes;
+    /* Resolved from cmd-db, never copied from a different board. */
+    uint32_t cphy_address, dphy_address;
+    unsigned selected_phy;
 };
 
 /* The camera-only test calls this after its existing APPS RPMh consumer is
@@ -90,6 +93,7 @@ bool nezha_camera_rpmh_release(void *context, enum NezhaCameraMainRail rail);
  * the APPS rail requests, not the combined state of other RPMh masters. */
 bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
     const uint8_t *db, size_t db_bytes);
+bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy);
 bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail);
 bool nezha_camera_rpmh_release_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail);
 bool nezha_camera_rpmh_acquire_arc(struct NezhaCameraRpmh *owner,

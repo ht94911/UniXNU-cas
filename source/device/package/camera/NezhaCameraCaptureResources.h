@@ -38,6 +38,8 @@ struct NezhaCameraCaptureResources {
     struct NezhaCameraIfeRsc ife;
     struct NezhaCameraCpas cpas;
     struct NezhaCameraCsiphy24State phy;
+    /* Optional immutable board D-PHY table, retained through stop. */
+    const struct NzDphyProfile *dphy;
 };
 
 /* Normal worker, with exclusive camera and RPMh ownership. No capture or
