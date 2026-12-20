@@ -321,8 +321,67 @@ static NezhaFigStatus backend_begin(void *p) { assert(p==&begins);++begins;retur
 static NezhaFigStatus backend_end(void *p) { assert(p==&begins);++ends;return end_fail ? -8 : 0; }
 static bool backend_ready(void *p) { assert(p==&begins);return backend_available; }
 
+static unsigned active_port,front_query_fail;
+static int port_begin(void *ctx)
+{
+    unsigned requested=*(unsigned *)ctx;
+    if (active_port && active_port!=requested) return -12781;
+    active_port=requested;
+    return 0;
+}
+static int port_end(void *ctx)
+{
+    assert(active_port==*(unsigned *)ctx);
+    active_port=0;
+    return 0;
+}
+static int port_query(void *ctx,uint32_t lens,uint64_t token,uint32_t *mask,uint64_t *current)
+{
+    unsigned port=*(unsigned *)ctx;
+    assert(!lens && !token && active_port==port && mask && current);
+    if (port==1 && front_query_fail) return -12783;
+    *mask=1u<<port;
+    *current=1;
+    return 0;
+}
+static void dual_port(void)
+{
+    unsigned front=1,back=2;
+    struct NezhaCameraFigBackend f={.context=&front,.begin=port_begin,.end=port_end,
+        .front=true,.route=port_query};
+    struct NezhaCameraFigBackend b={.context=&back,.begin=port_begin,.end=port_end,
+        .front_port=&f,.route=port_query};
+    CFArrayRef formats=nezha_camera_main_formats();assert(formats);
+    NezhaFigObject device=NULL;
+    assert(!nezha_camera_fig_provider_create(NULL,&b,formats,&device));
+    CFRelease(formats);
+    const struct NezhaFigDeviceVTable *dt=device->class;
+    CFArrayRef streams=NULL;
+    assert(!dt->base->copy_property(device,CFSTR("StreamArray"),NULL,&streams));
+    assert(CFArrayGetCount(streams)==2);
+    NezhaFigObject rear=(NezhaFigObject)CFArrayGetValueAtIndex(streams,0);
+    NezhaFigObject selfie=(NezhaFigObject)CFArrayGetValueAtIndex(streams,1);
+    const struct NezhaFigStreamVTable *st=selfie->class;
+    CFTypeRef value=NULL;
+    assert(!st->base->copy_property(selfie,CFSTR("PortType"),NULL,&value));
+    assert(same(value,CFSTR("PortTypeFront")));CFRelease(value);
+    assert(!st->base->copy_property(selfie,CFSTR("UniqueID"),NULL,&value));
+    assert(same(value,CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1")));CFRelease(value);
+    assert(!st->stream->start(rear) && active_port==2);
+    assert(st->stream->start(selfie)==-12781 && active_port==2);
+    assert(!st->stream->stop(rear) && !active_port);
+    front_query_fail=1;
+    assert(st->stream->start(selfie)==-12783 && !active_port);
+    front_query_fail=0;
+    assert(!st->stream->start(selfie) && active_port==1);
+    assert(!dt->base->set_property(device,CFSTR("ClientIsActive"),kCFBooleanFalse) && !active_port);
+    CFRelease(streams);CFRelease(device);
+    assert(!live_objects && !live_pixels);
+    puts("PASS independent front stream and exclusive hardware handoff");
+}
 int main(int argc,char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"ports")) {dual_port();return 0;}
     const bool ae_mode=argc==2 && !strcmp(argv[1],"ae");
     struct NezhaCameraFigBackend backend={.context=&begins,.begin=backend_begin,.end=backend_end,.exposure=ae_mode ? backend_exposure:NULL};
     NezhaFigObject unavailable=(void *)1;

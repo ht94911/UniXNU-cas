@@ -88,22 +88,33 @@ static void register_software_hevc_encoder(void)
         (unsigned)(identifier && *identifier),(unsigned)(name && *name),(unsigned)(hardware && *hardware),status);
 }
 
-static bool single_main_backing(id array)
+static bool verified_camera_backings(id array)
 {
-    if (!array || ((unsigned long (*)(id,SEL))objc_msgSend)(array,sel_registerName("count"))!=1) return false;
-    id backing=((id (*)(id,SEL,unsigned long))objc_msgSend)(array,sel_registerName("objectAtIndex:"),0);
-    id attributes=((id (*)(id,SEL))objc_msgSend)(backing,sel_registerName("attributes"));
-    id identifier=((id (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("uniqueID"));
-    return ((uint32_t (*)(id,SEL))objc_msgSend)(backing,sel_registerName("mediaType"))==0x76696465u &&
-        ((int32_t (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("deviceType"))==2 &&
-        ((int32_t (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("position"))==1 &&
-        identifier && ((bool (*)(id,SEL,id))objc_msgSend)(identifier,sel_registerName("isEqualToString:"),
-            (id)CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"));
+    if (!array) return false;
+    unsigned long count=((unsigned long (*)(id,SEL))objc_msgSend)(array,sel_registerName("count"));
+    if (!count || count>2) return false;
+    unsigned seen=0;
+    for (unsigned long i=0;i<count;++i) {
+        id backing=((id (*)(id,SEL,unsigned long))objc_msgSend)(array,sel_registerName("objectAtIndex:"),i);
+        id attributes=((id (*)(id,SEL))objc_msgSend)(backing,sel_registerName("attributes"));
+        id uid=((id (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("uniqueID"));
+        int pos=((int32_t (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("position"));
+        if (!uid || (pos!=1 && pos!=2) || (seen&(1u<<pos)) ||
+            ((uint32_t (*)(id,SEL))objc_msgSend)(backing,sel_registerName("mediaType"))!=0x76696465u ||
+            ((int32_t (*)(id,SEL))objc_msgSend)(attributes,sel_registerName("deviceType"))!=2)
+            return false;
+        CFStringRef required=pos==1?CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"):
+            CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1");
+        if (!((bool (*)(id,SEL,id))objc_msgSend)(uid,sel_registerName("isEqualToString:"),(id)required))
+            return false;
+        seen|=1u<<pos;
+    }
+    return (seen&(1u<<1))!=0;
 }
 
 static void remember_main_backings(id array)
 {
-    if (!single_main_backing(array)) return;
+    if (!verified_camera_backings(array)) return;
     CFArrayRef copy=(CFArrayRef)CFRetain((CFTypeRef)array);
     pthread_mutex_lock(&main_backings_lock);
     CFArrayRef previous=main_backings;main_backings=copy;

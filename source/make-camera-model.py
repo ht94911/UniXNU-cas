@@ -10,6 +10,7 @@ each '420v' format into a companion '420f' format so both video/third-party
 presets ('420v') and Photo preset ('420f') resolve cleanly.
 """
 import argparse
+import copy
 from pathlib import Path
 import plistlib
 
@@ -94,14 +95,28 @@ def main_camera_model():
     }
 
 
+def capture_model(front=False,light=False):
+    model=main_camera_model()
+    back=model['AVCaptureDevices'][0]
+    if front:
+        selfie=copy.deepcopy(back)
+        selfie.update(uniqueName='Front Camera',hasAutoFocus=False,smoothAutoFocusSupported=False)
+        selfie['MultiStream']['FigCaptureStreamFormats']['Photo']['AutoFocusSystem']=0
+        model['AVCaptureDevices'].append(selfie)
+    back.update(hasFlash=light,hasTorch=light)
+    return model
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--front',action='store_true',help='paired OV50M endpoint present')
+    p.add_argument('--light',action='store_true',help='paired PMH0101 endpoint present')
     a = p.parse_args()
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with a.out.open('xb') as f:
-        plistlib.dump(main_camera_model(), f, fmt=plistlib.FMT_BINARY)
-    print(a.out, 'one rear main sensor, 4096x3072 RAW10 2..30fps, 420v+420f dual-range presets')
+        plistlib.dump(capture_model(a.front,a.light), f, fmt=plistlib.FMT_BINARY)
+    print(a.out, 'front',a.front,'rear light',a.light,'420v+420f dual-range presets')
 
 
 if __name__ == '__main__':

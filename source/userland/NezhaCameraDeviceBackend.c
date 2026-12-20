@@ -17,7 +17,16 @@
 
 enum { RawBytes=4096*3072*5/4, FrameBytes=sizeof(struct hakios_camera_frame)+RawBytes };
 enum { Unavailable=-12783 };
+struct Port {
+    const char *path;
+    unsigned lens;
+    NezhaFigObject stream;
+};
+static struct Port back={"/dev/nezha-camera",NzMain,NULL};
+static struct Port front={"/dev/nezha-camera-front",NzSelfie,NULL};
+static struct NezhaCameraFigBackend front_backend;
 static struct {
+    struct Port *port;
     dispatch_source_t timer;
     dispatch_queue_t queue;
     uint8_t *frame;
@@ -77,7 +86,8 @@ static void frame_ready(void *context)
     const uint64_t token=tagged?((uint64_t)header.reserved[3]<<32)|header.reserved[2]:0;
     const uint32_t pitch=lens==NzLong?5104:5120;
     const uint32_t payload=pitch*3072;
-    if (lens<NzSelfie || lens>NzLong || (tagged && (!token || token>UINT32_MAX)) ||
+    if (!reader.port || (reader.port==&front)!=(lens==NzSelfie) ||
+        (lens==NzSelfie && !tagged) || lens<NzSelfie || lens>NzLong || (tagged && (!token || token>UINT32_MAX)) ||
         bytes!=(ssize_t)(sizeof(header)+payload)) goto failed;
     if (memcmp(header.magic,HAKIOS_CAMERA_MAGIC,8) || header.header_bytes!=sizeof(header) ||
         header.width!=(lens==NzLong?4080u:4096u) || header.height!=3072 || header.stride!=pitch || header.format!=1 ||
@@ -173,7 +183,7 @@ failed:
     /* Bounded transient recovery: if the capture stream is still active,
      * reopen the native node up to 3 times with a 150 ms backoff instead of
      * leaving the viewfinder permanently frozen. */
-    if (reader.stream && !reader.stopped_error && reader.recoveries<3u) {
+    if (reader.stream && reader.port && !reader.stopped_error && reader.recoveries<3u) {
         const unsigned attempt=++reader.recoveries;
         const uintptr_t expected_res=reader.reservation;
         fprintf(stderr,"nezha-camera: scheduling transient reader recovery attempt=%u/3\n",attempt);
@@ -181,7 +191,7 @@ failed:
             if (reader.reservation!=expected_res || !reader.stream || reader.fd>=0 ||
                 reader.timer || reader.stopped_error ||
                 __atomic_load_n(&reader.busy,__ATOMIC_ACQUIRE)) return;
-            reader.fd=open("/dev/nezha-camera",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+            reader.fd=open(reader.port->path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
             if (reader.fd<0) {
                 fprintf(stderr,"nezha-camera: transient reader reopen failed attempt=%u errno=%d\n",attempt,errno);
                 return;
@@ -205,12 +215,16 @@ static int begin(void *context)
     (void)context;
     __block int result=0;
     dispatch_sync(reader.queue,^{
+        struct Port *port=context;
+        if (!port || !port->stream || (reader.port && reader.port!=port)) {
+            result=Unavailable;return;
+        }
         if (reader.fd>=0) return;
-        if (!reader.stream || reader.timer || reader.stopped_error ||
+        if (reader.timer || reader.stopped_error ||
             __atomic_load_n(&reader.busy,__ATOMIC_ACQUIRE)) {
             result=Unavailable;return;
         }
-        reader.fd=open("/dev/nezha-camera",O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+        reader.fd=open(port->path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
         if (reader.fd<0) {
             const int error=errno;
             if (__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<4)
@@ -221,6 +235,8 @@ static int begin(void *context)
             fprintf(stderr,"nezha-camera: native open status=0 errno=0\n");
         reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,reader.queue);
         if (!reader.timer) { close(reader.fd);reader.fd=-1;result=Unavailable;return; }
+        reader.port=port;
+        reader.stream=port->stream;
         ++reader.reservation;
         reader.last_sequence=reader.last_time=0;
         dispatch_set_context(reader.timer,(void *)reader.reservation);
@@ -233,8 +249,9 @@ static int begin(void *context)
 
 static int end(void *context)
 {
-    (void)context;
+    __block int status=0;
     dispatch_sync(reader.queue,^{
+        if (!context || reader.port!=context) return;
         static unsigned reports;
         if (__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<12)
             fprintf(stderr,"nezha-camera: reader end fd=%d timer=%u sequence=%llu error=%d\n",
@@ -246,9 +263,9 @@ static int end(void *context)
         }
         if (reader.fd>=0 && close(reader.fd)) reader.stopped_error=Unavailable;
         reader.fd=-1;
-    });
-    const int status=reader.stopped_error;
-    dispatch_sync(reader.queue,^{
+        reader.stream=NULL;
+        reader.port=NULL;
+        status=reader.stopped_error;
         reader.stopped_error=0;
         reader.recoveries=0;
     });
@@ -262,7 +279,7 @@ static int exposure(void *context,const struct hakios_camera_command *command)
         return Unavailable;
     __block int result=Unavailable;
     dispatch_sync(reader.queue,^{
-        if (reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        if (reader.port!=context || reader.fd<0 || reader.stopped_error || !reader.timer) return;
         if (!ioctl(reader.fd,NEZHA_CAMERA_EXPOSURE_IOCTL,command)) result=0;
         else if (errno==EBUSY) result=-12781;
     });
@@ -276,7 +293,7 @@ static int focus(void *context,const struct hakios_camera_command *command)
         return Unavailable;
     __block int result=Unavailable;
     dispatch_sync(reader.queue,^{
-        if (reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        if (reader.port!=context || reader.fd<0 || reader.stopped_error || !reader.timer) return;
         if (!ioctl(reader.fd,NEZHA_CAMERA_EXPOSURE_IOCTL,command)) result=0;
         else if (errno==EBUSY) result=-12781;
     });
@@ -285,14 +302,14 @@ static int focus(void *context,const struct hakios_camera_command *command)
 
 static int route(void *ctx,uint32_t lens,uint64_t token,uint32_t *available,uint64_t *active)
 {
-    (void)ctx;
+    struct Port *context=ctx;
     __block int result=Unavailable;
     dispatch_sync(reader.queue,^{
-        if (reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        if (reader.port!=context || reader.fd<0 || reader.stopped_error || !reader.timer) return;
         struct NzRouteCommand cmd={1,lens?NzRouteSelect:NzRouteQuery,lens,0,token};
         if (ioctl(reader.fd,NZ_ROUTE_IOCTL,&cmd) || cmd.version!=1 ||
-            !cmd.token || cmd.token>UINT32_MAX || !(cmd.available&(1u<<NzMain))) return;
-        if (!lens && cmd.lens!=NzMain) return;
+            !cmd.token || cmd.token>UINT32_MAX || !(cmd.available&(1u<<context->lens))) return;
+        if (!lens && cmd.lens!=context->lens) return;
         if (lens && (cmd.token!=token || cmd.lens!=lens)) return;
         if (active) *active=cmd.token;
         if (available) *available=cmd.available;
@@ -303,12 +320,13 @@ static int route(void *ctx,uint32_t lens,uint64_t token,uint32_t *available,uint
 
 static int bind_stream(void *context,NezhaFigObject stream)
 {
-    (void)context;
-    if (!stream) (void)end(NULL);
+    struct Port *p=context;
+    if (!p) return Unavailable;
+    if (!stream) (void)end(context);
     __block int result=0;
     dispatch_sync(reader.queue,^{
-        if (stream && reader.stream && reader.stream!=stream) { result=Unavailable;return; }
-        reader.stream=stream;
+        if (stream && p->stream && p->stream!=stream) { result=Unavailable;return; }
+        p->stream=stream;
     });
     return result;
 }
@@ -320,7 +338,10 @@ int nezha_camera_device_backend_bind(void)
     if (!reader.frame) return Unavailable;
     reader.queue=dispatch_queue_create("org.unixnu.nezha.camera.reader",DISPATCH_QUEUE_SERIAL);
     if (!reader.queue) { free(reader.frame);reader.frame=NULL;return Unavailable; }
-    const struct NezhaCameraFigBackend backend={.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus,.route=route};
+    front_backend=(struct NezhaCameraFigBackend){.context=&front,.front=true,.begin=begin,
+        .end=end,.bind_stream=bind_stream,.route=route};
+    const struct NezhaCameraFigBackend backend={.context=&back,
+        .front_port=access(front.path,F_OK)==0?&front_backend:NULL,.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus,.route=route};
     const int status=nezha_camera_factory_bind(&backend,ready);
     if (status) { dispatch_release(reader.queue);reader.queue=NULL;free(reader.frame);reader.frame=NULL;return status; }
     reader.bound=true;

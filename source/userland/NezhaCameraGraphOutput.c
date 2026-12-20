@@ -101,7 +101,8 @@ CVReturn nezha_camera_graph_output_deliver(struct NezhaCameraGraphOutput *output
         CFRelease(pixel);
         return kCVReturnAllocationFailed;
     }
-    CFDictionarySetValue(attached, CFSTR("PortType"), CFSTR("PortTypeBack"));
+    if (!CFDictionaryGetValue(attached,CFSTR("PortType")))
+        CFDictionarySetValue(attached,CFSTR("PortType"),CFSTR("PortTypeBack"));
     CFDictionarySetValue(attached, CFSTR("OriginalPresentationTimeStamp"), time);
     CFRelease(time);
     CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"), attached, kCVAttachmentMode_ShouldPropagate);

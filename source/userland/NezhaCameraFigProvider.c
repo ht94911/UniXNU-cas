@@ -54,7 +54,7 @@ struct Stream {
     bool video_recording, chroma_nr, temporal_nr, limit_ae_range;
     bool collecting, running, invalid, bound;
 };
-struct Device { NezhaFigObject stream; CFArrayRef streams; CFDictionaryRef supported; double memory_pool_id; };
+struct Device { NezhaFigObject stream,front; CFArrayRef streams; CFDictionaryRef supported; double memory_pool_id; };
 
 static struct Stream *stream_of(NezhaFigObject o) { return nezha_fig_capture24_storage(o); }
 static struct Device *device_of(NezhaFigObject o) { return nezha_fig_capture24_storage(o); }
@@ -576,8 +576,11 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
         unsigned mask=0;
         uint64_t token=0;
         if (s->backend.route && !s->backend.route(s->backend.context,0,0,&mask,&token) &&
-            nz_zoom_start(&s->zoom,NzMain,token,mask)) {
+            nz_zoom_start(&s->zoom,s->backend.front?NzSelfie:NzMain,token,mask)) {
             (void)request_zoom(s,s->preview.processing.zoom);
+        } else if (s->backend.front) {
+            if (!s->backend.end(s->backend.context)) s->collecting=false;
+            return Unavailable;
         }
     }
     if (graph) {
@@ -659,7 +662,7 @@ static void stream_finalize(NezhaFigObject o)
 
 static NezhaFigString stream_description(NezhaFigObject o)
 {
-    (void)o;return CFRetain(CFSTR("<NezhaCaptureStream OVX10500U>"));
+    return CFRetain(stream_of(o)->backend.front?CFSTR("<NezhaCaptureStream OV50M>"):CFSTR("<NezhaCaptureStream OVX10500U>"));
 }
 
 static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAllocator allocator,void *out)
@@ -670,12 +673,14 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
     struct Stream *s=stream_of(o);if (!s || !s->queue) return Unavailable;
     __block CFTypeRef value=NULL;
     serial(s,^{
-        if (key_is(key,"PortType")) value=CFRetain(CFSTR("PortTypeBack"));
+        const bool front=s->backend.front;
+        const unsigned lens=front?NzSelfie:s->zoom.current;
+        if (key_is(key,"PortType")) value=CFRetain(front?CFSTR("PortTypeFront"):CFSTR("PortTypeBack"));
         /* CMCapture's measured model loader looks up this built-in rear
          * role; ModelID separately names the actual sensor implementation. */
-        else if (key_is(key,"UniqueID")) value=CFRetain(CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"));
-        else if (key_is(key,"ModelID")) value=CFRetain(CFSTR("nezha.ovx10500u.main"));
-        else if (key_is(key,"NonLocalizedName") || key_is(key,"LocalizedName")) value=CFRetain(CFSTR("Back Camera"));
+        else if (key_is(key,"UniqueID")) value=CFRetain(front?CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:1"):CFSTR("com.apple.avfoundation.avcapturedevice.built-in_video:0"));
+        else if (key_is(key,"ModelID")) value=CFRetain(front?CFSTR("nezha.ov50m.front"):CFSTR("nezha.ovx10500u.main"));
+        else if (key_is(key,"NonLocalizedName") || key_is(key,"LocalizedName")) value=CFRetain(front?CFSTR("Front Camera"):CFSTR("Back Camera"));
         else if (key_is(key,"Manufacturer")) value=CFRetain(CFSTR("Xiaomi"));
         else if (key_is(key,"SupportedFormatsArray")) value=CFRetain(s->formats);
         else if (key_is(key,"FormatDescription")) {
@@ -689,9 +694,9 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"MinimumFrameRate")) value=number(s->min_fps);
         else if (key_is(key,"MaximumFrameRate")) value=number(s->max_fps);
         else if (key_is(key,"MaximumAllowedFrameRate")) value=number(s->max_allowed_fps);
-        else if (key_is(key,"FocalLength")) value=number(8.71);
-        else if (key_is(key,"LensFNumber")) value=number(1.67);
-        else if (key_is(key,"PixelSize")) value=number(3.2);
+        else if (key_is(key,"FocalLength")) value=number(front?3.10:lens==NzWideAngle?2.13:lens==NzLong?19.90:8.71);
+        else if (key_is(key,"LensFNumber")) value=number(front||lens==NzWideAngle?2.20:lens==NzLong?2.39:1.67);
+        else if (key_is(key,"PixelSize")) value=number(front?1.224:lens==NzWideAngle?1.28:lens==NzLong?2.24:3.2);
         else if (key_is(key,"MaxZoomFactor")) value=number(8.0);
         else if (key_is(key,"ZoomFactor")) value=number(s->zoom.token?s->zoom.requested:s->preview.processing.zoom);
         else if (key_is(key,"ColorSpace")) value=number(0);
@@ -777,7 +782,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             else if (s->stills) result=-12781;
 #ifdef NEZHA_CAMERA_LIGHT
             /* Explicit flash only. Auto is withheld pending AE calibration. */
-            else if (s->flash_mode==1 && s->torch_level==0 &&
+            else if (!s->backend.front && s->flash_mode==1 && s->torch_level==0 &&
                 !nz_light_command(NzShutterLight,400,100,NULL)) result=Unavailable;
 #endif
             else { s->stills=1;result=0; }
@@ -897,7 +902,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             else if (key_is(key,"FlashMode")) s->flash_mode=n;
             else if (key_is(key,"TorchLevel")) {
 #ifdef NEZHA_CAMERA_LIGHT
-                if (n<0 || n>1) { result=Unsupported; return; }
+                if (n<0 || n>1 || (s->backend.front && n>0)) { result=Unsupported; return; }
                 if ((n>0 || s->torch_level>0) && !nz_light_command(NzViewfinderLight,
                     n>0?100:0,0,NULL)) { result=Unavailable; return; }
 #endif
@@ -967,9 +972,11 @@ static const struct NezhaFigStreamVTable stream_table={.base=&stream_base,.strea
 static NezhaFigStatus device_control(NezhaFigObject o,NezhaFigArray streams,bool release)
 {
     struct Device *d=device_of(o);
-    if (!d || !streams || CFGetTypeID(streams)!=CFArrayGetTypeID() || CFArrayGetCount(streams)!=1 ||
-        CFArrayGetValueAtIndex(streams,0)!=d->stream) return Invalid;
-    struct Stream *s=stream_of(d->stream);
+    if (!d || !streams || CFGetTypeID(streams)!=CFArrayGetTypeID() || CFArrayGetCount(streams)!=1)
+        return Invalid;
+    NezhaFigObject selected=(NezhaFigObject)CFArrayGetValueAtIndex(streams,0);
+    if (!selected || (selected!=d->stream && selected!=d->front)) return Invalid;
+    struct Stream *s=stream_of(selected);
     __block NezhaFigStatus result;
     serial(s,^{
         if (s->invalid) {result=Unavailable;return;}
@@ -1030,7 +1037,10 @@ static NezhaFigStatus device_set(NezhaFigObject o,NezhaFigString key,const void 
         const bool active=CFBooleanGetValue(value);
         if (s && s->queue)
             serial(s,^{ report_lifecycle(active ? "client-active":"client-inactive",s,0); });
-        return active ? 0 : stream_stop(d->stream);
+        if (active) return 0;
+        NezhaFigStatus back=stream_stop(d->stream);
+        NezhaFigStatus front=d->front?stream_stop(d->front):0;
+        return back?back:front;
     }
     if (key_is(key,"MemoryPoolID")) {
         double n;
@@ -1097,36 +1107,49 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         {"Clock","Clock","ReadOnly"},{"ClientIsActive","Boolean","ReadWrite"},
         {"MemoryPoolID","Number","ReadWrite"},
         {"SupportedSynchronizedStreamsGroups","Collection","ReadOnly"}};
+    if (backend->front || (backend->front_port && (!backend->front_port->front ||
+        backend->front_port->front_port || !backend->front_port->begin || !backend->front_port->end ||
+        backend->front_port->context==backend->context || !backend->front_port->route))) return Invalid;
     NezhaFigObject stream=NULL,device=NULL;
-    NezhaFigStatus status=nezha_fig_capture24_create_stream(allocator,&stream_table,&stream);
-    if (status) return status;
-    struct Stream *s=stream_of(stream);
-    s->backend=*backend;s->formats=CFRetain(formats);
-    s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
-    s->multiple_output_enabled=true;
-    s->max_integration_time=66666.0;s->ae_max_gain=64.0;s->ae_min_gain=1.0;
-    af_reset_window(&s->af);
-    s->queue=dispatch_queue_create("org.unixnu.nezha.camera.main",DISPATCH_QUEUE_SERIAL);
-    s->configurations=dictionary();s->handlers=dictionary();s->enabled=dictionary();s->colors=dictionary();
-    s->supported=supported(props,sizeof(props)/sizeof(props[0]));
-    if (!s->queue || !s->configurations || !s->handlers || !s->enabled || !s->colors || !s->supported) {
-        CFRelease(stream);return Unavailable;
+    NezhaFigObject created[2]={NULL,NULL};
+    const unsigned count=backend->front_port?2:1;
+    NezhaFigStatus status=0;
+    for (unsigned i=0;i<count;++i) {
+        const struct NezhaCameraFigBackend *port=i?backend->front_port:backend;
+        status=nezha_fig_capture24_create_stream(allocator,&stream_table,&created[i]);
+        if (status) goto cleanup;
+        stream=created[i];
+        struct Stream *s=stream_of(stream);
+        s->backend=*port; s->backend.front_port=NULL;s->formats=CFRetain(formats);
+        s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
+        s->multiple_output_enabled=true;
+        s->max_integration_time=66666.0;s->ae_max_gain=64.0;s->ae_min_gain=1.0;
+        af_reset_window(&s->af);
+        s->queue=dispatch_queue_create(port->front?"org.unixnu.nezha.camera.front":"org.unixnu.nezha.camera.main",DISPATCH_QUEUE_SERIAL);
+        s->configurations=dictionary();s->handlers=dictionary();s->enabled=dictionary();s->colors=dictionary();
+        s->supported=supported(props,sizeof(props)/sizeof(props[0]));
+        if (!s->queue || !s->configurations || !s->handlers || !s->enabled || !s->colors || !s->supported) {
+            status=Unavailable;goto cleanup;
+        }
+        dispatch_queue_set_specific(s->queue,&queue_key,s,NULL);
+        nezha_camera_preview_init(&s->preview);
+        if (port->bind_stream) {
+            status=port->bind_stream(port->context,stream);
+            if (status) goto cleanup;
+            s->bound=true;
+        }
     }
-    dispatch_queue_set_specific(s->queue,&queue_key,s,NULL);
-    nezha_camera_preview_init(&s->preview);
     status=nezha_fig_capture24_create_device(allocator,&device_table,&device);
-    if (status) { CFRelease(stream);return status; }
+    if (status) goto cleanup;
     struct Device *d=device_of(device);
-    d->streams=CFArrayCreate(NULL,(const void **)&stream,1,&kCFTypeArrayCallBacks);
-    d->stream=d->streams ? stream : NULL;
+    d->streams=CFArrayCreate(NULL,(const void **)created,count,&kCFTypeArrayCallBacks);
+    d->stream=d->streams?created[0]:NULL;
+    d->front=d->streams?created[1]:NULL;
     d->supported=supported(device_props,sizeof(device_props)/sizeof(device_props[0]));
-    CFRelease(stream);
-    if (!d->streams || !d->supported) { CFRelease(device);return Unavailable; }
-    if (backend->bind_stream) {
-        status=backend->bind_stream(backend->context,d->stream);
-        if (status) { CFRelease(device);return status; }
-        s->bound=true;
-    }
+    if (!d->streams || !d->supported) status=Unavailable;
+cleanup:
+    for (unsigned i=0;i<count;++i) if (created[i]) CFRelease(created[i]);
+    if (status) { if (device) CFRelease(device); return status; }
     *out=device;return 0;
 }
 
@@ -1172,6 +1195,7 @@ static CFDictionaryRef rendered_metadata(const struct Stream *s, CFDictionaryRef
      * this binned sensor mode, not the scaled graph buffer's dimensions. */
     CFMutableDictionaryRef result=CFDictionaryCreateMutableCopy(NULL,0,original);
     if (!result) return NULL;
+    CFDictionarySetValue(result,CFSTR("PortType"),s->backend.front?CFSTR("PortTypeFront"):CFSTR("PortTypeBack"));
     const CFStringRef geometry_keys[]={CFSTR("RawSensorWidth"),CFSTR("RawSensorHeight"),
         CFSTR("ZoomFactor"),CFSTR("SecondaryScalerZoomFactor")};
     const double geometry_values[]={frame->width,frame->height,
@@ -1260,7 +1284,8 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 af_reset_session(&s->af);
             }
             s->preview.processing.zoom=crop.digital;
-        } else if (frame->width!=4096 || frame->stride!=5120 || frame->bayer!=3 ||
+            s->preview.processing.turned=s->backend.front;
+        } else if (s->backend.front || frame->width!=4096 || frame->stride!=5120 || frame->bayer!=3 ||
                    bytes!=15728640 || CFDictionaryGetValue(metadata,CFSTR("NezhaRouteToken"))) {
             result=Invalid; return;
         }

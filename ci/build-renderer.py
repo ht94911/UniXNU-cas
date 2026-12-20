@@ -20,6 +20,7 @@ try:
  run('graph-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fblocks','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',fixture,'-I',user,*[user/unit for unit in graph_units],root/'source/tests/camera-fig-provider.c','-o',graph_host])
  graph_output=run('graph-host-run',[graph_host]);assert b'complete release passed' in graph_output
  run('graph-AE-host-run',[graph_host,'ae'])
+ assert b'PASS independent front stream' in run('graph-ports-host-run',[graph_host,'ports'])
  still_host=a.out/'still-observer-host'
  # This C-only ObjC fixture uses the required generic IMP conversions.
  # Exact runtime encodings and96 calls validate their typed ABI. Apple

@@ -24,6 +24,10 @@ struct NezhaCameraFigBackend {
     NezhaFigStatus (*exposure)(void *, const struct hakios_camera_command *);
     /* Optional closed-loop AF command on the same frame descriptor. */
     NezhaFigStatus (*focus)(void *, const struct hakios_camera_command *);
+    /* Optional second physical port. A backend provides this only after
+     * discovery of a separate front device, with independent callbacks. */
+    bool front;
+    const struct NezhaCameraFigBackend *front_port;
     /* Query with lens=0. Select returns immediately; only a completed
      * frame tagged with that token can change the displayed module. */
     NezhaFigStatus (*route)(void *,uint32_t,uint64_t,uint32_t *,uint64_t *);
