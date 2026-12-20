@@ -77,12 +77,19 @@ bool nezha_camera_native_memory_prepare(NezhaCameraNativeMemory **out,
         return failed(NezhaMemoryLayout, 0, kIOReturnBadArgument);
     }
     auto *memory = &memory_storage;
-    const size_t bytes = (size_t(layout.layout.frame_bytes) + Page - 1) & ~(Page - 1);
+    // Keep the same 15 MiB camera-owned allocation and SMMU plan for
+    // the four 3072-line modes. RDI and frame markers still use the
+    // actual 5104-byte HPE or 5120-byte wide pitch. No mapping grows at
+    // handoff. The old pool is unavailable until all device refs retire.
+    const bool photo_mode=height==3072 && (width==4080 || width==4096);
+    const size_t bytes = photo_mode?MaxFrame:
+        (size_t(layout.layout.frame_bytes) + Page - 1) & ~(Page - 1);
     const bool reused = memory->pool_ready;
     memory_failure.reused = reused;
     if (memory->held || memory->cpu || (reused &&
         (memory->physical_bits != physical_bits || memory->frame_bytes != bytes ||
-         memory->layout.width != width || memory->layout.height != height))) {
+         (!photo_mode && memory->layout.width!=width) || memory->layout.height!=height ||
+         (photo_mode && memory->layout.width!=4080 && memory->layout.width!=4096)))) {
         return failed(NezhaMemoryPool, 0, kIOReturnBusy, bytes);
     }
     memory_in_use = true;
@@ -158,7 +165,7 @@ bool nezha_camera_native_memory_prepare(NezhaCameraNativeMemory **out,
             }
         }
         memory->config = {32, physical_bits, memory->tables.spans()[0].physical, Frames * bytes / Page};
-        const auto status = nezha_camera_build_frame_pool_span_tables(&memory->config, frames, Frames, width, height,
+        const auto status = nezha_camera_build_frame_pool_span_tables(&memory->config, frames, Frames, photo_mode ? 4096u : width, height,
             ranges, count, static_cast<uint64_t *>(memory->tables.mapping()), TablePages, &memory->plan);
         IODeleteData(ranges, ArmSmmu4KRange, count);
         if (status != ArmSmmu4KSuccess) {
