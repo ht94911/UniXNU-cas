@@ -4,6 +4,7 @@
 
 #include "NezhaCameraCamss1080.h"
 #include "NezhaCameraDma.h"
+#include "NezhaCameraLens.h"
 #include "NezhaCameraOvx10500u.h"
 
 #ifdef __cplusplus
@@ -31,6 +32,11 @@ struct NezhaCameraMainCaptureIo {
      * is applied, before the receiver or sensor streams. Later queued
      * controls keep their actual in-stream readback and frame delay. */
     struct NezhaCameraStandbyControls *standby_controls;
+    /* An independently identified secondary sensor has already completed
+     * its bus-specific standby program. It must use its own stream control
+     * only after the shared owner arms DMA and CSID. */
+    struct NzSensor *secondary;
+    const struct NzSensorBus *secondary_bus;
 };
 
 struct NezhaCameraMainMode {
@@ -70,6 +76,8 @@ struct NezhaCameraMainCapture {
     bool rdi_started;
     bool stream_may_be_on;
     bool uses_tpg;
+    struct NzSensor *secondary;
+    const struct NzSensorBus *secondary_bus;
 };
 
 /* Start with zeroed state. The platform owns live sensor power/CCI timing,

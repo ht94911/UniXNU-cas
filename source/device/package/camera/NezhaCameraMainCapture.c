@@ -27,7 +27,22 @@ bool nezha_camera_main_capture_start(const struct NezhaCameraMainCaptureIo *io,
     }
 
     capture->uses_tpg = mode->input.source == NezhaCamera1080Tpg;
-    if (capture->uses_tpg) {
+    if (io->secondary || io->secondary_bus) {
+        struct NzSensor *sensor=io->secondary;
+        const struct NzModule *m=sensor?sensor->module:NULL;
+        if (!m || !io->secondary_bus || m!=nz_module(m->lens) || m->lens==NzWide ||
+            sensor->needs_reset || !sensor->standby || sensor->streaming ||
+            mode->expected_identity!=m->chip || mode->width!=m->width ||
+            mode->height!=m->height || mode->input.source!=m->input.source ||
+            mode->input.index!=m->input.index || mode->input.lane_count!=m->input.lane_count ||
+            mode->input.epd_mode!=m->input.epd_mode || mode->standby_count ||
+            io->standby_controls || capture->uses_tpg) return false;
+        for (unsigned i=0;i<m->input.lane_count;++i)
+            if (mode->input.lanes[i]!=m->input.lanes[i]) return false;
+        capture->secondary=sensor;
+        capture->secondary_bus=io->secondary_bus;
+        capture->stage=NezhaCaptureStandby;
+    } else if (capture->uses_tpg) {
         if (io->tpg == NULL || mode->input.index >= 3 || mode->width != 640 || mode->height != 480) {
             return false;
         }
@@ -94,7 +109,10 @@ bool nezha_camera_main_capture_start(const struct NezhaCameraMainCaptureIo *io,
 
     capture->stage = NezhaCaptureStreamRequest;
     capture->stream_may_be_on = true;
-    if (!capture->uses_tpg) {
+    if (capture->secondary) {
+        capture->sensor_status=nz_sensor_stream(capture->secondary,capture->secondary_bus,true)
+            ? NezhaCciOk:NezhaCciIoError;
+    } else if (!capture->uses_tpg) {
         capture->sensor_status = nezha_camera_ovx10500u_set_stream(io->cci, true, &capture->sensor_transfer);
     }
     return capture->sensor_status == NezhaCciOk;
@@ -204,8 +222,15 @@ bool nezha_camera_main_capture_request_stop(const struct NezhaCameraMainCaptureI
         return false;
     }
     if (capture->stream_may_be_on && !capture->uses_tpg) {
-        capture->sensor_status = nezha_camera_ovx10500u_set_stream(
-            io->cci, false, &capture->sensor_transfer);
+        if (capture->secondary) {
+            if (capture->secondary!=io->secondary || capture->secondary_bus!=io->secondary_bus)
+                return false;
+            capture->sensor_status=nz_sensor_stream(capture->secondary,capture->secondary_bus,false)
+                ? NezhaCciOk:NezhaCciIoError;
+        } else {
+            capture->sensor_status=nezha_camera_ovx10500u_set_stream(
+                io->cci,false,&capture->sensor_transfer);
+        }
         if (capture->sensor_status != NezhaCciOk) {
             return false;
         }
