@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: MIT
+ * nezha live DTS / Parameter Parser 6.0.7. No firmware tables in source.
+ * Only the physical OV50M is shared with the ios-hyper front. Its QUP bus,
+ * clock and reset on nezha are different. */
+#include "NezhaCameraLens.h"
+
+static const struct NzModule modules[]={
+    { NzFront,NzQup,0x884000,0,0x10,0x300b,0x504d,91,3,1,1,4096,3072,26,2500000000ULL,
+      {NezhaCamera1080Dphy,2,4,{0,1,2,3},false} },
+    /* Main retains the validated paired OVX profile, including rate/EPD. */
+    { NzWide,NzCci,0x941b000,1,0x10,0x300b,0x5058,89,106,1,1,4096,3072,0,0,
+      {NezhaCamera1080Cphy,0,3,{0,1,2,0},true} },
+    { NzUltra,NzQup,0x880000,0,0x3d,0,0x38e5,93,7,1,2,4096,3072,36,2496000000ULL,
+      {NezhaCamera1080Dphy,4,4,{0,1,2,3},false} },
+    { NzTele,NzCci,0x941b000,0,0x2d,0,0x1b7e,92,105,4,2,4080,3072,36,6741504000ULL,
+      {NezhaCamera1080Cphy,3,3,{0,1,2,0},false} }
+};
+const struct NzModule *nz_module(enum NzLens lens)
+{
+    return (unsigned)lens>=1 && (unsigned)lens<=4 ? &modules[lens-1]:NULL;
+}
+static struct NzPath *find_path(struct NzRoutes *r,uint64_t token)
+{
+    if (r && token) for (unsigned i=0;i<2;++i)
+        if (r->paths[i].token==token) return &r->paths[i];
+    return NULL;
+}
+uint64_t nz_reserve(struct NzRoutes *r,unsigned slot,enum NzLens lens,uint32_t mask,
+    const struct NezhaCameraFrameMapping *buffers,unsigned count)
+{
+    const struct NzModule *m=nz_module(lens);
+    if (!r || !m || slot>1 || !mask || r->paths[slot].token || r->generation==UINT64_MAX) return 0;
+    const struct NzPath *other=&r->paths[slot^1];
+    if (other->token && ((other->resource_mask&mask) || other->lens==lens ||
+        other->lens==NzFront || lens==NzFront)) return 0;
+    struct NzPath path={.resource_mask=mask,.lens=lens};
+    if (!nezha_camera_rdi1080_pool_layout(m->width,m->height,buffers,count,&path.rdi)) return 0;
+    for (unsigned i=0;i<count;++i) path.mapped[i]=buffers[i].mapped_bytes;
+    if (other->token) {
+        for (unsigned i=0;i<count;++i) for (unsigned j=0;j<other->rdi.frame_count;++j) {
+            uint64_t b=(uint64_t)other->rdi.image_address[j]<<8;
+            if (buffers[i].iova<b+other->mapped[j] &&
+                b<buffers[i].iova+buffers[i].mapped_bytes) return 0;
+        }
+    }
+    path.token=++r->generation;
+    r->paths[slot]=path;
+    return path.token;
+}
+bool nz_first_frame(struct NzRoutes *r,uint64_t token,uint64_t seq,uint64_t time,uint32_t bytes)
+{
+    struct NzPath *p=find_path(r,token);
+    if (!p || seq<=p->last_seq || time<=p->last_time || bytes!=p->rdi.layout.frame_bytes) return false;
+    p->last_seq=seq; p->last_time=time; p->ready=true;
+    return true;
+}
+bool nz_publish(struct NzRoutes *r,uint64_t token,uint64_t *retire)
+{
+    struct NzPath *p=find_path(r,token);
+    if (!p || !p->ready || !retire || token==r->live) return false;
+    struct NzPath *old=find_path(r,r->live);
+    if (old && (p->last_time<=old->last_time || token<old->token)) return false;
+    *retire=r->live;
+    r->live=token;
+    return true;
+}
+bool nz_release(struct NzRoutes *r,uint64_t token,bool dma_stopped,bool consumers_done)
+{
+    struct NzPath *p=find_path(r,token);
+    if (!p || !dma_stopped || !consumers_done) return false;
+    if (r->live==token) r->live=0;
+    *p=(struct NzPath){0};
+    return true;
+}
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0]<<8)|p[1]); }
+/* NZL1: immutable private pack, versioned per sensor and mode. Each transfer
+ * carries addr16 + 1..128 typed data values, then an optional delay. Validate
+ * the entire pack including banked Samsung stream registers before any IO. */
+static bool walk(const struct NzModule *m,const struct NzSensorBus *bus,const uint8_t *data,
+    size_t n,unsigned variant)
+{
+    if (!data || n<16 || n>256*1024 || data[0]!='N' || data[1]!='Z' || data[2]!='L' ||
+        data[3]!='1' || data[4]!=m->lens || data[5]!=m->mode || data[6]!=m->value_bytes ||
+        data[7]!=variant || be16(data+8)!=m->chip || be16(data+10)!=m->width ||
+        be16(data+12)!=m->height) return false;
+    unsigned count=be16(data+14);
+    unsigned expected=m->lens==NzFront?1884:m->lens==NzUltra?5344:variant==2?182:540;
+    if (count!=expected) return false;
+    size_t at=16;
+    unsigned bank=0x4000;
+    for (unsigned i=0;i<count;++i) {
+        if (n-at<6) return false;
+        unsigned len=be16(data+at), wait=be16(data+at+2);
+        at+=4;
+        if (len<=2 || len>2+128u*m->value_bytes || len>n-at || wait>5000 ||
+            (len-2)%m->value_bytes || (m->lens!=NzTele && len!=2u+m->value_bytes)) return false;
+        unsigned reg=be16(data+at);
+        if (reg+len-2>65536u) return false;
+        if (reg==0xfcfc && m->value_bytes==2) {
+            if (len!=4) return false;
+            bank=be16(data+at+2);
+        }
+        if (bank==0x4000 && reg<=0x100 && reg+len-2>0x100) return false;
+        if (bus) {
+            if (!bus->write(bus->ctx,m,data+at,len)) return false;
+            if (wait) bus->delay_us(bus->ctx,wait);
+        }
+        at+=len;
+    }
+    return at==n && bank==0x4000;
+}
+bool nz_sensor_prepare(struct NzSensor *s,const struct NzSensorBus *bus,enum NzLens lens,
+    const uint8_t *profile,size_t bytes,unsigned variant)
+{
+    const struct NzModule *m=nz_module(lens);
+    if (!s || s->module || s->needs_reset || !m || lens==NzWide || !bus ||
+        !bus->read_id || !bus->write || !bus->delay_us ||
+        variant>(lens==NzTele?2u:0u) || !walk(m,NULL,profile,bytes,variant)) return false;
+    uint16_t id=0;
+    if (!bus->read_id(bus->ctx,m,m->chip_reg,&id) || id!=m->chip) return false;
+    s->module=m;
+    if (!walk(m,bus,profile,bytes,variant)) { s->needs_reset=true; return false; }
+    s->standby=true;
+    return true;
+}
+bool nz_sensor_stream(struct NzSensor *s,const struct NzSensorBus *bus,bool on)
+{
+    if (!s || !s->module || !bus || !bus->write || s->needs_reset ||
+        (on ? !s->standby : !s->streaming)) return false;
+    /* Mode select is the high byte of Samsung 0x0100. Never change the
+     * adjacent orientation register 0x0101. */
+    uint8_t msg[]={1,0,on?1:0};
+    if (!bus->write(bus->ctx,s->module,msg,sizeof(msg))) { s->needs_reset=true; return false; }
+    s->streaming=on; s->standby=!on;
+    return true;
+}
