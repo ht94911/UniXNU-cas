@@ -1,0 +1,73 @@
+/* SPDX-License-Identifier: MIT
+ * GENI FIFO protocol from the port's upstream GeniI2c state machine.
+ * S5KHPE uses CCI0 master 0, never the main capture's master 1. */
+#include "NezhaCameraLensBus.h"
+
+static void delay_bus(void *v,uint32_t us)
+{
+    struct NzLensBus *b=v;
+    b->wait(b->regs.context,us);
+}
+static bool wait_geni(struct NzLensBus *b)
+{
+    for (unsigned stage=0;stage<6;++stage) {
+        for (unsigned poll=0;poll<500;++poll) {
+            int rc=geni_i2c_poll(&b->geni);
+            if (rc!=GeniPending) return rc==GeniDone;
+            delay_bus(b,5);
+        }
+        int rc=geni_i2c_timeout(&b->geni);
+        if (rc!=GeniPending) return rc==GeniDone;
+    }
+    return false;
+}
+static bool read_id(void *v,const struct NzModule *m,uint16_t reg,uint16_t *out)
+{
+    struct NzLensBus *b=v;
+    if (!b || !m || m!=b->module || b->failed || !out || reg!=m->chip_reg) return false;
+    uint8_t bytes[2]={(uint8_t)(reg>>8),(uint8_t)reg};
+    if (m->bus==NzQup) {
+        if (geni_i2c_start_read_bytes(&b->geni,bytes,2,2) || !wait_geni(b)) goto fail;
+        bytes[0]=(uint8_t)b->geni.rx;
+        bytes[1]=(uint8_t)(b->geni.rx>>8);
+    } else if (nezha_camera_cci_read(&b->regs,m->master,m->address,reg,bytes,2,&b->cci)!=NezhaCciOk)
+        goto fail;
+    *out=(uint16_t)((bytes[0]<<8)|bytes[1]);
+    if (*out==m->chip) return true;
+fail:
+    b->failed=true;
+    return false;
+}
+static bool send_msg(void *v,const struct NzModule *m,const uint8_t *msg,size_t n)
+{
+    struct NzLensBus *b=v;
+    if (!b || !m || m!=b->module || b->failed || !msg || n<3 || n>258) return false;
+    const uint16_t reg=(uint16_t)((msg[0]<<8)|msg[1]);
+    if (m->bus==NzQup) {
+        if (n<=8 && !geni_i2c_start_write_bytes(&b->geni,msg,(uint32_t)n) && wait_geni(b)) return true;
+    } else {
+        enum NezhaCameraCciStatus rc;
+        if (n==3) rc=nezha_camera_cci_write_byte(&b->regs,m->master,m->address,reg,msg[2],&b->cci);
+        else if (n==4) rc=nezha_camera_cci_write_word(&b->regs,m->master,m->address,reg,
+            (uint16_t)((msg[2]<<8)|msg[3]),&b->cci);
+        else rc=nezha_camera_cci_write_burst(&b->regs,m->master,m->address,reg,msg+2,n-2,
+            NezhaCameraCciCanoeQueue0Words,&b->cci);
+        if (rc==NezhaCciOk) return true;
+    }
+    b->failed=true;
+    return false;
+}
+bool nz_lens_bus_bind(struct NzLensBus *b,enum NzLens lens,uint32_t phys,
+    const struct NezhaCameraRegisterIo *io,void (*wait)(void *,unsigned))
+{
+    const struct NzModule *m=nz_module(lens);
+    if (!b || !m || lens==NzWide || m->base!=phys || !io || !io->read || !io->write ||
+        !io->wait_ms || !wait) return false;
+    *b=(struct NzLensBus){.module=m,.regs=*io,.wait=wait};
+    if (m->bus==NzQup) {
+        const GeniIo gi={io->read,io->write,io->context};
+        if (geni_i2c_prepare(&b->geni,&gi,m->address,NULL)) return false;
+    } else if (io->read(io->context,0)!=NezhaCameraCciCanoeVersion) return false;
+    b->ops=(struct NzSensorBus){b,read_id,send_msg,delay_bus};
+    return true;
+}
