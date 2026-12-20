@@ -1,14 +1,14 @@
 {
   "C_fixture_ObjC_IMP_warning_scoped": true,
   "artifacts_sha256": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
-  "build_sha256": "3fa54f6649b8985a09548968ed4d1b619badea6aea73efcfeaeabcd9df6ced3d",
+  "build_sha256": "77aa91fa46ccccbfa6109b8eafb5d4ccd25b4611218e378ef3f3ab59bb049d83",
   "builder_sha256": "5ed46b5be59418c73d51323c3ee3ee7eded2cb0357c68249602ad512a49fa472",
   "certificate_sha256": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
   "device_revision": "6e0a28c88ecc94f5203ffd96b6260caae60e6099",
   "device_source_sha256": "2468fe065c24f53d5b946e68fa245e1827f8a74c",
   "discovery_fixture_exact_source_include": true,
   "files": {
-    ".github/workflows/nezha-ios27-native.yml": "3fa54f6649b8985a09548968ed4d1b619badea6aea73efcfeaeabcd9df6ced3d",
+    ".github/workflows/nezha-ios27-native.yml": "77aa91fa46ccccbfa6109b8eafb5d4ccd25b4611218e378ef3f3ab59bb049d83",
     "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
     "ci/build-renderer.py": "5ed46b5be59418c73d51323c3ee3ee7eded2cb0357c68249602ad512a49fa472",
@@ -25,7 +25,7 @@
     "source/camera-memory-self.c": "9caf3474eb524e40c52e672c64c9f8f5acb59bdc465af933f6cf375567de2546",
     "source/make-camera-model.py": "504f0363eeeb4132dcb0b54b121ed3f56c9a6a21c057e3aef2992a3a60bc6110",
     "source/probe.entitlements.plist": "88e1b971f4fb02d04416673b2a7fee641bc9c3dd4aae71efa253c48c661e1c5d",
-    "source/tests/camera-fig-provider.c": "c5cb8d981e4f10a5e2bb545f31f927c230584dabb77c387e63c7da1cb0baa421",
+    "source/tests/camera-fig-provider.c": "31ac1d4aadc2047604b4ea8a30287c56b91f6e450f5919dfe8979629c3b7bad1",
     "source/tests/camera-metal-isp.c": "74a6159d383100f2ab4d6f2f09d37e352cd0ce0b0fca2c054a1dc1206865e07c",
     "source/tests/camera-photo-codec.c": "0991f3914072a5883167897061e5f886c31bdee5629900f64f80e14d8f56a73e",
     "source/tests/camera-photo-observers.c": "2ff318ad66d6d00fa67c5544988316bccf6b2e61460441d5e25d6b206844ab35",
@@ -61,7 +61,7 @@
     "source/userland/NezhaCameraDeviceBackend.h": "bd221f90b66840935dad111de76c8a8dc35989b40f42712b2aa201e8245264d1",
     "source/userland/NezhaCameraFactory.c": "a961fc0cb7d95ebc18a49c4eaf0d0a57bee95d85d28eceb1f9c67fcaa443c55a",
     "source/userland/NezhaCameraFactory.h": "42934d370ccc191eeda6a29e103b86b457d03964af071db973182f731e62f5a8",
-    "source/userland/NezhaCameraFigProvider.c": "f8ee92e18de54833bd304cd9b07d8a8ab2c5a79f848e98f40e4ad3333739ae8f",
+    "source/userland/NezhaCameraFigProvider.c": "b10d88f08afcfc09c81baa62fa7c971431fc1ffec5d8c5cfa27c88418ab0ca24",
     "source/userland/NezhaCameraFigProvider.h": "33802bc2d3c24e3126ac414f9209ce2d424ea2b9a9f3fd9ba4608246a7324bce",
     "source/userland/NezhaCameraFormats.c": "8da7ed795b37afb9195c582e7fcc27ed6b83a49635e00a959086e33ae7bb9ab8",
     "source/userland/NezhaCameraFormats.h": "8e23c3fbafab0b2c3659236b88dc676d3c48415da37d7f3cbd1d0c9fc0ae9e86",
@@ -122,7 +122,7 @@
   "preceding_successful_CI_head": "095d1902061f1d5d860f8bb76118da48176c441c",
   "preceding_successful_CI_run": 45585025620,
   "private_inputs_uploaded": false,
-  "purpose": "Camera170 check arm64e builds of conditional route/flash client and standalone Control Center library",
+  "purpose": "Camera174 check arm64e builds of conditional route/flash client and standalone Control Center library",
   "schema": 1,
   "software_hevc_registration": true
 }
