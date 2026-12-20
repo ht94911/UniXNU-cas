@@ -1,4 +1,5 @@
 #include "NezhaCameraZoom.h"
+#include "NezhaCameraZoomScale.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -14,6 +15,28 @@ static bool deliver(struct NzZoom *z, enum NzView lens,uint64_t token,uint64_t t
 int main(void)
 {
     struct NzZoom z;
+    float display=0,last=0;
+    assert(!nz_display_zoom(true,0.6,&display) && !nz_display_zoom(true,NAN,&display));
+    assert(!nz_display_zoom(true,16.01,&display) && !nz_display_zoom(false,8.01,&display));
+    assert(nz_display_zoom(false,1.0,&display) && display==1);
+    assert(nz_display_zoom(false,3.2,&display) && display==3.2f);
+    assert(nz_display_zoom(true,1.0,&display) && display==0.6f);
+    for (unsigned i=1200;i<=16000;++i) {
+        assert(nz_display_zoom(true,i/1000.0,&display) && display>last);
+        assert(fabs(nz_device_zoom(true,display)-i/1000.0)<0.000002);
+        last=display;
+    }
+    assert(nz_zoom_start(&z,NzMain,1,0x1c));
+    const double native[]={2,1.2,2,4,6.4,16,2};
+    const enum NzView want[]={NzMain,NzWideAngle,NzMain,NzMain,NzLong,NzLong,NzMain};
+    const float crop[]={1,1,1,2,1,2.5f,1};
+    for (unsigned i=0;i<7;++i) {
+        assert(nz_display_zoom(true,native[i],&display));
+        assert(nz_zoom_request(&z,display,i*100));
+        assert((z.pending?z.pending:z.current)==want[i]);
+        assert(deliver(&z,want[i],z.pending?z.next:z.token,i+1,crop[i]));
+    }
+
     assert(nz_zoom_start(&z,NzMain,1,0x1c));
     assert(!nz_zoom_request(&z,NAN,0) && !nz_zoom_request(&z,0.5f,0));
     assert(nz_zoom_request(&z,0.6f,10) && z.pending==NzWideAngle);
