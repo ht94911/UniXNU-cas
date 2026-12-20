@@ -51,8 +51,10 @@ bool nezha_camera_preview_auto_exposure(struct NezhaCameraPreview *preview,
     const struct hakios_camera_frame *f,const struct isp_stats *statistics,
     struct hakios_camera_command *command)
 {
+    const bool tele=f && f->margin==64 && f->line_ns==3410 && f->frame_lines_min==9760 &&
+        f->frame_lines_max==9760 && f->gain_max==4096 && !(f->gain&7);
     if (!preview || !f || !statistics || !command || !statistics->cells ||
-        !f->sequence || !f->time || !f->line_ns || f->margin!=10 ||
+        !f->sequence || !f->time || !f->line_ns || (!tele && f->margin!=10) ||
         f->gain_unity!=256 || f->gain<256 || f->gain>f->gain_max || f->gain_max>65280 ||
         f->frame_lines_min<=10 || f->frame_lines<f->frame_lines_min ||
         f->frame_lines_max<f->frame_lines || f->frame_lines_max>0xffffff ||
@@ -68,7 +70,12 @@ bool nezha_camera_preview_auto_exposure(struct NezhaCameraPreview *preview,
          f->gain!=preview->processing.asked_gain ||
          f->frame_lines!=preview->processing.asked_frame_lines)) return false;
     if (!isp_ae(&preview->processing,f,statistics,command)) return false;
-    command->b=nezha_camera_control_gain_q8(command->b);
+    if (tele) {
+        command->b&=~7u; /* Q5 sensor gain on the Q8 metadata scale. */
+        if (command->a<4) command->a=4;
+        if (command->a>9696) command->a=9696;
+        preview->processing.asked_lines=command->a;
+    } else command->b=nezha_camera_control_gain_q8(command->b);
     if(!command->c)command->c=f->frame_lines_min;
     if(command->c<command->a+f->margin)command->c=command->a+f->margin;
     preview->processing.asked_gain=command->b;
