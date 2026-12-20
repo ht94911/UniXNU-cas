@@ -2,6 +2,7 @@
 #include "NezhaCameraNativeDevice.h"
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraControl.h"
+#include "NezhaCameraRoute.h"
 #include "NezhaCameraFrameExposure.h"
 #include "userland/upstream/hakios/hakios.camera.h"
 #include <IOKit/IOLib.h>
@@ -37,6 +38,7 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 static LCK_GRP_DECLARE(camera_group,"nezha-camera");
 static LCK_MTX_DECLARE(camera_mutex,&camera_group);
 enum { FrameBytes=4096*3072*5/4, MobileUid=501, MobileGid=501 };
+static struct NzRouteState route;
 static uint8_t *staging;
 static struct hakios_camera_frame header;
 static struct NezhaCameraNativeCaptureRequest request;
@@ -158,6 +160,14 @@ static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
+    if (command==NZ_ROUTE_IOCTL) {
+        if (!data) return EINVAL;
+        lck_mtx_lock(&camera_mutex);
+        int rc=!opened || !worker_active ? ENXIO : failure ? failure :
+            nz_route_command(&route,(struct NzRouteCommand *)(void *)data) ? 0 : EINVAL;
+        lck_mtx_unlock(&camera_mutex);
+        return rc;
+    }
     if (command!=NEZHA_CAMERA_EXPOSURE_IOCTL) return ENOTTY;
     if (!data) return EINVAL;
     const struct hakios_camera_command *input=(const void *)data;
@@ -380,6 +390,8 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     af_ready=focus_pending=false;
     af_min_dac=af_max_dac=af_current_dac=af_prev_dac=pending_focus_dac=0;af_applied_after=0;
     bzero(&result,sizeof(result));
+    /* Additional bits require per-module power, identity and DMA qualification. */
+    route=(struct NzRouteState){.available=1u<<NzWide,.lens=NzWide,.active=1,.issued=1};
     bzero(&header,sizeof(header));last_read=mach_absolute_time();
     lck_mtx_unlock(&camera_mutex);
     thread_t thread=THREAD_NULL;
@@ -430,7 +442,16 @@ static int device_read(dev_t dev,struct uio *uio,int flags)
     }
     if (reading) { lck_mtx_unlock(&camera_mutex);return EBUSY; }
     reading=true;frame_ready=false;
-    const struct hakios_camera_frame complete=header;
+    struct hakios_camera_frame complete=header;
+    if (route.negotiated) {
+        /* Only the negotiated reader consumes these slots. Never alias
+         * the legacy OVXR readback words in unnegotiated capture. */
+        complete.reserved[0]=NZ_ROUTE_TAG;
+        complete.reserved[1]=route.lens;
+        complete.reserved[2]=(uint32_t)route.active;
+        complete.reserved[3]=(uint32_t)(route.active>>32);
+        complete.reserved[4]=0;
+    }
     lck_mtx_unlock(&camera_mutex);
     int error=uiomove((caddr_t)&complete,(int)sizeof(complete),uio);
     if (!error) error=uiomove((caddr_t)staging,FrameBytes,uio);
