@@ -9,7 +9,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
  #include <sys/unistd.h>
  
  #if defined(SMP)
-@@ -303,6 +304,154 @@
+@@ -303,6 +304,166 @@
   * Supporting some variables requires us to do "real" work.  We
   * gather some of that here.
   */
@@ -25,7 +25,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +    char *out_buf, size_t out_buf_size, size_t *out_len);
 +
 +static bool
-+nezha_proc_is_third_party_app(struct proc *p)
++nezha_proc_uses_app_model(struct proc *p)
 +{
 +	if (p == NULL || p == kernproc || nezha_app_machine[0] == '\0') {
 +		return false;
@@ -37,38 +37,50 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +	 * the task. Apple platform binaries always have TFRO_PLATFORM=1.
 +	 */
 +	task_t t = proc_task(p);
-+	if (t == TASK_NULL || task_get_platform_binary(t)) {
++	if (t == TASK_NULL) {
 +		return false;
 +	}
 +	const char *comm = proc_best_name(p);
++	/* 24A446 Camera selects its AVGestalt table from /product/unique-model.
++	 * Only the stock Camera client may opt into the V64 profile here.
++	 * Keep cameracaptured on the hardware-backed Nezha model. */
++	bool platform = task_get_platform_binary(t);
++	if (platform && (comm == NULL || strcmp(comm, "Camera") != 0 ||
++	    strcmp(nezha_app_machine, "iPhone19,3") != 0 ||
++	    strcmp(nezha_app_model, "V64AP") != 0 ||
++	    strcmp(nezha_app_target, "V64") != 0)) {
++		return false;
++	}
 +	if (comm != NULL && (strncmp(comm, "unixnu-", 7) == 0 || strncmp(comm, "Nezha", 5) == 0)) {
 +		return false;
 +	}
-+	/* Double-lock: only spoof user app bundles under /var/containers/Bundle/Application/. */
++	/* Check the complete executable path for the platform client. */
 +	vnode_t vp = proc_getexecutablevnode(p);
 +	if (vp == NULLVP) {
 +		return false;
 +	}
-+	bool is_user_app = false;
++	bool selected = false;
 +	int pathlen = MAXPATHLEN;
 +	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
 +	if (path != NULL) {
 +		if (vn_getpath(vp, path, &pathlen) == 0) {
-+			if (strncmp(path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++			if (platform) {
++				selected = strcmp(path, "/Applications/Camera.app/Camera") == 0;
++			} else if (strncmp(path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
 +			    strncmp(path, "/var/containers/Bundle/Application/", 35) == 0) {
-+				is_user_app = true;
++				selected = true;
 +			}
 +		}
 +		kfree_data(path, MAXPATHLEN);
 +	}
 +	vnode_put(vp);
-+	return is_user_app;
++	return selected;
 +}
 +
 +bool
 +nezha_should_spoof_hw_identity(struct proc *p)
 +{
-+	if (!nezha_proc_is_third_party_app(p)) {
++	if (!nezha_proc_uses_app_model(p)) {
 +		return false;
 +	}
 +	if (os_atomic_inc_orig(&nezha_app_spoof_logs, relaxed) < 32) {
@@ -103,7 +115,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +	} else {
 +		return false;
 +	}
-+	if (!nezha_proc_is_third_party_app(p)) {
++	if (!nezha_proc_uses_app_model(p)) {
 +		return false;
 +	}
 +
@@ -164,7 +176,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
  static int
  sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
      int arg2, struct sysctl_req *req)
-@@ -525,14 +674,18 @@
+@@ -525,14 +686,18 @@
  	}
  	case HW_TARGET:
  		bzero(dummy, sizeof(dummy));
@@ -185,7 +197,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
  			return EINVAL;
  		}
  		dummy[64] = 0;
-@@ -577,14 +730,18 @@
+@@ -577,14 +742,18 @@
  #else
  	case HW_MACHINE:
  		bzero(dummy, sizeof(dummy));
@@ -206,12 +218,12 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
  			return EINVAL;
  		}
  		dummy[64] = 0;
-@@ -750,6 +907,30 @@
+@@ -750,6 +919,30 @@
  		}
  	}
  
 +	/* Optional third-party app hardware identity override from /chosen.
-+	 * Apple platform binaries keep the native donor identity unchanged. */
++	 * Camera uses the same tuple only when all V64 inputs match. */
 +	if (kSuccess == SecureDTGetProperty(chosen, "nezha-app-machine", (void const **) &value, &size) && size > 0) {
 +		size_t n = size < sizeof(nezha_app_machine) ? size : (sizeof(nezha_app_machine) - 1);
 +		memcpy(nezha_app_machine, value, n);
@@ -228,7 +240,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +		nezha_app_target[n] = '\0';
 +	}
 +	if (nezha_app_machine[0] != '\0') {
-+		printf("nezha-app-model: loaded third-party override machine=%s model=%s target=%s\n",
++		printf("nezha-app-model: loaded app profile machine=%s model=%s target=%s\n",
 +		    nezha_app_machine,
 +		    nezha_app_model[0] ? nezha_app_model : "-",
 +		    nezha_app_target[0] ? nezha_app_target : "-");

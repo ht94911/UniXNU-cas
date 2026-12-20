@@ -1691,7 +1691,7 @@
     "source/device/patches/xnu-12377/zzzzzz-nezha-19p2mhz-rt-quantum-clamp.patch": "81b83d4a99cc072132e42d35cfbef5e3134a4f8a25b46a9931a76822b7cdebd3",
     "source/device/patches/xnu-12377/zzzzzz-nezha-4k-trampoline-fixup.patch": "cc4370b6e1f4771a724708d650de0f23998db03ab89f39e834d0d9727be9209b",
     "source/device/patches/xnu-12377/zzzzzz-nezha-adreno840-start.patch": "d32bb0d5e678e5773786dcce90467e0258d844550b418b438e1548fb32392f79",
-    "source/device/patches/xnu-12377/zzzzzz-nezha-app-model-spoof.patch": "f1bed7c4f426415a1b147809f1413279341b99dca7c1a0eaac37cb762d8b7e7a",
+    "source/device/patches/xnu-12377/zzzzzz-nezha-app-model-spoof.patch": "2aaf4e78765f4f1fac2b3d682b772380bccd32c90b6529eaac47085a3a507a1f",
     "source/device/patches/xnu-12377/zzzzzz-nezha-arm64-fast-pri.patch": "ff1896dcbc39c20e07870ed77783a49bc5a1cf58a87ddb79710fb4ae34065ad0",
     "source/device/patches/xnu-12377/zzzzzz-nezha-arm64-range-tlbi.patch": "a85fa383938137cb0e9be33068ab2e8b91d9cf0bf46a9a4eaa5be881f6619cec",
     "source/device/patches/xnu-12377/zzzzzz-nezha-camera-client-observer.patch": "619b5005bc0ea1bdbcfe15f8ff91c4c103362cad9001cec73340e4b568578f4b",
