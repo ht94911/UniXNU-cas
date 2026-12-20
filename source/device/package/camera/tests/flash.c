@@ -56,6 +56,10 @@ int main(void)
         assert(!nz_light_set(&l,NzPhotoPulse,NzWhite,1000,100,1,300));
         assert(!regs[0x4e] && !regs[0x46]);
     }
+    init(&l);
+    assert(nz_light_set(&l,NzControlCenter,NzYellow,100,0,1,300));
+    assert(regs[0x4e]==9 && regs[0x49]==9 && !regs[0x42] && !regs[0x45]);
+    assert(nz_light_off(&l));
     for (unsigned i=0;i<5;++i) {
         init(&l);
         assert(nz_light_set(&l,NzControlCenter,NzBoth,1000,0,1,300));

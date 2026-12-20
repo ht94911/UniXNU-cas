@@ -30,6 +30,9 @@ extern "C" {
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t,vm_size_t,uint32_t);
 extern "C" void ml_io_unmap(vm_offset_t,vm_size_t);
 extern "C" int nezha_spmi_bus_acquire(void);
+extern "C" void nz_light_publish(const Sm8850SpmiOps *) __attribute__((weak_import));
+extern "C" void nz_light_suspend(int) __attribute__((weak_import));
+extern "C" int nz_light_retire(void) __attribute__((weak_import));
 extern "C" void nezha_spmi_bus_release(void);
 extern "C" IOReturn nezha_haptics_fix_host_clock(task_t);
 namespace {
@@ -340,6 +343,7 @@ void worker(void *,wait_result_t) {
     if(!node){e=-ENXIO;goto done;}
     powerNotice=registerPrioritySleepWakeInterest(powerMessage,nullptr,nullptr);
     if(!powerNotice){e=-ENOMEM;goto done;}
+    if(nz_light_publish)nz_light_publish(&io);
     IOLockLock(hapticGate);enabled=true;queue.stopping=0;diagnosticStatus.ready=1;IOLockWakeup(hapticGate,&enabled,false);
     IOLockUnlock(hapticGate);qcom_usb_diag_register(&diagnosticProvider);IOLockLock(hapticGate);
     IOLog("NEZHA HAPTICS: Actuator endpoint ready, factory%uus cap2000mV envelope2ms\n",factory.t_lra_us);
@@ -441,7 +445,8 @@ done:
     if(major>=0){cdevsw_remove(major,&deviceSwitch);major=-1;}
     /* Failed quiescence/pending bus command retains its mappings. A timer or
      * a queued STOP is never used as permission to unmap live hardware. */
-    if((!e || core.state==PGH_ST_DRY || core.state==PGH_ST_OFF) && !bus.bus.pending && !core.restore_pending)
+    if(nz_light_retire && nz_light_retire())quiesceError=EIO;
+    if(!quiesceError && (!e || core.state==PGH_ST_DRY || core.state==PGH_ST_OFF) && !bus.bus.pending && !core.restore_pending)
         for(unsigned i=0;i<mapped;++i)ml_io_unmap(maps[i].address,4096);
     /* An identity/ownership refusal before touching the motor is a diagnostic
      * error, not a failed stop. Only unresolved hardware blocks shutdown. */
@@ -467,6 +472,7 @@ extern "C" void nezha_haptics_start(void) {
     else {exited=true;queue.error=ENOMEM;}
 }
 extern "C" int nezha_haptics_quiesce(void) {
+    if(nz_light_suspend)nz_light_suspend(1);
     if(!hapticGate)return 0;IOLockLock(hapticGate);exitRequested=true;queue.stopping=1;queue.running=0;
     IOLockWakeup(hapticGate,&queue,false);
     uint64_t deadline;clock_interval_to_deadline(1000,NSEC_PER_MSEC,&deadline);
@@ -481,6 +487,7 @@ extern "C" int nezha_haptics_wait_ready(uint32_t timeout_ms) {
     int e=enabled?0:queue.error?(int)queue.error:ETIMEDOUT;IOLockUnlock(hapticGate);return e;
 }
 extern "C" int nezha_haptics_suspended(int suspend) {
+    if(nz_light_suspend)nz_light_suspend(suspend);
     if(!hapticGate)return 0;IOLockLock(hapticGate);suspended=suspend!=0;
     if(suspended){queue.running=0;nz_haptics_queue_close(&queue);}IOLockWakeup(hapticGate,&queue,false);
     uint64_t deadline;clock_interval_to_deadline(100,NSEC_PER_MSEC,&deadline);

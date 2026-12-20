@@ -68,6 +68,7 @@ def main():
             # Common-resource symbols come from the ordered ALS owner archive.
             sources.extend(kit / ("NezhaCameraNative" + name + ".cpp") for name in ("Smmu", "Rpmh", "Gcc", "Irq", "Capture"))
             sources.append(kit / "NezhaCameraNativeDevice.c")
+            sources.extend(kit / name for name in ("NezhaCameraLens.c","NezhaCameraFlash.c","NezhaCameraLightNode.c"))
     elif args.shared_soc is not None:
         parser.error("C2 shared-SMMU adapter requires the native staged build")
     for source in sources:
@@ -82,7 +83,9 @@ def main():
                     includes += ["-DNEZHA_CAMERA_NATIVE_CAPTURE=1"]
             if source.suffix == ".cpp":
                 includes += ["-I", str(ROOT / "refer/Adreno740"), "-I", str(ROOT / ".cache/xnu-work/osfmk")]
-            if name == "NezhaCameraNativeDevice":
+            if name in ("NezhaCameraFlash", "NezhaCameraLightNode"):
+                includes += ["-I", str(shared / "kits")]
+            if name in ("NezhaCameraNativeDevice", "NezhaCameraLightNode"):
                 # Its BSD C recipe omits source-private scheduler headers.
                 includes += ["-I", str(ROOT / ".cache/xnu-work/osfmk")]
             if args.shared_soc is not None and name in ("NezhaCameraNativeSmmu", "NezhaCameraNativeRpmh",
