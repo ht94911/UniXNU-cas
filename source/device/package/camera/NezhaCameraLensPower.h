@@ -22,6 +22,8 @@ struct NzPower {
     unsigned failed_step,failed_mv; /* one-based resource, retained across rollback */
     bool fault;
 };
+/* Only call after bus, GPIO, RPMh and IRQ teardown completed. */
+bool nz_lens_power_retire(struct NzPower *p);
 bool nz_lens_power_up(struct NzPower *,const struct NzVoteOps *,enum NzLens);
 bool nz_lens_power_down(struct NzPower *,const struct NzVoteOps *,enum NzLens,bool drained);
 #ifdef __cplusplus

@@ -1031,7 +1031,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         (!request->raw_sample || result->raw_sample_bytes == sample_bytes);
     __atomic_store_n(&state.running, false, __ATOMIC_RELEASE);
     if (request->consumer && result->cleaned && !result->frames.fault &&
-        (!state.irq || nezha_camera_native_irq_retire(&state.irq))) {
+        (!state.irq || nezha_camera_native_irq_retire(&state.irq)) &&
+        !state.secondary.module && nz_lens_power_retire(&state.power)) {
         state.capture = {};
         state.pins = {};
         state.irq = nullptr;

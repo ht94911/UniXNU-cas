@@ -90,3 +90,16 @@ bool nz_lens_power_up(struct NzPower *p,const struct NzVoteOps *io,enum NzLens l
     p->active|=1u<<lens;
     return true;
 }
+
+bool nz_lens_power_retire(struct NzPower *p)
+{
+    if (!p || p->active) return false;
+    for (unsigned i=0;i<sizeof(p->held)/sizeof(p->held[0]);++i)
+        if (p->held[i]) return false;
+    for (unsigned i=0;i<NzSupplies;++i)
+        if (p->owners[i] || p->mv[i]) return false;
+    /* Retiring one fully unwound transaction cannot invalidate any
+     * other camera owner's state. A failed teardown stays latched. */
+    *p=(struct NzPower){0};
+    return true;
+}
