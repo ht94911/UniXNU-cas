@@ -321,7 +321,7 @@ static NezhaFigStatus backend_begin(void *p) { assert(p==&begins);++begins;retur
 static NezhaFigStatus backend_end(void *p) { assert(p==&begins);++ends;return end_fail ? -8 : 0; }
 static bool backend_ready(void *p) { assert(p==&begins);return backend_available; }
 
-static unsigned active_port,front_query_fail;
+static unsigned active_port,front_query_fail,selected_lens;
 static int port_begin(void *ctx)
 {
     unsigned requested=*(unsigned *)ctx;
@@ -338,9 +338,14 @@ static int port_end(void *ctx)
 static int port_query(void *ctx,uint32_t lens,uint64_t token,uint32_t *mask,uint64_t *current)
 {
     unsigned port=*(unsigned *)ctx;
-    assert(!lens && !token && active_port==port && mask && current);
+    if (lens) {
+        assert(port==2 && active_port==port && token>0 && !mask && !current);
+        selected_lens=lens;
+        return 0;
+    }
+    assert(!token && active_port==port && mask && current);
     if (port==1 && front_query_fail) return -12783;
-    *mask=1u<<port;
+    *mask=port==2 ? 0x1cu : 1u<<port;
     *current=1;
     return 0;
 }
@@ -374,7 +379,20 @@ static void dual_port(void)
     assert(!dt->device->relinquish_streams(device,(NezhaFigArray)backOnly,NULL) && !active_port);
     assert(!dt->device->relinquish_streams(device,(NezhaFigArray)frontOnly,NULL) && !active_port);
     CFRelease(backOnly); CFRelease(frontOnly);
-    assert(!st->stream->start(rear) && active_port==2);
+    double initial=0;
+    assert(!st->base->copy_property(rear,CFSTR("ZoomFactor"),NULL,&value));
+    assert(CFNumberGetValue(value,kCFNumberDoubleType,&initial) && initial==2); CFRelease(value);
+    assert(!st->base->copy_property(selfie,CFSTR("ZoomFactor"),NULL,&value));
+    assert(CFNumberGetValue(value,kCFNumberDoubleType,&initial) && initial==1); CFRelease(value);
+    double native=1.2;
+    CFNumberRef button=CFNumberCreate(NULL,kCFNumberDoubleType,&native);
+    assert(!st->base->set_property(rear,CFSTR("ZoomFactor"),button) && !selected_lens);
+    CFRelease(button);
+    assert(!st->stream->start(rear) && active_port==2 && selected_lens==3);
+    native=6.4;
+    button=CFNumberCreate(NULL,kCFNumberDoubleType,&native);
+    assert(!st->base->set_property(rear,CFSTR("ZoomFactor"),button) && selected_lens==4);
+    CFRelease(button);
     assert(st->stream->start(selfie)==-12781 && active_port==2);
     assert(!st->stream->stop(rear) && !active_port);
     front_query_fail=1;

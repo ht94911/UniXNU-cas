@@ -2,6 +2,7 @@
 #include "NezhaCameraFigProvider.h"
 #include "NezhaIspShared.h"
 #include "NezhaCameraZoom.h"
+#include "NezhaCameraZoomScale.h"
 #include <time.h>
 #ifdef NEZHA_CAMERA_LIGHT
 #include "NezhaLightClient.h"
@@ -39,6 +40,7 @@ struct Stream {
     struct NezhaCameraFigBackend backend;
     struct NezhaCameraPreview preview;
     struct NzZoom zoom;
+    float saved_display_zoom;
     struct NezhaCameraGraphOutput output[3];
     CFDictionaryRef configurations, handlers, enabled, colors;
     CFArrayRef formats;
@@ -577,7 +579,8 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
         uint64_t token=0;
         if (s->backend.route && !s->backend.route(s->backend.context,0,0,&mask,&token) &&
             nz_zoom_start(&s->zoom,s->backend.front?NzSelfie:NzMain,token,mask)) {
-            (void)request_zoom(s,s->preview.processing.zoom);
+            if (!request_zoom(s,s->saved_display_zoom))
+                s->saved_display_zoom=1;
         } else if (s->backend.front) {
             if (!s->backend.end(s->backend.context)) s->collecting=false;
             return Unavailable;
@@ -612,7 +615,8 @@ static NezhaFigStatus stop_on_queue(struct Stream *s)
     s->torch_level=0;
 #endif
     if (s->zoom.token) {
-        s->preview.processing.zoom=s->zoom.requested>=1?s->zoom.requested:1;
+        s->saved_display_zoom=s->zoom.requested;
+        s->preview.processing.zoom=s->saved_display_zoom>=1?s->saved_display_zoom:1;
         s->zoom=(struct NzZoom){0};
     }
     s->running=false;s->stills=0;__atomic_add_fetch(&s->generation,1u,__ATOMIC_RELEASE);
@@ -675,6 +679,7 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
     serial(s,^{
         const bool front=s->backend.front;
         const unsigned lens=front?NzSelfie:s->zoom.current;
+        const bool logical=!front && s->backend.route;
         if (key_is(key,"PortType")) value=CFRetain(front?CFSTR("PortTypeFront"):CFSTR("PortTypeBack"));
         /* CMCapture's measured model loader looks up this built-in rear
          * role; ModelID separately names the actual sensor implementation. */
@@ -697,10 +702,10 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"FocalLength")) value=number(front?3.10:lens==NzWideAngle?2.13:lens==NzLong?19.90:8.71);
         else if (key_is(key,"LensFNumber")) value=number(front||lens==NzWideAngle?2.20:lens==NzLong?2.39:1.67);
         else if (key_is(key,"PixelSize")) value=number(front?1.224:lens==NzWideAngle?1.28:lens==NzLong?2.24:3.2);
-        else if (key_is(key,"MaxZoomFactor")) value=number(8.0);
-        else if (key_is(key,"MinZoomFactor"))
-            value=number(!front && (s->zoom.available&(1u<<NzWideAngle)) ? 0.6 : 1.0);
-        else if (key_is(key,"ZoomFactor")) value=number(s->zoom.token?s->zoom.requested:s->preview.processing.zoom);
+        else if (key_is(key,"MaxZoomFactor")) value=number(nz_device_zoom(logical,NZ_REAR_MAX_DISPLAY));
+        else if (key_is(key,"MinZoomFactor")) value=number(nz_device_zoom(logical,logical?NZ_REAR_MIN_DISPLAY:1));
+        else if (key_is(key,"ZoomFactor"))
+            value=number(nz_device_zoom(logical,s->zoom.token?s->zoom.requested:s->saved_display_zoom));
         else if (key_is(key,"ColorSpace")) value=number(0);
         else if (key_is(key,"SupportedColorSpaces")) {
             CFNumberRef srgb=number(0);
@@ -846,12 +851,17 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             double n;
             if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
                 !CFNumberGetValue(value,kCFNumberDoubleType,&n)) { result=Invalid;return; }
+            float display;
+            const bool logical=!s->backend.front && s->backend.route;
+            if (!nz_display_zoom(logical,n,&display)) { result=Unsupported;return; }
             if (s->zoom.token) {
-                result=request_zoom(s,(float)n)?0:Unsupported;
+                result=request_zoom(s,display)?0:Unsupported;
                 return;
             }
-            if (!isfinite(n) || n<1.0 || n>8.0) { result=Unsupported;return; }
-            s->preview.processing.zoom=(float)n;
+            /* A graph may configure zoom before it owns the physical
+             * reader. Preserve the request but only crop valid pixels. */
+            s->saved_display_zoom=display;
+            s->preview.processing.zoom=display>=1?display:1;
             result=0;
             return;
         }
@@ -1124,6 +1134,7 @@ NezhaFigStatus nezha_camera_fig_provider_create(NezhaFigAllocator allocator,
         if (status) goto cleanup;
         stream=created[i];
         struct Stream *s=stream_of(stream);
+        s->saved_display_zoom=1;
         s->backend=*port; s->backend.front_port=NULL;s->formats=CFRetain(formats);
         s->min_fps=2.0;s->max_fps=30.0;s->max_allowed_fps=30.0;
         s->multiple_output_enabled=true;
