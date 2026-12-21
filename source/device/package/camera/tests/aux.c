@@ -12,8 +12,8 @@ int main(int argc,char **argv)
     const uint8_t *base=(const uint8_t *)blob;
     struct NzAuxProfile p;
     assert(!nz_aux_open(&p,NzFront,nz_aux_slot(NzFront),NzAuxSlotBytes,0));
-    assert(nz_aux_open(&p,NzFront,base,NzAuxSlotBytes,0) && p.dphy.phy==2 && !p.bayer);
-    assert(nz_aux_open(&p,NzUltra,base+NzAuxSlotBytes,NzAuxSlotBytes,0) && p.dphy.phy==4 && p.bayer==1);
+    assert(nz_aux_open(&p,NzFront,base,NzAuxSlotBytes,0) && p.dphy.phy==2 && p.dphy.settle_count==42 && !p.bayer);
+    assert(nz_aux_open(&p,NzUltra,base+NzAuxSlotBytes,NzAuxSlotBytes,0) && p.dphy.phy==4 && p.dphy.settle_count==42 && p.bayer==1);
     assert(!nz_aux_open(&p,NzTele,base+2*NzAuxSlotBytes,NzAuxSlotBytes,0));
     assert(!nz_aux_open(&p,NzTele,base+2*NzAuxSlotBytes,NzAuxSlotBytes,1));
     if (argc==3) {

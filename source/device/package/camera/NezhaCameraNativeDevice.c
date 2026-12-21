@@ -383,6 +383,10 @@ static void worker(void *argument,wait_result_t wait_result)
         bool again=reopen && switching();
         lck_mtx_unlock(&camera_mutex);
         if (!again) break;
+        if (result.irq_fault)
+            printf("NEZHA CAMERA: route fault module=%u irq=%#x rx=%#x rdi=%#x frames=%u\n",
+                (unsigned)producing,result.irq_fault,result.irq_failure.rx_irq,
+                result.irq_failure.rdi0_irq,result.frames.frames);
         printf("NEZHA CAMERA: route drained module=%u token=%llu status=%u frames=%u\n",
             (unsigned)producing,(unsigned long long)producing_token,result.status,result.frames.frames);
     }

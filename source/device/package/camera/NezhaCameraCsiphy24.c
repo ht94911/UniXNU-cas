@@ -195,6 +195,9 @@ bool nz_dphy_start(const struct NezhaCameraCsiphy24Io *io,const struct NzDphyPro
         dphy_table(io,p,p->data,0x400*lane,false,false);
     dphy_table(io,p,p->data,0xe00,false,false);
     dphy_table(io,p,p->clock,0xe00,true,false);
+    /* Keep all five lanes in reset until the last clock-lane write
+     * settles. Do not enable an interrupt without a local consumer. */
+    io->wait_us(r->context,100);
     dphy_table(io,p,p->reset_exit,0,false,false);
     return r->read(r->context,PhyLaneEnable)==DphyMask;
 }
