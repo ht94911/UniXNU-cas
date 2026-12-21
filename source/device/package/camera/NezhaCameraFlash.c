@@ -82,6 +82,10 @@ bool nz_light_set(struct NzLight *l,enum NzLightUser user,enum NzEmitter mask,
         l->fault || now<l->cooldown || now>UINT64_MAX-32000 ||
         (pulse && (duration_ms<10 || duration_ms>120 || duration_ms%10)) ||
         (!pulse && duration_ms)) return false;
+    /* A preflight temperature refusal precedes all PMIC I/O. A
+     * hot or stale sample is not a latched PMIC fault. An armed lamp
+     * still takes the original fault/shutdown path in nz_light_tick. */
+    if (!l->armed && (battery<0 || battery>=450)) return false;
     if (l->armed) {
         if (pulse || l->mask!=(unsigned)mask || !nz_light_tick(l,now,battery) || !l->armed)
             return false;

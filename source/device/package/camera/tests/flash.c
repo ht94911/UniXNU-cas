@@ -44,6 +44,19 @@ int main(void)
 {
     struct NzLight l;
     init(&l);
+    assert(!nz_light_set(&l,NzPhotoPulse,NzWhite,400,100,1,-1));
+    assert(!nz_light_set(&l,NzControlCenter,NzYellow,100,0,2,450));
+    assert(!nz_light_set(&l,NzPhotoPulse,NzWhite,400,100,3,481));
+    assert(!l.armed && !l.fault && !transactions && !writes);
+    assert(nz_light_tick(&l,1000,310) && !writes);
+    assert(nz_light_set(&l,NzPhotoPulse,NzWhite,400,100,1001,310));
+    assert(nz_light_tick(&l,1101,310) && !l.armed);
+    init(&l);
+    regs[6]=1;
+    assert(!nz_light_set(&l,NzControlCenter,NzYellow,100,0,1,310) && l.fault);
+    regs[6]=0;
+    assert(!nz_light_set(&l,NzControlCenter,NzYellow,100,0,2,310) && !writes);
+    init(&l);
     assert(!nz_light_set(&l,NzPhotoPulse,NzWhite,1000,130,1,300) && !writes);
     assert(nz_light_set(&l,NzPhotoPulse,NzWhite,1000,100,1,300));
     unsigned n=transactions;

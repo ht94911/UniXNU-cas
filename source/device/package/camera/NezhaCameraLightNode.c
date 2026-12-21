@@ -94,7 +94,14 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
     if (retired) err=ENXIO;
     else if (q->op) {
         uint64_t now=now_ms();
+        int sample=temperature(now);
         if (q->level && (system_inshutdown || blocked || lamp.fault)) err=ENXIO;
+        else if (q->level && !lamp.armed && sample<0) {
+            /* No pending timer, no PMIC transaction, no queued retry.
+             * A subsequent user request needs its own fresh sample. */
+            err=EAGAIN;
+            printf("NEZHA CAMERA: light rejected op=%u temperature unavailable or above limit\n",q->op);
+        }
         else if (lamp.armed && (unsigned)lamp.owner!=q->op) err=EBUSY;
         else {
             if (q->level && !watching) {
