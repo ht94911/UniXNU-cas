@@ -7,7 +7,7 @@
  * No response on the wire is used as a sensor ID until all bits arrive. */
 struct Sim {
     unsigned base,id,address,level[2],phase,bit,octet,n,ticks,stops,starts;
-    unsigned fail,stuck,stretch,readbit;
+    unsigned fail,stuck,stretch,readbit,sda_writes;
     uint8_t bytes[32];
 };
 static uint32_t rd(void *ctx,unsigned off)
@@ -37,6 +37,7 @@ static void wr(void *ctx,unsigned off,uint32_t data)
     assert(line<=1 && !(off&4095) && (data==3 || data==515));
     unsigned old=s->level[line];
     s->level[line]=!(data&512);
+    if (!line) ++s->sda_writes;
     if (old==s->level[line]) return;
     if (!line && s->level[1]) {
         if (!s->level[0]) {
@@ -77,7 +78,7 @@ int main(void)
         assert(!b.ops.write(&b,m,write,4) && t.stops==3 && b.wire.error==5);
         t.stuck=1;unsigned starts=t.starts;
         assert(!nz_wire_xfer(&x,m->address,write,4,NULL) && t.starts==starts && x.error==3);
-        t.stuck=0;t.stretch=200;x.error=0;
+        t.stuck=0;t.stretch=251;x.error=0;
         assert(!nz_wire_xfer(&x,m->address,write,4,NULL) && t.starts==starts && x.error==2);
         t.stretch=0;t.fail=0;x.error=0;t.readbit=0;
         assert(nz_lens_gpio_bind(&b,lens,&x));
@@ -86,7 +87,13 @@ int main(void)
         FILE *f=fopen(name,"rb");assert(f);
         size_t n=fread(program,1,sizeof(program),f);fclose(f);
         struct NzSensor sensor={0};
+        unsigned before=t.ticks,data_before=t.sda_writes;
         assert(nz_sensor_prepare(&sensor,&b.ops,lens,program,n,0));
+        unsigned elapsed=t.ticks-before;
+        unsigned data_writes=t.sda_writes-data_before;
+        assert(elapsed<(lens==1?310000u:1050000u));
+        assert(data_writes<(lens==1?1884u*36u:5344u*45u));
+        printf("PASS lens %u requested delays=%u us SDA writes=%u\n",lens,elapsed,data_writes);
         assert(nz_sensor_stream(&sensor,&b.ops,true) && nz_sensor_stream(&sensor,&b.ops,false));
         assert(b.wire.transactions==(lens==1?1894u:5350u));
         if(lens==3) assert(t.readbit==24 && b.wire.last_reg==5 && b.wire.id==m->chip);

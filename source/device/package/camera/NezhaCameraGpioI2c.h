@@ -13,6 +13,7 @@ struct NzGpioI2c {
     void (*wait_us)(void *,unsigned);
     uint32_t offset[2],released[2];
     unsigned transactions,error;
+    bool sda_known,sda_released;
     uint16_t last_reg,id;
 };
 enum { NzData=0,NzClockLine=1,NzCtlOE=1u<<9 };
@@ -24,16 +25,24 @@ static inline bool nz_wire_level(struct NzGpioI2c *b,unsigned line)
 }
 static inline void nz_wire_pause(struct NzGpioI2c *b)
 {
-    b->wait_us(b->gpio->context,5);
+    /* Both actual board buses specify 1 MHz. Allow at least 2 us per
+     * half-cycle (at most 250 kHz) for these dedicated, open-drain pins.
+     * Retain clock-stretch, arbitration, NACK and bus-idle checks. */
+    b->wait_us(b->gpio->context,2);
 }
 static inline void nz_wire(struct NzGpioI2c *b,unsigned line,bool release)
 {
+    if (line==NzData) {
+        if (b->sda_known && b->sda_released==release) return;
+        b->sda_released=release;
+        b->sda_known=true;
+    }
     b->gpio->write(b->gpio->context,b->offset[line],b->released[line]|(release?0:NzCtlOE));
 }
 static inline bool nz_wire_raise(struct NzGpioI2c *b)
 {
     nz_wire(b,NzClockLine,true);
-    for (unsigned n=0;n<100;++n) {
+    for (unsigned n=0;n<250;++n) {
         nz_wire_pause(b);
         if (nz_wire_level(b,NzClockLine)) return true;
         if (b->error) return false;
@@ -95,6 +104,8 @@ static inline bool nz_wire_transfer(struct NzGpioI2c *b,uint8_t slave,const uint
     }
     if (!b || !b->gpio || b->error || !data || ((id || counter)?n!=2:(n!=3 && n!=4)) ||
         (slave!=0x10 && slave!=0x3d)) return false;
+    /* Cache only intra-transaction writes under the existing pin lease. */
+    b->sda_known=false;
     b->last_reg=(uint16_t)((data[0]<<8)|data[1]);
     if (!nz_wire_start(b)) return false;
     bool ok=nz_wire_send(b,(uint8_t)(slave<<1));
