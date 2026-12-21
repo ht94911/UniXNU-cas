@@ -161,7 +161,13 @@ static void unused_register_write(void *context, uint32_t offset, uint32_t value
 
 static bool secondary_msg(void *v,const struct NzModule *m,const uint8_t *p,size_t n)
 {
-    assert(v==m && n==3 && p[0]==1 && p[1]==0 && p[2]<=1 && !dma_locked);
+    assert(v==m && (n==3 || n==4) && !dma_locked);
+    if (p[0]==0xfc) {
+        assert(m->lens!=NzFront && n==4 && p[1]==0xfc && p[2]==0x40 && !p[3]);
+        return true;
+    }
+    assert(p[0]==1 && p[1]==0 && p[2]<=1);
+    if (n==4) assert(p[3]==(m->lens==NzTele?2:0));
     event(p[2]?'S':'X');
     return true;
 }

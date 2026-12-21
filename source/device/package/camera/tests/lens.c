@@ -3,7 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-static unsigned writes,fail,wrong;
+static unsigned writes,fail,wrong,phase,step;
 static bool id(void *c,const struct NzModule *m,uint16_t reg,uint16_t *result)
 {
     (void)c;
@@ -15,6 +15,16 @@ static bool send_msg(void *c,const struct NzModule *m,const uint8_t *buf,size_t 
 {
     (void)c;
     assert(n>=3 && n<=258 && buf && m->lens!=NzWide);
+    if (phase) {
+        const bool word=m->lens==NzUltra || (phase==1 && m->lens==NzTele);
+        if (word && !step) assert(n==4 && !memcmp(buf,"\xfc\xfc\x40\x00",4));
+        else {
+            assert(step==(unsigned)word && n==(word?4u:3u));
+            assert(buf[0]==1 && buf[1]==0 && buf[2]==(phase==1));
+            if (word) assert(buf[3]==(m->lens==NzTele?2:0));
+        }
+        ++step;
+    }
     return ++writes!=fail;
 }
 static void delay(void *c,uint32_t us) { (void)c; assert(us<=5000); }
@@ -38,8 +48,20 @@ static void sensor(enum NzLens lens,unsigned variant)
     s=(struct NzSensor){0}; writes=fail=0;
     assert(nz_sensor_prepare(&s,&bus,lens,pack,n,variant));
     assert(writes==((unsigned)pack[14]*256+pack[15]));
+    if (lens==NzTele) for (unsigned i=1;i<=2;i++) {
+        struct NzSensor t=s;
+        unsigned previous=writes;
+        fail=writes+i;phase=1;step=0;
+        assert(!nz_sensor_stream(&t,&bus,true) && !t.streaming && t.needs_reset && step==i);
+        assert(!nz_sensor_stream(&t,&bus,true) && step==i);
+        fail=0;writes=previous;
+    }
+    phase=1;step=0;
     assert(nz_sensor_stream(&s,&bus,true) && !nz_sensor_stream(&s,&bus,true));
+    assert(step==(lens==NzFront?1u:2u));
+    phase=2;step=0;
     assert(nz_sensor_stream(&s,&bus,false) && !nz_sensor_stream(&s,&bus,false));
+    assert(step==(lens==NzUltra?2u:1u));phase=0;
     printf("PASS %s %u transfers including on/off\n",name,writes);
 }
 int main(void)

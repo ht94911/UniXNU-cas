@@ -133,10 +133,20 @@ bool nz_sensor_stream(struct NzSensor *s,const struct NzSensorBus *bus,bool on)
 {
     if (!s || !s->module || !bus || !bus->write || s->needs_reset ||
         (on ? !s->standby : !s->streaming)) return false;
-    /* Mode select is the high byte of Samsung 0x0100. Never change the
-     * adjacent orientation register 0x0101. */
-    uint8_t msg[]={1,0,on?1:0};
-    if (!bus->write(bus->ctx,s->module,msg,sizeof(msg))) { s->needs_reset=true; return false; }
+    /* Use each module's original stream-on operation, which is not
+     * part of the initialization or resolution table. SEMCO HPE
+     * writes 0x0102, setting 0x0101 together with stream-on. A byte
+     * write left the image reflected with the wrong Bayer phase.
+     * Preserve the distinct one-byte HPE stop and OmniVision controls. */
+    const bool samsung=s->module->lens==NzTele || s->module->lens==NzUltra;
+    const bool word=samsung && (on || s->module->lens==NzUltra);
+    const uint8_t bank[]={0xfc,0xfc,0x40,0};
+    const uint8_t msg[]={1,0,on?1:0,(on && s->module->lens==NzTele)?2:0};
+    if ((word && !bus->write(bus->ctx,s->module,bank,sizeof(bank))) ||
+        !bus->write(bus->ctx,s->module,msg,word?4:3)) {
+        s->needs_reset=true;
+        return false;
+    }
     s->streaming=on; s->standby=!on;
     return true;
 }
