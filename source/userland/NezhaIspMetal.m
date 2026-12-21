@@ -18,6 +18,9 @@ static id<MTLCommandQueue> commands;
 static id<MTLComputePipelineState> pipelines[Count];
 static id<MTLBuffer> params, meters;
 static atomic_bool ready;
+/* Set only by a completed command reporting the adapter's failed batch
+ * commit. Never replay an outstanding command or a numeric mismatch. */
+static bool submit_rejected;
 static unsigned long counts[Count];
 /* One hardware owner and one serial Fig producer. Keep scratch protected
  * during session handovers too. The reader's busy bit covers all outputs. */
@@ -54,6 +57,10 @@ static bool compute(unsigned kind, const uint8_t *raw, const struct NezhaCameraP
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status!=MTLCommandBufferStatusCompleted || cb.error) {
+        NSError *e=cb.error;
+        submit_rejected=cb.status==MTLCommandBufferStatusError && e.code==-2 &&
+            [e.domain isEqualToString:@"org.blu-sharky.NativeAdrenoMetalV2"] &&
+            [e.localizedDescription isEqualToString:@"nm_v2_batch_commit failed"];
         NSLog(@"nezha-camera: ISP command %u status=%lu %@",kind,(unsigned long)cb.status,cb.error);
         return false;
     }
@@ -129,7 +136,20 @@ static bool initialize(void)
     void *mem=NULL;
     if (!commands || !params.contents || !meters.contents || posix_memalign(&mem,16384,65536)) return false;
     bool ok=false;
-    @try { @autoreleasepool { ok=qualify(mem); } }
+    @try {
+        /* On 176 the first synthetic dispatch returned IOKit NotReady
+         * with no fence. Keep the synthetic buffers isolated and redo
+         * all four numeric checks with a fresh queue on that error. */
+        for (unsigned attempt=0;attempt<3;attempt++) {
+            submit_rejected=false;
+            @autoreleasepool { ok=qualify(mem); }
+            if (ok || !submit_rejected || attempt==2) break;
+            fprintf(stderr,"nezha-camera: retry Metal ISP qualification after rejected submission %u\n",attempt+1);
+            [NSThread sleepForTimeInterval:attempt?0.040:0.010];
+            commands=[gpu newCommandQueue];
+            if (!commands) break;
+        }
+    }
     @finally { free(mem); }
     return ok;
 }

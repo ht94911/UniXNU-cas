@@ -11,10 +11,14 @@ static int nz_still_flash_mode(id settings)
     if (!settings) return -1;
     Class c=objc_lookUpClass("FigCaptureStillImageSettings");
     SEL sel=sel_registerName("flashMode");
-    if (!c || object_getClass(settings)!=c) return -1;
-    Method m=class_getInstanceMethod(c,sel);
+    Class actual=object_getClass(settings);
+    Class parent=actual;
+    while (parent && parent!=c) parent=class_getSuperclass(parent);
+    if (!c || parent!=c) return -1;
+    Method m=class_getInstanceMethod(actual,sel);
     const char *enc=m?method_getTypeEncoding(m):NULL;
     if (!enc) return -1;
+    if (!strcmp(enc,"I16@0:8")) return (int)((unsigned (*)(id,SEL))objc_msgSend)(settings,sel);
     if (!strcmp(enc,"i16@0:8")) return ((int (*)(id,SEL))objc_msgSend)(settings,sel);
     if (!strcmp(enc,"q16@0:8")) return (int)((long (*)(id,SEL))objc_msgSend)(settings,sel);
     return -1;

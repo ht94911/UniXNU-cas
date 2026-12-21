@@ -408,7 +408,8 @@ static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame
     struct NezhaAfState *af=&s->af;
     af->minimum=af_min; af->maximum=af_max;
     const uint32_t range=af_max-af_min;
-    uint32_t cstep=range/14u;
+    const bool hpe=s->zoom.current==NzLong;
+    uint32_t cstep=range/(hpe?10u:14u);
     if (cstep<24u) cstep=24u;
     if (cstep>256u) cstep=256u;
     uint32_t fstep=cstep/4u;
@@ -451,12 +452,19 @@ static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame
     f_hdr.width=frame->width; f_hdr.height=frame->height;
     f_hdr.stride=frame->stride; f_hdr.bayer=frame->bayer; f_hdr.black=frame->black;
     if (!measured) sharpness=isp_sharpness(&f_hdr,raw,af->window[0],af->window[1],af->window[2],af->window[3],&level);
-    const unsigned needed=(actual && actual->gain_unity && actual->gain>=16u*actual->gain_unity) ? 2u : 1u;
+    /* Ignore the first settled frame after each tele move; the
+     * register is latched earlier than the moving optical element. */
+    if (hpe && af->state!=AfWatch && !af->measured) {
+        af->measured=1;
+        return;
+    }
+    const unsigned needed=hpe?3u:((actual && actual->gain_unity &&
+        actual->gain>=16u*actual->gain_unity) ? 2u : 1u);
     if (af->state!=AfWatch && needed>1u) {
         af->sum_sharpness+=sharpness; af->sum_level+=level;
         if (++af->measured<needed) return;
-        sharpness=af->sum_sharpness/(float)af->measured;
-        level=af->sum_level/(float)af->measured;
+        sharpness=af->sum_sharpness/(float)(af->measured-(hpe?1u:0u));
+        level=af->sum_level/(float)(af->measured-(hpe?1u:0u));
         af->sum_sharpness=0; af->sum_level=0; af->measured=0;
     }
     switch (af->state) {
@@ -519,7 +527,7 @@ static void af_step_frame(struct Stream *s, const struct NezhaCameraPreviewFrame
             af->worse++;
         }
         const int next=(int)af->at+af->way*(int)af->coarse_step;
-        if (af->worse<2u && next>=(int)af->minimum && next<=(int)af->maximum) {
+        if ((hpe || af->worse<2u) && next>=(int)af->minimum && next<=(int)af->maximum) {
             af_go(s,(uint32_t)next);
             return;
         }
