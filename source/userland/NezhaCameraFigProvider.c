@@ -46,6 +46,7 @@ struct Stream {
     CFArrayRef formats;
     CFDictionaryRef supported;
     unsigned stills, generation;
+    uint64_t still_not_before;
     uint64_t delivered[3], first_time[3], last_time[3];
     struct NezhaAfState af;
     double min_fps, max_fps, max_allowed_fps;
@@ -627,7 +628,7 @@ static NezhaFigStatus stop_on_queue(struct Stream *s)
         s->preview.processing.zoom=s->saved_display_zoom>=1?s->saved_display_zoom:1;
         s->zoom=(struct NzZoom){0};
     }
-    s->running=false;s->stills=0;__atomic_add_fetch(&s->generation,1u,__ATOMIC_RELEASE);
+    s->running=false;s->stills=0;s->still_not_before=0;__atomic_add_fetch(&s->generation,1u,__ATOMIC_RELEASE);
     for (unsigned i=0;i<3;++i) nezha_camera_graph_output_stop(&s->output[i]);
     if (!s->collecting) return 0;
     NezhaFigStatus result=s->backend.end(s->backend.context);
@@ -804,11 +805,14 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
                  * that frame or leave the graph waiting for a callback.
                  * Do not retry a pulse or report a successful flash. */
                 s->stills=1;
+                s->still_not_before=0;
                 result=0;
 #ifdef NEZHA_CAMERA_LIGHT
-                if (!s->backend.front && (requested || s->flash_mode==1) && s->torch_level==0 &&
-                    !nz_capture_light_command(NzShutterLight,400,100,NULL))
-                    fputs("nezha-camera: light unavailable, continue still without flash\n",stderr);
+                if (!s->backend.front && (requested || s->flash_mode==1) && s->torch_level==0) {
+                    if (nz_capture_light_command(NzShutterLight,400,100,NULL))
+                        s->still_not_before=nz_light_still_time();
+                    else fputs("nezha-camera: light unavailable, continue still without flash\n",stderr);
+                }
 #endif
             }
 #ifdef NEZHA_CAMERA_LIGHT
@@ -880,12 +884,11 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             float display;
             const bool logical=!s->backend.front && s->backend.route;
             if (!nz_display_zoom(logical,n,&display)) { result=Unsupported;return; }
-            /* CoreMedia initializes a plain back stream to 1 before
-             * graph start. On 172 this sent each new Camera and scanner
-             * session through the ultra sensor before its first frame.
-             * Only the unconfigured 1.0 reset has this meaning: an
-             * explicit 1.2 control still selects 0.6 even before start. */
-            if (logical && n==1.0 && !s->zoom.token) display=1;
+            /* A plain client's 1.0 reset can also follow output setup
+             * on a running graph. It is below our advertised 1.2 minimum.
+             * Preserve an explicit 1.2 stop and a pinch already on ultra. */
+            if (logical && n==1.0 && s->zoom.current!=NzWideAngle &&
+                s->zoom.pending!=NzWideAngle) display=1;
             if (s->zoom.token) {
                 result=request_zoom(s,display)?0:Unsupported;
                 return;
@@ -1400,7 +1403,17 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
         if (!attached) { result=Unavailable;return; }
         for (unsigned i=0;i<3 && s->running && s->generation==generation;++i) {
             if (!s->output[i].running || (i==2 && (!s->stills || s->zoom.pending))) continue;
-            if (i==2) s->stills=0;
+            if (i==2) {
+                /* An already queued frame can predate the shutter command.
+                 * Preview keeps flowing. Never block the queue or fire a
+                 * second pulse on a dropped frame or pool retry. */
+                if (completed_time<s->still_not_before) {
+                    if (!attempted) result=0;
+                    continue;
+                }
+                s->stills=0;
+                s->still_not_before=0;
+            }
             NezhaFigStatus status=nezha_camera_graph_output_deliver(&s->output[i],&s->preview,frame,raw,bytes,completed_time,attached);
             /* HakiOS reports the first completed output and output_rate
              * after successful callbacks. These counters use the actual

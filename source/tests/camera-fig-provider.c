@@ -15,6 +15,16 @@
 #ifdef NEZHA_CAMERA_LIGHT
 #include "NezhaCameraStreamLight.h"
 static unsigned pulse_attempts;
+static bool permit_pulse;
+uint64_t nz_light_still_time(void)
+{
+    assert(permit_pulse);
+    assert(nz_light_exposed_after(1,125,3)==1600001);
+    assert(nz_light_exposed_after(1,625,12)==1280001);
+    assert(!nz_light_exposed_after(UINT64_MAX,1,1));
+    assert(!nz_light_exposed_after(1,0,1));
+    return 77;
+}
 static bool request_flash;
 bool nz_photo_flash_requested(void)
 {
@@ -27,6 +37,7 @@ bool nz_capture_light_command(unsigned op,unsigned level,unsigned duration,struc
     if (op==NzShutterLight) {
         assert(level==400 && duration==100 && !out);
         ++pulse_attempts;
+        return permit_pulse;
     } else assert(op==NzQueryLight && !level && !duration);
     /* Reproduce camera177's failed pulse and unavailable query. */
     return false;
@@ -53,6 +64,7 @@ CFBooleanRef kCFBooleanFalse=&false_object, kCFBooleanTrue=&true_object;
 struct __CFNull { struct Obj h; };
 static const struct __CFNull null_object={{NullKind,UINT32_MAX}};
 const CFNullRef kCFNull=&null_object;
+static int64_t expected_ticks=77;
 static struct Obj clock_object={Clock,UINT32_MAX};
 static struct __CFString literals[256];
 static unsigned literal_count;
@@ -240,7 +252,7 @@ void CVBufferSetAttachment(CVPixelBufferRef p,CFStringRef key,CFTypeRef value,CV
         CFDictionaryRef time=CFDictionaryGetValue(value,CFSTR("OriginalPresentationTimeStamp"));
         double actual;
         assert(CFGetTypeID(time)==Dictionary &&
-            CFNumberGetValue(CFDictionaryGetValue(time,CFSTR("value")),kCFNumberDoubleType,&actual) && actual==77);
+            CFNumberGetValue(CFDictionaryGetValue(time,CFSTR("value")),kCFNumberDoubleType,&actual) && actual==(double)expected_ticks);
         const char *names[]={"ExposureTime","AGC","sensorDGain","ispDGain","CurrentFrameRate","ZoomFactor"};
         const double expected[]={0.002,256,256,256,31.25,expected_zoom};
         for (unsigned i=0;i<6;++i) {
@@ -312,7 +324,7 @@ static CFDictionaryRef nest(const char *output,const char *key,const void *value
 }
 static void assert_pixel(CVPixelBufferRef pixel,CMTime time)
 {
-    assert(!pixel->locked && pixel->attachments==15 && time.value==77 && time.timescale==19200000);
+    assert(!pixel->locked && pixel->attachments==15 && time.value==expected_ticks && time.timescale==19200000);
     for (unsigned row=0;row<6;++row) {
         for (unsigned x=0;x<32;++x) assert(pixel->data[row*36+x]==255);
         for (unsigned x=32;x<36;++x) assert(pixel->data[row*36+x]==0xcd);
@@ -409,6 +421,10 @@ static void dual_port(void)
     assert(!st->base->set_property(rear,CFSTR("ZoomFactor"),button));
     CFRelease(button);
     assert(!st->stream->start(rear) && active_port==2 && !selected_lens);
+    button=CFNumberCreate(NULL,kCFNumberDoubleType,&native);
+    assert(!st->base->set_property(rear,CFSTR("ZoomFactor"),button) && !selected_lens);
+    CFRelease(button);
+    puts("PASS running scanner reset keeps main");
     assert(!st->base->copy_property(rear,CFSTR("ZoomFactor"),NULL,&value));
     assert(CFNumberGetValue(value,kCFNumberDoubleType,&initial) && initial==2); CFRelease(value);
     assert(!st->stream->stop(rear) && !active_port);
@@ -712,12 +728,26 @@ int main(int argc,char **argv)
     inner=nest("StillImage","PixelBufferHandler",still_handler);
     assert(st->base->set_property(stream,CFSTR("VideoOutputHandlers"),inner)==0);CFRelease(inner);
 
+#ifdef NEZHA_CAMERA_LIGHT
+    permit_pulse=request_flash=true;
+    assert(!st->base->set_property(stream,CFSTR("StillImageCaptureNow"),NULL));
+    assert(pulse_attempts==2);
+    expected_ticks=76;
+    unsigned before_flash=previews;
+    assert(!nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,76,metadata));
+    assert(previews==before_flash+1 && stills==2 && pulse_attempts==2);
+    expected_ticks=77;
+    assert(!nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata));
+    assert(stills==3 && pulse_attempts==2);
+    puts("PASS accepted flash skips earlier frame while preview continues");
+#endif
+    unsigned queued_stills=stills;
     struct QueuedRelease released={.completed=dispatch_semaphore_create(0)};
     struct QueuedRelease *release_context=&released;
     unsigned queued_previews=previews,queued_secondary=secondary;
     assert(nezha_camera_fig_stream_enqueue(stream,&frame,raw,15728640,77,metadata,queued_release,&released)==0);
     assert(dispatch_semaphore_wait(released.completed,dispatch_time(DISPATCH_TIME_NOW,2000000000))==0);
-    assert(released.count==1 && previews==queued_previews+1 && secondary==queued_secondary+1 && stills==2);
+    assert(released.count==1 && previews==queued_previews+1 && secondary==queued_secondary+1 && stills==queued_stills);
 
     /* A graph handler may synchronously Stop/Start on the same queue.
      * Its current frame belongs to the old generation, including scalers

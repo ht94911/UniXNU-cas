@@ -50,6 +50,12 @@ static struct {
 #include "NezhaCameraStreamLight.h"
 #include <mach/mach_time.h>
 static uint64_t flash_requested_at;
+uint64_t nz_light_still_time(void)
+{
+    mach_timebase_info_data_t rate;
+    if (mach_timebase_info(&rate)!=0) return 0;
+    return nz_light_exposed_after(mach_absolute_time(),rate.numer,rate.denom);
+}
 void nz_photo_flash_setting(int flash)
 {
     __atomic_store_n(&flash_requested_at,flash==1?mach_absolute_time():0,__ATOMIC_RELEASE);
