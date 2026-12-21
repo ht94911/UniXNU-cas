@@ -887,12 +887,13 @@ static int transfer_pixels(id self,SEL selector,RendererRotationSession session,
         src.origin.x,src.origin.y,src.size.width,src.size.height,
         destination ? CVPixelBufferGetWidth(destination):0,destination ? CVPixelBufferGetHeight(destination):0,
         dst.origin.x,dst.origin.y,dst.size.width,dst.size.height,(unsigned)fill);
-    int status=((int (*)(id,SEL,RendererRotationSession,CVPixelBufferRef,RendererRect,
+    const bool front=nzTransferFront(source,src,destination,dst);
+    int status=front?0:((int (*)(id,SEL,RendererRotationSession,CVPixelBufferRef,RendererRect,
         CVPixelBufferRef,RendererRect,bool))original_transfer)(self,selector,session,source,src,destination,dst,fill);
-    if (!status && nzRepairFront(source,src,destination,dst)) {
+    if (front) {
         static unsigned fixed;
         if (__atomic_fetch_add(&fixed,1u,__ATOMIC_RELAXED)<2)
-            fputs("nezha-camera: front portrait recovered empty NV12 chroma\n",stderr);
+            fputs("nezha-camera: front NV12 preview used direct portrait transfer\n",stderr);
     }
     /* Camera132 proved the successful uncompressed rotation leaves the
      * requested outer border unchanged. Its original standalone border

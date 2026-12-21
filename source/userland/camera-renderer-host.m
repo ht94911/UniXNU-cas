@@ -228,14 +228,15 @@ static void test_front_preview(void)
         for(size_t y=0;y<d.h;y++) memset(d.data+y*d.pitch,0,12);
     }
     assert(!CVPixelBufferUnlockBaseAddress(dst,0) && !CVPixelBufferUnlockBaseAddress(src,0));
-    assert(!nzRepairFront(src,from,dst,to));
+    assert(!nzTransferFront(src,from,dst,to));
     CVBufferSetAttachment(src,CFSTR("NezhaFrontPreview"),kCFBooleanTrue,kCVAttachmentMode_ShouldPropagate);
     RendererRect bad=to;bad.origin.y=4.5;
-    assert(!nzRepairFront(src,from,dst,bad));
+    assert(!nzTransferFront(src,from,dst,bad));
     bad=to;bad.size.height=22;
-    assert(!nzRepairFront(src,from,dst,bad));
-    assert(nzRepairFront(src,from,dst,to));
-    assert(!nzRepairFront(src,from,dst,to));
+    assert(!nzTransferFront(src,from,dst,bad));
+    assert(nzTransferFront(src,from,dst,to));
+    /* Nonzero chroma left by the previous occupant must not suppress the next transfer. */
+    assert(nzTransferFront(src,from,dst,to));
     assert(!CVPixelBufferLockBaseAddress(dst,kCVPixelBufferLock_ReadOnly));
     for(unsigned k=0;k<2;k++){
         struct NzFrontPlane d;
@@ -249,7 +250,7 @@ static void test_front_preview(void)
     assert(!CVPixelBufferUnlockBaseAddress(dst,kCVPixelBufferLock_ReadOnly));
     CFRelease(src);CFRelease(dst);
  }
- puts("PASS front portrait NV12 repair, paired UV, borders, rear and intact isolation");
+ puts("PASS direct front portrait NV12, paired UV, borders, rear and reused output");
 }
 
 int main(void) {@autoreleasepool {

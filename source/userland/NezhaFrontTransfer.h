@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * Post-ISP repair only for the port's own uncompressed front preview.
- * 24A446 can return a successful mirrored rotation with a zero UV plane.
- * Leave a completed transfer, the camera still and every rear source alone.
+ * The mirrored 24A446 preview requested unsupported format 540 once
+ * per frame. Transfer completed landscape NV12 to the portrait graph
+ * before that request. No pixel-level decision about a destination
+ * which may still contain data from the previous pool use.
  */
 #ifndef NEZHA_FRONT_TRANSFER_H
 #define NEZHA_FRONT_TRANSFER_H
@@ -60,7 +62,7 @@ static void nzTranspose(const struct NzFrontPlane *src,RendererRect in,
         }
     }
 }
-static bool nzRepairFront(CVPixelBufferRef source,RendererRect src,
+static bool nzTransferFront(CVPixelBufferRef source,RendererRect src,
                           CVPixelBufferRef destination,RendererRect dst)
 {
     if (!source || !destination || source==destination ||
@@ -84,7 +86,7 @@ static bool nzRepairFront(CVPixelBufferRef source,RendererRect src,
         struct NzFrontPlane s[2],d[2];
         if (nzPlane(source,0,&s[0]) && nzPlane(source,1,&s[1]) &&
             nzPlane(destination,0,&d[0]) && nzPlane(destination,1,&d[1]) &&
-            nzChromaPresent(&s[1],src) && !nzChromaPresent(&d[1],dst)) {
+            nzChromaPresent(&s[1],src) && s[0].data!=d[0].data && s[1].data!=d[1].data) {
             nzTranspose(&s[0],src,&d[0],dst,0);
             nzTranspose(&s[1],src,&d[1],dst,1);
             repaired=true;
