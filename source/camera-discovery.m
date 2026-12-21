@@ -228,6 +228,7 @@ int main(void)
             assert(fabs(nz_dial_display(nil,NULL,factor)-label)<1e-10);
         }
         rear_initializing=1;
+        assert(nz_dial_display(nil,NULL,1.2)==1.0);
         assert(nz_initial_dial_factor(1.2)==2 && nz_initial_dial_factor(1.)==2);
         assert(nz_initial_dial_factor(6.4)==6.4);
         rear_initializing=0;

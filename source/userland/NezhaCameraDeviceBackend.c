@@ -43,11 +43,19 @@ static struct {
     bool bound;
 } reader={.fd=-1};
 
-/* Camera illumination is an operation of the active back stream. Only
- * the capture service owns that descriptor. SpringBoard's lamp and its
- * levels are deliberately independent of any camera session. */
+/* Active and idle requests share the one camera-service owner. */
 #ifdef NEZHA_CAMERA_LIGHT
 #include "NezhaCameraStreamLight.h"
+#include "NezhaIdleTorch.h"
+static int lamp_fd=-1;
+static int reserve_lamp(void) { return open(back.path,O_RDONLY|O_NONBLOCK|O_CLOEXEC); }
+static int release_lamp(int fd) { return close(fd)?errno:0; }
+static int send_lamp(int fd,unsigned op,unsigned level)
+{
+    struct hakios_camera_command c={5,0,op,level,0,0};
+    return ioctl(fd,NEZHA_CAMERA_CONTROL_IOCTL,&c)?errno:0;
+}
+static const struct NzTorchIo lamp_ops={reserve_lamp,send_lamp,release_lamp};
 #include <mach/mach_time.h>
 static uint64_t flash_requested_at;
 uint64_t nz_light_still_time(void)
@@ -73,7 +81,12 @@ bool nz_capture_light_command(unsigned op,unsigned level,unsigned duration,struc
     if (!reader.queue || op==NzSystemLight || op>NzShutterLight) return false;
     __block int result=ENODEV;
     dispatch_sync(reader.queue,^{
-        if (reader.port!=&back || reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        if (reader.stopped_error) return;
+        if (!reader.port && reader.fd<0 && !reader.timer) {
+            result=nz_idle_torch(&lamp_fd,&lamp_ops,op,level,duration);
+            return;
+        }
+        if (reader.port!=&back || reader.fd<0 || !reader.timer) return;
         struct hakios_camera_command c={5,0,op,level,duration,0};
         result=ioctl(reader.fd,NEZHA_CAMERA_CONTROL_IOCTL,&c)?errno:0;
     });
@@ -314,6 +327,11 @@ static int begin(void *context)
             __atomic_load_n(&reader.busy,__ATOMIC_ACQUIRE)) {
             result=Unavailable;return;
         }
+#ifdef NEZHA_CAMERA_LIGHT
+        /* End an idle torch reservation before opening either sensor.
+         * Driver close always retires its lamp, even on a lost client. */
+        if (nz_idle_end(&lamp_fd,&lamp_ops)) { result=Unavailable; return; }
+#endif
         reader.fd=open(port->path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
         if (reader.fd<0) {
             const int error=errno;

@@ -250,7 +250,8 @@ static double nz_dial_button(id self,SEL cmd,double label,NSInteger device)
  * the rear control, and leave other positions and invalid probes alone. */
 static double nz_dial_display(id self,SEL cmd,double factor)
 {
-    if (nz_dial_rear() && factor==1.0) return 1.0;
+    if (nz_dial_rear() && (factor==1.0 || (factor>=1.0 && factor<=1.200001 &&
+        __atomic_load_n(&rear_initializing,__ATOMIC_ACQUIRE)))) return 1.0;
     if (nz_dial_rear() && isfinite(factor) && factor>=1.0 &&
         factor<=NZ_REAR_MAX_DISPLAY*NZ_REAR_MAIN_FACTOR)
         return fmax(NZ_REAR_MIN_DISPLAY,factor/NZ_REAR_MAIN_FACTOR);
