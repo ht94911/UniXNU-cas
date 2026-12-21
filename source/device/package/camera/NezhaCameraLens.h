@@ -55,6 +55,22 @@ struct NzSensor {
     const struct NzModule *module;
     bool standby, streaming, needs_reset;
 };
+/* One exclusive lease, immutable profile until committed or cancelled.
+ * The capture owner checks its IRQ queue between slices. */
+struct NzWarmup {
+    struct NzSensor *sensor;
+    const struct NzSensorBus *bus;
+    const uint8_t *profile;
+    size_t size,offset;
+    uint64_t lease;
+    unsigned remaining,bank;
+};
+enum NzWarmStatus { NzWarmRejected, NzWarmPending, NzWarmReady, NzWarmFault };
+bool nz_warm_begin(struct NzWarmup *,uint64_t,struct NzSensor *,const struct NzSensorBus *,
+    enum NzLens,const uint8_t *,size_t,unsigned);
+enum NzWarmStatus nz_warm_step(struct NzWarmup *,uint64_t,unsigned);
+bool nz_warm_cancel(struct NzWarmup *,uint64_t);
+
 bool nz_sensor_profile_valid(enum NzLens,const uint8_t *,size_t,unsigned);
 bool nz_sensor_prepare(struct NzSensor *, const struct NzSensorBus *, enum NzLens,
     const uint8_t *, size_t, unsigned verified_variant);

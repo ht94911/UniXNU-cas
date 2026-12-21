@@ -77,9 +77,38 @@ static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0]<<8)|p[1]); }
 /* NZL1: immutable private pack, versioned per sensor and mode. Each transfer
  * carries addr16 + 1..128 typed data values, then an optional delay. Validate
  * the entire pack including banked Samsung stream registers before any IO. */
-static bool walk(const struct NzModule *m,const struct NzSensorBus *bus,const uint8_t *data,
-    size_t n,unsigned variant)
+static bool next_record(struct NzWarmup *w,const struct NzModule *m)
 {
+    const uint8_t *data=w->profile;
+    const size_t n=w->size;
+    size_t at=w->offset;
+    unsigned bank=w->bank;
+    if (at>n || !w->remaining) return false;
+    if (n-at<6) return false;
+    unsigned len=be16(data+at), wait=be16(data+at+2);
+    at+=4;
+    if (len<=2 || len>2+128u*m->value_bytes || len>n-at || wait>5000 ||
+        (len-2)%m->value_bytes || (m->lens!=NzTele && len!=2u+m->value_bytes)) return false;
+    unsigned reg=be16(data+at);
+    if (reg+len-2>65536u) return false;
+    if (reg==0xfcfc && m->value_bytes==2) {
+        if (len!=4) return false;
+        bank=be16(data+at+2);
+    }
+    if (bank==0x4000 && reg<=0x100 && reg+len-2>0x100) return false;
+    if (w->bus) {
+        if (!w->bus->write(w->bus->ctx,m,data+at,len)) return false;
+        if (wait) w->bus->delay_us(w->bus->ctx,wait);
+    }
+    w->offset=at+len;
+    w->bank=bank;
+    --w->remaining;
+    return true;
+}
+bool nz_sensor_profile_valid(enum NzLens lens,const uint8_t *data,size_t n,unsigned variant)
+{
+    const struct NzModule *m=nz_module(lens);
+    if (!m || lens==NzWide || variant>(lens==NzTele?2u:0u)) return false;
     if (!data || n<16 || n>256*1024 || data[0]!='N' || data[1]!='Z' || data[2]!='L' ||
         data[3]!='1' || data[4]!=m->lens || data[5]!=m->mode || data[6]!=m->value_bytes ||
         data[7]!=variant || be16(data+8)!=m->chip || be16(data+10)!=m->width ||
@@ -87,47 +116,60 @@ static bool walk(const struct NzModule *m,const struct NzSensorBus *bus,const ui
     unsigned count=be16(data+14);
     unsigned expected=m->lens==NzFront?1884:m->lens==NzUltra?5344:variant==2?182:540;
     if (count!=expected) return false;
-    size_t at=16;
-    unsigned bank=0x4000;
-    for (unsigned i=0;i<count;++i) {
-        if (n-at<6) return false;
-        unsigned len=be16(data+at), wait=be16(data+at+2);
-        at+=4;
-        if (len<=2 || len>2+128u*m->value_bytes || len>n-at || wait>5000 ||
-            (len-2)%m->value_bytes || (m->lens!=NzTele && len!=2u+m->value_bytes)) return false;
-        unsigned reg=be16(data+at);
-        if (reg+len-2>65536u) return false;
-        if (reg==0xfcfc && m->value_bytes==2) {
-            if (len!=4) return false;
-            bank=be16(data+at+2);
-        }
-        if (bank==0x4000 && reg<=0x100 && reg+len-2>0x100) return false;
-        if (bus) {
-            if (!bus->write(bus->ctx,m,data+at,len)) return false;
-            if (wait) bus->delay_us(bus->ctx,wait);
-        }
-        at+=len;
-    }
-    return at==n && bank==0x4000;
+    struct NzWarmup verify={.profile=data,.size=n,.offset=16,.remaining=count,.bank=0x4000};
+    while (verify.remaining) if (!next_record(&verify,m)) return false;
+    return verify.offset==n && verify.bank==0x4000;
 }
-bool nz_sensor_profile_valid(enum NzLens lens,const uint8_t *profile,size_t bytes,unsigned variant)
+bool nz_warm_begin(struct NzWarmup *w,uint64_t lease,struct NzSensor *s,
+    const struct NzSensorBus *bus,enum NzLens lens,const uint8_t *profile,size_t bytes,unsigned variant)
 {
     const struct NzModule *m=nz_module(lens);
-    return m && lens!=NzWide && variant<=(lens==NzTele?2u:0u) && walk(m,NULL,profile,bytes,variant);
-}
-bool nz_sensor_prepare(struct NzSensor *s,const struct NzSensorBus *bus,enum NzLens lens,
-    const uint8_t *profile,size_t bytes,unsigned variant)
-{
-    const struct NzModule *m=nz_module(lens);
-    if (!s || s->module || s->needs_reset || !m || lens==NzWide || !bus ||
-        !bus->read_id || !bus->write || !bus->delay_us ||
+    if (!w || w->lease || !lease || !s || s->module || s->needs_reset || s->streaming ||
+        s->standby || !m || lens==NzWide || !bus || !bus->read_id || !bus->write || !bus->delay_us ||
         !nz_sensor_profile_valid(lens,profile,bytes,variant)) return false;
     uint16_t id=0;
     if (!bus->read_id(bus->ctx,m,m->chip_reg,&id) || id!=m->chip) return false;
     s->module=m;
-    if (!walk(m,bus,profile,bytes,variant)) { s->needs_reset=true; return false; }
-    s->standby=true;
+    *w=(struct NzWarmup){s,bus,profile,bytes,16,lease,be16(profile+14),0x4000};
     return true;
+}
+bool nz_warm_cancel(struct NzWarmup *w,uint64_t lease)
+{
+    if (!w || !lease || w->lease!=lease || !w->sensor) return false;
+    /* A partial banked script must never be reused or resumed by another
+     * lens. Its owner must perform the existing hardware reset/unwind. */
+    w->sensor->needs_reset=true;
+    *w=(struct NzWarmup){0};
+    return true;
+}
+enum NzWarmStatus nz_warm_step(struct NzWarmup *w,uint64_t lease,unsigned budget)
+{
+    if (!w || !lease || w->lease!=lease || !budget || budget>32 ||
+        !w->sensor || !w->sensor->module || w->sensor->needs_reset ||
+        w->sensor->streaming || w->sensor->standby) return NzWarmRejected;
+    while (w->remaining && budget--) {
+        if (!next_record(w,w->sensor->module)) {
+            (void)nz_warm_cancel(w,lease);
+            return NzWarmFault;
+        }
+    }
+    if (w->remaining) return NzWarmPending;
+    if (w->offset!=w->size || w->bank!=0x4000) {
+        (void)nz_warm_cancel(w,lease);
+        return NzWarmFault;
+    }
+    w->sensor->standby=true;
+    *w=(struct NzWarmup){0};
+    return NzWarmReady;
+}
+bool nz_sensor_prepare(struct NzSensor *s,const struct NzSensorBus *bus,enum NzLens lens,
+    const uint8_t *profile,size_t bytes,unsigned variant)
+{
+    struct NzWarmup w={0};
+    if (!nz_warm_begin(&w,1,s,bus,lens,profile,bytes,variant)) return false;
+    enum NzWarmStatus status;
+    do { status=nz_warm_step(&w,1,32); } while (status==NzWarmPending);
+    return status==NzWarmReady;
 }
 static bool counter_matches(const struct NzSensorBus *bus,const struct NzModule *m,
     bool idle,unsigned ms)
