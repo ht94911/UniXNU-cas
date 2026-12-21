@@ -1,0 +1,43 @@
+name: nezha iOS27 libNezhaIsland27 Dynamic Island
+on:
+  push:
+    branches: [codex/ios27-18pm-island-001-20261221]
+permissions:
+  contents: read
+concurrency:
+  group: nezha-island27-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: Check out only libNezhaIsland27 source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare openssl@3 for CMS seal
+        run: if [ ! -x "$(brew --prefix openssl@3 2>/dev/null)/bin/openssl" ]; then brew install openssl@3 > "$RUNNER_TEMP/setup.log" 2>&1; fi
+      - name: Build, ASan/UBSan test, and sign libNezhaIsland27.dylib
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          python3 ci/build-island.py --out "$RUNNER_TEMP/island-out" --sealed "$RUNNER_TEMP/island-sealed"
+      - name: Upload sealed CMS artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nezha-ios27-island27-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/island-sealed/bundle.cms
+            ${{ runner.temp }}/island-sealed/envelope.json
+          if-no-files-found: error
+          retention-days: 90

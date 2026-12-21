@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "target": "libNezhaIsland27.dylib",
+  "files": {
+    "source/NezhaIsland27.m": "0bb2d864311c433f3c3a2774aa112f8e5f60471d5982479c9fb21f36c848b5e0",
+    "source/island-host-tests.m": "1e60bbc563b7bcd82edd31198725911a2e33a623eac0ae32f60c958dfedbb400",
+    "ci/build-island.py": "c5e4afcebb43277e98112e8b8c76d1ab9d4b2e4ab0e627d82065e476dcf1fa4d",
+    "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
+    "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
+    ".github/workflows/nezha-ios27-island.yml": "ce2308f5063d3a3619a3537357ecb8bfa3d5860ff2c3e973e29a6e1d741716fc"
+  }
+}
