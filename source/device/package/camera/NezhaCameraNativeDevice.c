@@ -219,7 +219,7 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         lck_mtx_unlock(&camera_mutex);
         return error;
     }
-    if (!wide) return ENODEV;
+    if (!wide && !(tele && input->command==HAKIOS_CAMERA_FOCUS)) return ENODEV;
     if (input->command==HAKIOS_CAMERA_FOCUS) {
         if (input->bytes || input->b || input->c || input->d || input->a>NezhaCameraAk7316MaxDac)
             return EINVAL;
@@ -227,7 +227,7 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         int error=0;
         if (!opened || !worker_active) error=ENXIO;
         else if (failure) error=failure;
-        else if (!af_ready) error=ENODEV;
+        else if (!af_ready || switching() || (tele && producing!=NzTele) || (wide && producing!=NzWide)) error=ENODEV;
         else if (input->a<af_min_dac || input->a>af_max_dac) error=EINVAL;
         else {
             pending_focus_dac=(uint16_t)input->a;

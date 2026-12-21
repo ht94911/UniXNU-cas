@@ -11,6 +11,7 @@ struct NzAuxProfile {
     enum NzLens lens;
     const uint8_t *program;
     unsigned bytes, variant, bayer;
+    uint16_t infinity,macro;
     struct NzDphyProfile dphy;
     struct NezhaCameraCsiphy24Profile cphy;
 };

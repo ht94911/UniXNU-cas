@@ -3,6 +3,7 @@
 #include "NezhaCameraAuxProfile.h"
 #include "NezhaCameraSecondary.h"
 #include "NezhaCameraHpe.h"
+#include "NezhaCameraSem1218.h"
 #include "NezhaCameraCanoePins.h"
 #include "NezhaCameraNativeGcc.h"
 #include "NezhaCameraNativeIrq.h"
@@ -32,6 +33,7 @@ struct Capture {
     NzQupLease lease{};
     NzBoardPort port{};
     NzPower power{};
+    NzSemAf tele_af{};
     NzSecondary secondary{};
     unsigned master{1};
     NezhaCameraRegisterIo reg[12]{};
@@ -415,6 +417,14 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
     // stopped. Capture resources still keep the VFE register page powered.
     if (!restore_vfe_bus(s)) return false;
     result.cleanup_step = NezhaNativeRestorePins;
+    if (s.tele_af.awake) {
+        if (s.secondary.bus.cci.needs_recovery) {
+            NezhaCameraCciObservation recovered{};
+            if (nezha_camera_cci_recover_master(&s.reg[Cci],0,37500000,&recovered)!=NezhaCciOk) return false;
+            s.secondary.bus.cci={};
+        }
+        if (!nz_sem_stop(&s.reg[Cci],&s.tele_af,&s.secondary.bus.cci)) return false;
+    }
     if (s.af_ready && s.cci_touched) {
         /* OEM 0.6 exponential soft-parking (pure integer) before VAF shutdown. */
         unsigned at = s.af_current_dac;
@@ -809,6 +819,17 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             result->status=NezhaFramesIo;
             break;
         }
+        if (hpe && request->controls && request->controls->focus_state && aux->infinity) {
+            bool ready=nz_sem_start(&state.reg[Cci],&state.tele_af,aux,&state.secondary.bus.cci);
+            printf("NEZHA CAMERA: SEM1218S ready=%u awake=%u recovery=%u\n",
+                (unsigned)ready,(unsigned)state.tele_af.awake,(unsigned)state.secondary.bus.cci.needs_recovery);
+            if (state.secondary.bus.cci.needs_recovery) {
+                NezhaCameraCciObservation obs{};
+                if (nezha_camera_cci_recover_master(&state.reg[Cci],0,37500000,&obs)!=NezhaCciOk) break;
+                state.secondary.bus.cci={};
+            }
+            request->controls->focus_state(request->controls->context,ready,0,NzSemLogicalMax,0,0);
+        }
         const bool started = nezha_camera_main_capture_start(&state.capture_io, &mode,
             nezha_camera_native_memory_plan(state.memory), nezha_camera_native_smmu_context(state.smmu),
             request->slot, request->bank, 100, &state.capture);
@@ -866,6 +887,23 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                 if (hpe && request->controls && client_continuing(client.context)) {
                     const auto *sink=request->controls;
                     const unsigned seq=state.capture.completed_frames;
+                    uint16_t pos=0;
+                    if (state.tele_af.ready && sink->take_focus && sink->focus_state &&
+                        sink->take_focus(sink->context,&pos)) {
+                        bool moved=nz_sem_move(&state.reg[Cci],&state.tele_af,pos,&state.secondary.bus.cci);
+                        if (!moved) {
+                            state.tele_af.ready=false;
+                            printf("NEZHA CAMERA: SEM1218S feedback unavailable at step %u\n",pos);
+                        }
+                        sink->focus_state(sink->context,moved,0,NzSemLogicalMax,state.tele_af.position,seq);
+                        if (state.secondary.bus.cci.needs_recovery) {
+                            NezhaCameraCciObservation obs{};
+                            if (nezha_camera_cci_recover_master(&state.reg[Cci],0,37500000,&obs)!=NezhaCciOk) {
+                                result->status=NezhaFramesIo;break;
+                            }
+                            state.secondary.bus.cci={};
+                        }
+                    }
                     if (tele_read_at && seq>=tele_read_at) {
                         NezhaCameraOvxControlReadback snap{};
                         const bool read_ok=nz_hpe_read(&state.secondary.bus,&snap);

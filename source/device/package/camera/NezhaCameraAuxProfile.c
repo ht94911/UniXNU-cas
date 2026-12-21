@@ -45,6 +45,14 @@ bool nz_aux_open(struct NzAuxProfile *out,enum NzLens lens,const uint8_t *data,
         !nz_sensor_profile_valid(lens,data+at,v.bytes,variant)) return false;
     v.program=data+at;
     if (lens==NzTele) {
+        /* Optional signed per-device bounds in the unused last 16 bytes.
+         * A profile without bounds retains working fixed-focus capture. */
+        if (at+v.bytes<=n-16 && get32(data+n-16)==0x3146414e) {
+            unsigned inf=get32(data+n-12),mac=get32(data+n-8);
+            if (variant!=2 || inf<3920 || mac>29598 || inf>=mac || mac-inf>12000 ||
+                (get32(data+n-4)^(inf|(mac<<16)))!=UINT32_MAX) return false;
+            v.infinity=(uint16_t)inf; v.macro=(uint16_t)mac;
+        }
         v.cphy=(struct NezhaCameraCsiphy24Profile){tables[0],tables[1],tables[2],tables[3],tables[4],
             {0x200,0x600,0xa00},(uint16_t)m->settle_ns};
     } else {
