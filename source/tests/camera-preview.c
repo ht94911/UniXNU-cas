@@ -199,39 +199,42 @@ static void auto_exposure_limits(void)
     puts("Camera AE limits: 600 saturated frames without repeated CCI requests, digital-only correction, full readback hold and bright/dark recovery passed");
 }
 
-static void hpe_mode4(void)
+static void fixed_mode(unsigned lines,unsigned ns)
 {
     struct NezhaCameraPreview p;
     nezha_camera_preview_init(&p);
-    struct hakios_camera_frame f={.sequence=4,.time=70,.exposure_lines=2440,.line_ns=3410,
-        .gain=512,.gain_unity=256,.gain_max=4096,.frame_lines=9760,.frame_lines_min=9760,
-        .frame_lines_max=9760,.margin=64};
+    struct hakios_camera_frame f={.sequence=4,.time=70,.exposure_lines=lines/4,.line_ns=ns,
+        .gain=512,.gain_unity=256,.gain_max=4096,.frame_lines=lines,.frame_lines_min=lines,
+        .frame_lines_max=lines,.margin=64};
     struct isp_stats stats={.cells=195840,.mean={0.1756,0.0337,0.1676},.bright=8};
     struct hakios_camera_command c={0};
     unsigned writes=0;
     for (unsigned i=0;i<100;++i) {
         if (nezha_camera_preview_auto_exposure(&p,&f,&stats,&c)) {
-            assert(c.a>=4 && c.a<=9696 && c.b>=256 && c.b<=4096 && !(c.b&7) && c.c==9760);
+            assert(c.a>=4 && c.a<=lines-64 && c.b>=256 && c.b<=4096 && !(c.b&7) && c.c==lines);
             assert(!nezha_camera_preview_auto_exposure(&p,&f,&stats,&c));
             ++writes;
             f.exposure_lines=c.a;f.gain=c.b;f.frame_lines=c.c;
         }
         f.sequence+=5;
     }
-    assert(writes && writes<10 && f.exposure_lines==9696 && f.gain==4096);
+    assert(writes && writes<10 && f.exposure_lines==lines-64 && f.gain==4096);
     stats.mean[1]=890;stats.bright=954;
     if (!nezha_camera_preview_auto_exposure(&p,&f,&stats,&c)) {
         assert(!p.processing.asked && p.processing.digital<4);
         ++f.sequence;
         assert(nezha_camera_preview_auto_exposure(&p,&f,&stats,&c));
     }
-    assert(c.a*c.b<f.exposure_lines*f.gain && c.c==9760);
-    puts("PASS HPE mode 4 dark start, bounded Q5 gain, fixed cadence and bright recovery");
+    assert(c.a*c.b<f.exposure_lines*f.gain && c.c==lines);
+    if (lines==9760) puts("PASS HPE mode 4 dark start, bounded Q5 gain, fixed cadence and bright recovery");
 }
 
 int main(void)
 {
-    hpe_mode4();
+    fixed_mode(9760,3410);
+    fixed_mode(5006,6648);
+    fixed_mode(5588,5955);
+    puts("PASS OV50M and JN5 dark and bright AE at fixed frame length");
     struct NezhaCameraPreview processor;
     nezha_camera_preview_init(&processor);
     uint8_t raw[52], bgra[40], y[12], uv[6];

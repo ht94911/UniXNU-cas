@@ -1383,8 +1383,7 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
         if (!measured && !nezha_camera_preview_measure(&s->preview,frame,raw,bytes,&statistics)) return;
         struct hakios_camera_frame actual={0};
         const bool complete=frame_controls(metadata,completed_time,&actual);
-        if (s->backend.exposure && complete && !s->zoom.pending &&
-            (!s->zoom.token || s->zoom.current==NzMain || s->zoom.current==NzLong)) {
+        if (s->backend.exposure && complete && !s->zoom.pending) {
             struct hakios_camera_command command;
             const struct isp previous=s->preview.processing;
             if (nezha_camera_preview_auto_exposure(&s->preview,&actual,&statistics,&command) &&

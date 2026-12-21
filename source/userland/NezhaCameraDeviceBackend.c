@@ -443,7 +443,7 @@ int nezha_camera_device_backend_bind(void)
     reader.queue=dispatch_queue_create("org.unixnu.nezha.camera.reader",DISPATCH_QUEUE_SERIAL);
     if (!reader.queue) { free(reader.frame);reader.frame=NULL;return Unavailable; }
     front_backend=(struct NezhaCameraFigBackend){.context=&front,.front=true,.begin=begin,
-        .end=end,.bind_stream=bind_stream,.route=route};
+        .end=end,.bind_stream=bind_stream,.exposure=exposure,.route=route};
     const struct NezhaCameraFigBackend backend={.context=&back,
         .front_port=access(front.path,F_OK)==0?&front_backend:NULL,.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus,.route=route};
     const int status=nezha_camera_factory_bind(&backend,ready);
