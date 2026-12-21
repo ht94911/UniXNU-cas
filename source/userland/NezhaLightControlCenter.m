@@ -7,10 +7,24 @@
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include "NezhaLightClient.h"
 
 static IMP originalLevel,originalSet,originalOn,originalOff;
+static BOOL supportsLight(id self, SEL cmd)
+{
+    (void)self; (void)cmd;
+    return nz_light_command(NzQueryLight,0,0,NULL) ? YES : NO;
+}
+static void advertise(Class cls, const char *name)
+{
+    if (!cls) return;
+    Method method=class_getClassMethod(cls,sel_registerName(name));
+    const char *encoding=method?method_getTypeEncoding(method):NULL;
+    if (encoding && !strcmp(encoding,"B16@0:8"))
+        method_setImplementation(method,(IMP)supportsLight);
+}
 typedef unsigned long long Level;
 static Level readLevel(id self,SEL cmd)
 {
@@ -44,6 +58,8 @@ static void install(unsigned attempts)
 {
     Class c=objc_lookUpClass("SBUIFlashlightController");
     if (!c || !nz_light_command(NzQueryLight,0,0,NULL)) {
+        if (attempts==30 || !attempts)
+            NSLog(@"nezha-light: controller=%d query unavailable errno=%d",c!=Nil,errno);
         if (attempts) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),
             dispatch_get_main_queue(),^{ install(attempts-1); });
         return;
@@ -52,13 +68,21 @@ static void install(unsigned attempts)
     Method set=method(c,sel_registerName("setLevel:"),"v24@0:8Q16");
     Method on=method(c,sel_registerName("turnFlashlightOnForReason:"),"v24@0:8@16");
     Method off=method(c,sel_registerName("turnFlashlightOffForReason:"),"v24@0:8@16");
-    if (!get || !set || !on || !off) return;
+    if (!get || !set || !on || !off) {
+        NSLog(@"nezha-light: controller methods %d/%d/%d/%d",!!get,!!set,!!on,!!off);
+        return;
+    }
     originalLevel=method_getImplementation(get); originalSet=method_getImplementation(set);
     originalOn=method_getImplementation(on); originalOff=method_getImplementation(off);
     method_setImplementation(get,(IMP)readLevel);
     method_setImplementation(set,(IMP)setLevel);
     method_setImplementation(on,(IMP)onReason);
     method_setImplementation(off,(IMP)offReason);
+    /* Capability follows the actual PMIC service, even on a persistent
+     * Data volume which predates /product/camera/flash. No layout edits. */
+    advertise(c,"deviceSupportsFlashlight");
+    advertise(objc_lookUpClass("AVFlashlight"),"hasFlashlight");
+    NSLog(@"nezha-light: controller and lamp ready");
 }
 __attribute__((constructor)) static void start(void)
 {

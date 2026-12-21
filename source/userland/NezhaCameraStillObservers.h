@@ -2,6 +2,24 @@
 #ifndef NEZHA_CAMERA_STILL_OBSERVERS_H
 #define NEZHA_CAMERA_STILL_OBSERVERS_H
 
+#ifdef NEZHA_CAMERA_LIGHT
+#include "NezhaCameraStreamLight.h"
+/* Only honor an explicit native still-flash request. Never infer a
+ * request from low light, digital flash or a torch from another owner. */
+static int nz_still_flash_mode(id settings)
+{
+    if (!settings) return -1;
+    Class c=objc_lookUpClass("FigCaptureStillImageSettings");
+    SEL sel=sel_registerName("flashMode");
+    if (!c || object_getClass(settings)!=c) return -1;
+    Method m=class_getInstanceMethod(c,sel);
+    const char *enc=m?method_getTypeEncoding(m):NULL;
+    if (!enc) return -1;
+    if (!strcmp(enc,"i16@0:8")) return ((int (*)(id,SEL))objc_msgSend)(settings,sel);
+    if (!strcmp(enc,"q16@0:8")) return (int)((long (*)(id,SEL))objc_msgSend)(settings,sel);
+    return -1;
+}
+#endif
 /* Existing request/prepare/completion boundaries, exact24A446 own methods.
  * No block or settings are replaced and every original is called once. */
 static int32_t still_capture(id self,SEL selector,id settings,id capture,id asset)
@@ -10,7 +28,17 @@ static int32_t still_capture(id self,SEL selector,id settings,id capture,id asse
     const bool report=__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16;
     if (report) fprintf(stderr,"nezha-camera: original still device-request entered ticks=%llu settings=%u capture=%u asset=%u\n",
         (unsigned long long)mach_absolute_time(),(unsigned)(settings!=NULL),(unsigned)(capture!=NULL),(unsigned)(asset!=NULL));
+#ifdef NEZHA_CAMERA_LIGHT
+    int flash=nz_still_flash_mode(settings);
+    if (flash<0) flash=nz_still_flash_mode(capture);
+    nz_photo_flash_setting(flash);
+    if (report) fprintf(stderr,"nezha-camera: still requested flash=%d settings=%s capture=%s\n",
+        flash,settings?object_getClassName(settings):"none",capture?object_getClassName(capture):"none");
+#endif
     const int32_t status=((int32_t (*)(id,SEL,id,id,id))original_still_capture)(self,selector,settings,capture,asset);
+#ifdef NEZHA_CAMERA_LIGHT
+    if (status) nz_photo_flash_setting(0);
+#endif
     if (report) fprintf(stderr,"nezha-camera: original still device-request returned ticks=%llu status=%d\n",
         (unsigned long long)mach_absolute_time(),status);
     return status;

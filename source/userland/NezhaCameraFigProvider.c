@@ -5,7 +5,7 @@
 #include "NezhaCameraZoomScale.h"
 #include <time.h>
 #ifdef NEZHA_CAMERA_LIGHT
-#include "NezhaLightClient.h"
+#include "NezhaCameraStreamLight.h"
 #endif
 #include "NezhaCameraRenderer.h"
 #include <Block.h>
@@ -611,7 +611,7 @@ static NezhaFigStatus stop_on_queue(struct Stream *s)
 {
     if (s->running) for (unsigned i=0;i<3;++i) report_output(s,i);
 #ifdef NEZHA_CAMERA_LIGHT
-    if (s->torch_level>0) (void)nz_light_command(NzViewfinderLight,0,0,NULL);
+    if (s->torch_level>0) (void)nz_capture_light_command(NzViewfinderLight,0,0,NULL);
     s->torch_level=0;
 #endif
     if (s->zoom.token) {
@@ -724,7 +724,7 @@ static NezhaFigStatus stream_copy(NezhaFigObject o,NezhaFigString key,NezhaFigAl
         else if (key_is(key,"TorchLevel")) {
 #ifdef NEZHA_CAMERA_LIGHT
             struct NzLightRequest q;
-            if (!nz_light_command(NzQueryLight,0,0,&q) || q.owner!=NzViewfinderLight)
+            if (!nz_capture_light_command(NzQueryLight,0,0,&q) || q.owner!=NzViewfinderLight)
                 s->torch_level=0;
 #endif
             value=number(s->torch_level);
@@ -784,19 +784,22 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             /* Original24A446 discards an empty options dictionary before
              * sending this command. NULL requests one ordinary photograph;
              * the device/stream still attaches its own capture settings. */
+#ifdef NEZHA_CAMERA_LIGHT
+            const bool requested=nz_photo_flash_requested();
+#endif
             if (value && CFGetTypeID(value)!=CFDictionaryGetTypeID()) result=Invalid;
             else if (!s->running || !s->output[2].running) result=Unavailable;
             else if (s->stills || s->zoom.pending) result=-12781;
 #ifdef NEZHA_CAMERA_LIGHT
             /* Explicit flash only. Auto is withheld pending AE calibration. */
-            else if (!s->backend.front && s->flash_mode==1 && s->torch_level==0 &&
-                !nz_light_command(NzShutterLight,400,100,NULL)) result=Unavailable;
+            else if (!s->backend.front && (requested || s->flash_mode==1) && s->torch_level==0 &&
+                !nz_capture_light_command(NzShutterLight,400,100,NULL)) result=Unavailable;
 #endif
             else { s->stills=1;result=0; }
 #ifdef NEZHA_CAMERA_LIGHT
             if (!s->backend.front) {
                 struct NzLightRequest state={0};
-                const bool ready=nz_light_command(NzQueryLight,0,0,&state);
+                const bool ready=nz_capture_light_command(NzQueryLight,0,0,&state);
                 fprintf(stderr,"nezha-camera: still light mode=%.2f ready=%u active=%u owner=%u status=%d\n",
                     s->flash_mode,(unsigned)ready,state.active_level,state.owner,result);
             }
@@ -935,7 +938,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             else if (key_is(key,"TorchLevel")) {
 #ifdef NEZHA_CAMERA_LIGHT
                 if (n<0 || n>1 || (s->backend.front && n>0)) { result=Unsupported; return; }
-                if ((n>0 || s->torch_level>0) && !nz_light_command(NzViewfinderLight,
+                if ((n>0 || s->torch_level>0) && !nz_capture_light_command(NzViewfinderLight,
                     n>0?100:0,0,NULL)) { result=Unavailable; return; }
 #endif
                 s->torch_level=n;
@@ -1330,6 +1333,7 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 nezha_camera_preview_init(&s->preview);
                 af_reset_session(&s->af);
             }
+            s->preview.optical_still=s->zoom.current==NzLong || s->zoom.current==NzWideAngle;
             s->preview.processing.zoom=crop.digital;
             s->preview.processing.turned=s->backend.front;
         } else if (s->backend.front || frame->width!=4096 || frame->stride!=5120 || frame->bayer!=3 ||
@@ -1376,7 +1380,7 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                 s->preview.processing.asked_frame_lines=previous.asked_frame_lines;
             }
         }
-        if (s->backend.focus && (!s->zoom.token || s->zoom.current==NzMain)) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata,measured,sharpness,level);
+        if (s->backend.focus && !s->zoom.pending && (!s->zoom.token || s->zoom.current==NzMain || s->zoom.current==NzLong)) af_step_frame(s,frame,raw,complete ? &actual : NULL,metadata,measured,sharpness,level);
         CFDictionaryRef attached=rendered_metadata(s,metadata,frame,&actual,complete,&statistics);
         if (!attached) { result=Unavailable;return; }
         for (unsigned i=0;i<3 && s->running && s->generation==generation;++i) {

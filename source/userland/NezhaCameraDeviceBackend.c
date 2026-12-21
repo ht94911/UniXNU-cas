@@ -43,6 +43,42 @@ static struct {
     bool bound;
 } reader={.fd=-1};
 
+/* Camera illumination is an operation of the active back stream. Only
+ * the capture service owns that descriptor. SpringBoard's lamp and its
+ * levels are deliberately independent of any camera session. */
+#ifdef NEZHA_CAMERA_LIGHT
+#include "NezhaCameraStreamLight.h"
+#include <mach/mach_time.h>
+static uint64_t flash_requested_at;
+void nz_photo_flash_setting(int flash)
+{
+    __atomic_store_n(&flash_requested_at,flash==1?mach_absolute_time():0,__ATOMIC_RELEASE);
+}
+bool nz_photo_flash_requested(void)
+{
+    uint64_t when=__atomic_exchange_n(&flash_requested_at,0,__ATOMIC_ACQ_REL);
+    uint64_t now=mach_absolute_time();
+    mach_timebase_info_data_t rate;
+    return when && now>=when && !mach_timebase_info(&rate) && rate.numer && rate.denom &&
+        (now-when)<(500000000ULL*rate.denom)/rate.numer;
+}
+bool nz_capture_light_command(unsigned op,unsigned level,unsigned duration,struct NzLightRequest *out)
+{
+    if (!reader.queue || op==NzSystemLight || op>NzShutterLight) return false;
+    __block int result=ENODEV;
+    dispatch_sync(reader.queue,^{
+        if (reader.port!=&back || reader.fd<0 || reader.stopped_error || !reader.timer) return;
+        struct hakios_camera_command c={5,0,op,level,duration,0};
+        result=ioctl(reader.fd,NEZHA_CAMERA_CONTROL_IOCTL,&c)?errno:0;
+    });
+    bool torch=result==EALREADY && op==NzQueryLight;
+    if (out) *out=(struct NzLightRequest){1,op,level,duration,torch?NzViewfinderLight:0,torch?100u:0u};
+    if (op) fprintf(stderr,"nezha-camera: stream light op=%u level=%u duration=%u status=%d\n",
+        op,level,duration,result);
+    return !result || torch;
+}
+#endif
+
 static bool ready(void *context)
 {
     static unsigned reported;
