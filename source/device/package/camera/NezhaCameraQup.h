@@ -15,7 +15,7 @@ struct NzQupVote {
 };
 struct NzQupLease {
     unsigned owned,engine;
-    bool ready,configured;
+    bool ready,configured,gpio;
     uint32_t original_index,original_clock,original_scl;
     struct NezhaCameraRegisterIo regs;
 };

@@ -327,6 +327,32 @@ bool nz_secondary_tele_ldo(const struct NezhaCameraRegisterIo *io,struct NezhaCa
     return registers_valid(io) && s && s->module==4 && s->reset_held &&
         start_pin(io,MainLdo,GpioOutputEnable,active,s);
 }
+bool nz_secondary_gpio_bus(const struct NezhaCameraRegisterIo *io,struct NezhaCameraMainPins *s,
+    struct NzGpioI2c *b,void (*wait_us)(void *,unsigned))
+{
+    if (!b || !wait_us || !registers_valid(io) || !s || !s->reset_held ||
+        (s->module!=1 && s->module!=3)) return false;
+    *b=(struct NzGpioI2c){.gpio=io,.wait_us=wait_us};
+    for (unsigned i=0;i<2;i++) {
+        unsigned index=i?MainScl:MainSda;
+        uint32_t off=pin_number(s,index)*GpioStride;
+        b->offset[i]=off;
+        if (io->read(io->context,off)!=s->pin_control[index] ||
+            (s->pin_control[index]&GpioOutputEnable)) return false;
+    }
+    /* Clear the output latches while both drivers are inputs. Record
+     * both in the existing pin owner before a possible partial failure. */
+    for (unsigned i=0;i<2;i++) {
+        unsigned index=i?MainScl:MainSda;
+        uint32_t off=b->offset[i];
+        if (!start_pin(io,index,3u,false,s)) return false;
+        update(io,off+4,GpioOutput,0);
+        b->released[i]=io->read(io->context,off);
+        if ((b->released[i]&GpioConfigMask)!=3 || (io->read(io->context,off+4)&GpioOutput)) return false;
+    }
+    nz_wire_pause(b);
+    return nz_wire_level(b,NzClockLine) && nz_wire_level(b,NzData);
+}
 bool nz_secondary_bus_mux(const struct NezhaCameraRegisterIo *io,struct NezhaCameraMainPins *s)
 {
     return registers_valid(io) && s && s->reset_held && secondary(s->module) &&

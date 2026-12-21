@@ -632,7 +632,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                 }
             } else if (!prepare_cci(state,*result)) break;
             state.port={{&state,secondary_gpio_read,secondary_gpio_write,wait},mclk,bus,
-                state.rpmh,request->command_database,request->database_bytes,module->base,phy_address,wait_us};
+                state.rpmh,request->command_database,request->database_bytes,module->base,phy_address,wait_us,qup && state.lease.gpio};
             if (!nz_secondary_prepare(&state.secondary,&state.port,&state.power,module->lens,
                 aux->program,aux->bytes,aux->variant)) {
                 printf("NEZHA CAMERA: secondary prepare failed module=%u bus=%u cci=%u geni=%u power=%u resource=%u mv=%u rpmh=%u at=%u done=%u\n",

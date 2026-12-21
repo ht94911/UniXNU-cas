@@ -16,6 +16,7 @@ struct NzBoardPort {
     size_t db_size;
     uint32_t i2c_base, phy_base;
     void (*wait_us)(void *,unsigned);
+    bool use_gpio;
 };
 struct NzSecondary {
     const struct NzBoardPort *port;

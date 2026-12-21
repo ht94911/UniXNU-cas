@@ -30,6 +30,7 @@ run_case lens Lens Rdi1080
 run_case secondary Secondary Lens LensBus LensPower Cci MainPins Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case lens-power LensPower Lens Rdi1080
 run_case lens-bus LensBus Cci Lens Rdi1080 ../audio27/upstream/GeniI2c.c
+run_case gpio-i2c Lens LensBus Cci Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case phy-votes Rpmh upstream/QcomRpmh.c
 run_case secondary-pins MainPins
 run_case camcc-lens Camcc

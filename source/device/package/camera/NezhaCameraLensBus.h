@@ -4,6 +4,7 @@
 #include "NezhaCameraLens.h"
 #include "NezhaCameraCci.h"
 #include "GeniI2c.h"
+#include "NezhaCameraGpioI2c.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,11 +13,13 @@ struct NzLensBus {
     struct NezhaCameraRegisterIo regs;
     void (*wait)(void *,unsigned);
     GeniI2c geni;
+    struct NzGpioI2c wire;
     struct NezhaCameraCciObservation cci;
     struct NzSensorBus ops;
     bool failed;
 };
 /* Register window and clock vote must already be exclusively owned. */
+bool nz_lens_gpio_bind(struct NzLensBus *,enum NzLens,const struct NzGpioI2c *);
 bool nz_lens_bus_bind(struct NzLensBus *,enum NzLens,uint32_t,
     const struct NezhaCameraRegisterIo *,void (*)(void *,unsigned));
 #ifdef __cplusplus

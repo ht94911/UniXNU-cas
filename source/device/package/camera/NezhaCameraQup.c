@@ -35,8 +35,15 @@ bool nz_qup_timing(const struct NzQupVote *io,struct NzQupLease *l,const struct 
 {
     if (!io || !io->read || !r || !r->read || !r->write || !l || !l->ready ||
         l->configured || l->engine>1) return false;
+    uint32_t disable=r->read(r->context,GENI_IF_DISABLE);
     if (((r->read(r->context,GENI_FW_REVISION)>>8)&255)!=GENI_PROTO_I2C ||
-        (r->read(r->context,GENI_IF_DISABLE)&1u) || (r->read(r->context,0x40)&0x1001u)) return false;
+        disable==UINT32_MAX || (r->read(r->context,0x40)&0x1001u)) return false;
+    if (disable&1u) {
+        /* Both wrap2 camera engines returned IF_DISABLE=1, STATUS=0
+         * in 175. Do not alter SE registers or touch the GPI rings. */
+        l->gpio=true;
+        return true;
+    }
     l->original_index=r->read(r->context,0x7c);
     l->original_clock=r->read(r->context,GENI_CLK_CFG);
     l->original_scl=r->read(r->context,GENI_SCL_COUNTERS);

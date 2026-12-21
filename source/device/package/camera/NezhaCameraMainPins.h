@@ -3,6 +3,7 @@
 #define NEZHA_CAMERA_MAIN_PINS_H
 
 #include "NezhaCameraRegisterIo.h"
+#include "NezhaCameraGpioI2c.h"
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -54,6 +55,8 @@ struct NezhaCameraMainPins {
 bool nz_secondary_hold(const struct NezhaCameraRegisterIo *,unsigned,struct NezhaCameraMainPins *);
 bool nz_secondary_pin(const struct NezhaCameraRegisterIo *,const struct NezhaCameraRegisterIo *,
     struct NezhaCameraMainPins *,bool clock,bool active);
+bool nz_secondary_gpio_bus(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *,
+    struct NzGpioI2c *,void (*)(void *,unsigned));
 bool nz_secondary_bus_mux(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *);
 bool nz_secondary_tele_ldo(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *,bool);
 bool nz_secondary_restore(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *);
