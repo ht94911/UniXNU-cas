@@ -168,6 +168,24 @@ int main(void)
     rsc.reg[(Tcs + 0x2c) / 4] = 0;
     assert(nezha_camera_rpmh_init(&owner, &io, db, sizeof(db)));
     assert(nezha_camera_rpmh_init_capture(&owner, db, sizeof(db)));
+    /* Either sensor can be the first user, and either can leave first. */
+    for (unsigned order=0;order<4;order++) {
+        unsigned votes=rsc.votes;
+        if (order&1) assert(nz_lens_vote(&owner,NzVio,1800));
+        assert(nezha_camera_rpmh_acquire(&owner,NezhaCameraMainVio,1800));
+        if (!(order&1)) assert(nz_lens_vote(&owner,NzVio,1800));
+        assert(!nz_lens_vote(&owner,NzVio,1700));
+        assert(!nezha_camera_rpmh_acquire(&owner,NezhaCameraMainVio,1800));
+        assert(rsc.votes==votes+2 && rsc.on[2] && rsc.mv[2]==1800);
+        if (order&2) assert(nz_lens_vote(&owner,NzVio,0));
+        else assert(nezha_camera_rpmh_release(&owner,NezhaCameraMainVio));
+        assert(rsc.on[2] && rsc.mv[2]==1800 && rsc.votes==votes+2);
+        if (order&2) assert(nezha_camera_rpmh_release(&owner,NezhaCameraMainVio));
+        else assert(nz_lens_vote(&owner,NzVio,0));
+        assert(!rsc.on[2] && rsc.mv[2]==1200 && rsc.votes==votes+4);
+        assert(!owner.shared_users[NezhaCameraMainVio]);
+    }
+    puts("PASS main and auxiliary power ownership in all four release orders");
     assert(nz_select_phy_supply(&owner,2));
     assert(nezha_camera_rpmh_acquire_phy(&owner,NezhaCameraPhy0p9));
     assert(rsc.mv[17]==880 && rsc.on[17] && !rsc.on[4]);

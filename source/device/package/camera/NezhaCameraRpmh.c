@@ -354,22 +354,50 @@ static bool release_vrm(struct NezhaCameraRpmh *owner, unsigned index)
     return true;
 }
 
+/* Called by the serialized power owner, never from an interrupt. Keep
+ * the first snapshot until the last consumer releases its vote. Failed
+ * first acquisitions are not shareable, but still need owner rollback. */
+enum { NzPinClient=1, NzLensClient=2 };
+static bool shared_vote(struct NezhaCameraRpmh *o,enum NezhaCameraMainRail rail,
+    unsigned client,unsigned mv)
+{
+    if (!o || (unsigned)rail>=FirstPhy || o->unsettled ||
+        (client!=NzPinClient && client!=NzLensClient)) return false;
+    uint8_t users=o->shared_users[rail];
+    if (mv) {
+        if (mv!=rail_profile[rail].requested_mv || o->shared_failed[rail] || (users&client))
+            return false;
+        if (!users && !acquire_vrm(o,rail,mv)) {
+            if (o->rail[rail].voltage_changed || o->rail[rail].enable_changed) {
+                o->shared_failed[rail]=client;
+                o->shared_users[rail]=client;
+            }
+            return false;
+        }
+        o->shared_users[rail]=(uint8_t)(users|client);
+        return true;
+    }
+    if (!(users&client)) return true; /* harmless unwind after early failure */
+    if (users==client) {
+        o->restoring=true;
+        const bool ok=release_vrm(o,rail);
+        o->restoring=false;
+        if (!ok) {
+            o->shared_failed[rail]=client;
+            return false;
+        }
+        o->shared_failed[rail]=0;
+    }
+    o->shared_users[rail]=(uint8_t)(users&~client);
+    return true;
+}
 bool nezha_camera_rpmh_acquire(void *context, enum NezhaCameraMainRail rail, unsigned millivolts)
 {
-    return context != NULL && (unsigned)rail < FirstPhy &&
-        millivolts == rail_profile[rail].requested_mv && acquire_vrm(context, (unsigned)rail, millivolts);
+    return millivolts && shared_vote(context,rail,NzPinClient,millivolts);
 }
-
 bool nezha_camera_rpmh_release(void *context, enum NezhaCameraMainRail rail)
 {
-    if (context == NULL || (unsigned)rail >= FirstPhy) {
-        return false;
-    }
-    struct NezhaCameraRpmh *owner = context;
-    owner->restoring = true;
-    const bool result = release_vrm(owner, (unsigned)rail);
-    owner->restoring = false;
-    return result;
+    return shared_vote(context,rail,NzPinClient,0);
 }
 
 bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
@@ -454,7 +482,7 @@ bool nz_lens_vote(struct NezhaCameraRpmh *o,enum NzSupply id,unsigned mv)
     if (id<=NzVio) {
         enum NezhaCameraMainRail rail=id==NzBob1?NezhaCameraMainBob1:
             id==NzBob2?NezhaCameraMainBob2:NezhaCameraMainVio;
-        return mv ? nezha_camera_rpmh_acquire(o,rail,mv):nezha_camera_rpmh_release(o,rail);
+        return shared_vote(o,rail,NzLensClient,mv);
     }
     unsigned index=FirstLens+(unsigned)id;
     struct NezhaCameraVrmState *r=&o->rail[index];

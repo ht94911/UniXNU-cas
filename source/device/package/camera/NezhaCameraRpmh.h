@@ -66,6 +66,9 @@ struct NezhaCameraRpmh {
     QcomRscLayout layout;
     struct NezhaCameraVrmState rail[5+NzSupplies];
     unsigned lens_mv[NzSupplies];
+    /* Main pins and the auxiliary power manager each own one bit.
+     * The auxiliary manager already counts individual lens consumers. */
+    uint8_t shared_users[3],shared_failed[3];
     struct NezhaCameraPhyRequest phy[2];
     struct NezhaCameraArcState arc[3];
     enum NezhaCameraRpmhStatus status;
