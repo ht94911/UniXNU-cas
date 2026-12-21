@@ -49,6 +49,7 @@ struct NzSensorBus {
     bool (*read_id)(void *,const struct NzModule *,uint16_t,uint16_t *);
     bool (*write)(void *,const struct NzModule *,const uint8_t *,size_t);
     void (*delay_us)(void *,uint32_t);
+    bool (*frame_counter)(void *,const struct NzModule *,uint8_t *);
 };
 struct NzSensor {
     const struct NzModule *module;

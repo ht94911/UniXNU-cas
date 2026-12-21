@@ -33,6 +33,7 @@ struct NzSecondary {
 bool nz_secondary_prepare(struct NzSecondary *, const struct NzBoardPort *,struct NzPower *,
     enum NzLens,const uint8_t *,size_t,unsigned);
 bool nz_secondary_mode(struct NzSecondary *,struct NezhaCameraMainMode *,struct NezhaCameraMainCaptureIo *);
+bool nz_secondary_stop_failed_sensor(struct NzSecondary *,struct NezhaCameraMainCapture *);
 bool nz_secondary_shutdown(struct NzSecondary *,bool dma_detached,bool bus_drained);
 #ifdef __cplusplus
 }

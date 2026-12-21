@@ -88,7 +88,8 @@ int main(void)
         struct NzSensor sensor={0};
         assert(nz_sensor_prepare(&sensor,&b.ops,lens,program,n,0));
         assert(nz_sensor_stream(&sensor,&b.ops,true) && nz_sensor_stream(&sensor,&b.ops,false));
-        assert(b.wire.transactions==(lens==1?1887u:5349u));
+        assert(b.wire.transactions==(lens==1?1894u:5350u));
+        if(lens==3) assert(t.readbit==24 && b.wire.last_reg==5 && b.wire.id==m->chip);
         printf("PASS GPIO camera %u wire ID, repeated start, NACK, stuck bus, stretching and %u transfers\n",lens,b.wire.transactions);
     }
 }

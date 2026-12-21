@@ -129,6 +129,39 @@ bool nz_sensor_prepare(struct NzSensor *s,const struct NzSensorBus *bus,enum NzL
     s->standby=true;
     return true;
 }
+static bool counter_matches(const struct NzSensorBus *bus,const struct NzModule *m,
+    bool idle,unsigned ms)
+{
+    for (unsigned i=0;;++i) {
+        uint8_t counter=0;
+        if (!bus->frame_counter(bus->ctx,m,&counter)) return false;
+        if ((counter==0xff)==idle) return true;
+        if (i>=ms) return false;
+        bus->delay_us(bus->ctx,1000);
+    }
+}
+static bool front_byte(const struct NzSensorBus *bus,uint16_t reg,uint8_t value)
+{
+    const uint8_t msg[]={(uint8_t)(reg>>8),(uint8_t)reg,value};
+    return bus->write(bus->ctx,nz_module(NzFront),msg,sizeof(msg));
+}
+static bool stop_tail(const struct NzSensorBus *bus,const struct NzModule *m)
+{
+    if (m->lens==NzUltra) {
+        bus->delay_us(bus->ctx,5000);
+        return counter_matches(bus,m,true,30);
+    }
+    if (m->lens==NzTele) return counter_matches(bus,m,true,100);
+    if (m->lens!=NzFront) return false;
+    /* OV50M resets both shadow groups after the stream gate closes. */
+    bus->delay_us(bus->ctx,1000);
+    if (!front_byte(bus,0x320d,1)) return false;
+    for (uint8_t group=0;group<2;++group) {
+        if (!front_byte(bus,0x3208,group) || !front_byte(bus,0x300a,0) ||
+            !front_byte(bus,0x3208,(uint8_t)(0x10|group))) return false;
+    }
+    return true;
+}
 bool nz_sensor_stream(struct NzSensor *s,const struct NzSensorBus *bus,bool on)
 {
     if (!s || !s->module || !bus || !bus->write || s->needs_reset ||
@@ -139,11 +172,23 @@ bool nz_sensor_stream(struct NzSensor *s,const struct NzSensorBus *bus,bool on)
      * write left the image reflected with the wrong Bayer phase.
      * Preserve the distinct one-byte HPE stop and OmniVision controls. */
     const bool samsung=s->module->lens==NzTele || s->module->lens==NzUltra;
+    if (!on && (!bus->delay_us || (samsung && !bus->frame_counter))) return false;
+    /* HPE POLL_NOT_EQUAL before stop. Do not race frame startup. */
+    if (!on && s->module->lens==NzTele && !counter_matches(bus,s->module,false,150)) {
+        /* A read failure may require CCI recovery. Do not write on a
+         * potentially faulted bus. The owner can assert sensor reset. */
+        s->needs_reset=true;
+        return false;
+    }
     const bool word=samsung && (on || s->module->lens==NzUltra);
     const uint8_t bank[]={0xfc,0xfc,0x40,0};
     const uint8_t msg[]={1,0,on?1:0,(on && s->module->lens==NzTele)?2:0};
     if ((word && !bus->write(bus->ctx,s->module,bank,sizeof(bank))) ||
         !bus->write(bus->ctx,s->module,msg,word?4:3)) {
+        s->needs_reset=true;
+        return false;
+    }
+    if (!on && !stop_tail(bus,s->module)) {
         s->needs_reset=true;
         return false;
     }

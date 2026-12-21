@@ -166,12 +166,19 @@ static bool secondary_msg(void *v,const struct NzModule *m,const uint8_t *p,size
         assert(m->lens!=NzFront && n==4 && p[1]==0xfc && p[2]==0x40 && !p[3]);
         return true;
     }
+    if (m->lens==NzFront && (p[0]==0x32 || p[0]==0x30)) return true;
     assert(p[0]==1 && p[1]==0 && p[2]<=1);
     if (n==4) assert(p[3]==(m->lens==NzTele?2:0));
     event(p[2]?'S':'X');
     return true;
 }
 
+static void stop_delay(void *ctx,unsigned us){assert(ctx && (us==1000 || us==5000));}
+static bool frame_counter(void *ctx,const struct NzModule *m,uint8_t *v){
+    assert(ctx==m);
+    *v=strchr(operations,'X')?255:0;
+    return true;
+}
 static void secondary_test(enum NzLens lens)
 {
     operation_count=0;fail_attach=false;fail_lock=false;
@@ -181,7 +188,7 @@ static void secondary_test(enum NzLens lens)
     const struct NezhaCameraDmaPlan plan={.frames={{0x1000000,0x1000000},{0x2000000,0x1000000}}};
     const ArmSmmu4KContextConfig ctx={.lower_tables=&plan.tables};
     struct NzSensor sensor={.module=m,.standby=true};
-    const struct NzSensorBus bus={.ctx=(void *)m,.write=secondary_msg};
+    const struct NzSensorBus bus={.ctx=(void *)m,.write=secondary_msg,.delay_us=stop_delay,.frame_counter=frame_counter};
     struct NezhaCameraMainCaptureIo io={.camss=&camss,.smmu=&smmu,.dma_enter=enter_dma,
         .dma_leave=leave_dma,.secondary=&sensor,.secondary_bus=&bus};
     struct NezhaCameraMainMode mode={.width=m->width,.height=m->height,.input=m->input};

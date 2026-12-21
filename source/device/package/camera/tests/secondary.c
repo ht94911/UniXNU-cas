@@ -65,7 +65,16 @@ int main(void)
         assert(nz_secondary_mode(&s,&mode,&io) && mode.input.index==m->input.index);
         assert(nz_sensor_stream(io.secondary,io.secondary_bus,true));
         assert(!nz_secondary_shutdown(&s,true,true));
+        f.data=255;
         assert(nz_sensor_stream(io.secondary,io.secondary_bus,false));
+        struct NezhaCameraMainCapture c={.stream_may_be_on=true,.secondary=io.secondary};
+        assert(!nz_secondary_stop_failed_sensor(&s,&c) && c.stream_may_be_on);
+        s.sensor.needs_reset=s.sensor.streaming=true;
+        assert(!nz_secondary_stop_failed_sensor(&s,&c) && c.stream_may_be_on);
+        c.secondary_bus=io.secondary_bus;
+        assert(nz_secondary_stop_failed_sensor(&s,&c) && !c.stream_may_be_on &&
+            !s.sensor.streaming && s.sensor.needs_reset && !s.sensor.standby);
+        assert(!nz_secondary_stop_failed_sensor(&s,&c));
         assert(!nz_secondary_shutdown(&s,false,true) && !nz_secondary_shutdown(&s,true,false));
         assert(nz_secondary_shutdown(&s,true,true));
         for (unsigned j=0;j<NzSupplies;j++)assert(!rpmh.lens_mv[j]);

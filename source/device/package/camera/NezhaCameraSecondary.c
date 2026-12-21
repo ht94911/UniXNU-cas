@@ -46,6 +46,25 @@ static bool pin(void *ctx,const struct NzModule *m,bool clock,bool active)
     return m==s->module && nz_secondary_pin(&s->port->gpio,&s->clock,&s->pins,clock,active);
 }
 
+/* After a failed stream command keep the data path owned. Only a
+ * confirmed assertion of this module's own reset permits normal halt,
+ * IRQ join, fresh CSID acknowledgement and CPAS drain to proceed. */
+bool nz_secondary_stop_failed_sensor(struct NzSecondary *s,struct NezhaCameraMainCapture *c)
+{
+    if (!s || !c || !s->bound || !s->port || !s->module || !s->power ||
+        s->sensor.module!=s->module || s->module->lens==NzWide ||
+        !(s->power->active&(1u<<s->module->lens)) || s->pins.module!=(unsigned)s->module->lens ||
+        !s->sensor.needs_reset || !c->stream_may_be_on || c->uses_tpg ||
+        c->secondary!=&s->sensor || c->secondary_bus!=&s->bus.ops ||
+        !s->pins.reset_held || !s->port->mclk.wait_ms ||
+        !nz_secondary_pin(&s->port->gpio,&s->clock,&s->pins,false,false)) return false;
+    wait_ms(s,5);
+    s->sensor.streaming=false;
+    s->sensor.standby=false;
+    c->stream_may_be_on=false;
+    c->sensor_status=NezhaCciIoError;
+    return true;
+}
 bool nz_secondary_shutdown(struct NzSecondary *s,bool detached,bool drained)
 {
     if (!s || !s->module || !detached || !drained || s->sensor.streaming) return false;

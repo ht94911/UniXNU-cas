@@ -354,7 +354,12 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
         s.capture.sensor_transfer.needs_recovery = false;
     }
     const bool paths_started = s.capture.rdi_started;
-    if (!nezha_camera_main_capture_request_stop(&s.capture_io, &s.capture)) return false;
+    if (!nezha_camera_main_capture_request_stop(&s.capture_io, &s.capture)) {
+        if (!nz_secondary_stop_failed_sensor(&s.secondary,&s.capture)) return false;
+        result.sensor_status=NezhaCciIoError;
+        printf("NEZHA CAMERA: stop sensor reset module=%u\n",(unsigned)s.secondary.module->lens);
+        if (!nezha_camera_main_capture_request_stop(&s.capture_io,&s.capture)) return false;
+    }
     result.cleanup_step = NezhaNativeStopIrq;
     if (s.irq && !nezha_camera_native_irq_stop(s.irq)) return false;
     if (s.irq) {

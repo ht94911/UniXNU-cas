@@ -83,18 +83,20 @@ static inline bool nz_wire_read(struct NzGpioI2c *b,uint8_t *out,bool last)
     *out=(uint8_t)v;
     return true;
 }
-static inline bool nz_wire_xfer(struct NzGpioI2c *b,uint8_t slave,const uint8_t *data,size_t n,uint16_t *id)
+static inline bool nz_wire_transfer(struct NzGpioI2c *b,uint8_t slave,const uint8_t *data,size_t n,uint16_t *id,
+    uint8_t *counter)
 {
-    if (!b || !b->gpio || b->error || !data || (id?n!=2:(n!=3 && n!=4)) ||
+    if (counter && (id || !data || slave!=0x3d || n!=2 || data[0]!=0 || data[1]!=5)) return false;
+    if (!b || !b->gpio || b->error || !data || ((id || counter)?n!=2:(n!=3 && n!=4)) ||
         (slave!=0x10 && slave!=0x3d)) return false;
     b->last_reg=(uint16_t)((data[0]<<8)|data[1]);
     if (!nz_wire_start(b)) return false;
     bool ok=nz_wire_send(b,(uint8_t)(slave<<1));
     for (unsigned i=0;i<n && ok;++i) ok=nz_wire_send(b,data[i]);
     uint8_t hi=0,lo=0;
-    if (ok && id)
+    if (ok && (id || counter))
         ok=nz_wire_start(b) && nz_wire_send(b,(uint8_t)((slave<<1)|1)) &&
-            nz_wire_read(b,&hi,false) && nz_wire_read(b,&lo,true);
+            nz_wire_read(b,&hi,counter!=NULL) && (counter || nz_wire_read(b,&lo,true));
     /* NACK still owns the bus. After contention or a clock timeout
      * release both pins without forcing a STOP into another transfer. */
     if (!b->error || b->error==5) {
@@ -104,7 +106,12 @@ static inline bool nz_wire_xfer(struct NzGpioI2c *b,uint8_t slave,const uint8_t 
     nz_wire(b,NzData,true);nz_wire(b,NzClockLine,true);nz_wire_pause(b);
     if (!ok || b->error || !nz_wire_level(b,NzData) || !nz_wire_level(b,NzClockLine)) return false;
     ++b->transactions;
+    if (counter) *counter=hi;
     if (id) *id=b->id=(uint16_t)((hi<<8)|lo);
     return true;
+}
+static inline bool nz_wire_xfer(struct NzGpioI2c *b,uint8_t slave,const uint8_t *data,size_t n,uint16_t *id)
+{
+    return nz_wire_transfer(b,slave,data,n,id,NULL);
 }
 #endif

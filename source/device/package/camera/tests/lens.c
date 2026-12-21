@@ -15,7 +15,10 @@ static bool send_msg(void *c,const struct NzModule *m,const uint8_t *buf,size_t 
 {
     (void)c;
     assert(n>=3 && n<=258 && buf && m->lens!=NzWide);
-    if (phase) {
+    if (phase==2 && m->lens==NzFront && step) {
+        assert(step<8 && n==3 && (buf[0]==0x32 || buf[0]==0x30));
+        ++step;
+    } else if (phase) {
         const bool word=m->lens==NzUltra || (phase==1 && m->lens==NzTele);
         if (word && !step) assert(n==4 && !memcmp(buf,"\xfc\xfc\x40\x00",4));
         else {
@@ -28,6 +31,16 @@ static bool send_msg(void *c,const struct NzModule *m,const uint8_t *buf,size_t 
     return ++writes!=fail;
 }
 static void delay(void *c,uint32_t us) { (void)c; assert(us<=5000); }
+static unsigned poll_fail,polls;
+static bool counter(void *ctx,const struct NzModule *m,uint8_t *v)
+{
+    (void)ctx;
+    assert(phase==2 && m->lens!=NzFront);
+    ++polls;
+    *v=step?255:0;
+    if (poll_fail==1) *v=(uint8_t)~*v;
+    return poll_fail!=2;
+}
 static void sensor(enum NzLens lens,unsigned variant)
 {
     static uint8_t pack[262144];
@@ -35,7 +48,7 @@ static void sensor(enum NzLens lens,unsigned variant)
     snprintf(name,sizeof(name),"lens-%u-%u.bin",lens,variant);
     FILE *f=fopen(name,"rb"); assert(f);
     size_t n=fread(pack,1,sizeof(pack),f);fclose(f);
-    struct NzSensorBus bus={0,id,send_msg,delay};
+    struct NzSensorBus bus={0,id,send_msg,delay,counter};
     struct NzSensor s={0};
     writes=0; wrong=0;
     assert(!nz_sensor_prepare(&s,&bus,lens,pack,n-1,variant));
@@ -60,8 +73,28 @@ static void sensor(enum NzLens lens,unsigned variant)
     assert(nz_sensor_stream(&s,&bus,true) && !nz_sensor_stream(&s,&bus,true));
     assert(step==(lens==NzFront?1u:2u));
     phase=2;step=0;
+    if (lens!=NzFront) {
+        for (poll_fail=1;poll_fail<=2;++poll_fail) {
+            struct NzSensor t=s;
+            unsigned saved=writes;
+            polls=step=0;
+            assert(!nz_sensor_stream(&t,&bus,false) && t.needs_reset && t.streaming);
+            assert(polls==(poll_fail==2?1u:lens==NzUltra?31u:151u));
+            writes=saved;
+        }
+        poll_fail=step=0;
+    } else {
+        for(unsigned i=1;i<=8;++i){
+            struct NzSensor t=s;
+            unsigned saved=writes;
+            fail=writes+i;step=0;
+            assert(!nz_sensor_stream(&t,&bus,false) && t.streaming && t.needs_reset);
+            writes=saved;
+        }
+        fail=step=0;
+    }
     assert(nz_sensor_stream(&s,&bus,false) && !nz_sensor_stream(&s,&bus,false));
-    assert(step==(lens==NzUltra?2u:1u));phase=0;
+    assert(step==(lens==NzFront?8u:lens==NzUltra?2u:1u));phase=0;
     printf("PASS %s %u transfers including on/off\n",name,writes);
 }
 int main(void)

@@ -6,7 +6,8 @@
 static void delay_bus(void *v,uint32_t us)
 {
     struct NzLensBus *b=v;
-    b->wait(b->regs.context,us);
+    if (us>=1000 && us%1000==0 && b->regs.wait_ms) b->regs.wait_ms(b->regs.context,us/1000);
+    else b->wait(b->regs.context,us);
 }
 static bool wait_geni(struct NzLensBus *b)
 {
@@ -42,6 +43,20 @@ fail:
     b->failed=true;
     return false;
 }
+/* Only JN5 and HPE expose the 8-bit frame counter at address 5. */
+static bool frame_counter(void *ctx,const struct NzModule *m,uint8_t *v)
+{
+    struct NzLensBus *b=ctx;
+    const uint8_t addr[]={0,5};
+    if (!b || !m || b->module!=m || b->failed || !v) return false;
+    if (m->lens==NzTele)
+        return nezha_camera_cci_read_byte(&b->regs,m->master,m->address,5,v,&b->cci)==NezhaCciOk;
+    if (m->lens!=NzUltra) return false;
+    if (b->wire.gpio) return nz_wire_transfer(&b->wire,m->address,addr,2,NULL,v);
+    if (geni_i2c_start_read_bytes(&b->geni,addr,2,1) || !wait_geni(b)) return false;
+    *v=(uint8_t)b->geni.rx;
+    return true;
+}
 static bool send_msg(void *v,const struct NzModule *m,const uint8_t *msg,size_t n)
 {
     struct NzLensBus *b=v;
@@ -73,7 +88,7 @@ bool nz_lens_gpio_bind(struct NzLensBus *b,enum NzLens lens,const struct NzGpioI
         !wire->gpio->wait_ms || wire->error || wire->offset[0]!=(lens==NzFront?0x4000u:0u) ||
         wire->offset[1]!=wire->offset[0]+0x1000u) return false;
     *b=(struct NzLensBus){.module=m,.regs=*wire->gpio,.wait=wire->wait_us,.wire=*wire};
-    b->ops=(struct NzSensorBus){b,read_id,send_msg,delay_bus};
+    b->ops=(struct NzSensorBus){b,read_id,send_msg,delay_bus,frame_counter};
     return true;
 }
 bool nz_lens_bus_bind(struct NzLensBus *b,enum NzLens lens,uint32_t phys,
@@ -87,6 +102,6 @@ bool nz_lens_bus_bind(struct NzLensBus *b,enum NzLens lens,uint32_t phys,
         const GeniIo gi={io->read,io->write,io->context};
         if (geni_i2c_prepare(&b->geni,&gi,m->address,NULL)) return false;
     } else if (io->read(io->context,0)!=NezhaCameraCciCanoeVersion) return false;
-    b->ops=(struct NzSensorBus){b,read_id,send_msg,delay_bus};
+    b->ops=(struct NzSensorBus){b,read_id,send_msg,delay_bus,frame_counter};
     return true;
 }
