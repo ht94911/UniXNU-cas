@@ -223,6 +223,49 @@ static double nz_dial_multiplier(id self,SEL cmd)
     if (nz_rear_video(self)) return 1.0/NZ_REAR_MAIN_FACTOR;
     return ((double (*)(id,SEL))nz_original_multiplier)(self,cmd);
 }
+/* CameraUI configures a toggle when discovery exposes one logical back
+ * device. Supply the stock control with the four calibrated endpoints at
+ * configuration time, not just when reading an existing dial's factors. */
+static IMP nz_original_configure,nz_original_supported;
+static BOOL nz_dial_supported(id self,SEL cmd)
+{
+    if (nz_dial_rear()) return YES;
+    return ((BOOL (*)(id,SEL))nz_original_supported)(self,cmd);
+}
+static bool nz_ui_method(Class c,SEL sel,const char *encoding,uintptr_t address)
+{
+    Method m=c?class_getInstanceMethod(c,sel):NULL;
+    if (!m || !method_getTypeEncoding(m) || strcmp(method_getTypeEncoding(m),encoding)) return false;
+    return (uintptr_t)ptrauth_strip(method_getImplementation(m),ptrauth_key_function_pointer)==address+camera_ui_slide;
+}
+static void nz_configure_dial(id self,SEL cmd,id config,BOOL animated)
+{
+    ((void (*)(id,SEL,id,BOOL))nz_original_configure)(self,cmd,config,animated);
+    if (!nz_dial_rear() || !config || ![NSThread isMainThread]) return;
+    Class view=objc_getClass("CAMViewfinderViewController");
+    SEL allowed=sel_registerName("_isZoomAllowedForGraphConfiguration:");
+    SEL wants=sel_registerName("_wantsZoomControlForGraphConfiguration:");
+    SEL getter=sel_registerName("_zoomControl");
+    if (!nz_ui_method(view,allowed,"B24@0:8@16",0x1bead6fe8ULL) ||
+        !nz_ui_method(view,wants,"B24@0:8@16",0x1beb6b07cULL) ||
+        !nz_ui_method(view,getter,"@16@0:8",0x1beb9b5b0ULL) ||
+        !((BOOL (*)(id,SEL,id))objc_msgSend)(self,allowed,config) ||
+        !((BOOL (*)(id,SEL,id))objc_msgSend)(self,wants,config)) return;
+    id control=((id (*)(id,SEL))objc_msgSend)(self,getter);
+    Class type=objc_getClass("CAMZoomControl");
+    SEL zoom=sel_registerName("zoomFactor");
+    SEL triple=sel_registerName("configureForTripleDeviceWithZoomFactor:minimumZoomFactor:displayMinimumZoomFactor:maximumZoomFactor:displayMaximumZoomFactor:switchOverZoomFactor1:displaySwitchOverZoomFactor1:switchOverZoomFactor2:displaySwitchOverZoomFactor2:");
+    if (!control || object_getClass(control)!=type ||
+        !nz_ui_method(type,zoom,"d16@0:8",0x1beb48788ULL) ||
+        !nz_ui_method(type,triple,"v88@0:8d16d24d32d40d48d56d64d72d80",0x1beb42a78ULL)) return;
+    double factor=((double (*)(id,SEL))objc_msgSend)(control,zoom);
+    if (!isfinite(factor) || factor<1.0 || factor>16.0) return;
+    ((void (*)(id,SEL,double,double,double,double,double,double,double,double,double))objc_msgSend)
+        (control,triple,fmax(1.2,factor),1.2,0.6,16.,8.,2.,1.,6.4,3.2);
+    static unsigned configured;
+    if (__atomic_fetch_add(&configured,1u,__ATOMIC_RELAXED)<4)
+        fprintf(observations,"nezha-camera-discovery: V64 native rear configuration factor=%.3f\n",factor);
+}
 static void nz_install_dial(void)
 {
     if (nz_dial_installed || !original_camera_client || !camera_ui_observers_installed || !av_present) return;
@@ -230,6 +273,8 @@ static void nz_install_dial(void)
     if (sysctlbyname("hw.target",target,&length,NULL,0) ||
         (strcmp(target,"V64") && strcmp(target,"V64AP"))) return;
     struct { const char *type,*name,*encoding; uintptr_t address; IMP replacement,*saved; } rows[]={
+        {"CAMCaptureCapabilities","zoomControlSupported","B16@0:8",0x1bec400a0ULL+camera_ui_slide,(IMP)nz_dial_supported,&nz_original_supported},
+        {"CAMViewfinderViewController","_configureZoomControlForGraphConfiguration:animated:","v28@0:8@16B24",0x1beb8a7c0ULL+camera_ui_slide,(IMP)nz_configure_dial,&nz_original_configure},
         {"CAMZoomControl","_zoomFactors","@16@0:8",0x1bea81f00ULL+camera_ui_slide,(IMP)nz_dial_points,&nz_original_steps},
         {"CAMZoomControl","_displayZoomFactors","@16@0:8",0x1beac3fd8ULL+camera_ui_slide,(IMP)nz_dial_labels,&nz_original_labels},
         {"CAMViewfinderViewController","_zoomFactorForSelectButtonDisplayZoomFactor:device:","d32@0:8d16q24",0x1beb8bae4ULL+camera_ui_slide,(IMP)nz_dial_button,&nz_original_button},
