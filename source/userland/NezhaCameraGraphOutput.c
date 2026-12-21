@@ -88,6 +88,10 @@ CVReturn nezha_camera_graph_output_deliver(struct NezhaCameraGraphOutput *output
         preview->processing.zoom>=1.0f && preview->processing.zoom<=8.0f;
     CVBufferSetAttachment(pixel, CFSTR("NezhaCameraCompletedRaw1x"),
         own_full ? kCFBooleanTrue:kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
+    /* A reused graph buffer must never carry an old front marker. */
+    CVBufferSetAttachment(pixel,CFSTR("NezhaFrontPreview"),
+        own_full && output->preview && preview->processing.turned ? kCFBooleanTrue:kCFBooleanFalse,
+        kCVAttachmentMode_ShouldPropagate);
     CFMutableDictionaryRef attached = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
     if (!attached) {
         CFRelease(pixel);

@@ -210,7 +210,50 @@ static void check_pending_stitcher(void)
  nezha_camera_renderer_report_flow(77,1234,9);
  assert(__atomic_load_n(&preview_flow[FlowStitcher].returned,__ATOMIC_ACQUIRE)==0);
 }
+static void test_front_preview(void)
+{
+ for (unsigned i=0;i<2;i++){
+    uint32_t fmt=i?kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    CVPixelBufferRef src=NULL,dst=NULL;
+    assert(!CVPixelBufferCreate(NULL,16,12,fmt,NULL,&src));
+    assert(!CVPixelBufferCreate(NULL,12,24,fmt,NULL,&dst));
+    RendererRect from={{0,0},{16,12}},to={{0,4},{12,16}};
+    CVBufferSetAttachment(src,CFSTR("NezhaCameraCompletedRaw1x"),kCFBooleanTrue,kCVAttachmentMode_ShouldPropagate);
+    assert(!CVPixelBufferLockBaseAddress(src,0) && !CVPixelBufferLockBaseAddress(dst,0));
+    for(unsigned k=0;k<2;k++) {
+        struct NzFrontPlane s,d;
+        assert(nzPlane(src,k,&s) && nzPlane(dst,k,&d));
+        for(size_t y=0;y<s.h;y++) for(size_t x=0;x<16;x++)
+            s.data[y*s.pitch+x]=(uint8_t)(1+16*y+x);
+        for(size_t y=0;y<d.h;y++) memset(d.data+y*d.pitch,0,12);
+    }
+    assert(!CVPixelBufferUnlockBaseAddress(dst,0) && !CVPixelBufferUnlockBaseAddress(src,0));
+    assert(!nzRepairFront(src,from,dst,to));
+    CVBufferSetAttachment(src,CFSTR("NezhaFrontPreview"),kCFBooleanTrue,kCVAttachmentMode_ShouldPropagate);
+    RendererRect bad=to;bad.origin.y=4.5;
+    assert(!nzRepairFront(src,from,dst,bad));
+    bad=to;bad.size.height=22;
+    assert(!nzRepairFront(src,from,dst,bad));
+    assert(nzRepairFront(src,from,dst,to));
+    assert(!nzRepairFront(src,from,dst,to));
+    assert(!CVPixelBufferLockBaseAddress(dst,kCVPixelBufferLock_ReadOnly));
+    for(unsigned k=0;k<2;k++){
+        struct NzFrontPlane d;
+        assert(nzPlane(dst,k,&d));
+        for(unsigned y=0;y<d.h;y++) for(unsigned x=0;x<12;x++) {
+            unsigned start=4u>>k;
+            unsigned expected=y<start || y>=start+(16u>>k)?0:1+(x>>k)*16+((y-start)<<k)+(k?(x&1):0);
+            assert(d.data[y*d.pitch+x]==expected);
+        }
+    }
+    assert(!CVPixelBufferUnlockBaseAddress(dst,kCVPixelBufferLock_ReadOnly));
+    CFRelease(src);CFRelease(dst);
+ }
+ puts("PASS front portrait NV12 repair, paired UV, borders, rear and intact isolation");
+}
+
 int main(void) {@autoreleasepool {
+ test_front_preview();
  original_supports=method_getImplementation(class_getClassMethod([TestRenderer class],@selector(supportsAcceleratedBorderFill)));
  original_initializer=method_getImplementation(class_getInstanceMethod([TestRenderer class],@selector(initWithIntermediateBufferPool:fractionalSourceRectEnabled:compressedFormatEnabled:)));
  assert(!scaler_available(Nil));
