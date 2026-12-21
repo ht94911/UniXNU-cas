@@ -1,7 +1,7 @@
 name: nezha iPhone27 Camera168 dual discovery and physical selection
 on:
   push:
-    branches: [codex/ios27-camera175-ports-001-20261221]
+    branches: [codex/ios27-camera176-ports-001-20261221]
 permissions:
   contents: read
 concurrency:
