@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <string.h>
 #include "NezhaLightClient.h"
+#include "NezhaLightModule.h"
 
 static IMP originalLevel,originalSet,originalOn,originalOff;
 static BOOL supportsLight(id self, SEL cmd)
@@ -56,10 +57,41 @@ static void offReason(id self,SEL cmd,id reason)
     (void)nz_light_command(NzSystemLight,0,0,NULL);
     ((void (*)(id,SEL,id))originalOff)(self,cmd,reason);
 }
+static IMP originalOffWithCooldown,originalRequirements,moduleIdentifier;
+static void offWithCooldown(id self,SEL cmd,id reason,BOOL cooldown)
+{
+    (void)nz_light_command(NzSystemLight,0,0,NULL);
+    ((void (*)(id,SEL,id,BOOL))originalOffWithCooldown)(self,cmd,reason,cooldown);
+}
+static BOOL devicePresent(void)
+{
+    return nz_light_command(NzQueryLight,0,0,NULL) ? YES : NO;
+}
+static id requirements(id self,SEL cmd)
+{
+    NSSet *declared=((id (*)(id,SEL))originalRequirements)(self,cmd);
+    id identifier=((id (*)(id,SEL))moduleIdentifier)(self,sel_registerName("moduleIdentifier"));
+    return nzLightRemainingRequirements(identifier,declared,devicePresent);
+}
 static Method method(Class c, SEL sel, const char *encoding)
 {
     Method m=class_getInstanceMethod(c,sel);
     return m && method_getTypeEncoding(m) && !strcmp(method_getTypeEncoding(m),encoding)?m:NULL;
+}
+static void installMetadata(unsigned attempts)
+{
+    Class c=objc_lookUpClass("CCSModuleMetadata");
+    if (!c) {
+        if (attempts) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),
+            dispatch_get_main_queue(),^{ installMetadata(attempts-1); });
+        return;
+    }
+    Method getter=method(c,sel_registerName("requiredDeviceCapabilities"),"@16@0:8");
+    Method name=method(c,sel_registerName("moduleIdentifier"),"@16@0:8");
+    if (!getter || !name || originalRequirements) return;
+    moduleIdentifier=method_getImplementation(name);
+    originalRequirements=method_getImplementation(getter);
+    method_setImplementation(getter,(IMP)requirements);
 }
 static void install(unsigned attempts)
 {
@@ -87,6 +119,12 @@ static void install(unsigned attempts)
     method_setImplementation(set,(IMP)setLevel);
     method_setImplementation(on,(IMP)onReason);
     method_setImplementation(off,(IMP)offReason);
+    Method cool=method(c,sel_registerName("turnFlashlightOffForReason:withCoolDown:"),"v28@0:8@16B24");
+    if (cool) {
+        originalOffWithCooldown=method_getImplementation(cool);
+        method_setImplementation(cool,(IMP)offWithCooldown);
+    }
+    installMetadata(30);
     /* Capability follows the actual PMIC service, even on a persistent
      * Data volume which predates /product/camera/flash. No layout edits. */
     Method status=method(c,sel_registerName("isAvailable"),"B16@0:8");

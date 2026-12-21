@@ -61,6 +61,9 @@ try:
  zoom_host=a.out/'camera-zoom-test'
  run('zoom-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-O2','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',user,user/'NezhaCameraZoom.c',root/'source/tests/camera-zoom.c','-o',zoom_host])
  assert b'PASS optical' in run('zoom-host-run',[zoom_host])
+ light_test=a.out/'light-module-test'
+ run('light-module-build',['xcrun','clang','-std=gnu11','-fobjc-arc','-Wall','-Wextra','-Werror',user/'NezhaLightModuleTest.m','-framework','Foundation','-o',light_test])
+ assert b'PASS flashlight module' in run('light-module-run',[light_test])
  light=out/'libNezhaLight27.dylib'
  run('light-build', [*flags,'-fobjc-arc','-dynamiclib','-install_name','@rpath/libNezhaLight27.dylib',user/'NezhaLightControlCenter.m','-framework','Foundation','-lobjc','-o',light])
  run('light-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.light27',light])
