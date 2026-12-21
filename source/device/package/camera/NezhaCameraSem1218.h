@@ -34,7 +34,7 @@ static inline bool nz_sem_move(const struct NezhaCameraRegisterIo *io,struct NzS
     if (!nz_sem_byte(io,0x256,0,o) ||
         nezha_camera_cci_write_word(io,0,NzSemSlave,0x254,wire,o)!=NezhaCciOk ||
         !nz_sem_byte(io,0x256,1,o)) return false;
-    io->wait_ms(io->context,2);
+    io->wait_ms(io->context,5);
     if (nezha_camera_cci_read(io,0,NzSemSlave,0x254,data,2,o)!=NezhaCciOk ||
         ((unsigned)data[0]|((unsigned)data[1]<<8))!=dac) return false;
     a->position=(uint16_t)pos;
@@ -50,8 +50,17 @@ static inline bool nz_sem_start(const struct NezhaCameraRegisterIo *io,struct Nz
     if (nezha_camera_cci_read_byte(io,0,NzSemSlave,0x208,&status,o)!=NezhaCciOk ||
         status==0xff) return false;
     a->inf=aux->infinity; a->macro=aux->macro;
-    if (!nz_sem_byte(io,0x202,10,o)) return false;
+    /* 176 only ran the actuator initialization; a matching target
+     * register does not mean the motor is out of standby. Replay the
+     * paired 36686 active sequence and require the mode bit to stick. */
+    if (!nz_sem_byte(io,0x200,1,o)) return false;
     a->awake=true;
+    io->wait_ms(io->context,1);
+    if (!nz_sem_byte(io,0x202,10,o)) return false;
+    io->wait_ms(io->context,1);
+    uint8_t mode=0;
+    if (nezha_camera_cci_read_byte(io,0,NzSemSlave,0x200,&mode,o)!=NezhaCciOk ||
+        mode!=1) return false;
     io->wait_ms(io->context,1);
     if (!nz_sem_move(io,a,0,o)) return false;
     a->ready=true;

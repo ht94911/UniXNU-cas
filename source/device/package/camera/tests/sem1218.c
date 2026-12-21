@@ -3,7 +3,7 @@
 #include <stdio.h>
 static unsigned n,fail,word,latch;
 static int wrong;
-static void wait_ms(void *ctx,unsigned ms){(void)ctx;assert(ms<=2);}
+static void wait_ms(void *ctx,unsigned ms){(void)ctx;assert(ms<=5);}
 static enum NezhaCameraCciStatus check(unsigned m,uint8_t a)
 {
     assert(!m && a==0x59);
@@ -13,13 +13,13 @@ static enum NezhaCameraCciStatus check(unsigned m,uint8_t a)
 #define TAIL struct NezhaCameraCciObservation *o
 enum NezhaCameraCciStatus nezha_camera_cci_read_byte(HEAD,uint8_t *v,TAIL)
 {
-    assert(io && reg==0x208 && o); *v=1; return check(m,a);
+    assert(io && (reg==0x208 || reg==0x200) && o); *v=1; return check(m,a);
 }
 enum NezhaCameraCciStatus nezha_camera_cci_write_byte(HEAD,uint8_t v,TAIL)
 {
     assert(io && o);
     if(reg==0x256) {assert(v<=1);latch=v;}
-    else assert((reg==0x202 && v==10) || (reg==0x200 && !v));
+    else assert((reg==0x202 && v==10) || (reg==0x200 && v<=1));
     return check(m,a);
 }
 enum NezhaCameraCciStatus nezha_camera_cci_write_word(HEAD,uint16_t v,TAIL)
@@ -37,7 +37,7 @@ int main(void)
     const struct NezhaCameraRegisterIo io={.wait_ms=wait_ms};
     struct NzAuxProfile p={.lens=NzTele,.variant=2,.infinity=12000,.macro=16100};
     struct NezhaCameraCciObservation o={0};
-    for (fail=1;fail<=6;fail++){
+    for (fail=1;fail<=8;fail++){
         struct NzSemAf a={0};n=0;
         assert(!nz_sem_start(&io,&a,&p,&o) && !a.ready && n==fail);
     }
