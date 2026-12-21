@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile, host-test (ASan/UBSan), verify zero UIKit/QuartzCore link deps, and ad-hoc 4K-sign libNezhaIsland27.dylib."""
+"""Compile, host-test (ASan/UBSan), verify zero UIKit/QuartzCore link deps, and ad-hoc 4K-sign libNezhaIsland27.dylib (v2)."""
 import argparse, hashlib, importlib.util, json, subprocess
 from pathlib import Path
 
@@ -43,7 +43,7 @@ try:
         '-framework', 'Foundation', '-o', host_bin
     ])
     host_out = run('host-run', [host_bin])
-    assert b'PASS: all 24 libNezhaIsland27 host ASan/UBSan cases passed' in host_out
+    assert b'PASS: all 34 libNezhaIsland27 v2 host ASan/UBSan cases passed' in host_out, host_out.decode(errors='replace')
 
     sdk = run('sdk', ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path']).decode().strip()
     library = a.out / 'libNezhaIsland27.dylib'

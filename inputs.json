@@ -2,9 +2,9 @@
   "schema": 1,
   "target": "libNezhaIsland27.dylib",
   "files": {
-    "source/NezhaIsland27.m": "a922abada925a6b8453451f31edc118913a5e23b6ab33459aa63685a856be7cc",
-    "source/island-host-tests.m": "b7dc3ea1555d021ed4399a10703ab0c1a7f426f070565f820b3d001d2a57f246",
-    "ci/build-island.py": "ff5c7c81a01d9cfe842ec4ec948b96dac39d2618d9542e7841ea64b8a9ff3a33",
+    "source/NezhaIsland27.m": "366138481a639524f771958faff46eebbc706e3bacb0e0a37265c5215739cebf",
+    "source/island-host-tests.m": "5a4869ff3b8161e5958227a16082cc138b29cd960463ef0877618058a1ef081e",
+    "ci/build-island.py": "9b0d929c1fcb0b4919bdf703e63a00c9264e2023e588f5a36326312e15cf0fa6",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
     "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7",
     ".github/workflows/nezha-ios27-island.yml": "ce2308f5063d3a3619a3537357ecb8bfa3d5860ff2c3e973e29a6e1d741716fc"

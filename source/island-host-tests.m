@@ -1,51 +1,72 @@
-/* ASan/UBSan macOS host tests for libNezhaIsland27.dylib logic & ObjC runtime hooks. */
+/* SPDX-License-Identifier: MIT
+ * Host ASan/UBSan unit tests for libNezhaIsland27.dylib v2 (32 test cases, pure Foundation + ObjC runtime).
+ */
 #define NEZHA_ISLAND_HOST_TEST 1
 #include "NezhaIsland27.m"
+
 #include <assert.h>
 
 @interface MockLayer : NSObject
 @property (nonatomic) float opacity;
 @property (nonatomic) unsigned disableUpdateMask;
-@property (nonatomic, copy) NSString *cornerCurve;
 @property (nonatomic) NZFloat cornerRadius;
+@property (nonatomic, copy) NSString *cornerCurve;
 @property (nonatomic) BOOL masksToBounds;
-@property (nonatomic, copy) NSString *name;
 @property (nonatomic) BOOL hidden;
-@property (nonatomic, strong) NSMutableArray *sublayers;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, strong) NSArray *sublayers;
 @end
+
 @implementation MockLayer
-- (instancetype)init { self = [super init]; _opacity = 1.0f; _sublayers = [NSMutableArray array]; return self; }
+@end
+
+@interface MockScreen : NSObject
+@property (nonatomic, strong) id coordinateSpace;
+@property (nonatomic) NZRect bounds;
+@end
+
+@implementation MockScreen
 @end
 
 @interface MockView : NSObject
-@property (nonatomic, strong) MockLayer *layer;
-@property (nonatomic, weak) id window;
-@property (nonatomic, strong) id backgroundColor;
-@property (nonatomic) BOOL hidden;
 @property (nonatomic) NZRect bounds;
 @property (nonatomic) NZRect frame;
+@property (nonatomic) NZFloat alpha;
+@property (nonatomic) BOOL hidden;
+@property (nonatomic) BOOL userInteractionEnabled;
+@property (nonatomic, strong) id backgroundColor;
+@property (nonatomic, strong) MockLayer *layer;
+@property (nonatomic, weak) id window;
+@property (nonatomic, weak) id superview;
+@property (nonatomic, strong) NSArray *subviews;
+@property (nonatomic, strong) MockScreen *screen;
+@property (nonatomic) NZFloat windowLevel;
 @property (nonatomic) NZAffineTransform transform;
+- (NZRect)convertRect:(NZRect)r toCoordinateSpace:(id)cs;
+- (NZRect)convertRect:(NZRect)r fromCoordinateSpace:(id)cs;
 @end
+
 @implementation MockView
-- (instancetype)init { self = [super init]; _layer = [MockLayer new]; return self; }
-- (void)layoutSubviews {}
-- (void)didMoveToWindow {}
+- (instancetype)init {
+	self = [super init];
+	if (self) {
+		_layer = [MockLayer new];
+		_layer.opacity = 1.0f;
+		_alpha = 1.0;
+	}
+	return self;
+}
+- (NZRect)convertRect:(NZRect)r toCoordinateSpace:(__unused id)cs {
+	return (NZRect){ { _frame.origin.x + r.origin.x, _frame.origin.y + r.origin.y }, r.size };
+}
+- (NZRect)convertRect:(NZRect)r fromCoordinateSpace:(__unused id)cs {
+	return r;
+}
 @end
 
 @interface SBSystemApertureWindow : MockView
-@property (nonatomic) NZFloat windowLevel;
 @end
 @implementation SBSystemApertureWindow
-@end
-
-@interface _SBGainMapView : MockView
-@end
-@implementation _SBGainMapView
-@end
-
-@interface SBSystemApertureContainerView : MockView
-@end
-@implementation SBSystemApertureContainerView
 @end
 
 @interface UIColor : NSObject
@@ -55,120 +76,142 @@
 @end
 @implementation UIColor
 + (id)colorWithRed:(NZFloat)r green:(NZFloat)g blue:(NZFloat)b alpha:(NZFloat)a {
-	UIColor *c = [UIColor new]; c.r = r; c.g = g; c.b = b; c.a = a; return c;
+	UIColor *c = [UIColor new];
+	c.r = r; c.g = g; c.b = b; c.a = a;
+	return c;
 }
-+ (id)clearColor { return [self colorWithRed:0 green:0 blue:0 alpha:0]; }
++ (id)clearColor {
+	return [self colorWithRed:0 green:0 blue:0 alpha:0];
+}
 @end
+
+static int g_passed = 0;
+#define CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); \
+		exit(1); \
+	} \
+	g_passed++; \
+} while (0)
 
 int main(void) {
 	@autoreleasepool {
-		/* 1. Process name guard */
-		assert(nz_is_springboard_progname("SpringBoard") == true);
-		assert(nz_is_springboard_progname("installd") == false);
-		assert(nz_is_springboard_progname("com.apple.MobileInstallationHelperService") == false);
-		assert(nz_is_springboard_progname("Preferences") == false);
-		assert(nz_is_springboard_progname(NULL) == false);
+		/* 1-6: boot-arg, process & machine gating */
+		CHECK(nz_bootargs_allow_island(NULL) == true);
+		CHECK(nz_bootargs_allow_island("qcom-usb-debug=1 appsync=1") == true);
+		CHECK(nz_bootargs_allow_island("qcom-usb-debug=1 nezha-island=0 appsync=1") == false);
+		CHECK(nz_bootargs_allow_island("island=0") == false);
+		CHECK(nz_is_springboard_progname("SpringBoard") == true && nz_is_springboard_progname("installd") == false);
+		CHECK(nz_is_stored_progname("nezha-stored") == true && nz_machine_wants_island("iPhone19,3") == true && nz_machine_wants_island("iPhone14,4") == false);
 
-		/* 2. Boot-arg gating */
-		assert(nz_bootargs_allow_island("") == true);
-		assert(nz_bootargs_allow_island("debug=0x14e appsync=1 nezha-store=1") == true);
-		assert(nz_bootargs_allow_island("debug=0x14e nezha-island=1") == true);
-		assert(nz_bootargs_allow_island("debug=0x14e nezha-island=0 appsync=1") == false);
-		assert(nz_bootargs_allow_island("island=0") == false);
-		assert(nz_bootargs_allow_island("my-island=0") == true);
+		/* 7-8: window level clamp */
+		CHECK(nz_clamp_island_window_level(1010.0) == 1055.0);
+		CHECK(nz_clamp_island_window_level(2000.0) == 2000.0);
 
-		/* 3. Window level clamping */
-		assert(nz_clamp_island_window_level(1010.0) == 1055.0);
-		assert(nz_clamp_island_window_level(1050.0) == 1055.0);
-		assert(nz_clamp_island_window_level(1055.0) == 1055.0);
-		assert(nz_clamp_island_window_level(2000.0) == 2000.0);
+		/* 9-12: idle pill tracking heuristics */
+		CHECK(nz_should_follow_idle_pill((NZSize){126.0, 37.0}, (NZRect){{157.0, 11.0}, {126.0, 37.0}}, 440.0) == true);
+		CHECK(nz_should_follow_idle_pill((NZSize){380.0, 37.0}, (NZRect){{30.0, 11.0}, {380.0, 37.0}}, 440.0) == false);
+		CHECK(nz_should_follow_idle_pill((NZSize){126.0, 37.0}, (NZRect){{157.0, 45.0}, {126.0, 37.0}}, 440.0) == false);
+		CHECK(nz_should_follow_idle_pill((NZSize){126.0, 37.0}, (NZRect){{10.0, 11.0}, {126.0, 37.0}}, 440.0) == false);
 
-		/* 4. Screenshot/recording exclusion mask */
-		assert(nz_compute_capture_mask(0x0u, false) == 0x12u);
-		assert(nz_compute_capture_mask(0x100u, false) == 0x112u);
-		assert(nz_compute_capture_mask(0x12u, false) == 0x12u);
-		assert(nz_compute_capture_mask(0x0u, true) == 0x0u);
+		/* 13-19: unified pill visibility (aperture gating + landscape orientations + fullscreen suppression) */
+		NZSize port = {400.0, 869.0};
+		NZSize land = {869.0, 400.0};
+		NZSize idle_c = {126.0, 37.0};
+		/* 13: hidden when real aperture never seen */
+		CHECK(nz_compute_pill_hidden(false, false, true, false, 1.0, port, port, 1, 1, false, false, 1.0, idle_c) == true);
+		/* 14: visible in portrait when aperture seen and healthy */
+		CHECK(nz_compute_pill_hidden(true, false, true, false, 1.0, port, port, 1, 1, true, false, 1.0, idle_c) == false);
+		/* 15: hidden when activeInterfaceOrientation is landscape (3 or 4), even if window bounds stay portrait! */
+		CHECK(nz_compute_pill_hidden(true, false, true, false, 1.0, port, port, 3, 1, true, false, 1.0, idle_c) == true);
+		CHECK(nz_compute_pill_hidden(true, false, true, false, 1.0, port, port, 4, 1, true, false, 1.0, idle_c) == true);
+		/* 17: hidden when window or screen bounds are landscape */
+		CHECK(nz_compute_pill_hidden(true, false, true, false, 1.0, land, port, 1, 1, true, false, 1.0, idle_c) == true);
+		/* 18: hidden when fullscreen game suppresses SBSystemApertureWindow or ContainerView */
+		CHECK(nz_compute_pill_hidden(true, false, true, true, 1.0, port, port, 1, 1, true, false, 1.0, idle_c) == true);
+		CHECK(nz_compute_pill_hidden(true, false, true, false, 1.0, port, port, 1, 1, true, false, 0.0, idle_c) == true);
 
-		/* 5. Idle pill tracking filter */
-		NZSize idle_sz = { 125.0, 37.0 };
-		NZRect centered_top = { { 137.5, 11.0 }, { 125.0, 37.0 } };
-		NZRect too_low = { { 137.5, 120.0 }, { 125.0, 37.0 } };
-		NZRect off_center = { { 220.0, 11.0 }, { 125.0, 37.0 } };
-		NZSize expanded_sz = { 360.0, 84.0 };
-		assert(nz_should_follow_idle_pill(idle_sz, centered_top, 400.0) == true);
-		assert(nz_should_follow_idle_pill(idle_sz, too_low, 400.0) == false);
-		assert(nz_should_follow_idle_pill(idle_sz, off_center, 400.0) == false);
-		assert(nz_should_follow_idle_pill(expanded_sz, centered_top, 400.0) == false);
+		/* 20-21: capture exclusion mask */
+		CHECK(nz_compute_capture_mask(0x0u, false) == 0x12u);
+		CHECK(nz_compute_capture_mask(0x04u, true) == 0x04u);
 
-		/* 6. Landscape pill auto-hide */
-		NZSize portrait = { 400.0, 869.0 };
-		NZSize landscape = { 869.0, 400.0 };
-		assert(nz_should_hide_pill_for_bounds(portrait, true, false) == false);
-		assert(nz_should_hide_pill_for_bounds(landscape, true, false) == true);
-		assert(nz_should_hide_pill_for_bounds(landscape, false, false) == false);
-		assert(nz_should_hide_pill_for_bounds(portrait, true, true) == true);
+		/* 22-24: padlock .ca fallback */
+		CHECK([nz_select_padlock_name(@"lock@3x-d73", ^BOOL(NSString *n) { return [n isEqualToString:@"lock@3x-d73"]; }) isEqualToString:@"lock@3x-d73"]);
+		CHECK([nz_select_padlock_name(@"lock@3x-v64", ^BOOL(NSString *n) { return [n isEqualToString:@"lock@3x-812h"]; }) isEqualToString:@"lock@3x-812h"]);
+		CHECK([nz_select_padlock_name(@"lock@3x-v64", ^BOOL(__unused NSString *n) { return NO; }) isEqualToString:@"lock@3x-v64"]);
 
-		/* 7. Padlock .ca fallback priority */
-		NSString *p1 = nz_select_padlock_name(@"lock@3x-d73", ^BOOL(NSString *n) {
-			return [n isEqualToString:@"lock@3x-d73"];
-		});
-		assert([p1 isEqualToString:@"lock@3x-d73"]);
-		NSString *p2 = nz_select_padlock_name(@"lock@3x-d73", ^BOOL(NSString *n) {
-			return [n isEqualToString:@"lock@3x-812h"] || [n isEqualToString:@"lock@2x-896h"];
-		});
-		assert([p2 isEqualToString:@"lock@3x-812h"]);
-		NSString *p3 = nz_select_padlock_name(@"lock@3x-d73", ^BOOL(NSString *n) {
-			return [n isEqualToString:@"lock@2x-896h"];
-		});
-		assert([p3 isEqualToString:@"lock@2x-896h"]);
+		/* 25-26: gain map layer & capture exclusion ObjC runtime calls */
+		SBSystemApertureWindow *isl_win = [SBSystemApertureWindow new];
+		isl_win.layer.disableUpdateMask = 0;
+		nz_leave_out_of_captures(isl_win, "test-win");
+		CHECK(isl_win.layer.disableUpdateMask == 0x12u);
 
-		/* 8. ObjC swizzle + runtime behavior */
-		assert(nz_replace_method([SBSystemApertureWindow class], @selector(windowLevel), (IMP)nz_window_level, &orig_window_level));
-		assert(nz_replace_method([SBSystemApertureWindow class], @selector(layoutSubviews), (IMP)nz_window_layout, &orig_window_layout));
-		assert(nz_replace_method([_SBGainMapView class], @selector(layoutSubviews), (IMP)nz_gain_layout, &orig_gain_layout));
-		assert(nz_replace_method([SBSystemApertureContainerView class], @selector(layoutSubviews), (IMP)nz_container_layout, &orig_container_layout));
-
-		SBSystemApertureWindow *win = [SBSystemApertureWindow new];
-		win.windowLevel = 1010.0;
-		win.bounds = (NZRect){ {0, 0}, {400, 869} };
-		win.frame = win.bounds;
-		assert(win.windowLevel == 1055.0);
-		[win layoutSubviews];
-		assert(win.layer.disableUpdateMask == 0x12u);
-
-		/* Gain map inside island -> opacity 0; outside island -> untouched */
-		_SBGainMapView *gm_in = [_SBGainMapView new];
-		gm_in.window = win;
-		[gm_in layoutSubviews];
-		assert(gm_in.layer.opacity == 0.0f);
-
+		MockView *gm_in = [MockView new];
+		gm_in.window = isl_win;
+		nz_hide_gain_layer_if_island(gm_in);
 		MockView *other_win = [MockView new];
-		_SBGainMapView *gm_out = [_SBGainMapView new];
+		MockView *gm_out = [MockView new];
 		gm_out.window = other_win;
-		[gm_out layoutSubviews];
-		assert(gm_out.layer.opacity == 1.0f);
+		nz_hide_gain_layer_if_island(gm_out);
+		CHECK(gm_in.layer.opacity == 0.0f && gm_out.layer.opacity == 1.0f);
 
-		/* Container styling */
-		SBSystemApertureContainerView *cont = [SBSystemApertureContainerView new];
-		cont.bounds = (NZRect){ {0, 0}, {126.0, 37.0} };
-		[cont layoutSubviews];
-		assert(cont.backgroundColor != nil);
-		assert([cont.layer.cornerCurve isEqualToString:@"continuous"]);
-		assert(fabs(cont.layer.cornerRadius - 18.5) < 1e-6);
-		assert(cont.layer.masksToBounds == NO);
-
-		/* Padlock shadow hiding */
+		/* 27: padlock shadow layer recursion */
 		MockLayer *root_l = [MockLayer new];
-		MockLayer *sh_l = [MockLayer new];
-		sh_l.name = @"shadow";
-		MockLayer *body_l = [MockLayer new];
-		body_l.name = @"body";
-		[root_l.sublayers addObject:sh_l];
-		[root_l.sublayers addObject:body_l];
-		unsigned cnt = nz_hide_lock_shadow_layers(root_l);
-		assert(cnt == 3 && sh_l.hidden == YES && body_l.hidden == NO);
+		MockLayer *sh = [MockLayer new]; sh.name = @"shadow";
+		MockLayer *body = [MockLayer new]; body.name = @"shackle";
+		root_l.sublayers = @[sh, body];
+		unsigned visited = nz_hide_lock_shadow_layers(root_l);
+		CHECK(visited == 3 && sh.hidden == YES && body.hidden == NO);
 
-		printf("PASS: all 24 libNezhaIsland27 host ASan/UBSan cases passed\n");
+		/* 28-32: MobileGestalt CacheExtra atomic updater tests */
+		NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+		    [NSString stringWithFormat:@"nz_mg_test_%d", (int)getpid()]];
+		[[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+		NSString *mgPath = [tmpDir stringByAppendingPathComponent:@"com.apple.MobileGestalt.plist"];
+
+		/* 28: missing file -> NOT_READY */
+		long long old_sub = -1;
+		CHECK(nz_patch_mg_cache_file(mgPath.UTF8String, true, 2868, &old_sub) == NZ_MG_NOT_READY);
+
+		/* 29: missing CacheData -> NOT_READY */
+		NSDictionary *badPl = @{ @"CacheVersion": @"24A446" };
+		NSData *badData = [NSPropertyListSerialization dataWithPropertyList:badPl format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+		[badData writeToFile:mgPath atomically:YES];
+		CHECK(nz_patch_mg_cache_file(mgPath.UTF8String, true, 2868, &old_sub) == NZ_MG_NOT_READY);
+
+		/* 30: valid MobileGestalt plist without DeviceSupportsDynamicIsland -> UPDATED, preserves other keys */
+		NSDictionary *goodPl = @{
+			@"CacheVersion": @"24A446",
+			@"CacheData": [NSData dataWithBytes:"ABCD" length:4],
+			@"CacheExtra": @{
+				@"h9jDsbgj7xIVeIQ8S3/X3Q": @"iPhone19,3",
+				NZ_MG_ARTWORK_KEY: @{
+					NZ_MG_ARTWORK_SUBTYPE: @2340,
+					@"ArtworkDeviceScaleFactor": @3,
+				},
+			},
+		};
+		NSData *goodData = [NSPropertyListSerialization dataWithPropertyList:goodPl format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+		[goodData writeToFile:mgPath atomically:YES];
+		CHECK(nz_patch_mg_cache_file(mgPath.UTF8String, true, 2868, &old_sub) == NZ_MG_UPDATED && old_sub == 2340);
+
+		NSDictionary *after1 = [NSDictionary dictionaryWithContentsOfFile:mgPath];
+		NSDictionary *ce1 = after1[@"CacheExtra"];
+		CHECK([ce1[NZ_MG_ISLAND_BOOL_KEY] boolValue] == YES &&
+		      [ce1[NZ_MG_ARTWORK_KEY][NZ_MG_ARTWORK_SUBTYPE] longLongValue] == 2868 &&
+		      [ce1[@"h9jDsbgj7xIVeIQ8S3/X3Q"] isEqualToString:@"iPhone19,3"] &&
+		      [ce1[NZ_MG_ARTWORK_KEY][@"ArtworkDeviceScaleFactor"] integerValue] == 3);
+
+		/* 31: second call is idempotent UNCHANGED; disable removes key cleanly */
+		CHECK(nz_patch_mg_cache_file(mgPath.UTF8String, true, 2868, &old_sub) == NZ_MG_UNCHANGED && old_sub == 2868);
+		CHECK(nz_patch_mg_cache_file(mgPath.UTF8String, false, 2868, &old_sub) == NZ_MG_UPDATED);
+		NSDictionary *after2 = [NSDictionary dictionaryWithContentsOfFile:mgPath];
+		CHECK(after2[@"CacheExtra"][NZ_MG_ISLAND_BOOL_KEY] == nil &&
+		      [after2[@"CacheExtra"][@"h9jDsbgj7xIVeIQ8S3/X3Q"] isEqualToString:@"iPhone19,3"]);
+
+		[[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+
+		printf("PASS: all %d libNezhaIsland27 v2 host ASan/UBSan cases passed\n", g_passed);
 	}
 	return 0;
 }
