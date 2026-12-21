@@ -17,4 +17,24 @@ static NSSet *nzLightRemainingRequirements(id identifier, NSSet *required,
         return required;
     return [NSSet set];
 }
+/* A tap toggles the actual system owner. Never steal camera illumination,
+ * and never retry an ambiguous ON if the write or verification failed. */
+#include "NezhaLightProtocol.h"
+#include <stdbool.h>
+typedef bool (*NzLightIo)(unsigned,unsigned,unsigned,struct NzLightRequest *);
+static inline bool nzLightButton(NzLightIo io,bool tap,unsigned *level)
+{
+    struct NzLightRequest q={0};
+    if (!io || !level || !io(NzQueryLight,0,0,&q) ||
+        (q.owner!=0 && q.owner!=NzSystemLight)) return false;
+    bool on=q.owner==NzSystemLight && q.active_level>0;
+    if (tap) {
+        if (!io(NzSystemLight,on?0:100,0,&q)) return false;
+        if (on ? (q.owner!=0 || q.active_level) : (q.owner!=NzSystemLight || !q.active_level))
+            return false;
+        on=!on;
+    }
+    *level=on?1u:0u;
+    return true;
+}
 #endif

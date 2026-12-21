@@ -93,6 +93,60 @@ static void installMetadata(unsigned attempts)
     originalRequirements=method_getImplementation(getter);
     method_setImplementation(getter,(IMP)requirements);
 }
+/* The 24A446 module is lazy-loaded. Its button tests the availability
+ * of a private controller before it sends any on/off action. Keep both
+ * its visible state and its next tap tied to the same PMIC owner. */
+static IMP originalAppear,originalAvailability,originalTap,moduleLevel;
+static void refreshModule(id self,bool tap)
+{
+    unsigned level=0;
+    bool available=nzLightButton(nz_light_command,tap,&level);
+    if (!available && tap) available=nzLightButton(nz_light_command,false,&level);
+    ((void (*)(id,SEL,BOOL))originalAvailability)(self,sel_registerName("flashlightAvailabilityDidChange:"),available);
+    ((void (*)(id,SEL,Level))moduleLevel)(self,sel_registerName("flashlightLevelDidChange:"),level);
+}
+static void moduleTapped(id self,SEL cmd,id button,id event)
+{
+    (void)cmd;(void)button;(void)event;
+    refreshModule(self,true);
+    __weak id target=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30LL*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        id view=target;
+        if (view) refreshModule(view,false);
+    });
+}
+static void moduleAppeared(id self,SEL cmd,BOOL animated)
+{
+    ((void (*)(id,SEL,BOOL))originalAppear)(self,cmd,animated);
+    refreshModule(self,false);
+}
+static void moduleAvailability(id self,SEL cmd,BOOL available)
+{
+    (void)cmd;(void)available;
+    refreshModule(self,false);
+}
+static void installButton(unsigned attempts)
+{
+    if (originalTap) return;
+    Class c=objc_lookUpClass("CCUIFlashlightModuleViewController");
+    if (!c) {
+        if (attempts) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2LL*NSEC_PER_SEC),
+            dispatch_get_main_queue(),^{ installButton(attempts-1); });
+        return;
+    }
+    Method tap=method(c,sel_registerName("buttonTapped:forEvent:"),"v32@0:8@16@24");
+    Method appear=method(c,sel_registerName("viewWillAppear:"),"v20@0:8B16");
+    Method availability=method(c,sel_registerName("flashlightAvailabilityDidChange:"),"v20@0:8B16");
+    Method changed=method(c,sel_registerName("flashlightLevelDidChange:"),"v24@0:8Q16");
+    if (!tap || !appear || !availability || !changed) return;
+    originalTap=method_getImplementation(tap);
+    originalAppear=method_getImplementation(appear);
+    originalAvailability=method_getImplementation(availability);
+    moduleLevel=method_getImplementation(changed);
+    method_setImplementation(availability,(IMP)moduleAvailability);
+    method_setImplementation(appear,(IMP)moduleAppeared);
+    method_setImplementation(tap,(IMP)moduleTapped);
+}
 static void install(unsigned attempts)
 {
     Class c=objc_lookUpClass("SBUIFlashlightController");
@@ -125,6 +179,7 @@ static void install(unsigned attempts)
         method_setImplementation(cool,(IMP)offWithCooldown);
     }
     installMetadata(30);
+    installButton(600);
     /* Capability follows the actual PMIC service, even on a persistent
      * Data volume which predates /product/camera/flash. No layout edits. */
     Method status=method(c,sel_registerName("isAvailable"),"B16@0:8");
