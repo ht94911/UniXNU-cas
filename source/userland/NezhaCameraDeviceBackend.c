@@ -242,7 +242,7 @@ failed:
      * immediate power-ups after that fault exhausted the shared receiver
      * on camera177. The descriptor is closed above. Only a new explicit
      * graph activation can try again. A rear graph may bind in between. */
-    if (reader.port==&front && reader.last_sequence==0) {
+    if (reader.port==&front && !reader.stopped_error && reader.last_sequence==0) {
         ++reader.reservation;
         reader.stream=NULL;
         reader.port=NULL;

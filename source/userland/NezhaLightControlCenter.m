@@ -17,6 +17,13 @@ static BOOL supportsLight(id self, SEL cmd)
     (void)self; (void)cmd;
     return nz_light_command(NzQueryLight,0,0,NULL) ? YES : NO;
 }
+static BOOL lampAvailable(id self,SEL cmd)
+{
+    (void)self; (void)cmd;
+    struct NzLightRequest q={0};
+    return nz_light_command(NzQueryLight,0,0,&q) &&
+        (q.owner==0 || q.owner==NzSystemLight) ? YES : NO;
+}
 static void advertise(Class cls, const char *name)
 {
     if (!cls) return;
@@ -65,7 +72,9 @@ static void install(unsigned attempts)
         return;
     }
     Method get=method(c,sel_registerName("level"),"Q16@0:8");
+    if (!get) get=method(c,sel_registerName("level"),"q16@0:8");
     Method set=method(c,sel_registerName("setLevel:"),"v24@0:8Q16");
+    if (!set) set=method(c,sel_registerName("setLevel:"),"v24@0:8q16");
     Method on=method(c,sel_registerName("turnFlashlightOnForReason:"),"v24@0:8@16");
     Method off=method(c,sel_registerName("turnFlashlightOffForReason:"),"v24@0:8@16");
     if (!get || !set || !on || !off) {
@@ -80,6 +89,8 @@ static void install(unsigned attempts)
     method_setImplementation(off,(IMP)offReason);
     /* Capability follows the actual PMIC service, even on a persistent
      * Data volume which predates /product/camera/flash. No layout edits. */
+    Method status=method(c,sel_registerName("isAvailable"),"B16@0:8");
+    if (status) method_setImplementation(status,(IMP)lampAvailable);
     advertise(c,"deviceSupportsFlashlight");
     advertise(objc_lookUpClass("AVFlashlight"),"hasFlashlight");
     NSLog(@"nezha-light: controller and lamp ready");
@@ -88,5 +99,8 @@ __attribute__((constructor)) static void start(void)
 {
     const char *name=getprogname();
     if (!name || strcmp(name,"SpringBoard")) return;
-    dispatch_async(dispatch_get_main_queue(),^{ install(30); });
+    /* The island profile builds the list of modules early. Resolve
+     * availability synchronously on the UI thread when possible. */
+    if ([NSThread isMainThread]) install(30);
+    else dispatch_async(dispatch_get_main_queue(),^{ install(30); });
 }
