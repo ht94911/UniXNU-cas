@@ -21,6 +21,10 @@ static double photo_number(CFTypeRef dictionary, CFStringRef key)
     return photo_value(CFDictionaryGetValue(dictionary,key));
 }
 
+#ifdef NEZHA_METAL_ISP
+#include "NezhaCameraStillFrame.h"
+#endif
+
 static void photo_sample(const char *stage,CMSampleBufferRef sample)
 {
     CVImageBufferRef image=sample ? CMSampleBufferGetImageBuffer(sample):NULL;
@@ -41,6 +45,9 @@ static void photo_emit(id self,SEL selector,id stream,CMSampleBufferRef sample,b
 {
     static unsigned reports;
     const bool report=__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16;
+#ifdef NEZHA_METAL_ISP
+    if (!cached) nz_preserve_photo(sample);
+#endif
     if (report) photo_sample("device-emit",sample);
     ((void (*)(id,SEL,id,CMSampleBufferRef,bool))original_photo_emit)(self,selector,stream,sample,cached);
     if (report) fprintf(stderr,"nezha-camera: photo device-emit returned ticks=%llu cached=%u\n",
@@ -51,6 +58,9 @@ static void photo_render(id self,SEL selector,CMSampleBufferRef sample,id input)
 {
     static unsigned reports;
     const bool report=__atomic_fetch_add(&reports,1u,__ATOMIC_RELAXED)<16;
+#ifdef NEZHA_METAL_ISP
+    nz_restore_photo(sample);
+#endif
     if (report) photo_sample("encoder",sample);
     ((void (*)(id,SEL,CMSampleBufferRef,id))original_photo_render)(self,selector,sample,input);
     if (report) fprintf(stderr,"nezha-camera: photo encoder returned ticks=%llu\n",

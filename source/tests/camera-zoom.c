@@ -1,5 +1,6 @@
 #include "NezhaCameraZoom.h"
 #include "NezhaCameraZoomScale.h"
+#include "NezhaCameraStillMatch.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -14,6 +15,15 @@ static bool deliver(struct NzZoom *z, enum NzView lens,uint64_t token,uint64_t t
 }
 int main(void)
 {
+    struct NzStillKey aKey={2295,0,5,225522626145,1000000000,4096,3072};
+    struct NzStillKey bKey=aKey;
+    assert(nz_still_equal(aKey,bKey));
+    bKey.pts++;assert(!nz_still_equal(aKey,bKey));
+    bKey=aKey;bKey.sequence++;assert(!nz_still_equal(aKey,bKey));
+    bKey=aKey;bKey.generation++;assert(!nz_still_equal(aKey,bKey));
+    bKey=aKey;bKey.width=1920;assert(!nz_still_equal(aKey,bKey));
+    bKey=aKey;bKey.scale=0;assert(!nz_still_equal(aKey,bKey));
+    puts("PASS optical still sample identity and stale frame rejection");
     struct NzZoom z;
     float display=0,last=0;
     assert(!nz_display_zoom(true,0.6,&display) && !nz_display_zoom(true,NAN,&display));

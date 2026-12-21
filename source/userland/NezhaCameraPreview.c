@@ -132,7 +132,7 @@ static bool render(const struct NezhaCameraPreview *preview,
          * full 1.0x uncropped sensor framing on StillImage so zoomed photos match the
          * viewfinder (1x zoom by BWStillImageScalerNode) instead of zooming twice (zoom^2). */
         struct isp unzoomed = preview->processing;
-        unzoomed.zoom = 1.0f;
+        if (!preview->optical_still) unzoomed.zoom = 1.0f;
         return isp_render_still_nv12(&unzoomed, &input, raw, output->plane[0], output->stride[0],
             output->plane[1], output->stride[1], output->width, output->height, first_row, end_row,
             output->format == NezhaCameraPreviewNv12Video);

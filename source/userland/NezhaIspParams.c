@@ -48,7 +48,7 @@ bool nz_isp_params(struct NzParams *p, const struct NezhaCameraPreview *state,
         || (!p->bgra && !plane_ok(o,1,p->width,p->height/2,2))) return false;
     p->yStride=(NzU)o->stride[0]; p->uvStride=p->bgra?0:(NzU)o->stride[1];
     /* BWStillImageScalerNode applies digital zoom once downstream (Camera162). */
-    float zoom=still?1.0f:s->zoom;
+    float zoom=still && !state->optical_still?1.0f:s->zoom;
     if (!(zoom>=1.0f && zoom<=8.0f)) return false;
     if (p->width*h>p->height*w) h=w*p->height/p->width;
     else w=h*p->width/p->height;

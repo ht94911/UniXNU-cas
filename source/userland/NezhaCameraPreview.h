@@ -27,6 +27,7 @@ struct NezhaCameraPreviewOutput {
 };
 
 struct NezhaCameraPreview {
+    bool optical_still;
     struct isp processing;
     uint64_t completed_sequence;
     uint32_t graph_generation;
