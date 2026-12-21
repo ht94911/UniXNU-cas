@@ -172,21 +172,41 @@ static void preview_first_fixture(id self,SEL selector)
 static void preview_timeout_fixture(id self,SEL selector)
 {assert(self==returned_device && selector==sel_registerName("_previewMonitorTimeout"));++preview_timeout_calls;}
 
+static double unchangedFactor(id obj,SEL command,double factor)
+{
+    (void)obj;(void)command;
+    return factor;
+}
 int main(void)
 {
     @autoreleasepool {
         observations=tmpfile();assert(observations);
         NSArray *supplied=@[@1,@2,@16];
         assert(!nz_steps(supplied,false));
+        nz_original_display=(IMP)unchangedFactor;
+        nz_original_factor=(IMP)unchangedFactor;
         nz_video_position=1;
+        for (unsigned i=600;i<=8000;++i) {
+            double label=i/1000.;
+            double factor=nz_dial_factor(nil,NULL,label);
+            assert(fabs(nz_dial_display(nil,NULL,factor)-label)<1e-10);
+        }
+        assert(nz_dial_display(nil,NULL,1.)==0.6);
+        assert(nz_dial_factor(nil,NULL,0.5)==1.2);
+        assert(nz_dial_display(nil,NULL,2)==1.);
+        assert(nz_dial_display(nil,NULL,6.4)==3.2);
         NSArray *expectedControls=@[@1.2,@2.0,@4.0,@6.4,@16.0];
         NSArray *expectedLabels=@[@0.6,@1.0,@2.0,@3.2,@8.0];
         assert([nz_steps(supplied,false) isEqualToArray:expectedControls]);
         assert([nz_steps(supplied,true) isEqualToArray:expectedLabels]);
+        NSArray *cached=@[@2,@4,@16];
+        assert([nz_steps(cached,true) isEqualToArray:expectedLabels]);
         assert(supplied.count==3 && !nz_steps(nil,true));
         NSArray *limited=@[@1,@4];
         assert(!nz_steps(limited,true));
         nz_video_position=2;
+        assert(nz_dial_display(nil,NULL,1.2)==1.2 && nz_dial_factor(nil,NULL,2)==2);
+        puts("PASS 7401 rear dial round trips and cached 2x minimum");
         assert(!nz_steps(supplied,true));
         nz_video_position=0;
         puts("PASS paired V64 rear zoom stops and front isolation");

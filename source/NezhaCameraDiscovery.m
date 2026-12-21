@@ -148,6 +148,7 @@ static void session_commit(id self,SEL selector)
 static bool nz_dial_installed;
 static unsigned nz_video_position;
 static IMP nz_original_steps,nz_original_labels,nz_original_button,nz_original_multiplier;
+static IMP nz_original_display,nz_original_factor;
 static bool nz_rear_video(id device)
 {
     if (![device respondsToSelector:sel_registerName("uniqueID")]) return false;
@@ -175,7 +176,7 @@ static NSArray *nz_steps(NSArray *native,bool labels)
     id lo=native.firstObject,hi=native.lastObject;
     if (![lo isKindOfClass:[NSNumber class]] || ![hi isKindOfClass:[NSNumber class]]) return nil;
     double bottom=[lo doubleValue],top=[hi doubleValue];
-    if (!isfinite(bottom) || bottom<1 || bottom>1.20001 || !isfinite(top) || top<6.4) return nil;
+    if (!isfinite(bottom) || bottom<1 || bottom>2.00001 || !isfinite(top) || top<6.4) return nil;
     if (top>16) top=16;
     double scale=labels ? 1.0 : NZ_REAR_MAIN_FACTOR;
     NSArray *stops=@[@(NZ_REAR_MIN_DISPLAY*scale),@(scale),@(2*scale),@(3.2*scale)];
@@ -201,6 +202,22 @@ static double nz_dial_button(id self,SEL cmd,double label,NSInteger device)
         fprintf(observations,"nezha-camera-discovery: button display=%.3f native=%.3f control=%.3f\n",label,native,out);
     return out;
 }
+/* The 24A446 control interpolates both directions. It can cache the
+ * original graph's minimum of 2 before adding the rear input. Bind only
+ * the rear control, and leave other positions and invalid probes alone. */
+static double nz_dial_display(id self,SEL cmd,double factor)
+{
+    if (nz_dial_rear() && isfinite(factor) && factor>=1.0 &&
+        factor<=NZ_REAR_MAX_DISPLAY*NZ_REAR_MAIN_FACTOR)
+        return fmax(NZ_REAR_MIN_DISPLAY,factor/NZ_REAR_MAIN_FACTOR);
+    return ((double (*)(id,SEL,double))nz_original_display)(self,cmd,factor);
+}
+static double nz_dial_factor(id self,SEL cmd,double display)
+{
+    if (nz_dial_rear() && isfinite(display) && display>=0.5 && display<=NZ_REAR_MAX_DISPLAY)
+        return nz_device_zoom(true,fmax(NZ_REAR_MIN_DISPLAY,display));
+    return ((double (*)(id,SEL,double))nz_original_factor)(self,cmd,display);
+}
 static double nz_dial_multiplier(id self,SEL cmd)
 {
     if (nz_rear_video(self)) return 1.0/NZ_REAR_MAIN_FACTOR;
@@ -216,10 +233,13 @@ static void nz_install_dial(void)
         {"CAMZoomControl","_zoomFactors","@16@0:8",0x1bea81f00ULL+camera_ui_slide,(IMP)nz_dial_points,&nz_original_steps},
         {"CAMZoomControl","_displayZoomFactors","@16@0:8",0x1beac3fd8ULL+camera_ui_slide,(IMP)nz_dial_labels,&nz_original_labels},
         {"CAMViewfinderViewController","_zoomFactorForSelectButtonDisplayZoomFactor:device:","d32@0:8d16q24",0x1beb8bae4ULL+camera_ui_slide,(IMP)nz_dial_button,&nz_original_button},
+        {"CAMZoomControl","_displayZoomValueForZoomFactor:","d24@0:8d16",0x1bea571f0ULL+camera_ui_slide,(IMP)nz_dial_display,&nz_original_display},
+        {"CAMZoomControl","_zoomFactorForDisplayZoomValue:","d24@0:8d16",0x1beb434c4ULL+camera_ui_slide,(IMP)nz_dial_factor,&nz_original_factor},
         {"AVCaptureFigVideoDevice","displayVideoZoomFactorMultiplier","d16@0:8",0x1ad9384f4ULL+av_slide,(IMP)nz_dial_multiplier,&nz_original_multiplier},
     };
-    Method methods[4];
-    for (unsigned i=0;i<4;++i) {
+    enum { dialCount=sizeof(rows)/sizeof(rows[0]) };
+    Method methods[dialCount];
+    for (unsigned i=0;i<dialCount;++i) {
         Class c=objc_getClass(rows[i].type);
         Method m=c?class_getInstanceMethod(c,sel_registerName(rows[i].name)):NULL;
         IMP imp=m?method_getImplementation(m):NULL;
@@ -233,7 +253,7 @@ static void nz_install_dial(void)
         }
         methods[i]=m; *rows[i].saved=imp;
     }
-    for (unsigned i=0;i<4;++i) method_setImplementation(methods[i],rows[i].replacement);
+    for (unsigned i=0;i<dialCount;++i) method_setImplementation(methods[i],rows[i].replacement);
     nz_dial_installed=true;
     fputs("nezha-camera-discovery: V64 rear dial installed\n",observations);
 }
