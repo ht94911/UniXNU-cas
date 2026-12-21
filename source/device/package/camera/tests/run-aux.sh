@@ -26,6 +26,7 @@ run_case() {
     (cd "$profiles"; "$out/$test")
 }
 run_case capture MainCapture Lens Rdi1080
+run_case stop-rx Camss1080 Rdi1080
 run_case lens Lens Rdi1080
 run_case secondary Secondary Lens LensBus LensPower Cci MainPins Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case lens-power LensPower Lens Rdi1080

@@ -15,6 +15,7 @@ enum {
     CsidAddressUpdate = 0x118,
     CsidApplyUpdate = 0x11c,
     CsidTopIrqStatus = 0x180,
+    CsidTopIrqMask = 0x184,
     CsidTopIrqClear = 0x188,
     CsidBufferIrqStatus = 0x1a0,
     CsidBufferIrqClear = 0x1a8,
@@ -93,6 +94,34 @@ bool nezha_camera1080_prepare_csid(const struct NezhaCameraRegisterIo *csid,
         }
     }
     return false;
+}
+
+/* The error IRQ masks RX and RDI first. A trailing packet can still
+ * latch RX at TOP=4 before stream-off completes (177 local002). After
+ * joining the IRQ handler, discard only this owner's stopped-path
+ * events. Keep DMA attached until a fresh reset receipt AND CPAS drain. */
+bool nz_csid_quiet_failed_receiver(const struct NezhaCameraRegisterIo *r,
+    const struct NezhaCameraRegisterIo *vfe)
+{
+    if (!r || !r->read || !r->write || !r->wait_ms || !vfe || !vfe->read) return false;
+    const unsigned owned=CsidTopRx|CsidTopRdi0|CsidTopBuffer;
+    if ((r->read(r->context,CsidTopIrqMask)&~(uint32_t)CsidResetDone) ||
+        r->read(r->context,0x1b4) || r->read(r->context,0x228) ||
+        r->read(r->context,0x1a4)) return false;
+    /* Two full 30-Hz frame intervals for sensor standby. Do not restart
+     * or replay any captured buffer during this bounded wait. */
+    r->wait_ms(r->context,68);
+    for (unsigned attempt=0;attempt<4;attempt++) {
+        struct NezhaCamera1080Events event;
+        if (!nezha_camera1080_take_rdi0_events(r,vfe,&event)) return false;
+        if ((event.top_irq & ~(owned|CsidResetDone)) ||
+            (event.buffer_irq & ~(uint32_t)CsidRdi0BufferDone)) return false;
+        r->wait_ms(r->context,1);
+        if (!(r->read(r->context,CsidTopIrqStatus)&owned)) return true;
+    }
+    /* The reset still needs to run if the residual child status persists.
+     * Its receipt is the only event eligible to finish the halt. */
+    return r->read(r->context,CsidTopIrqStatus)!=UINT32_MAX;
 }
 
 bool nezha_camera1080_reset_stopped_paths(const struct NezhaCameraRegisterIo *csid,

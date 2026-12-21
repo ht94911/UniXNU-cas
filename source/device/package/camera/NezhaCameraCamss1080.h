@@ -35,6 +35,9 @@ struct NezhaCamera1080Io {
 bool nezha_camera1080_prepare_csid(const struct NezhaCameraRegisterIo *csid,
     uint32_t *reset_status);
 
+bool nz_csid_quiet_failed_receiver(const struct NezhaCameraRegisterIo *,
+    const struct NezhaCameraRegisterIo *);
+
 /* After stopping the source and joining its IRQ callback, halt and reset
  * the exclusively owned CSID paths. Require a fresh reset acknowledgement
  * before CPAS drain; this does not establish DMA quiescence on its own. */

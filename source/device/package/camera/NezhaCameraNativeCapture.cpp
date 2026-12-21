@@ -369,8 +369,17 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
         /* The callback is joined before the worker reads/clears reset
          * status. A timeout retains the mappings and all resource leases;
          * neither a submitted stop nor reset-done proves CPAS drained. */
-        if (!nezha_camera1080_reset_stopped_paths(&s.reg[Csid],
-                &result.csid_stop_reset_status)) return false;
+        const bool failed_rx=result.irq_stopped && result.irq_fault==2 &&
+            s.capture.secondary && result.irq_failure.rx_irq;
+        if (failed_rx && !nz_csid_quiet_failed_receiver(&s.reg[Csid],&s.reg[Vfe])) return false;
+        bool reset=nezha_camera1080_reset_stopped_paths(&s.reg[Csid],&result.csid_stop_reset_status);
+        if (!reset && failed_rx && result.csid_stop_reset_status==4u) {
+            /* One bounded retry for the observed latched RX condition.
+             * Never skip a failed acknowledgment or the drain below. */
+            if (!nz_csid_quiet_failed_receiver(&s.reg[Csid],&s.reg[Vfe])) return false;
+            reset=nezha_camera1080_reset_stopped_paths(&s.reg[Csid],&result.csid_stop_reset_status);
+        }
+        if (!reset) return false;
         result.csid_stop_acknowledged = true;
     }
     result.cleanup_step = NezhaNativeDrain;
