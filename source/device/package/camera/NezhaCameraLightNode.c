@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraFlash.h"
 #include "NezhaLightProtocol.h"
+#include "NezhaCameraLightControl.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -78,6 +79,8 @@ static int light_close(dev_t d,int flags,int type,struct proc *p)
     (void)d;(void)flags;(void)type;(void)p;
     return 0;
 }
+int nz_capture_light(struct proc *,const struct hakios_camera_command *);
+void nz_capture_light_close(struct proc *);
 static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *proc)
 {
     (void)flags;
@@ -114,6 +117,28 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
     lck_mtx_unlock(&light_mutex);
     return err;
 }
+int nz_capture_light(struct proc *proc,const struct hakios_camera_command *c)
+{
+    if (!nz_stream_light_valid(c) || !allowed(proc,NzViewfinderLight)) return EACCES;
+    struct NzLightRequest q={1,c->a,c->b,c->c,0,0};
+    int rc=light_ioctl(light_dev,NZ_LIGHT_IO,(caddr_t)&q,0,proc);
+    if (c->a==NzQueryLight) {
+        if (rc) return rc;
+        if (q.owner==NzViewfinderLight && q.active_level) return EALREADY;
+        return q.owner==0 ? 0 : EBUSY;
+    }
+    printf("NEZHA CAMERA: capture light op=%u requested=%u owner=%u active=%u status=%d\n",
+        c->a,c->b,q.owner,q.active_level,rc);
+    return rc;
+}
+void nz_capture_light_close(struct proc *proc)
+{
+    (void)proc;
+    lck_mtx_lock(&light_mutex);
+    if (lamp.armed && lamp.owner==NzCameraTorch) (void)nz_light_off(&lamp);
+    lck_mtx_unlock(&light_mutex);
+}
+
 static const struct cdevsw methods={
     .d_open=light_open,.d_close=light_close,.d_read=eno_rdwrt,.d_write=eno_rdwrt,
     .d_ioctl=light_ioctl,.d_stop=eno_stop,.d_reset=eno_reset,.d_select=eno_select,

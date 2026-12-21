@@ -2,6 +2,7 @@
 #include "NezhaCameraNativeDevice.h"
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraControl.h"
+#include "NezhaCameraLightControl.h"
 #include "NezhaCameraRoute.h"
 #include "NezhaCameraAuxProfile.h"
 #include "NezhaCameraFrameExposure.h"
@@ -170,12 +171,22 @@ static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_
     lck_mtx_unlock(&camera_mutex);
 }
 
+extern int nz_capture_light(struct proc *,const struct hakios_camera_command *);
+extern void nz_capture_light_close(struct proc *);
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
     if (command!=NEZHA_CAMERA_CONTROL_IOCTL) return ENOTTY;
     if (!data) return EINVAL;
     const struct hakios_camera_command *input=(const void *)data;
+    if (input->command==NZ_CAMERA_LIGHT) {
+        if (!nz_stream_light_valid(input)) return EINVAL;
+        lck_mtx_lock(&camera_mutex);
+        bool live=dev==camera_dev && opened && worker_active && !failure &&
+            (!input->b || (!switching() && route.negotiated));
+        lck_mtx_unlock(&camera_mutex);
+        return live ? nz_capture_light(process,input) : ENODEV;
+    }
     if (input->command==HAKIOS_CAMERA_SENSOR) {
         if (input->bytes || input->d!=NZ_SENSOR_CONTROL_V1 || input->a<NzFront ||
             input->a>NzTele || input->b!=(input->c?NzSensorSelect:NzSensorCheck)) return EINVAL;
@@ -500,6 +511,7 @@ static int device_close(dev_t dev,int flags,int type,struct proc *process)
 {
     (void)dev;(void)flags;(void)type;(void)process;
     lck_mtx_lock(&camera_mutex);opened=false;frame_ready=read_wanted=false;control_pending=false;focus_pending=false;lck_mtx_unlock(&camera_mutex);
+    if (dev==camera_dev) nz_capture_light_close(process);
     nezha_camera_native_capture_request_stop();wakeup(&frame_ready);
     const uint64_t start=mach_absolute_time();
     lck_mtx_lock(&camera_mutex);

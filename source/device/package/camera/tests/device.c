@@ -20,6 +20,10 @@ static unsigned route_case;
 #include <stdio.h>
 #include <errno.h>
 
+#include "NezhaCameraLightControl.h"
+int nz_capture_light(struct proc *proc,const struct hakios_camera_command *c)
+{ (void)proc;assert(nz_stream_light_valid(c));return 0; }
+void nz_capture_light_close(struct proc *proc){(void)proc;}
 static const struct cdevsw *methods;
 static void (*queued_worker)(void *,wait_result_t);
 static unsigned runs,stops;
