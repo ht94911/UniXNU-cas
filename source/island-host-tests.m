@@ -142,8 +142,9 @@ int main(void) {
 		[gm_in layoutSubviews];
 		assert(gm_in.layer.opacity == 0.0f);
 
+		MockView *other_win = [MockView new];
 		_SBGainMapView *gm_out = [_SBGainMapView new];
-		gm_out.window = [MockView new];
+		gm_out.window = other_win;
 		[gm_out layoutSubviews];
 		assert(gm_out.layer.opacity == 1.0f);
 

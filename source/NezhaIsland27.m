@@ -675,8 +675,8 @@ nz_make_pill(id app)
 	Class vc_cls = objc_getClass("UIViewController");
 	Class view_cls = objc_getClass("UIView");
 	if (cls == Nil || scene_cls == Nil || vc_cls == Nil || view_cls == Nil) {
-		nz_say("pill: missing runtime class (cls=%p scene=%p vc=%p view=%p)",
-		    (void *)cls, (void *)scene_cls, (void *)vc_cls, (void *)view_cls);
+		nz_say("pill: missing runtime class (cls=%d scene=%d vc=%d view=%d)",
+		    cls != Nil, scene_cls != Nil, vc_cls != Nil, view_cls != Nil);
 		return;
 	}
 	id scene = nil;

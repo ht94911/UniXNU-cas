@@ -85,10 +85,15 @@ try:
     result = 'success'
 except Exception as exc:
     error = str(exc)
-    raise
 finally:
-    (a.out / 'result.json').write_text(json.dumps(dict(result=result, error=error, calls=calls), indent=2) + '\n')
+    (a.out / 'build-result.json').write_text(json.dumps(dict(conclusion=result, error=error, commands=calls), indent=2) + '\n')
     spec = importlib.util.spec_from_file_location('artifacts', root / 'ci/artifacts.py')
     art = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(art)
-    art.seal_directory(a.out, a.sealed, root / 'ci/artifact-recipient.pem')
+    names = sorted(x.relative_to(a.out).as_posix() for x in a.out.rglob('*') if x.is_file())
+    art.seal(a.out, names, root / 'ci/artifact-recipient.pem', a.sealed)
+
+print('NezhaIsland27 build:', result)
+if result != 'success':
+    print('ERROR:', error)
+    raise SystemExit(1)
