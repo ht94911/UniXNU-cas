@@ -64,9 +64,14 @@ try:
  light_test=a.out/'light-module-test'
  run('light-module-build',['xcrun','clang','-std=gnu11','-fobjc-arc','-Wall','-Wextra','-Werror',user/'NezhaLightModuleTest.m','-framework','Foundation','-o',light_test])
  assert b'PASS flashlight module' in run('light-module-run',[light_test])
- light=out/'libNezhaLight27.dylib'
- run('light-build', [*flags,'-fobjc-arc','-dynamiclib','-install_name','@rpath/libNezhaLight27.dylib',user/'NezhaLightControlCenter.m','-framework','Foundation','-lobjc','-o',light])
- run('light-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.light27',light])
+ island_test=a.out/'island-host'
+ run('island-host-build',['xcrun','clang','-fobjc-arc','-fblocks','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-fno-sanitize-recover=all','-g','-O1',root/'source/board/island-host-tests.m','-framework','Foundation','-o',island_test])
+ assert b'PASS: all 34 libNezhaIsland27 v2 host ASan/UBSan cases passed' in run('island-host-run',[island_test])
+ light=out/'libNezhaIsland27.dylib'
+ run('light-build', [*flags,'-fobjc-arc','-dynamiclib','-install_name','/usr/lib/libNezhaIsland27.dylib',user/'NezhaLightControlCenter.m','-framework','Foundation','-lobjc','-o',light])
+ deps=run('light-links',['xcrun','otool','-L',light])
+ assert all(lib not in deps for lib in (b'UIKit',b'QuartzCore',b'CoreGraphics'))
+ run('light-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.island27',light])
  run('light-verify',['codesign','--verify','--strict',light])
  provider=out/'libNezhaCamera27.dylib';run('provider-link',[*flags,'-dynamiclib','-install_name','@rpath/libNezhaCamera27.dylib',*objects,'-framework','Metal','-framework','Foundation','-framework','CoreFoundation','-framework','CoreMedia','-framework','CoreVideo','-framework','IOSurface','-framework','CoreGraphics','-lobjc','-o',provider])
  run('provider-sign',['codesign','--force','--sign','-','--pagesize','4096','--identifier','org.unixnu.nezha.camera27',provider]);run('provider-verify',['codesign','--verify','--strict',provider]);detail=subprocess.run(['codesign','-d','--verbose=4',str(provider)],capture_output=True,text=True,check=True).stderr;assert 'Page size=4096' in detail;(out/'signature.txt').write_text(detail)

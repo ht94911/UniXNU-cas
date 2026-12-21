@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * SpringBoard controller contract from ios-hyper 7c86b4b
- * components/flashlight/sb_flashlight.c. This is a separate library,
+ * components/flashlight/sb_flashlight.c. SpringBoard only,
  * never install it in Camera or in a system without an actual light node.
  * The PMIC owner is authoritative even after a thermal shutdown. */
 #import <Foundation/Foundation.h>
@@ -11,6 +11,11 @@
 #include <string.h>
 #include "NezhaLightClient.h"
 #include "NezhaLightModule.h"
+/* Keep the main package's island source intact. Compile both components
+ * into the one library already used by this board. Reuse its bounded
+ * SpringBoard log for module state and the device status only. */
+#include "../board/NezhaIsland27.m"
+
 
 static IMP originalLevel,originalSet,originalOn,originalOff;
 static BOOL supportsLight(id self, SEL cmd)
@@ -100,7 +105,7 @@ static IMP originalAppear,originalAvailability,originalTap,moduleLevel;
 static bool queryModule(unsigned op,unsigned level,unsigned duration,struct NzLightRequest *q)
 {
     bool ok=nz_light_command(op,level,duration,q);
-    if (op || !ok) NSLog(@"nezha-light: module op=%u level=%u acknowledged=%d error=%d",op,level,ok,ok?0:errno);
+    if (op || !ok) nz_say("light op=%u level=%u acknowledged=%d error=%d",op,level,ok,ok?0:errno);
     return ok;
 }
 static void refreshModule(id self,bool tap)
@@ -145,7 +150,7 @@ static void installButton(unsigned attempts)
     Method availability=method(c,sel_registerName("flashlightAvailabilityDidChange:"),"v20@0:8B16");
     Method changed=method(c,sel_registerName("flashlightLevelDidChange:"),"v24@0:8Q16");
     if (!tap || !appear || !availability || !changed) {
-        NSLog(@"nezha-light: module methods %d/%d/%d/%d",!!tap,!!appear,!!availability,!!changed);
+        nz_say("light module methods %d/%d/%d/%d",!!tap,!!appear,!!availability,!!changed);
         return;
     }
     originalTap=method_getImplementation(tap);
@@ -155,14 +160,14 @@ static void installButton(unsigned attempts)
     method_setImplementation(availability,(IMP)moduleAvailability);
     method_setImplementation(appear,(IMP)moduleAppeared);
     method_setImplementation(tap,(IMP)moduleTapped);
-    NSLog(@"nezha-light: native module ready");
+    nz_say("light native module ready");
 }
 static void install(unsigned attempts)
 {
     Class c=objc_lookUpClass("SBUIFlashlightController");
     if (!c || !nz_light_command(NzQueryLight,0,0,NULL)) {
         if (attempts==30 || !attempts)
-            NSLog(@"nezha-light: controller=%d query unavailable errno=%d",c!=Nil,errno);
+            nz_say("light controller=%d query unavailable errno=%d",c!=Nil,errno);
         if (attempts) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),
             dispatch_get_main_queue(),^{ install(attempts-1); });
         return;
@@ -174,7 +179,7 @@ static void install(unsigned attempts)
     Method on=method(c,sel_registerName("turnFlashlightOnForReason:"),"v24@0:8@16");
     Method off=method(c,sel_registerName("turnFlashlightOffForReason:"),"v24@0:8@16");
     if (!get || !set || !on || !off) {
-        NSLog(@"nezha-light: controller methods %d/%d/%d/%d",!!get,!!set,!!on,!!off);
+        nz_say("light controller methods %d/%d/%d/%d",!!get,!!set,!!on,!!off);
         return;
     }
     originalLevel=method_getImplementation(get); originalSet=method_getImplementation(set);
@@ -195,7 +200,7 @@ static void install(unsigned attempts)
     if (status) method_setImplementation(status,(IMP)lampAvailable);
     advertise(c,"deviceSupportsFlashlight");
     advertise(objc_lookUpClass("AVFlashlight"),"hasFlashlight");
-    NSLog(@"nezha-light: controller and lamp ready");
+    nz_say("light controller and lamp ready");
 }
 __attribute__((constructor)) static void start(void)
 {
@@ -204,6 +209,7 @@ __attribute__((constructor)) static void start(void)
     /* The island profile builds the list of modules early. Resolve
      * availability synchronously on the UI thread when possible. */
     void (^startModules)(void)=^{
+        nz_say("light controller starting");
         /* Availability of the lazily instantiated button is independent
          * of the optional lock-screen controller. Bind each separately. */
         installMetadata(30);
