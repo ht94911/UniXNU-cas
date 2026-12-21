@@ -75,7 +75,11 @@ bool nz_light_tick(struct NzLight *l,uint64_t now,bool permitted)
 {
     if (!l || !l->probed) return false;
     if (!l->armed) return !l->fault;
-    if (!pmic_safe(l) || !matches(l,Channels,(uint8_t)l->mask,15) || !matches(l,Enable,128,128)) l->fault=true;
+    /* The PMIC can already have ended a pulse at its programmed
+     * deadline. Check all fault flags, then verify the off state. */
+    if (!pmic_safe(l)) l->fault=true;
+    if (now<l->deadline && (!matches(l,Channels,(uint8_t)l->mask,15) ||
+        !matches(l,Enable,128,128))) l->fault=true;
     if (!permitted) {
         (void)nz_light_off(l);
         return false;
@@ -117,12 +121,18 @@ bool nz_light_set(struct NzLight *l,enum NzLightUser user,enum NzEmitter mask,
         l->deadline=now+(pulse?duration_ms:30000);
         if (pulse) l->cooldown=now+1000;
     }
-    for (unsigned i=0;i<4;++i) if (mask&(1u<<i)) {
-        if (!change(l,(uint8_t)(Timer+i),255,pulse?(uint8_t)(128+duration_ms/10):0) ||
-            !change(l,(uint8_t)(Strobe+i),127,1) || !change(l,(uint8_t)(Target+i),127,code)) goto fault;
-    }
-    if (!change(l,Resolution,(uint8_t)mask,pulse?0:(uint8_t)mask) || !change(l,Enable,128,128) ||
-        !change(l,Channels,15,(uint8_t)mask)) goto fault;
+    /* PMH0101 subtype 7. Match qcom_flash_strobe_set and
+     * qcom_flash_led_brightness_set. Outputs are still disabled when
+     * programming the current, resolution and safety timer. */
+    for (unsigned i=0;i<4;++i) if (mask&(1u<<i))
+        if (!change(l,(uint8_t)(Target+i),127,code)) goto fault;
+    if (!change(l,Resolution,(uint8_t)mask,pulse?0:(uint8_t)mask)) goto fault;
+    for (unsigned i=0;i<4;++i) if (mask&(1u<<i))
+        if (!change(l,(uint8_t)(Timer+i),255,pulse?(uint8_t)(128+duration_ms/10):0)) goto fault;
+    if (!change(l,Enable,128,128)) goto fault;
+    for (unsigned i=0;i<4;++i) if (mask&(1u<<i))
+        if (!change(l,(uint8_t)(Strobe+i),127,1)) goto fault;
+    if (!change(l,Channels,15,(uint8_t)mask)) goto fault;
     l->level=level;
     return true;
 fault:

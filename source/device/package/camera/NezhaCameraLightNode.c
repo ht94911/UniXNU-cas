@@ -116,7 +116,9 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
              * Keep first torch trials at this verified low level. */
             bool pulse=q->op==NzShutterLight;
             unsigned level=pulse?q->level:(q->level?100:0);
-            if (!err && !nz_light_set(&lamp,(enum NzLightUser)q->op,pulse?NzWhite:NzYellow,
+            /* All three qcom,camera-flash nodes reference PMH0101
+             * led-0 (sources 1 and 4), also the measured torch pair. */
+            if (!err && !nz_light_set(&lamp,(enum NzLightUser)q->op,NzCameraEmitter,
                 level,q->duration_ms,now,thermal_permits(now))) err=EIO;
         }
     }

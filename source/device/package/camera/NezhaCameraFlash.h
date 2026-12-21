@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 enum NzLightUser { NzLightIdle, NzControlCenter, NzCameraTorch, NzPhotoPulse };
-enum NzEmitter { NzYellow=9, NzWhite=6, NzBoth=15 };
+enum NzEmitter { NzYellow=9, NzCameraEmitter=NzYellow, NzWhite=6, NzBoth=15 };
 struct NzLight {
     Sm8850SpmiV8 *bus;
     Sm8850SpmiChannel channel;

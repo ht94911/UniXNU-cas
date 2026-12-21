@@ -60,6 +60,12 @@ int main(void)
     assert(nz_light_set(&l,NzPhotoPulse,NzWhite,400,100,1001,true));
     assert(nz_light_tick(&l,1101,true) && !l.armed);
     init(&l);
+    assert(nz_light_set(&l,NzPhotoPulse,NzCameraEmitter,400,100,1,true));
+    assert(regs[0x4e]==9 && regs[0x42]==3 && regs[0x45]==3 &&
+        regs[0x3e]==138 && regs[0x41]==138 && !regs[0x43] && !regs[0x44]);
+    regs[0x4e]=0; /* hardware timer fired before the software watchdog */
+    assert(nz_light_tick(&l,101,true) && !l.armed && !l.fault);
+    init(&l);
     regs[6]=1;
     assert(!nz_light_set(&l,NzControlCenter,NzYellow,100,0,1,true) && l.fault);
     regs[6]=0;
