@@ -105,3 +105,47 @@ bool nz_lens_bus_bind(struct NzLensBus *b,enum NzLens lens,uint32_t phys,
     b->ops=(struct NzSensorBus){b,read_id,send_msg,delay_bus,frame_counter};
     return true;
 }
+
+/* Fixed set of mode-1 controls, each read with a repeated start.
+ * No new register interface on either device node. */
+bool nz_lens_read_ae(struct NzLensBus *b,struct NezhaCameraOvxControlReadback *out)
+{
+    if (!b || !out || !b->module || b->failed ||
+        (b->module->lens!=NzFront && b->module->lens!=NzUltra)) return false;
+    const bool front=b->module->lens==NzFront;
+    const unsigned ov[]={0x3840,0x380e,0x380f,0x3500,0x3501,0x3502,0x3508,0x3509,0x350a,0x350b,0x350c};
+    const unsigned jn[]={0x0340,0x0202,0x0204,0x020e};
+    uint8_t *r=out->registers;
+    out->bytes_read=0;
+    for(unsigned i=0;i<(front?11u:4u);++i) {
+        const unsigned reg=front?ov[i]:jn[i];
+        const uint8_t addr[]={(uint8_t)(reg>>8),(uint8_t)reg};
+        if (b->wire.gpio) {
+            uint16_t word=0;
+            if (front) {
+                if (!nz_wire_transfer(&b->wire,b->module->address,addr,2,NULL,&r[i])) return false;
+            } else {
+                if (!nz_wire_xfer(&b->wire,b->module->address,addr,2,&word)) return false;
+                r[2*i]=(uint8_t)(word>>8); r[2*i+1]=(uint8_t)word;
+            }
+        } else {
+            if (geni_i2c_start_read_bytes(&b->geni,addr,2,front?1:2) || !wait_geni(b)) return false;
+            r[front?i:2*i]=(uint8_t)b->geni.rx;
+            if (!front) r[2*i+1]=(uint8_t)(b->geni.rx>>8);
+        }
+        out->bytes_read+=front?1u:2u;
+    }
+    if (front) {
+        out->frame_lines=(r[0]<<16)|(r[1]<<8)|r[2];
+        out->exposure_lines=(r[3]<<16)|(r[4]<<8)|r[5];
+        out->analog_gain_q8=(uint16_t)((r[6]<<8)|r[7]);
+        if (r[8]!=1 || r[9] || r[10]) return false;
+    } else {
+        out->frame_lines=(r[0]<<8)|r[1];
+        out->exposure_lines=(r[2]<<8)|r[3];
+        if (r[4]>2 || r[6]!=1 || r[7]) return false;
+        out->analog_gain_q8=(uint16_t)((r[4]<<11)|(r[5]<<3));
+    }
+    out->digital_gain_q10=1024;
+    return true;
+}

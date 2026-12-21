@@ -5,7 +5,7 @@
 #include "NezhaCameraLightControl.h"
 #include "NezhaCameraRoute.h"
 #include "NezhaCameraAuxProfile.h"
-#include "NezhaCameraFrameExposure.h"
+#include "NezhaCameraDphyExposure.h"
 #include "userland/upstream/hakios/hakios.camera.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
@@ -214,13 +214,17 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
     bool live=opened && worker_active;
     bool wide=producing==NzWide && !switching();
     bool tele=producing==NzTele && !switching();
+    enum NzLens source=producing;
+    bool fixed=(tele || source==NzFront || source==NzUltra) && !switching();
     lck_mtx_unlock(&camera_mutex);
     if (!live) return ENXIO;
-    if (tele && input->command==HAKIOS_CAMERA_EXPOSURE) {
-        if (input->bytes || input->d || !nz_hpe_valid(input->a,input->b,input->c)) return EINVAL;
+    if (fixed && input->command==HAKIOS_CAMERA_EXPOSURE) {
+        if (input->bytes || input->d || (tele ? !nz_hpe_valid(input->a,input->b,input->c) :
+            !nz_dphy_valid_controls(source,input->a,input->b,input->c))) return EINVAL;
         int error=0;
         lck_mtx_lock(&camera_mutex);
-        if (!opened || !worker_active || producing!=NzTele || switching()) error=ENODEV;
+        if (!opened || !worker_active || producing!=source || switching() ||
+            dev!=(source==NzFront?front_dev:camera_dev)) error=ENODEV;
         else if (failure) error=failure;
         else if (control_pending || control_inflight) error=EBUSY;
         else {
@@ -298,6 +302,9 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
         }
         if (producing==NzTele && controls_observed && !control_pending && !control_inflight) {
             (void)nz_hpe_frame(&completed,&observed_controls,controls_observed_after,sequence);
+        } else if ((producing==NzFront || producing==NzUltra) && controls_observed &&
+                   !control_pending && !control_inflight) {
+            (void)nz_dphy_frame(producing,&completed,&observed_controls,controls_observed_after,sequence);
         } else if (producing==NzWide && controls_observed && !control_inflight && sequence>controls_observed_after) {
             /* Values read at this earlier completed-frame boundary. This
              * is a register snapshot; no per-frame exposure is fabricated. */
@@ -365,7 +372,7 @@ static void worker(void *argument,wait_result_t wait_result)
         producing=route.requested?route.target:route.lens;
         producing_token=route.requested?route.requested:route.active;
         request.aux=producing==NzWide?NULL:&aux_profiles[producing];
-        request.controls=(producing==NzWide || producing==NzTele)?wide_controls:NULL;
+        request.controls=wide_controls;
         request.AF_enable=!request.aux;
         af_ready=focus_pending=controls_observed=control_inflight=false;
         if (!initial) control_pending=false;

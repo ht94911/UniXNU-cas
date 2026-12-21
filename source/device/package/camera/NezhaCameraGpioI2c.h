@@ -86,7 +86,13 @@ static inline bool nz_wire_read(struct NzGpioI2c *b,uint8_t *out,bool last)
 static inline bool nz_wire_transfer(struct NzGpioI2c *b,uint8_t slave,const uint8_t *data,size_t n,uint16_t *id,
     uint8_t *counter)
 {
-    if (counter && (id || !data || slave!=0x3d || n!=2 || data[0]!=0 || data[1]!=5)) return false;
+    if (counter) {
+        if (id || !data || n!=2) return false;
+        unsigned addr=((unsigned)data[0]<<8)|data[1];
+        const bool ov=slave==0x10 && (addr==0x3840 || addr==0x380e || addr==0x380f ||
+            (addr>=0x3500 && addr<=0x3502) || (addr>=0x3508 && addr<=0x350c));
+        if (!ov && (slave!=0x3d || addr!=5)) return false;
+    }
     if (!b || !b->gpio || b->error || !data || ((id || counter)?n!=2:(n!=3 && n!=4)) ||
         (slave!=0x10 && slave!=0x3d)) return false;
     b->last_reg=(uint16_t)((data[0]<<8)|data[1]);
@@ -107,7 +113,10 @@ static inline bool nz_wire_transfer(struct NzGpioI2c *b,uint8_t slave,const uint
     if (!ok || b->error || !nz_wire_level(b,NzData) || !nz_wire_level(b,NzClockLine)) return false;
     ++b->transactions;
     if (counter) *counter=hi;
-    if (id) *id=b->id=(uint16_t)((hi<<8)|lo);
+    if (id) {
+        *id=(uint16_t)((hi<<8)|lo);
+        if (b->last_reg==0 || b->last_reg==0x300b) b->id=*id;
+    }
     return true;
 }
 static inline bool nz_wire_xfer(struct NzGpioI2c *b,uint8_t slave,const uint8_t *data,size_t n,uint16_t *id)

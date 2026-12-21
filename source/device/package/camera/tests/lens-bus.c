@@ -1,7 +1,7 @@
 #include "NezhaCameraLensBus.h"
 #include <assert.h>
 #include <stdio.h>
-struct Fake {unsigned data,status,last,slave,writes;bool timeout;};
+struct Fake {unsigned data,status,last,slave,writes;bool timeout,controls;};
 static uint32_t rd(void *v,uint32_t i)
 {
     struct Fake *s=v;
@@ -21,7 +21,25 @@ static void wr(void *v,uint32_t i,uint32_t x)
         s->slave=(x>>9)&127;
         s->status=x>>27==GENI_OP_WRITE?GENI_M_TX_WATERMARK:GENI_M_CMD_DONE;
     }
-    if(i==GENI_TX_FIFO){s->last=x;s->status=GENI_M_CMD_DONE;}
+    if(i==GENI_TX_FIFO){
+        s->last=x;s->status=GENI_M_CMD_DONE;
+        if(s->controls){
+            switch (x) {
+            case 0x4038:case 0x0035:case 0x0935:case 0x0b35:case 0x0c35:s->data=0;break;
+            case 0x0e38:s->data=0x13;break;
+            case 0x0f38:s->data=0x8e;break;
+            case 0x0135:s->data=0x05;break;
+            case 0x0235:s->data=0x80;break;
+            case 0x0835:s->data=0x02;break;
+            case 0x0a35:s->data=1;break;
+            case 0x4003:s->data=0xd415;break;
+            case 0x0202:s->data=0x8005;break;
+            case 0x0402:s->data=0x4000;break;
+            case 0x0e02:s->data=1;break;
+            default:assert(0);
+            }
+        }
+    }
 }
 static void wait(void *v,unsigned n){(void)v;(void)n;}
 int main(void)
@@ -38,6 +56,13 @@ int main(void)
         uint8_t msg[]={0x12,0x34,0x56,0x78};
         assert(b.ops.write(&b,m,msg,m->value_bytes+2u));
         assert(f.last==(i==1?0x563412u:0x78563412u));
+        f.controls=true;
+        struct NezhaCameraOvxControlReadback snap={0};
+        assert(nz_lens_read_ae(&b,&snap));
+        assert(snap.bytes_read==(i==1?11u:8u) && snap.exposure_lines==1408 &&
+            snap.frame_lines==(i==1?5006u:5588u) && snap.analog_gain_q8==512 &&
+            snap.digital_gain_q10==1024);
+        f.controls=false;
         f.timeout=true;
         assert(!b.ops.read_id(&b,m,m->chip_reg,&chip) && b.failed && b.geni.timeouts);
         unsigned writes=f.writes;

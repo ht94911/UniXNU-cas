@@ -90,6 +90,14 @@ int main(void)
         assert(nz_sensor_stream(&sensor,&b.ops,true) && nz_sensor_stream(&sensor,&b.ops,false));
         assert(b.wire.transactions==(lens==1?1894u:5350u));
         if(lens==3) assert(t.readbit==24 && b.wire.last_reg==5 && b.wire.id==m->chip);
+        uint8_t bad[]={0x12,0x34},value=0;
+        assert(!nz_wire_transfer(&b.wire,m->address,bad,2,NULL,&value));
+        unsigned bits=t.readbit;
+        struct NezhaCameraOvxControlReadback snap={0};
+        /* The fake sensor now returns all ones. Never publish that as
+         * exposure. Verify the one- and two-byte repeated-start reads. */
+        assert(!nz_lens_read_ae(&b,&snap));
+        assert(t.readbit==bits+(lens==1?88u:64u) && b.wire.id==m->chip);
         printf("PASS GPIO camera %u wire ID, repeated start, NACK, stuck bus, stretching and %u transfers\n",lens,b.wire.transactions);
     }
 }
