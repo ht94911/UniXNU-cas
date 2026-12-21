@@ -629,6 +629,10 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         }
         if (!checkpoint(*request, *result, NezhaNativeResources, physical[Crm], physical[IfeRsc], physical[Cpas]) ||
             !nezha_camera_capture_resources_start(&state.resources_io, &state.bandwidth, profile, &result->resources)) break;
+        if (qup)
+            printf("NEZHA CAMERA: DPHY %u select=%#x before=%#x rx=%u csid=%u\n",
+                module->input.index,result->resources.selection.offset,result->resources.selection.original,
+                result->resources.rx_rate,result->resources.csid_rate);
         const auto qos_status = nezha_camera_cpas_rt0_qos_start(&state.reg[CamnocRt],
             &result->resources.cpas, &state.rt0_qos);
         if (qos_status != NezhaCameraCpasOk) {

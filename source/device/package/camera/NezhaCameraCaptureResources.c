@@ -27,7 +27,8 @@ static bool clocks_start(const struct NezhaCameraCaptureResourceIo *io,
     static const enum NezhaCameraCrmClock clocks[] = {
         NezhaCameraCrmCphyRx, NezhaCameraCrmCsid, NezhaCameraCrmTfe0,
     };
-    static const uint32_t minimum[] = {266666667, 266666667, 360280000};
+    const unsigned phy=state->dphy?state->dphy->phy:0;
+    const uint32_t minimum[] = {nz_receiver_floor(phy),nz_receiver_floor(phy),360280000};
     const struct NezhaCameraCrmParent parent = {(void *)io->camcc, nezha_camera_crm_canoe_parent_rate};
     state->step = NezhaResourcesCrmClock;
     for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
@@ -47,6 +48,8 @@ static bool clocks_start(const struct NezhaCameraCaptureResourceIo *io,
             state->status = NezhaCameraCrmNoRate;
             return false;
         }
+        if (!i) state->rx_rate=plan.rate[n];
+        if (i==1) state->csid_rate=plan.rate[n];
         state->status = nezha_camera_crm_acquire(io->crm, &plan, minimum[i], &state->clocks[i]);
         if (state->status != NezhaCameraCrmOk) {
             return false;
@@ -129,6 +132,11 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
     state->status = nezha_camera_cpas_start(io->cpas, &state->cpas);
     if (state->status) { state->detail = state->cpas.failed_offset; return false; }
     state->step = NezhaResourcesPhy;
+    if (state->dphy && !nz_main_path_select(io->cpas,&state->selection,state->dphy->phy)) {
+        state->status=NezhaCameraCpasReadback;
+        state->detail=state->selection.offset;
+        return false;
+    }
     if ((profile && !nezha_camera_csiphy24_start(io->phy,profile,&state->phy)) ||
         (state->dphy && !nz_dphy_start(io->phy,state->dphy,&state->phy))) {
         state->status = 1;
@@ -169,6 +177,7 @@ bool nezha_camera_capture_resources_stop(const struct NezhaCameraCaptureResource
             if (profile || !nz_dphy_stop(io->phy,state->dphy,&state->phy)) return false;
         } else if (!nezha_camera_csiphy24_stop(io->phy,profile,&state->phy)) return false;
     }
+    if (state->dphy && !nz_main_path_release(io->cpas,&state->selection)) return false;
     state->cleanup_step = NezhaResourcesCpas;
     if (state->cpas.acquired && nezha_camera_cpas_restore(io->cpas, &state->cpas) != NezhaCameraCpasOk) return false;
     state->cleanup_step = NezhaResourcesIfeRsc;

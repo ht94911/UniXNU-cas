@@ -4,6 +4,7 @@
 
 #include "NezhaCameraCamcc.h"
 #include "NezhaCameraCpas.h"
+#include "NezhaCameraAon.h"
 #include "NezhaCameraCrm.h"
 #include "NezhaCameraCsiphy24.h"
 #include "NezhaCameraIfeRsc.h"
@@ -37,6 +38,8 @@ struct NezhaCameraCaptureResources {
     struct NezhaCameraCaptureClocks capture;
     struct NezhaCameraIfeRsc ife;
     struct NezhaCameraCpas cpas;
+    struct NzAonSelection selection;
+    uint32_t rx_rate,csid_rate;
     struct NezhaCameraCsiphy24State phy;
     /* Optional immutable board D-PHY table, retained through stop. */
     const struct NzDphyProfile *dphy;
