@@ -33,6 +33,12 @@ typedef struct { NZFloat width, height; } NZSize;
 typedef struct { NZPoint origin; NZSize size; } NZRect;
 typedef struct { NZFloat a, b, c, d, tx, ty; } NZAffineTransform;
 
+#if defined(__x86_64__)
+#define NZ_MSGSEND_RECT objc_msgSend_stret
+#else
+#define NZ_MSGSEND_RECT objc_msgSend
+#endif
+
 static inline NZAffineTransform
 nz_transform_scale(NZFloat sx, NZFloat sy)
 {
@@ -313,7 +319,7 @@ nz_window_layout(id self, SEL cmd)
 	((void (*)(id, SEL))orig_window_layout)(self, cmd);
 	nz_leave_out_of_captures(self, "island-window");
 
-	NZRect bounds = ((NZRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+	NZRect bounds = ((NZRect (*)(id, SEL))NZ_MSGSEND_RECT)(self, sel_registerName("bounds"));
 	if (g_pill_window != nil) {
 		NZFloat my_lvl = ((NZFloat (*)(id, SEL))objc_msgSend)(self, sel_registerName("windowLevel"));
 		NZFloat p_lvl = ((NZFloat (*)(id, SEL))objc_msgSend)(g_pill_window, sel_registerName("windowLevel"));
@@ -328,7 +334,7 @@ nz_window_layout(id self, SEL cmd)
 		}
 	}
 
-	NZRect frame = ((NZRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
+	NZRect frame = ((NZRect (*)(id, SEL))NZ_MSGSEND_RECT)(self, sel_registerName("frame"));
 	frame.origin.y = g_island_y / g_island_scale;
 	if (g_island_x > 0.0) {
 		frame.origin.x = g_island_x / g_island_scale;
@@ -418,7 +424,7 @@ nz_container_layout(id self, SEL cmd)
 	static int follow_count = 0;
 
 	((void (*)(id, SEL))orig_container_layout)(self, cmd);
-	NZRect bounds = ((NZRect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+	NZRect bounds = ((NZRect (*)(id, SEL))NZ_MSGSEND_RECT)(self, sel_registerName("bounds"));
 	NZSize sz = bounds.size;
 
 	id win = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("window"));
@@ -426,7 +432,7 @@ nz_container_layout(id self, SEL cmd)
 		id scr = ((id (*)(id, SEL))objc_msgSend)(win, sel_registerName("screen"));
 		if (scr != nil) {
 			id cs = ((id (*)(id, SEL))objc_msgSend)(scr, sel_registerName("coordinateSpace"));
-			NZRect r = ((NZRect (*)(id, SEL, NZRect, id))objc_msgSend)(
+			NZRect r = ((NZRect (*)(id, SEL, NZRect, id))NZ_MSGSEND_RECT)(
 			    self, sel_registerName("convertRect:toCoordinateSpace:"), bounds, cs);
 			log_count++;
 			nz_say("container #%d: %.1fx%.1f at %.1f,%.1f", log_count,
@@ -439,13 +445,13 @@ nz_container_layout(id self, SEL cmd)
 		id sup = ((id (*)(id, SEL))objc_msgSend)(g_pill_view, sel_registerName("superview"));
 		if (scr != nil && sup != nil) {
 			id cs = ((id (*)(id, SEL))objc_msgSend)(scr, sel_registerName("coordinateSpace"));
-			NZRect s = ((NZRect (*)(id, SEL, NZRect, id))objc_msgSend)(
+			NZRect s = ((NZRect (*)(id, SEL, NZRect, id))NZ_MSGSEND_RECT)(
 			    self, sel_registerName("convertRect:toCoordinateSpace:"), bounds, cs);
-			NZRect p = ((NZRect (*)(id, SEL, NZRect, id))objc_msgSend)(
+			NZRect p = ((NZRect (*)(id, SEL, NZRect, id))NZ_MSGSEND_RECT)(
 			    sup, sel_registerName("convertRect:fromCoordinateSpace:"), s, cs);
-			NZRect sup_bounds = ((NZRect (*)(id, SEL))objc_msgSend)(sup, sel_registerName("bounds"));
+			NZRect sup_bounds = ((NZRect (*)(id, SEL))NZ_MSGSEND_RECT)(sup, sel_registerName("bounds"));
 			if (nz_should_follow_idle_pill(sz, p, sup_bounds.size.width)) {
-				NZRect cur_f = ((NZRect (*)(id, SEL))objc_msgSend)(g_pill_view, sel_registerName("frame"));
+				NZRect cur_f = ((NZRect (*)(id, SEL))NZ_MSGSEND_RECT)(g_pill_view, sel_registerName("frame"));
 				if (!nz_rect_equal(cur_f, p)) {
 					((void (*)(id, SEL, NZRect))objc_msgSend)(g_pill_view, sel_registerName("setFrame:"), p);
 					id pl = ((id (*)(id, SEL))objc_msgSend)(g_pill_view, sel_registerName("layer"));
@@ -708,7 +714,7 @@ nz_make_pill(id app)
 	/* UIWindowLevelStatusBar (1000.0) + 9 = 1009.0; raised to islandLevel - 1 in nz_window_layout */
 	((void (*)(id, SEL, NZFloat))objc_msgSend)(g_pill_window, sel_registerName("setWindowLevel:"), 1009.0);
 
-	NZRect wb = ((NZRect (*)(id, SEL))objc_msgSend)(g_pill_window, sel_registerName("bounds"));
+	NZRect wb = ((NZRect (*)(id, SEL))NZ_MSGSEND_RECT)(g_pill_window, sel_registerName("bounds"));
 	NZRect pf = { { (wb.size.width - g_pill_width) * 0.5, g_pill_y }, { g_pill_width, g_pill_height } };
 	id raw_pill = ((id (*)(id, SEL))objc_msgSend)(view_cls, sel_registerName("alloc"));
 	id pill = ((id (*)(id, SEL, NZRect))objc_msgSend)(raw_pill, sel_registerName("initWithFrame:"), pf);
