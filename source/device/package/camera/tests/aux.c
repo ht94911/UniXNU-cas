@@ -12,8 +12,16 @@ int main(int argc,char **argv)
     const uint8_t *base=(const uint8_t *)blob;
     struct NzAuxProfile p;
     assert(!nz_aux_open(&p,NzFront,nz_aux_slot(NzFront),NzAuxSlotBytes,0));
-    assert(nz_aux_open(&p,NzFront,base,NzAuxSlotBytes,0) && p.dphy.phy==2 && p.dphy.settle_count==42 && !p.bayer);
-    assert(nz_aux_open(&p,NzUltra,base+NzAuxSlotBytes,NzAuxSlotBytes,0) && p.dphy.phy==4 && p.dphy.settle_count==42 && p.bayer==1);
+    assert(nz_aux_open(&p,NzFront,base,NzAuxSlotBytes,0) && p.dphy.phy==2 && p.dphy.settle_count==26 && !p.bayer);
+    assert(nz_aux_open(&p,NzUltra,base+NzAuxSlotBytes,NzAuxSlotBytes,0) && p.dphy.phy==4 && p.dphy.settle_count==36 && p.bayer==1);
+    /* The obsolete shared override must be rejected for either module. */
+    for (unsigned i=0;i<2;++i) {
+        unsigned offset=i*NzAuxSlotBytes/4+4;
+        uint32_t saved=blob[offset];
+        blob[offset]=42;
+        assert(!nz_aux_open(&p,i?NzUltra:NzFront,base+i*NzAuxSlotBytes,NzAuxSlotBytes,0));
+        blob[offset]=saved;
+    }
     assert(!nz_aux_open(&p,NzTele,base+2*NzAuxSlotBytes,NzAuxSlotBytes,0));
     assert(!nz_aux_open(&p,NzTele,base+2*NzAuxSlotBytes,NzAuxSlotBytes,1));
     if (argc==3) {

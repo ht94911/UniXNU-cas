@@ -56,13 +56,12 @@ bool nz_aux_open(struct NzAuxProfile *out,enum NzLens lens,const uint8_t *data,
         v.cphy=(struct NezhaCameraCsiphy24Profile){tables[0],tables[1],tables[2],tables[3],tables[4],
             {0x200,0x600,0xa00},(uint16_t)m->settle_ns};
     } else {
-        /* The HAL field is not a directly programmable timer count.
-         * ios-hyper's working v2.4.0 OV50M at 2.5 Gbps, 400 MHz uses
-         * 42 ticks. JN5 runs at 2.496 Gbps on the same 400 MHz clock.
-         * Preserve board-specific per-lane trim and the original blob. */
+        /* CamX packs the mode value multiplied by 200000000. The
+         * v2.4 receiver divides by the same factor for a nonzero
+         * override. Do not substitute another board's timer value. */
         if (m->bit_rate!=2500000000ULL && m->bit_rate!=2496000000ULL) return false;
         v.dphy=(struct NzDphyProfile){tables[0],tables[1],tables[2],tables[3],tables[4],
-            m->input.index,lens==NzUltra?1u:0u,42,false};
+            m->input.index,lens==NzUltra?1u:0u,(uint16_t)m->settle_ns,false};
     }
     *out=v;
     return true;

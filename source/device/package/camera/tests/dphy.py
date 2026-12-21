@@ -10,7 +10,7 @@ for phy,file in zip((2,4),sys.argv[1:],strict=True):
         rows=','.join('{%d,%d,%d,%d}'%(r['offset'],r['value'],r['delay_us'],r['kind']) for r in regs)
         code.append('static const struct NezhaCameraPhyRegister %s[]={%s};'%(k,rows))
         args.append('{%s,%d}'%(k,len(regs)))
-    code.append('static struct NzDphyProfile profile={%s,%d,%d,%d,false};'%(','.join(args),phy,int(phy==4),42))
+    code.append('static struct NzDphyProfile profile={%s,%d,%d,%d,false};'%(','.join(args),phy,int(phy==4),26 if phy==2 else 36))
     code.append("""
 static unsigned mmio[0x1200/4];
 static uint32_t read32(void *v,uint32_t o){(void)v;assert(o<0x1200);return mmio[o/4];}
