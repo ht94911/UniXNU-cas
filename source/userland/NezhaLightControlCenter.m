@@ -97,11 +97,17 @@ static void installMetadata(unsigned attempts)
  * of a private controller before it sends any on/off action. Keep both
  * its visible state and its next tap tied to the same PMIC owner. */
 static IMP originalAppear,originalAvailability,originalTap,moduleLevel;
+static bool queryModule(unsigned op,unsigned level,unsigned duration,struct NzLightRequest *q)
+{
+    bool ok=nz_light_command(op,level,duration,q);
+    if (op || !ok) NSLog(@"nezha-light: module op=%u level=%u acknowledged=%d error=%d",op,level,ok,ok?0:errno);
+    return ok;
+}
 static void refreshModule(id self,bool tap)
 {
     unsigned level=0;
-    bool available=nzLightButton(nz_light_command,tap,&level);
-    if (!available && tap) available=nzLightButton(nz_light_command,false,&level);
+    bool available=nzLightButton(queryModule,tap,&level);
+    if (!available && tap) available=nzLightButton(queryModule,false,&level);
     ((void (*)(id,SEL,BOOL))originalAvailability)(self,sel_registerName("flashlightAvailabilityDidChange:"),available);
     ((void (*)(id,SEL,Level))moduleLevel)(self,sel_registerName("flashlightLevelDidChange:"),level);
 }
@@ -129,7 +135,7 @@ static void installButton(unsigned attempts)
 {
     if (originalTap) return;
     Class c=objc_lookUpClass("CCUIFlashlightModuleViewController");
-    if (!c) {
+    if (!c || !devicePresent()) {
         if (attempts) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2LL*NSEC_PER_SEC),
             dispatch_get_main_queue(),^{ installButton(attempts-1); });
         return;
@@ -138,7 +144,10 @@ static void installButton(unsigned attempts)
     Method appear=method(c,sel_registerName("viewWillAppear:"),"v20@0:8B16");
     Method availability=method(c,sel_registerName("flashlightAvailabilityDidChange:"),"v20@0:8B16");
     Method changed=method(c,sel_registerName("flashlightLevelDidChange:"),"v24@0:8Q16");
-    if (!tap || !appear || !availability || !changed) return;
+    if (!tap || !appear || !availability || !changed) {
+        NSLog(@"nezha-light: module methods %d/%d/%d/%d",!!tap,!!appear,!!availability,!!changed);
+        return;
+    }
     originalTap=method_getImplementation(tap);
     originalAppear=method_getImplementation(appear);
     originalAvailability=method_getImplementation(availability);
@@ -146,6 +155,7 @@ static void installButton(unsigned attempts)
     method_setImplementation(availability,(IMP)moduleAvailability);
     method_setImplementation(appear,(IMP)moduleAppeared);
     method_setImplementation(tap,(IMP)moduleTapped);
+    NSLog(@"nezha-light: native module ready");
 }
 static void install(unsigned attempts)
 {
@@ -178,8 +188,7 @@ static void install(unsigned attempts)
         originalOffWithCooldown=method_getImplementation(cool);
         method_setImplementation(cool,(IMP)offWithCooldown);
     }
-    installMetadata(30);
-    installButton(600);
+
     /* Capability follows the actual PMIC service, even on a persistent
      * Data volume which predates /product/camera/flash. No layout edits. */
     Method status=method(c,sel_registerName("isAvailable"),"B16@0:8");
@@ -194,6 +203,13 @@ __attribute__((constructor)) static void start(void)
     if (!name || strcmp(name,"SpringBoard")) return;
     /* The island profile builds the list of modules early. Resolve
      * availability synchronously on the UI thread when possible. */
-    if ([NSThread isMainThread]) install(30);
-    else dispatch_async(dispatch_get_main_queue(),^{ install(30); });
+    void (^startModules)(void)=^{
+        /* Availability of the lazily instantiated button is independent
+         * of the optional lock-screen controller. Bind each separately. */
+        installMetadata(30);
+        installButton(600);
+        install(30);
+    };
+    if ([NSThread isMainThread]) startModules();
+    else dispatch_async(dispatch_get_main_queue(),startModules);
 }
