@@ -104,8 +104,10 @@ static void preview_format(id self,SEL selector,CMFormatDescriptionRef format)
     ((void (*)(id,SEL,CMFormatDescriptionRef))original_preview_format)(self,selector,format);
 }
 
+static unsigned rear_initializing;
 static void preview_first(id self,SEL selector)
 {
+    __atomic_store_n(&rear_initializing,0,__ATOMIC_RELEASE);
     ((void (*)(id,SEL))original_preview_first)(self,selector);
     static unsigned reported;
     if (__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<8)
@@ -133,11 +135,13 @@ static void photo_capture(id self,SEL selector,id settings,id delegate)
         (unsigned long long)mach_absolute_time());
 }
 
+static void prepare_front_preview(id session);
 static void session_commit(id self,SEL selector)
 {
     static unsigned reported;
     const bool report=__atomic_fetch_add(&reported,1u,__ATOMIC_RELAXED)<8;
     if (report) fputs("nezha-camera-discovery: original session commit entered\n",observations);
+    prepare_front_preview(self);
     ((void (*)(id,SEL))original_session_commit)(self,selector);
     if (report) fputs("nezha-camera-discovery: original session commit returned\n",observations);
 }
@@ -163,8 +167,47 @@ static void nz_video_input(id input)
     NSInteger pos=((NSInteger (*)(id,SEL))objc_msgSend)(device,sel_registerName("position"));
     if (pos!=1 && pos!=2) return;
     unsigned selected=pos==1 && nz_rear_video(device)?1:2;
+    __atomic_store_n(&rear_initializing,selected==1,__ATOMIC_RELEASE);
     __atomic_store_n(&nz_video_position,selected,__ATOMIC_RELEASE);
     fprintf(observations,"nezha-camera-discovery: zoom video position=%u\n",selected);
+}
+/* Keep the stock rotation pipeline, pools and completion callbacks.
+ * On this port the mirrored preview transfer tries an unsupported
+ * texture format every frame. Change the AV preview connection only,
+ * never the still, movie or data outputs. */
+static id nz_object(id obj,const char *name)
+{
+    SEL sel=sel_registerName(name);
+    return [obj respondsToSelector:sel]?((id (*)(id,SEL))objc_msgSend)(obj,sel):nil;
+}
+static bool nz_front_preview_connection(id c)
+{
+    if (!nz_object(c,"videoPreviewLayer") || nz_object(c,"output")) return false;
+    NSArray *ports=nz_object(c,"inputPorts");
+    if (![ports isKindOfClass:[NSArray class]] || ports.count!=1) return false;
+    id source=nz_object(nz_object(ports.firstObject,"input"),"device");
+    NSString *uid=nz_object(source,"uniqueID");
+    return [uid isKindOfClass:[NSString class]] &&
+        [uid isEqualToString:@"com.apple.avfoundation.avcapturedevice.built-in_video:1"];
+}
+static void prepare_front_preview(id session)
+{
+    if (__atomic_load_n(&nz_video_position,__ATOMIC_ACQUIRE)!=2) return;
+    NSArray *links=nz_object(session,"connections");
+    if (![links isKindOfClass:[NSArray class]]) return;
+    SEL supported=sel_registerName("isVideoMirroringSupported");
+    SEL automatic=sel_registerName("setAutomaticallyAdjustsVideoMirroring:");
+    SEL mirror=sel_registerName("setVideoMirrored:");
+    SEL current=sel_registerName("isVideoMirrored");
+    for (id link in links) {
+        if (!nz_front_preview_connection(link) || ![link respondsToSelector:supported] ||
+            ![link respondsToSelector:automatic] || ![link respondsToSelector:mirror] ||
+            ![link respondsToSelector:current] || !((BOOL (*)(id,SEL))objc_msgSend)(link,supported)) continue;
+        ((void (*)(id,SEL,BOOL))objc_msgSend)(link,automatic,NO);
+        ((void (*)(id,SEL,BOOL))objc_msgSend)(link,mirror,NO);
+        fprintf(observations,"nezha-camera-discovery: front preview mirrored=%u\n",
+            (unsigned)((BOOL (*)(id,SEL))objc_msgSend)(link,current));
+    }
 }
 static bool nz_dial_rear(void)
 {
@@ -207,6 +250,7 @@ static double nz_dial_button(id self,SEL cmd,double label,NSInteger device)
  * the rear control, and leave other positions and invalid probes alone. */
 static double nz_dial_display(id self,SEL cmd,double factor)
 {
+    if (nz_dial_rear() && factor==1.0) return 1.0;
     if (nz_dial_rear() && isfinite(factor) && factor>=1.0 &&
         factor<=NZ_REAR_MAX_DISPLAY*NZ_REAR_MAIN_FACTOR)
         return fmax(NZ_REAR_MIN_DISPLAY,factor/NZ_REAR_MAIN_FACTOR);
@@ -238,6 +282,15 @@ static bool nz_ui_method(Class c,SEL sel,const char *encoding,uintptr_t address)
     if (!m || !method_getTypeEncoding(m) || strcmp(method_getTypeEncoding(m),encoding)) return false;
     return (uintptr_t)ptrauth_strip(method_getImplementation(m),ptrauth_key_function_pointer)==address+camera_ui_slide;
 }
+/* The logical graph opens on main, but CameraUI supplied its minimum
+ * (1.2) twice before the first preview, then a 1.0 reset. Do not turn
+ * either into a lens selection. Explicit 1.2 after start is still ultra. */
+static double nz_initial_dial_factor(double factor)
+{
+    if (factor==1. || (factor<=1.200001 && __atomic_load_n(&rear_initializing,__ATOMIC_ACQUIRE)))
+        return NZ_REAR_MAIN_FACTOR;
+    return fmax(1.2,factor);
+}
 static void nz_configure_dial(id self,SEL cmd,id config,BOOL animated)
 {
     ((void (*)(id,SEL,id,BOOL))nz_original_configure)(self,cmd,config,animated);
@@ -261,10 +314,10 @@ static void nz_configure_dial(id self,SEL cmd,id config,BOOL animated)
     double factor=((double (*)(id,SEL))objc_msgSend)(control,zoom);
     if (!isfinite(factor) || factor<1.0 || factor>16.0) return;
     ((void (*)(id,SEL,double,double,double,double,double,double,double,double,double))objc_msgSend)
-        (control,triple,fmax(1.2,factor),1.2,0.6,16.,8.,2.,1.,6.4,3.2);
+        (control,triple,nz_initial_dial_factor(factor),1.2,0.6,16.,8.,2.,1.,6.4,3.2);
     static unsigned configured;
     if (__atomic_fetch_add(&configured,1u,__ATOMIC_RELAXED)<4)
-        fprintf(observations,"nezha-camera-discovery: V64 native rear configuration factor=%.3f\n",factor);
+        fprintf(observations,"nezha-camera-discovery: V64 native rear configuration factor=%.3f configured=%.3f\n",factor,nz_initial_dial_factor(factor));
 }
 static void nz_install_dial(void)
 {

@@ -172,6 +172,41 @@ static void preview_first_fixture(id self,SEL selector)
 static void preview_timeout_fixture(id self,SEL selector)
 {assert(self==returned_device && selector==sel_registerName("_previewMonitorTimeout"));++preview_timeout_calls;}
 
+@interface PreviewConnectionFixture : NSObject {
+@public BOOL front,preview,output,enabled,automatic,mirrored;
+    unsigned calls;
+}
+@end
+@implementation PreviewConnectionFixture
+- (NSArray *)connections {return @[self];}
+- (NSArray *)inputPorts {return @[self];}
+- (id)input {return self;}
+- (id)device {return self;}
+- (NSString *)uniqueID {return front?@"com.apple.avfoundation.avcapturedevice.built-in_video:1":@"com.apple.avfoundation.avcapturedevice.built-in_video:0";}
+- (id)videoPreviewLayer {return preview?self:nil;}
+- (id)output {return output?self:nil;}
+- (BOOL)isVideoMirroringSupported {return enabled;}
+- (BOOL)isVideoMirrored {return mirrored;}
+- (void)setAutomaticallyAdjustsVideoMirroring:(BOOL)flag {++calls;automatic=flag;}
+- (void)setVideoMirrored:(BOOL)flag {assert(!automatic);++calls;mirrored=flag;}
+@end
+static void checkPreviewConnection(void)
+{
+    nz_video_position=2;
+    for(unsigned bits=0;bits<16;bits++){
+        PreviewConnectionFixture *c=[PreviewConnectionFixture new];
+        c->preview=(bits&1)!=0; c->output=(bits&2)!=0;
+        c->enabled=(bits&4)!=0; c->front=(bits&8)!=0;
+        c->automatic=c->mirrored=YES;
+        prepare_front_preview(c);
+        assert(c->calls==(bits==13?2u:0u));
+        assert(c->mirrored==(bits!=13) && c->automatic==(bits!=13));
+        [c release];
+    }
+    nz_video_position=0;
+    puts("PASS 16 front preview connection and photo isolation cases");
+}
+
 static double unchangedFactor(id obj,SEL command,double factor)
 {
     (void)obj;(void)command;
@@ -181,6 +216,7 @@ int main(void)
 {
     @autoreleasepool {
         observations=tmpfile();assert(observations);
+        checkPreviewConnection();
         NSArray *supplied=@[@1,@2,@16];
         assert(!nz_steps(supplied,false));
         nz_original_display=(IMP)unchangedFactor;
@@ -191,7 +227,15 @@ int main(void)
             double factor=nz_dial_factor(nil,NULL,label);
             assert(fabs(nz_dial_display(nil,NULL,factor)-label)<1e-10);
         }
-        assert(nz_dial_display(nil,NULL,1.)==0.6);
+        rear_initializing=1;
+        assert(nz_initial_dial_factor(1.2)==2 && nz_initial_dial_factor(1.)==2);
+        assert(nz_initial_dial_factor(6.4)==6.4);
+        rear_initializing=0;
+        assert(nz_initial_dial_factor(1.2)==1.2 && nz_initial_dial_factor(1.)==2);
+        assert(nz_dial_display(nil,NULL,1.)==1.0);
+        assert(nz_dial_display(nil,NULL,1.2)==0.6);
+        assert(!nz_front_preview_connection(nil));
+        puts("PASS initial 1.2, reset 1.0 and live 0.6 selection");
         assert(nz_dial_factor(nil,NULL,0.5)==1.2);
         assert(nz_dial_display(nil,NULL,2)==1.);
         assert(nz_dial_display(nil,NULL,6.4)==3.2);
