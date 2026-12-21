@@ -75,5 +75,14 @@ int main(void)
     a.timestamp=102;
     assert(nz_zoom_accept(&z,&a,4999,&c,&cancel) && cancel && !z.pending);
     assert(nz_zoom_start(&z,NzMain,UINT32_MAX,0x1c) && !nz_zoom_request(&z,0.6f,0));
+    assert(nz_zoom_start(&z,NzMain,1,0x1c) && nz_zoom_request(&z,0.6f,20));
+    assert(!nz_zoom_warming(&z,1,2000) && !nz_zoom_warming(&z,2,16000));
+    assert(nz_zoom_warming(&z,2,8020) && !nz_zoom_warming(&z,2,8021));
+    assert(!nz_zoom_timeout(&z,7000) && nz_zoom_timeout(&z,8020));
+    assert(z.current==NzMain && z.available==0x1c && !z.warm_until);
+    assert(nz_zoom_request(&z,0.6f,8030) && z.pending==NzWideAngle && z.next==3);
+    assert(!nz_zoom_warming(&z,2,10000) && nz_zoom_warming(&z,3,12000));
+    assert(nz_zoom_request(&z,1,8040) && !z.pending && !z.warm_until);
+    puts("PASS warmup epoch, bounded deadline, cancellation and retry");
     puts("PASS optical handoff, crop, timed-out camera, stale frames and front isolation");
 }

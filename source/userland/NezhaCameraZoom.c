@@ -28,20 +28,42 @@ bool nz_zoom_request(struct NzZoom *z,float x,uint64_t ms)
         else target=NzMain;
         if (!(z->available&(1u<<target))) return false;
     }
-    if (target==z->current) z->pending=0;
+    if (target==z->current) {
+        z->pending=0;
+        z->warm_until=0;
+    }
     else if (target!=z->pending) {
         if (z->next>=UINT32_MAX) return false;
         ++z->next;
         z->pending=target;
         z->requested_at=ms;
+        z->warm_until=0;
     }
     z->requested=x;
     return true;
 }
+bool nz_zoom_warming(struct NzZoom *z,uint64_t token,uint64_t deadline)
+{
+    /* Acknowledgement may not extend its original budget indefinitely.
+     * No deadline is inferred from fresh frames on the visible path. */
+    if (!z || !token || !z->pending || z->pending==NzSelfie || z->next!=token ||
+        deadline<=z->requested_at || deadline-z->requested_at>15000 ||
+        (z->warm_until && deadline>z->warm_until)) return false;
+    z->warm_until=deadline;
+    return true;
+}
 bool nz_zoom_timeout(struct NzZoom *z,uint64_t ms)
 {
-    if (!z || !z->pending || ms<z->requested_at || ms-z->requested_at<1200) return false;
-    z->available&=~(1u<<z->pending);
+    if (!z || !z->pending || ms<z->requested_at) return false;
+    if (z->warm_until) {
+        if (ms<z->warm_until) return false;
+        /* A missed warmup deadline is a cancelled request. The active
+         * sensor remains live and the next request can try again. */
+        z->warm_until=0;
+    } else {
+        if (ms-z->requested_at<1200) return false;
+        z->available&=~(1u<<z->pending);
+    }
     z->pending=0;
     if (z->requested<base(z->current)) z->requested=base(z->current);
     return true;
@@ -52,6 +74,7 @@ bool nz_zoom_frame(struct NzZoom *z,const struct NzZoomFrame *f,struct NzCrop *o
         f->height!=3072 || f->width!=(f->lens==NzLong?4080u:4096u) ||
         f->stride!=(f->lens==NzLong?5104u:5120u) || f->bytes!=f->stride*f->height) return false;
     if (z->pending && f->lens==z->pending && f->token==z->next) {
+        z->warm_until=0;
         z->current=z->pending;
         z->pending=0;
         z->token=f->token;

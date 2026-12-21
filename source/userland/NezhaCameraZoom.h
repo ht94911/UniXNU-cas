@@ -9,6 +9,9 @@ struct NzZoom {
     uint32_t available;
     uint64_t token, last_time, next, requested_at;
     float requested;
+    /* Populated only when the producer explicitly acknowledges warmup
+     * on this logical epoch. Zero preserves the single-channel protocol. */
+    uint64_t warm_until;
 };
 struct NzZoomFrame {
     enum NzView lens;
@@ -22,5 +25,6 @@ bool nz_zoom_start(struct NzZoom *,enum NzView,uint64_t,uint32_t);
 bool nz_zoom_request(struct NzZoom *,float,uint64_t);
 bool nz_zoom_frame(struct NzZoom *,const struct NzZoomFrame *,struct NzCrop *);
 bool nz_zoom_accept(struct NzZoom *,const struct NzZoomFrame *,uint64_t,struct NzCrop *,bool *);
+bool nz_zoom_warming(struct NzZoom *,uint64_t token,uint64_t deadline);
 bool nz_zoom_timeout(struct NzZoom *,uint64_t);
 #endif
