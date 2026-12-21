@@ -871,7 +871,6 @@ static bool own_uncompressed_border(CVPixelBufferRef source,CVPixelBufferRef des
         fmod(w,2)!=0 || fmod(h,2)!=0) return false;
     return x!=0 || y!=0 || w!=width || h!=height;
 }
-#include "NezhaFrontTransfer.h"
 static int transfer_pixels(id self,SEL selector,RendererRotationSession session,
     CVPixelBufferRef source,RendererRect src,CVPixelBufferRef destination,RendererRect dst,bool fill)
 {
@@ -887,14 +886,8 @@ static int transfer_pixels(id self,SEL selector,RendererRotationSession session,
         src.origin.x,src.origin.y,src.size.width,src.size.height,
         destination ? CVPixelBufferGetWidth(destination):0,destination ? CVPixelBufferGetHeight(destination):0,
         dst.origin.x,dst.origin.y,dst.size.width,dst.size.height,(unsigned)fill);
-    const bool front=nzTransferFront(source,src,destination,dst);
-    int status=front?0:((int (*)(id,SEL,RendererRotationSession,CVPixelBufferRef,RendererRect,
+    int status=((int (*)(id,SEL,RendererRotationSession,CVPixelBufferRef,RendererRect,
         CVPixelBufferRef,RendererRect,bool))original_transfer)(self,selector,session,source,src,destination,dst,fill);
-    if (front) {
-        static unsigned fixed;
-        if (__atomic_fetch_add(&fixed,1u,__ATOMIC_RELAXED)<2)
-            fputs("nezha-camera: front NV12 preview used direct portrait transfer\n",stderr);
-    }
     /* Camera132 proved the successful uncompressed rotation leaves the
      * requested outer border unchanged. Its original standalone border
      * method fills those pixels correctly and preserves the valid image.

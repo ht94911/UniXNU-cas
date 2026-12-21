@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraGraphOutput.h"
 #include <Block.h>
-#include <string.h>
 
 /* HakiOS f128f1d camera_device.c supplies the graph-pool, output block,
  * completed-frame host time and three held preview buffers sequence.
@@ -89,15 +88,6 @@ CVReturn nezha_camera_graph_output_deliver(struct NezhaCameraGraphOutput *output
         preview->processing.zoom>=1.0f && preview->processing.zoom<=8.0f;
     CVBufferSetAttachment(pixel, CFSTR("NezhaCameraCompletedRaw1x"),
         own_full ? kCFBooleanTrue:kCFBooleanFalse, kCVAttachmentMode_ShouldPropagate);
-    /* A reused graph buffer must never carry an old front marker. */
-    CFTypeRef port=CFDictionaryGetValue(metadata,CFSTR("PortType"));
-    char portName[32];
-    const bool front=port && CFGetTypeID(port)==CFStringGetTypeID() &&
-        CFStringGetCString((CFStringRef)port,portName,sizeof(portName),kCFStringEncodingUTF8) &&
-        !strcmp(portName,"PortTypeFront");
-    CVBufferSetAttachment(pixel,CFSTR("NezhaFrontPreview"),
-        own_full && output->preview && front ? kCFBooleanTrue:kCFBooleanFalse,
-        kCVAttachmentMode_ShouldPropagate);
     CFMutableDictionaryRef attached = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
     if (!attached) {
         CFRelease(pixel);

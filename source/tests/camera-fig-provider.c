@@ -242,10 +242,6 @@ CVReturn CVPixelBufferPoolCreatePixelBuffer(CFAllocatorRef a,CVPixelBufferPoolRe
 void CVBufferSetAttachment(CVPixelBufferRef p,CFStringRef key,CFTypeRef value,CVAttachmentMode mode)
 {
     assert(!p->locked && mode==1);
-    if (same(key,CFSTR("NezhaFrontPreview"))) {
-        assert(CFGetTypeID(value)==CFBooleanGetTypeID());
-        return;
-    }
     if (same(key,CFSTR("NezhaCameraCompletedRaw1x"))) {
         assert(CFGetTypeID(value)==CFBooleanGetTypeID() && CFBooleanGetValue(value));
         p->attachments|=8;return;
