@@ -5,7 +5,7 @@
 static unsigned queries;
 static BOOL ready(void){++queries;return YES;}
 static BOOL absent(void){++queries;return NO;}
-static struct NzLightRequest lamp;
+static struct NzLightRequest fakeLamp;
 static unsigned writes;
 static bool refuse;
 static bool io(unsigned op,unsigned level,unsigned duration,struct NzLightRequest *q)
@@ -15,10 +15,10 @@ static bool io(unsigned op,unsigned level,unsigned duration,struct NzLightReques
         ++writes;
         if (refuse) return false;
         assert(op==NzSystemLight && (level==0 || level==100));
-        lamp.owner=level?NzSystemLight:0;
-        lamp.active_level=level;
+        fakeLamp.owner=level?NzSystemLight:0;
+        fakeLamp.active_level=level;
     }
-    *q=lamp;
+    *q=fakeLamp;
     return true;
 }
 int main(void)
@@ -41,9 +41,9 @@ int main(void)
         assert(nzLightButton(io,false,&level) && !level && !writes);
         assert(nzLightButton(io,true,&level) && level==1 && writes==1);
         assert(nzLightButton(io,true,&level) && !level && writes==2);
-        lamp.owner=NzViewfinderLight;
+        fakeLamp.owner=NzViewfinderLight;
         assert(!nzLightButton(io,true,&level) && writes==2);
-        lamp.owner=0;refuse=true;
+        fakeLamp.owner=0;refuse=true;
         assert(!nzLightButton(io,true,&level) && writes==3);
         assert(nzLightButton(io,false,&level) && !level && writes==3);
         puts("PASS direct module toggle, readback, camera ownership, no replay");
