@@ -798,12 +798,19 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
             if (value && CFGetTypeID(value)!=CFDictionaryGetTypeID()) result=Invalid;
             else if (!s->running || !s->output[2].running) result=Unavailable;
             else if (s->stills || s->zoom.pending) result=-12781;
+            else {
+                /* A validated shutter request owns one still. A lamp
+                 * refusal (including thermal protection) must not drop
+                 * that frame or leave the graph waiting for a callback.
+                 * Do not retry a pulse or report a successful flash. */
+                s->stills=1;
+                result=0;
 #ifdef NEZHA_CAMERA_LIGHT
-            /* Explicit flash only. Auto is withheld pending AE calibration. */
-            else if (!s->backend.front && (requested || s->flash_mode==1) && s->torch_level==0 &&
-                !nz_capture_light_command(NzShutterLight,400,100,NULL)) result=Unavailable;
+                if (!s->backend.front && (requested || s->flash_mode==1) && s->torch_level==0 &&
+                    !nz_capture_light_command(NzShutterLight,400,100,NULL))
+                    fputs("nezha-camera: light unavailable, continue still without flash\n",stderr);
 #endif
-            else { s->stills=1;result=0; }
+            }
 #ifdef NEZHA_CAMERA_LIGHT
             if (!s->backend.front) {
                 struct NzLightRequest state={0};

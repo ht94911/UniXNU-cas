@@ -12,6 +12,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef NEZHA_CAMERA_LIGHT
+#include "NezhaCameraStreamLight.h"
+static unsigned pulse_attempts;
+static bool request_flash;
+bool nz_photo_flash_requested(void)
+{
+    bool active=request_flash;
+    request_flash=false;
+    return active;
+}
+bool nz_capture_light_command(unsigned op,unsigned level,unsigned duration,struct NzLightRequest *out)
+{
+    if (op==NzShutterLight) {
+        assert(level==400 && duration==100 && !out);
+        ++pulse_attempts;
+    } else assert(op==NzQueryLight && !level && !duration);
+    /* Reproduce camera177's failed pulse and unavailable query. */
+    return false;
+}
+#endif
 
 enum { Array=1, Dictionary=2, String=3, Number=4, BooleanKind=5, Fig=6, Clock=7, Pool=8, Pixel=9, Callback=10, Format=11, NullKind=12 };
 struct Obj { CFTypeID type; unsigned refs; };
@@ -661,7 +681,13 @@ int main(int argc,char **argv)
      * one-frame command valid, while rejecting other CF kinds and preserving
      * the outstanding request through allocation failure and later retry. */
     assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),kCFBooleanTrue)==-12780);
+#ifdef NEZHA_CAMERA_LIGHT
+    request_flash=true;
+#endif
     assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),NULL)==0);
+#ifdef NEZHA_CAMERA_LIGHT
+    assert(pulse_attempts==1 && !request_flash);
+#endif
     assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),NULL)==-12781);
     assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),metadata)==-12781);
     still_pool->fail=true;
@@ -671,6 +697,10 @@ int main(int argc,char **argv)
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==0 && stills==1 && secondary==3);
     assert(st->base->set_property(stream,CFSTR("StillImageCaptureNow"),metadata)==0);
     assert(nezha_camera_fig_provider_deliver(device,&frame,raw,15728640,77,metadata)==0 && stills==2 && secondary==4);
+#ifdef NEZHA_CAMERA_LIGHT
+    assert(pulse_attempts==1 && stills==2);
+    puts("PASS denied pulse still delivered once, no pulse replay, next shutter succeeds");
+#endif
     /* Stock 24A446 BWMultiStreamCameraSourceNode clears output handlers with
      * kCFNull during live graph teardown/reconfigure (e.g. Weibo QR scanner).
      * Clearing StillImage with kCFNull must return 0 (not -6662) and leave

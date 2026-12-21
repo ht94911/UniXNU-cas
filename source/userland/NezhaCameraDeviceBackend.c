@@ -238,6 +238,19 @@ failed:
         reader.fd=-1;
     }
     released(NULL);
+    /* A front session with no first frame is a failed start. Repeated
+     * immediate power-ups after that fault exhausted the shared receiver
+     * on camera177. The descriptor is closed above. Only a new explicit
+     * graph activation can try again. A rear graph may bind in between. */
+    if (reader.port==&front && reader.last_sequence==0) {
+        ++reader.reservation;
+        reader.stream=NULL;
+        reader.port=NULL;
+        reader.recoveries=0;
+        fprintf(stderr,"nezha-camera: front start failed, releasing reader without replay status=%d\n",
+            reader.stopped_error);
+        return;
+    }
     /* Bounded transient recovery: if the capture stream is still active,
      * reopen the native node up to 3 times with a 150 ms backoff instead of
      * leaving the viewfinder permanently frozen. */

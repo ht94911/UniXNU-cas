@@ -18,6 +18,9 @@ try:
  graph_host=a.out/'camera-graph-host'
  graph_units=['NezhaCameraZoom.c','NezhaCameraFigProvider.c','NezhaCameraGraphOutput.c','NezhaCameraPreview.c','NezhaCameraPixelBuffer.c','NezhaCameraFormats.c','NezhaCameraFactory.c','upstream/hakios/camera_isp.c']
  run('graph-host-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fblocks','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',fixture,'-I',user,*[user/unit for unit in graph_units],root/'source/tests/camera-fig-provider.c','-o',graph_host])
+ flash_host=a.out/'camera-flash-host'
+ run('graph-flash-build',['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fblocks','-DNEZHA_CAMERA_LIGHT=1','-fsanitize=address,undefined','-fno-sanitize-recover=all','-O1','-g','-I',fixture,'-I',user,*[user/unit for unit in graph_units],root/'source/tests/camera-fig-provider.c','-o',flash_host])
+ assert b'PASS denied pulse' in run('graph-flash-run',[flash_host])
  graph_output=run('graph-host-run',[graph_host]);assert b'complete release passed' in graph_output
  run('graph-AE-host-run',[graph_host,'ae'])
  assert b'PASS independent front stream' in run('graph-ports-host-run',[graph_host,'ports'])
