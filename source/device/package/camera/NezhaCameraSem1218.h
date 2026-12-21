@@ -27,11 +27,16 @@ static inline bool nz_sem_move(const struct NezhaCameraRegisterIo *io,struct NzS
     if (!a || !io || !io->wait_ms || !a->awake || !o || pos>NzSemLogicalMax ||
         a->inf<3920 || a->macro>29598 || a->macro<=a->inf) return false;
     uint16_t dac=nz_sem_code(a,pos);
-    /* Offset 0x254 is a little-endian position. Keep the existing
-     * 32-bit 0x250 companion field intact under the latch. */
+    /* CamX move for the fixed factory AF calibration point (3.075).
+     * The four-byte 0x250 value and two-byte 0x254 code are each
+     * little endian on the wire. This is the optical axis reference,
+     * independent of the UI label and digital crop. Keep it fixed. */
+    static const uint8_t ratio[4]={0xcd,0xcc,0x44,0x40};
     uint8_t data[2]={0};
     uint16_t wire=(uint16_t)((dac<<8)|(dac>>8));
     if (!nz_sem_byte(io,0x256,0,o) ||
+        nezha_camera_cci_write_burst(io,0,NzSemSlave,0x250,ratio,sizeof(ratio),
+            NezhaCameraCciCanoeQueue0Words,o)!=NezhaCciOk ||
         nezha_camera_cci_write_word(io,0,NzSemSlave,0x254,wire,o)!=NezhaCciOk ||
         !nz_sem_byte(io,0x256,1,o)) return false;
     io->wait_ms(io->context,5);
