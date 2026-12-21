@@ -4,6 +4,7 @@
  * leds-qcom-flash.c. Readback/fault latch follows ios-hyper torch.c.
  * No trim, boost, clamp, IRQ, calibration or thermal threshold writes. */
 #include "NezhaCameraFlash.h"
+#include "../cpu/NezhaCpu27Policy.h"
 enum {
     FlashPpid=0x1ee, Type=4, Subtype=5, Status1=6, Status2=7, Status3=9,
     Timer=0x3e, Target=0x42, Enable=0x46, Resolution=0x49, Strobe=0x4a, Channels=0x4e
@@ -32,9 +33,16 @@ static bool change(struct NzLight *l,uint8_t reg,uint8_t mask,uint8_t v)
     if ((v&~mask) || !read_byte(l,reg,&old)) return false;
     return store(l,reg,(old&~mask)|v) && matches(l,reg,v,mask);
 }
-static bool safe(struct NzLight *l,int battery)
+bool nz_light_thermal_permits(uint32_t stage,int32_t cc,uint64_t last,uint64_t now)
 {
-    return battery>=0 && battery<450 && matches(l,Status1,0,0x55) &&
+    if (!last || last>now || now-last>10000 || cc<0 || stage>=NZ27_BAT_STAGES-1) return false;
+    /* A fresh gauge sample may precede the governor tick. Never miss a
+     * rise, or override the governor's hold while the device cools. */
+    return nz27_bat_stage_next(stage,cc,true,0)<NZ27_BAT_STAGES-1;
+}
+static bool pmic_safe(struct NzLight *l)
+{
+    return matches(l,Status1,0,0x55) &&
         matches(l,Status2,0,0x7f) && matches(l,Status3,0,0x55);
 }
 bool nz_light_probe(struct NzLight *l,Sm8850SpmiV8 *bus)
@@ -63,16 +71,20 @@ bool nz_light_off(struct NzLight *l)
     }
     return dark && a && b;
 }
-bool nz_light_tick(struct NzLight *l,uint64_t now,int battery)
+bool nz_light_tick(struct NzLight *l,uint64_t now,bool permitted)
 {
     if (!l || !l->probed) return false;
     if (!l->armed) return !l->fault;
-    if (!safe(l,battery) || !matches(l,Channels,(uint8_t)l->mask,15) || !matches(l,Enable,128,128)) l->fault=true;
+    if (!pmic_safe(l) || !matches(l,Channels,(uint8_t)l->mask,15) || !matches(l,Enable,128,128)) l->fault=true;
+    if (!permitted) {
+        (void)nz_light_off(l);
+        return false;
+    }
     if (l->fault || now>=l->deadline) return nz_light_off(l) && !l->fault;
     return true;
 }
 bool nz_light_set(struct NzLight *l,enum NzLightUser user,enum NzEmitter mask,
-    unsigned level,unsigned duration_ms,uint64_t now,int battery)
+    unsigned level,unsigned duration_ms,uint64_t now,bool permitted)
 {
     if (!l || !l->probed || user<NzControlCenter || user>NzPhotoPulse ||
         (l->armed && user!=l->owner)) return false;
@@ -82,16 +94,18 @@ bool nz_light_set(struct NzLight *l,enum NzLightUser user,enum NzEmitter mask,
         l->fault || now<l->cooldown || now>UINT64_MAX-32000 ||
         (pulse && (duration_ms<10 || duration_ms>120 || duration_ms%10)) ||
         (!pulse && duration_ms)) return false;
-    /* A preflight temperature refusal precedes all PMIC I/O. A
-     * hot or stale sample is not a latched PMIC fault. An armed lamp
-     * still takes the original fault/shutdown path in nz_light_tick. */
-    if (!l->armed && (battery<0 || battery>=450)) return false;
+    /* A thermal rejection is transient. Never turn it into a PMIC
+     * fault or restore the light automatically after cooling. */
+    if (!permitted) {
+        if (l->armed) (void)nz_light_tick(l,now,false);
+        return false;
+    }
     if (l->armed) {
-        if (pulse || l->mask!=(unsigned)mask || !nz_light_tick(l,now,battery) || !l->armed)
+        if (pulse || l->mask!=(unsigned)mask || !nz_light_tick(l,now,permitted) || !l->armed)
             return false;
         if (l->level==level) return true;
     }
-    if (!safe(l,battery)) { l->fault=true; (void)nz_light_off(l); return false; }
+    if (!pmic_safe(l)) { l->fault=true; (void)nz_light_off(l); return false; }
     unsigned count=mask==NzBoth?4:2;
     /* Initial limits across all lit channels: 100 mA torch, 250 mA pulse.
      * Torch 5 mA steps, flash 12.5 mA. Limits are below the stock DT caps. */

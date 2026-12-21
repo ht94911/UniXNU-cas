@@ -13,6 +13,7 @@
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
+extern volatile uint32_t nezha_cpu_bat_stage;
 extern volatile int32_t nezha_power_battery_centi_c;
 extern volatile uint64_t nezha_power_battery_updated_ms;
 extern uint32_t system_inshutdown;
@@ -34,11 +35,12 @@ static uint64_t now_ms(void)
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
     return ns/1000000;
 }
-static int temperature(uint64_t now)
+static bool thermal_permits(uint64_t now)
 {
     uint64_t stamp=__atomic_load_n(&nezha_power_battery_updated_ms,__ATOMIC_ACQUIRE);
     int32_t v=__atomic_load_n(&nezha_power_battery_centi_c,__ATOMIC_RELAXED);
-    return !stamp || stamp>now || now-stamp>10000 || v<0 || v>=4500 ? -1:v/10;
+    uint32_t stage=__atomic_load_n(&nezha_cpu_bat_stage,__ATOMIC_ACQUIRE);
+    return nz_light_thermal_permits(stage,v,stamp,now);
 }
 static void nz_light_watchdog(void *cookie,wait_result_t result)
 {
@@ -47,7 +49,7 @@ static void nz_light_watchdog(void *cookie,wait_result_t result)
     while (lamp.armed) {
         uint64_t now=now_ms();
         if (blocked || system_inshutdown) (void)nz_light_off(&lamp);
-        else (void)nz_light_tick(&lamp,now,temperature(now));
+        else (void)nz_light_tick(&lamp,now,thermal_permits(now));
         if (!lamp.armed) break;
         unsigned delay=lamp.owner==NzPhotoPulse ? 5:80;
         lck_mtx_unlock(&light_mutex);
@@ -94,13 +96,13 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
     if (retired) err=ENXIO;
     else if (q->op) {
         uint64_t now=now_ms();
-        int sample=temperature(now);
+        bool permitted=thermal_permits(now);
         if (q->level && (system_inshutdown || blocked || lamp.fault)) err=ENXIO;
-        else if (q->level && !lamp.armed && sample<0) {
+        else if (q->level && !lamp.armed && !permitted) {
             /* No pending timer, no PMIC transaction, no queued retry.
              * A subsequent user request needs its own fresh sample. */
             err=EAGAIN;
-            printf("NEZHA CAMERA: light rejected op=%u temperature unavailable or above limit\n",q->op);
+            printf("NEZHA CAMERA: light rejected op=%u thermal stage or unavailable sample\n",q->op);
         }
         else if (lamp.armed && (unsigned)lamp.owner!=q->op) err=EBUSY;
         else {
@@ -115,7 +117,7 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
             bool pulse=q->op==NzShutterLight;
             unsigned level=pulse?q->level:(q->level?100:0);
             if (!err && !nz_light_set(&lamp,(enum NzLightUser)q->op,pulse?NzWhite:NzYellow,
-                level,q->duration_ms,now,temperature(now))) err=EIO;
+                level,q->duration_ms,now,thermal_permits(now))) err=EIO;
         }
     }
     q->owner=lamp.owner;

@@ -16,12 +16,13 @@ struct NzLight {
     enum NzLightUser owner;
     bool probed, fault, armed;
 };
-/* Serialized by one owner. Caller supplies fresh battery temperature in
- * deci-degrees C, a monotonic millisecond clock, and a periodic safety tick. */
+/* The system thermal policy owns thresholds and hysteresis. A missing
+ * sample or the highest stage blocks the lamp, independent of PMIC faults. */
+bool nz_light_thermal_permits(uint32_t stage,int32_t centi_c,uint64_t last_ms,uint64_t now_ms);
 bool nz_light_probe(struct NzLight *,Sm8850SpmiV8 *);
 bool nz_light_set(struct NzLight *,enum NzLightUser,enum NzEmitter,
-    unsigned level,unsigned duration_ms,uint64_t now,int battery);
-bool nz_light_tick(struct NzLight *,uint64_t now,int battery);
+    unsigned level,unsigned duration_ms,uint64_t now,bool permitted);
+bool nz_light_tick(struct NzLight *,uint64_t now,bool permitted);
 bool nz_light_off(struct NzLight *);
 #ifdef __cplusplus
 }
