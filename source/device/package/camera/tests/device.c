@@ -214,6 +214,18 @@ int main(int argc,char **argv)
  if(copy_service_failure)restart_allowed=!strcmp(argv[1],"copy-service-reopen");
  assert(nezha_camera_native_device_init(&profile,NezhaCameraProfileCapacity,&database,0x20000,expected_AF_readonly));
  assert(methods && !runs);
+ /* Reproduce the real Control Center client sequence before any capture.
+  * The light reservation is not authorized to pulse a photo flash. */
+ dev_t idle=makedev(1,0);
+ assert(!methods->d_open(idle,0,0,NULL));
+ struct hakios_camera_command torch={.command=NZ_CAMERA_LIGHT,.a=NzViewfinderLight,.b=100};
+ assert(!methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL));
+ torch.a=NzShutterLight;torch.b=400;torch.c=100;
+ assert(methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL)==ENODEV);
+ torch.a=NzViewfinderLight;torch.b=torch.c=0;
+ assert(!methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL));
+ assert(!methods->d_close(idle,0,0,NULL) && !queued_worker && !runs && !stops);
+ puts("PASS idle camera torch, pulse denied, no capture worker or DMA");
 #ifdef NZ_TEST_SLOTS
  if (argc==2 && !strncmp(argv[1],"route",5)) {
   route_case=(unsigned)atoi(argv[1]+5);

@@ -45,7 +45,7 @@ static uint8_t *staging;
 static struct hakios_camera_frame header;
 static struct NezhaCameraNativeCaptureRequest request;
 static struct NezhaCameraNativeCaptureResult result;
-static bool made,opened,worker_active,reading,frame_ready,read_wanted;
+static bool made,opened,capture_requested,worker_active,reading,frame_ready,read_wanted;
 static bool restart_blocked;
 static unsigned staging_copies,staging_skipped,completed_reads;
 static int failure;
@@ -173,6 +173,7 @@ static void update_focus_state(void *context,bool ready,uint16_t min_dac,uint16_
 
 extern int nz_capture_light(struct proc *,const struct hakios_camera_command *);
 extern void nz_capture_light_close(struct proc *);
+static int start_frames_locked(void);
 static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct proc *process)
 {
     (void)dev;(void)flags;(void)process;
@@ -182,8 +183,11 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
     if (input->command==NZ_CAMERA_LIGHT) {
         if (!nz_stream_light_valid(input)) return EINVAL;
         lck_mtx_lock(&camera_mutex);
-        bool live=dev==camera_dev && opened && worker_active && !failure &&
-            (!input->b || (!switching() && route.negotiated));
+        bool reserved=dev==camera_dev && opened && producing!=NzFront && !failure;
+        bool idle=reserved && !capture_requested && !worker_active && !route.negotiated &&
+            (input->a==NzQueryLight || input->a==NzViewfinderLight);
+        bool live=idle || (reserved && worker_active &&
+            (!input->b || (!switching() && route.negotiated)));
         lck_mtx_unlock(&camera_mutex);
         return live ? nz_capture_light(process,input) : ENODEV;
     }
@@ -192,14 +196,15 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
             input->a>NzTele || input->b!=(input->c?NzSensorSelect:NzSensorCheck)) return EINVAL;
         int rc=0;
         lck_mtx_lock(&camera_mutex);
-        if (!opened || !worker_active || (route.lens==NzFront ? dev!=front_dev : dev!=camera_dev))
+        if (!opened || (route.lens==NzFront ? dev!=front_dev : dev!=camera_dev))
             rc=ENXIO;
         else if (failure) rc=failure;
         else if (!(route.available&(1u<<input->a))) rc=ENODEV;
         else if (input->b==NzSensorCheck) {
             if (!route.negotiated && (route.active!=1 || input->a!=route.lens)) rc=EINVAL;
-            else route.negotiated=true;
-        } else {
+            else if (!(rc=start_frames_locked())) route.negotiated=true;
+        } else if (!worker_active) rc=ENXIO;
+        else {
             struct NzRouteCommand select={1,NzRouteSelect,input->a,0,input->c};
             if (!nz_route_command(&route,&select)) rc=EINVAL;
             else if (switching()) {
@@ -211,7 +216,7 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         return rc;
     }
     lck_mtx_lock(&camera_mutex);
-    bool live=opened && worker_active;
+    bool live=opened && (worker_active || (!capture_requested && producing==NzWide));
     bool wide=producing==NzWide && !switching();
     bool tele=producing==NzTele && !switching();
     enum NzLens source=producing;
@@ -257,11 +262,11 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
     if (!nezha_camera_ovx10500u_control_plan(&controls,&plan)) return EINVAL;
     lck_mtx_lock(&camera_mutex);
     int error=0;
-    if (!opened || !worker_active) error=ENXIO;
+    if (!opened) error=ENXIO;
     else if (failure) error=failure;
     else if (producing!=NzWide || switching()) error=ENODEV;
     else if (control_pending || control_inflight) error=EBUSY;
-    else {
+    else if ((error=start_frames_locked())==0) {
         pending_controls=(struct NezhaCameraOvxControls){plan.exposure_lines,plan.frame_lines,plan.analog_gain_q8};
         control_pending=true;
     }
@@ -491,7 +496,7 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     if (restart_blocked) {
         lck_mtx_unlock(&camera_mutex);return EIO;
     }
-    opened=worker_active=true;frame_ready=read_wanted=false;failure=0;
+    opened=true;capture_requested=worker_active=false;frame_ready=read_wanted=false;failure=0;
     staging_copies=staging_skipped=completed_reads=0;
     control_pending=control_inflight=false;
     controls_observed=false;controls_observed_after=0;
@@ -505,14 +510,24 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
         .lens=producing,.active=1,.issued=1};
     bzero(&header,sizeof(header));last_read=mach_absolute_time();
     lck_mtx_unlock(&camera_mutex);
+    return 0;
+}
+
+/* Fig requests TorchLevel on an inactive back graph. Opening its existing
+ * descriptor must not power a sensor, allocate DMA or start a reader.
+ * Only a valid capture operation can consume this reservation, once.
+ * The caller holds camera_mutex; the new worker first takes that lock. */
+static int start_frames_locked(void)
+{
+    if (!opened) return ENXIO;
+    if (failure) return failure;
+    if (capture_requested) return worker_active?0:ENXIO;
+    capture_requested=worker_active=true;
     thread_t thread=THREAD_NULL;
-    /* Qualcomm's camera work queue uses a dedicated high-priority owner.
-     * Keep this sole XNU worker ahead of general background kernel work;
-     * existing bounded copies, waits and the Stop gate stay unchanged. */
-    const kern_return_t started=kernel_thread_start_priority(worker,NULL,BASEPRI_PREEMPT,&thread);
-    if (started!=KERN_SUCCESS) {
-        lck_mtx_lock(&camera_mutex);opened=worker_active=false;lck_mtx_unlock(&camera_mutex);
-        return EIO;
+    if (kernel_thread_start_priority(worker,NULL,BASEPRI_PREEMPT,&thread)!=KERN_SUCCESS) {
+        worker_active=false;
+        failure=EIO;
+        return failure;
     }
     thread_deallocate(thread);
     return 0;
@@ -521,8 +536,11 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
 static int device_close(dev_t dev,int flags,int type,struct proc *process)
 {
     (void)dev;(void)flags;(void)type;(void)process;
-    lck_mtx_lock(&camera_mutex);opened=false;frame_ready=read_wanted=false;control_pending=false;focus_pending=false;lck_mtx_unlock(&camera_mutex);
+    lck_mtx_lock(&camera_mutex);
+    bool stop=capture_requested;
+    opened=false;frame_ready=read_wanted=false;control_pending=false;focus_pending=false;lck_mtx_unlock(&camera_mutex);
     if (dev==camera_dev) nz_capture_light_close(process);
+    if (!stop) return 0;
     nezha_camera_native_capture_request_stop();wakeup(&frame_ready);
     const uint64_t start=mach_absolute_time();
     lck_mtx_lock(&camera_mutex);
@@ -540,6 +558,10 @@ static int device_read(dev_t dev,struct uio *uio,int flags)
     if (uio_resid(uio)!=(user_ssize_t)(sizeof(header)+FrameBytes)) return EINVAL;
     const uint64_t start=mach_absolute_time();
     lck_mtx_lock(&camera_mutex);last_read=start;
+    if (opened && !capture_requested) {
+        int rc=start_frames_locked();
+        if (rc) {lck_mtx_unlock(&camera_mutex);return rc;}
+    }
     if (!frame_ready && !reading && opened && !failure && worker_active) read_wanted=true;
     while (!frame_ready) {
         if (!opened || failure || !worker_active) {
