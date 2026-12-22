@@ -1094,7 +1094,7 @@
     "source/device/package/camera/NezhaCameraCsiphy24.c": "c24c0a7480a9ad9164f0cc14926c56a2cd8bc715b8cbd7a3189d77cae30dae8b",
     "source/device/package/camera/NezhaCameraCsiphy24.h": "266ec90f0cb41f7bf4875c08c12112773041034f9aaee66877ec1274894cd16f",
     "source/device/package/camera/NezhaCameraDma.c": "06e21d5311e3ecacdebb09ad17436b57e7e919ffb39d5a7378e4191e27b51dad",
-    "source/device/package/camera/NezhaCameraDma.h": "b771a03f5cb7d285059d961c3dce16ac2a2f561b7fad2dc1e5611e8ae30ace26",
+    "source/device/package/camera/NezhaCameraDma.h": "b955334da3681c09c81d00f4750c578228dd623e5d2e34febdee91ac4482ac1e",
     "source/device/package/camera/NezhaCameraDphyExposure.h": "1d07d86efa69340d930951b8d00e595ccfc53c48c2c6c94f82608bca59e1dc9b",
     "source/device/package/camera/NezhaCameraEepromAf.c": "08417a42e6abe94ddd8b41b9805f6a24fc0be5b15b053d535770a043cbc9e8df",
     "source/device/package/camera/NezhaCameraEepromAf.h": "1d589912d8f071b4c8065bda3354297a0b705c7f988ba9d22778275a853b148f",
