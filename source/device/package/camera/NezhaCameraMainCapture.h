@@ -17,6 +17,23 @@ struct NezhaCameraStandbyControls {
     bool attempted;
 };
 
+/* Same IFE SID, one immutable page-table root and a single programming
+ * owner. The capture coordinator serializes receiver start and stop.
+ * Hardware buffers, the context and the per-receiver capture objects
+ * must all outlive their last claimed receiver. */
+struct NzRearDomain {
+    const struct NzRearDmaPlan *plan;
+    const ArmSmmu4KContextConfig *context;
+    const ArmSmmu4KIo *io;
+    struct NezhaCameraDmaAttachment attachment;
+    struct NezhaCameraMainCapture *owner[NzDmaMaxReceivers];
+    unsigned slot,bank;
+    /* The shared lock and both callbacks must belong to this domain. */
+    void *lock_owner;
+    bool (*lock)(void *);
+    void (*unlock)(void *);
+    bool failed;
+};
 struct NezhaCameraMainCaptureIo {
     const struct NezhaCameraRegisterIo *cci;
     const struct NezhaCamera1080Io *camss;
@@ -40,6 +57,8 @@ struct NezhaCameraMainCaptureIo {
     bool fast_table;
     /* The same powered OVX, verified idle with its original geometry. */
     bool resume_table;
+    struct NzRearDomain *rear;
+    unsigned receiver;
 };
 
 struct NezhaCameraMainMode {
@@ -68,6 +87,9 @@ struct NezhaCameraMainCapture {
     struct NezhaCameraCciObservation sensor_transfer;
     struct NezhaCameraDmaReadback dma_readback;
     struct NezhaCameraDmaAttachment dma;
+    struct NzRearDomain *rear;
+    unsigned receiver;
+    const struct NezhaCamera1080Io *receiver_io;
     struct NezhaCameraRdi1080 layout;
     uint32_t completed_frames;
     uint8_t queued[2];
@@ -82,6 +104,20 @@ struct NezhaCameraMainCapture {
     struct NzSensor *secondary;
     const struct NzSensorBus *secondary_bus;
 };
+
+static inline bool nz_capture_mapped(const struct NezhaCameraMainCapture *capture)
+{
+    if (!capture) return false;
+    const struct NzRearDomain *d=capture->rear;
+    if (!d) return capture->dma.context_active;
+    return capture->receiver<NzDmaMaxReceivers && d->owner[capture->receiver]==capture &&
+        d->plan && capture->receiver<d->plan->paths && d->attachment.bank==d->bank &&
+        d->attachment.stream.count==1 && d->attachment.stream.bank==d->bank &&
+        d->attachment.stream.streams[0].slot==d->slot &&
+        d->attachment.stream.streams[0].sid==NezhaCameraIfeSid &&
+        d->attachment.context_active && !d->attachment.needs_hardware_recovery &&
+        d->attachment.stream.attached && !d->attachment.stream.poisoned && !d->failed;
+}
 
 /* Start with zeroed state. The platform owns live sensor power/CCI timing,
  * CSIPHY, camera clocks and DMA tables. The paired hooks cover only the

@@ -105,7 +105,7 @@ enum NezhaCameraFrameStatus nezha_camera_frame_recycle_during_copy(
         !memory->acquire || !memory->return_frame || !consumer || !consumer->continuing || !recycled_frames ||
         held_buffer >= NezhaCameraRdi1080MaxFrames ||
         capture->layout.frame_count != NezhaCameraRdi1080MaxFrames ||
-        !capture->rdi_started || !capture->stream_may_be_on || !capture->dma.context_active ||
+        !capture->rdi_started || !capture->stream_may_be_on || !nz_capture_mapped(capture) ||
         capture->cpu_frames != (1u << held_buffer) || capture->queued_count != 2 ||
         capture->ready_frames || capture->queued[0] >= NezhaCameraRdi1080MaxFrames ||
         capture->queued[1] >= NezhaCameraRdi1080MaxFrames ||

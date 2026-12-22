@@ -7,7 +7,9 @@
 
 /* The hardware helpers have their own tests. Record their observable
  * call order and make one sensor or DMA operation fail at a time. */
-static char operations[16];
+static char operations[80];
+static bool shared_test,fail_detach,fail_receiver;
+static unsigned attaches,detaches;
 static unsigned operation_count;
 static bool fail_attach, fail_stop, resume_main;
 static bool dma_locked, fail_lock;
@@ -100,6 +102,12 @@ ArmSmmu4KStatus nezha_camera_attach_ife_dma(const ArmSmmu4KIo *io,
     assert(readback != NULL && dma_locked);
     event('a');
     attachment->context_active = !fail_attach;
+    if (shared_test && !fail_attach) {
+        ++attaches;
+        attachment->bank=bank;
+        attachment->stream=(ArmSmmu4KStreamState){.attempted=1,.attached=1,.count=1,.bank=bank,
+            .streams={{slot,NezhaCameraIfeSid}}};
+    }
     return fail_attach ? ArmSmmu4KBusy : ArmSmmu4KSuccess;
 }
 
@@ -111,6 +119,14 @@ ArmSmmu4KStatus nezha_camera_detach_ife_dma(const ArmSmmu4KIo *io,
     assert(io != NULL && context != NULL && poll_budget != 0 && readback != NULL);
     assert(attachment->context_active && dma_locked);
     event('d');
+    if (shared_test) {
+        ++detaches;
+        if (fail_detach) {
+            attachment->needs_hardware_recovery=true;
+            return ArmSmmu4KTimeout;
+        }
+        *attachment=(struct NezhaCameraDmaAttachment){0};
+    }
     attachment->context_active = false;
     return ArmSmmu4KSuccess;
 }
@@ -121,7 +137,7 @@ bool nezha_camera1080_start_rdi0(const struct NezhaCamera1080Io *io,
 {
     assert(io != NULL && input != NULL && ((width == 640 && height == 480) || ((width==4096 || width==4080) && height==3072)) && buffers != NULL && !dma_locked);
     event('r');
-    return true;
+    return !fail_receiver;
 }
 
 bool nezha_camera1080_start_tpg_bars(const struct NezhaCamera1080Io *io,
@@ -149,6 +165,11 @@ void nezha_camera1080_request_rdi0_stop(const struct NezhaCamera1080Io *io)
 bool nezha_camera1080_requeue_rdi0(const struct NezhaCamera1080Io *io,
     const struct NezhaCameraRdi1080 *layout, unsigned buffer)
 {
+    if (shared_test) {
+        assert(io && io->context && buffer<3);
+        assert(layout->image_address[0]==((*(unsigned *)io->context)*3+1)*0x10000u);
+        return true;
+    }
     assert(io != NULL && layout->image_address[0] == 0x2000 &&
         (buffer == 0 || (layout->frame_count == 3 && buffer == 2 && layout->image_address[2] == 0x4000)));
     event('q');
@@ -180,7 +201,7 @@ static bool secondary_msg(void *v,const struct NzModule *m,const uint8_t *p,size
 static void stop_delay(void *ctx,unsigned us){assert(ctx && (us==1000 || us==5000));}
 static bool frame_counter(void *ctx,const struct NzModule *m,uint8_t *v){
     assert(ctx==m);
-    *v=strchr(operations,'X')?255:0;
+    *v=(strchr(operations,'X') && (!shared_test || operations[operation_count-1]=='X'))?255:0;
     return true;
 }
 static void secondary_test(enum NzLens lens)
@@ -211,8 +232,108 @@ static void secondary_test(enum NzLens lens)
     operation_count=0;
 }
 
+static void concurrent_test(unsigned first,unsigned paths,bool inject_detach)
+{
+    operation_count=attaches=detaches=0;
+    shared_test=resume_main=true;fail_detach=inject_detach;
+    const ArmSmmu4KIo smmu={0};
+    const ArmSmmu4KConfig config={32,40,0x80000000,paths*3*3840};
+    struct NzRearDmaPlan plan={.paths=paths,.tables={.root_physical=0x80000000,
+        .table_pages=paths==3?74:50,.leaf_pages=paths*3*3840}};
+    const ArmSmmu4KContextConfig ctx={.lower=&config,.lower_tables=&plan.tables};
+    struct NzRearDomain d={.io=&smmu,.plan=&plan,.context=&ctx,.slot=2,.bank=1,
+        .lock=enter_dma,.unlock=leave_dma};
+    const struct NezhaCameraRegisterIo cci={0};
+    struct NezhaCameraStandbyControls control={0};
+    const struct NezhaCameraOvxModeWrite standby={.reg=0x3514,.value=0x7e};
+    struct NezhaCameraMainCaptureIo io[3]={0};
+    struct NezhaCameraMainCapture cap[3]={0};
+    struct NezhaCameraMainMode mode[3]={0};
+    struct NezhaCameraDmaPlan local[3]={0};
+    struct NzSensor sensor[3]={0};
+    struct NzSensorBus bus[3]={0};
+    struct NezhaCamera1080Io hw[3]={0};
+    unsigned id[]={0,1,2};
+    for (unsigned i=0;i<paths;i++) {
+        const struct NzModule *m=nz_module(i==0?NzWide:i==1?NzUltra:NzTele);
+        hw[i]=(struct NezhaCamera1080Io){id+i,unused_register_write,unused_register_write};
+        io[i]=(struct NezhaCameraMainCaptureIo){.cci=&cci,.camss=hw+i,.smmu=&smmu,
+            .dma_enter=enter_dma,.dma_leave=leave_dma,.rear=&d,.receiver=i};
+        mode[i]=(struct NezhaCameraMainMode){.expected_identity=m->chip,.height=3072,
+            .width=m->width,.input=m->input};
+        if (i) {
+            sensor[i]=(struct NzSensor){.module=m,.standby=true};
+            bus[i]=(struct NzSensorBus){.ctx=(void *)m,.write=secondary_msg,
+                .delay_us=stop_delay,.frame_counter=frame_counter};
+            io[i].secondary=sensor+i;io[i].secondary_bus=bus+i;
+        } else {
+            io[i].standby_controls=&control;io[i].fast_table=io[i].resume_table=true;
+            mode[i].standby=&standby;mode[i].standby_count=1;
+        }
+        local[i].frame_count=3;
+        for (unsigned j=0;j<3;j++) {
+            unsigned n=i*3+j;
+            local[i].frames[j]=plan.frames[n]=(struct NezhaCameraFrameMapping){(n+1)*NzDmaSpacing,NzDmaRawBytes};
+        }
+    }
+    for (unsigned i=0;i<paths;i++) {
+        struct NezhaCameraMainCaptureIo wrong=io[i];
+        wrong.dma_enter=NULL;wrong.dma_leave=NULL;
+        assert(!nezha_camera_main_capture_start(&wrong,mode+i,local+i,&ctx,2,1,100,cap+i));
+        if (i) {
+            wrong=io[i];wrong.camss=io[0].camss;
+            assert(!nezha_camera_main_capture_start(&wrong,mode+i,local+i,&ctx,2,1,100,cap+i));
+            assert(!nezha_camera_main_capture_start(io+i,mode+i,local,&ctx,2,1,100,cap+i));
+        }
+        if (i==1) {
+            fail_receiver=true;
+            assert(!nezha_camera_main_capture_start(io+i,mode+i,local+i,&ctx,2,1,100,cap+i));
+            assert(nz_capture_mapped(cap+i) && !cap[i].rdi_started);
+            assert(!nezha_camera_main_capture_finish_stop(io+i,&ctx,100,cap+i,false));
+            assert(nezha_camera_main_capture_finish_stop(io+i,&ctx,100,cap+i,true));
+            assert(!detaches && nz_capture_mapped(cap));
+            fail_receiver=false;
+        }
+        assert(nezha_camera_main_capture_start(io+i,mode+i,local+i,&ctx,2,1,100,cap+i));
+        assert(attaches==1 && !detaches && nz_capture_mapped(cap+i));
+    }
+    for (unsigned step=0;step<paths;step++) {
+        unsigned pick=(first+step)%paths;
+        for(unsigned n=0;n<12;n++) for(unsigned i=0;i<paths;i++) {
+            if (!d.owner[i]) continue;
+            struct NezhaCamera1080Events ev={.buffer_done=true,.consumed_address=0xff0000};
+            unsigned b=0;
+            assert(!nezha_camera_main_capture_complete_frame(cap+i,&ev,&b));
+            ev.consumed_address=cap[i].layout.image_address[cap[i].queued[0]];
+            assert(nezha_camera_main_capture_complete_frame(cap+i,&ev,&b));
+            assert(!nezha_camera_main_capture_queue_spare(io+(i+1)%paths,cap+i));
+            assert(nezha_camera_main_capture_queue_spare(io+i,cap+i));
+            assert(nezha_camera_main_capture_release_frame(io+i,cap+i,b,true));
+        }
+        struct NezhaCameraMainCapture *c=cap+pick;
+        assert(!nezha_camera_main_capture_request_stop(io+(pick+1)%paths,c));
+        assert(nezha_camera_main_capture_request_stop(io+pick,c));
+        assert(!nezha_camera_main_capture_finish_stop(io+pick,&ctx,100,c,false));
+        assert(!nezha_camera_main_capture_finish_stop(io+(pick+1)%paths,&ctx,100,c,true));
+        if(step+1==paths && inject_detach) {
+            assert(!nezha_camera_main_capture_finish_stop(io+pick,&ctx,100,c,true));
+            assert(d.failed && d.owner[pick]==c && !nz_capture_mapped(c) && detaches==1);
+            assert(!nezha_camera_main_capture_finish_stop(io+pick,&ctx,100,c,true) && detaches==1);
+        } else {
+            assert(nezha_camera_main_capture_finish_stop(io+pick,&ctx,100,c,true));
+            assert(!nz_capture_mapped(c) && !d.owner[pick] && detaches==(step+1==paths));
+        }
+    }
+    assert(attaches==1 && detaches==1 && !dma_locked);
+    operation_count=0;shared_test=resume_main=fail_detach=false;
+}
+
 int main(void)
 {
+    for(unsigned n=2;n<=3;n++)for(unsigned i=0;i<n;i++){
+        concurrent_test(i,n,false);concurrent_test(i,n,true);
+    }
+    puts("PASS shared IFE domain: 10 receiver order/failure cases, attach once and detach only after last drain");
     secondary_test(NzFront);secondary_test(NzUltra);secondary_test(NzTele);
     const struct NezhaCameraRegisterIo cci = {0};
     const struct NezhaCamera1080Io camss = {NULL, unused_register_write, unused_register_write};
