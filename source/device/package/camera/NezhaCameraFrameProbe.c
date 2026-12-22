@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraFrameProbe.h"
+#include "NezhaCameraRearDelivery.h"
 #include "NezhaCameraFrameMarker.h"
 #include "NezhaCameraIrqQueue.h"
 
@@ -234,4 +235,103 @@ enum NezhaCameraFrameStatus nezha_camera_frame_probe(
         }
     }
     return NezhaFramesTimeout;
+}
+
+
+struct NzDispatch {
+    struct NzRearDelivery *pair;
+    unsigned index;
+    bool staged,skip;
+    struct NzReadyFrame frame;
+};
+static bool rear_continues(void *context)
+{
+    struct NzDispatch *d=context;
+    const struct NzRearOutput *out=d->pair->out;
+    return out->running(out->context);
+}
+static bool rear_copy(void *context,const struct NezhaCameraRaw10Layout *layout,
+    const uint8_t *raw,size_t bytes,uint64_t stamp,uint32_t sequence)
+{
+    struct NzDispatch *d=context;
+    struct NzRearDelivery *pair=d->pair;
+    struct NzHandoff *h=pair->selection;
+    struct NzPath *path=&pair->paths->paths[d->index];
+    const struct NzRearOutput *out=pair->out;
+    const uint64_t lease=pair->source[d->index].lease;
+    if (!lease || lease!=path->token || path->rdi.layout.width!=layout->width ||
+        path->rdi.layout.height!=layout->height || path->rdi.layout.stride!=layout->stride ||
+        path->rdi.layout.frame_bytes!=bytes) return false;
+    /* Ignore a stale completion, but still return its DMA buffer.
+     * Every off-screen path must keep replenishing the hardware FIFO. */
+    if (d->skip || stamp<=h->published_time || !out->wanted(out->context)) return true;
+    const bool active=pair->paths->live==lease;
+    if (!active && (!h->route.requested || h->expected_path!=lease ||
+        h->route.target!=path->lens || stamp<=h->selected_after)) return true;
+    d->frame=(struct NzReadyFrame){lease,sequence,stamp,
+        active?h->route.active:h->route.requested,(uint32_t)bytes,
+        out->exposure(out->context,path->lens,lease,sequence)};
+    if (!active && !d->frame.exposure_confirmed) return true;
+    d->staged=out->stage(out->context,path->lens,&d->frame,layout,raw);
+    return d->staged;
+}
+static bool rear_source_valid(struct NzRearDelivery *p,unsigned i)
+{
+    const struct NzRearSource *s=&p->source[i];
+    const struct NzPath *path=&p->paths->paths[i];
+    if (!s->io || !s->capture || !s->memory || !s->csid || !s->lease ||
+        s->lease!=path->token || ((i==0)!=(path->lens==NzWide)) ||
+        (i && path->lens!=NzUltra && path->lens!=NzTele) ||
+        !s->io->rear || s->capture->rear!=s->io->rear || s->capture->receiver!=i ||
+        s->io->receiver!=i || s->io->camss!=s->capture->receiver_io ||
+        !nz_capture_mapped(s->capture) || s->capture->layout.frame_count!=3 ||
+        s->capture->layout.frame_count!=path->rdi.frame_count) return false;
+    for(unsigned j=0;j<3;j++) if (s->capture->layout.image_address[j]!=path->rdi.image_address[j]) return false;
+    return true;
+}
+unsigned nz_rear_service(struct NzRearDelivery *p)
+{
+    if (!p || p->busy || !p->paths || !p->selection || !p->out ||
+        !p->out->running || !p->out->wanted || !p->out->exposure || !p->out->stage ||
+        !p->out->finish || !p->paths->live || !p->selection->route.active) return 0;
+    if (p->source[0].memory && p->source[1].memory &&
+        (p->source[0].memory->context==p->source[1].memory->context ||
+         (p->source[0].io && p->source[1].io && p->source[0].io->rear!=p->source[1].io->rear))) {
+        p->failed_mask=3;
+        p->status[0]=p->status[1]=NezhaFramesInvalid;
+        return 0;
+    }
+    p->busy=true;
+    unsigned published=0;
+    const unsigned first=p->selection->route.requested ?
+        (p->selection->route.target==NzWide?0u:1u) : (p->selection->route.lens==NzWide?0u:1u);
+    for (unsigned pass=0;pass<2;pass++) {
+        const unsigned i=first^pass;
+        struct NzRearSource *src=&p->source[i];
+        if (p->failed_mask&(1u<<i)) continue;
+        struct NzDispatch d={.pair=p,.index=i,.skip=published!=0};
+        const struct NezhaCameraFrameConsumer client={&d,rear_continues,rear_copy};
+        if (!rear_continues(&d)) break;
+        p->status[i]=rear_source_valid(p,i)?
+            nezha_camera_frame_consume(src->io,src->capture,src->csid,src->memory,&client,0):NezhaFramesInvalid;
+        if (p->status[i]!=NezhaFramesOk) {
+            p->failed_mask|=1u<<i;
+            if (p->status[i]==NezhaFramesSmmu) {
+                p->failed_mask=3;p->status[i^1]=NezhaFramesSmmu;
+            }
+            if (p->selection->expected_path==src->lease)
+                (void)nz_handoff_cancel(p->selection,p->selection->route.requested);
+        }
+        if (!d.staged) continue;
+        /* Never expose a new epoch if release of the underlying DMA
+         * mapping failed or the selection changed during the copy. */
+        uint64_t old=0;
+        const bool commit=!(p->failed_mask&(1u<<i));
+        bool accepted=commit && rear_continues(&d) && src->lease==d.frame.lease &&
+            nz_handoff_publish(p->selection,p->paths,i,&d.frame,&old);
+        p->out->finish(p->out->context,accepted);
+        if (accepted) published=1u<<i;
+    }
+    p->busy=false;
+    return published;
 }
