@@ -27,7 +27,7 @@ static bool clocks_start(const struct NezhaCameraCaptureResourceIo *io,
     static const enum NezhaCameraCrmClock clocks[] = {
         NezhaCameraCrmCphyRx, NezhaCameraCrmCsid, NezhaCameraCrmTfe0,
     };
-    const unsigned phy=state->dphy?state->dphy->phy:0;
+    const unsigned phy=state->paired?4u:state->dphy?state->dphy->phy:0;
     const uint32_t minimum[] = {nz_receiver_floor(phy),nz_receiver_floor(phy),360280000};
     const struct NezhaCameraCrmParent parent = {(void *)io->camcc, nezha_camera_crm_canoe_parent_rate};
     state->step = NezhaResourcesCrmClock;
@@ -67,6 +67,7 @@ bool nezha_camera_capture_resources_start(const struct NezhaCameraCaptureResourc
     if (!valid(io, state) || !bandwidth || state->step != NezhaResourcesIdle) {
         return false;
     }
+    if (state->sibling || (state->paired && (!profile || state->dphy || state->capture.phy_index))) return false;
     if (state->dphy && (profile || (state->dphy->phy!=2 && state->dphy->phy!=4)))
         return false;
     if (state->dphy) state->capture.phy_index=state->dphy->phy;
@@ -167,7 +168,7 @@ bool nezha_camera_capture_resources_stop(const struct NezhaCameraCaptureResource
     const struct NezhaCameraIfeBandwidth *clear, const struct NezhaCameraCsiphy24Profile *profile,
     struct NezhaCameraCaptureResources *state, bool sensor_quiet, bool dma_detached)
 {
-    if (!valid(io, state) || !sensor_quiet || !dma_detached ||
+    if (!valid(io, state) || state->sibling || !sensor_quiet || !dma_detached ||
         (state->cpas.acquired && !state->cpas.drained)) {
         return false;
     }
@@ -214,5 +215,64 @@ bool nezha_camera_capture_resources_stop(const struct NezhaCameraCaptureResource
         if (!nezha_camera_rpmh_release_arc(io->rpmh, (enum NezhaCameraArcRail)(i - 1))) return false;
     }
     state->cleanup_step = NezhaResourcesIdle;
+    return true;
+}
+
+
+bool nz_sibling_start(const struct NezhaCameraCaptureResourceIo *io,
+    struct NezhaCameraCaptureResources *p,struct NzSiblingResources *s,
+    const struct NezhaCameraRegisterIo *rsc,const struct NezhaCameraCsiphy24Io *phy,
+    const struct NezhaCameraIfeBandwidth *bw,
+    const struct NezhaCameraCsiphy24Profile *cphy,const struct NzDphyProfile *dphy)
+{
+    if (!valid(io,p) || !p->paired || p->step!=NezhaResourcesReady || p->sibling ||
+        !p->top.top_ready || !p->pll0.ready || !p->capture.ready || p->capture.owned_phy ||
+        !p->phy.lanes_enabled || !p->ife.ready || !p->cpas.ready || p->cpas.drained ||
+        p->cpas.stop_requested || !s || s->base || s->ready || !rsc || !phy || !bw ||
+        !rsc->context || rsc->context==io->ife_rsc->context ||
+        !phy->registers.context || phy->registers.context==io->phy->registers.context ||
+        (!cphy==!dphy) || (dphy && dphy->phy!=4)) return false;
+    const unsigned index=dphy?4:3;
+    if (p->rx_rate<nz_receiver_floor(index) || p->csid_rate<nz_receiver_floor(index)) return false;
+    /* Exactly one secondary uses TFE1 / cam_rsc drv-1, regardless of
+     * which lens is routed into CSID1. TFE2 remains unarmed. */
+    const struct NezhaCameraCrmParent parent={(void *)io->camcc,nezha_camera_crm_canoe_parent_rate};
+    struct NezhaCameraCrmPlan plan={0};
+    if (nezha_camera_crm_load_plan(io->crmc,&parent,NezhaCameraCrmTfe1,&plan)!=NezhaCameraCrmOk) return false;
+    unsigned n=0;
+    while (n<plan.count && plan.rate[n]<360280000u) ++n;
+    if (n==plan.count || plan.rate[n]>480000000u || io->rpmh->sibling_phy) return false;
+    s->base=io;s->index=index;s->receiver=1;s->rsc=rsc;s->phy_io=phy;
+    s->cphy=cphy;s->dphy=dphy;p->sibling=s;
+    const bool voted=nz_rear_phy_get(io->rpmh,index);
+    s->voted=io->rpmh->sibling_phy==index;
+    if (!voted || !s->voted ||
+        nezha_camera_crm_acquire(io->crm,&plan,360280000u,&s->tfe)!=NezhaCameraCrmOk ||
+        nz_camcc_acquire_sibling(io->camcc,&p->capture,&s->capture,1,index)!=NezhaCameraCamccOk ||
+        nezha_camera_ife_rsc_start(rsc,bw,&s->ife)!=NezhaCameraIfeRscOk) return false;
+    if (dphy && !nz_main_path_select(io->cpas,&s->selection,index)) return false;
+    if (cphy ? !nezha_camera_csiphy24_start(phy,cphy,&s->phy) :
+        !nz_dphy_start(phy,dphy,&s->phy)) return false;
+    s->ready=true;
+    return true;
+}
+bool nz_sibling_stop(const struct NezhaCameraCaptureResourceIo *io,
+    struct NezhaCameraCaptureResources *p,struct NzSiblingResources *s,
+    const struct NezhaCameraIfeBandwidth *clear,bool sensor_quiet,bool detached)
+{
+    if (!valid(io,p) || !s || s->base!=io || p->sibling!=s || !clear ||
+        !sensor_quiet || !detached || !p->cpas.drained) return false;
+    s->ready=false;
+    if (s->phy.reset_owned && (s->cphy ? !nezha_camera_csiphy24_stop(s->phy_io,s->cphy,&s->phy) :
+        !nz_dphy_stop(s->phy_io,s->dphy,&s->phy))) return false;
+    if (s->dphy && !nz_main_path_release(io->cpas,&s->selection)) return false;
+    if (s->ife.owned && nezha_camera_ife_rsc_stop(s->rsc,clear,&s->ife,true)!=NezhaCameraIfeRscOk) return false;
+    if (s->capture.primary && nezha_camera_camcc_release_capture(io->camcc,&s->capture,true)!=NezhaCameraCamccOk)
+        return false;
+    if (s->tfe.requested && nezha_camera_crm_release(io->crm,&s->tfe,true)!=NezhaCameraCrmOk)
+        return false;
+    if (s->voted && !nz_rear_phy_put(io->rpmh,s->index,true)) return false;
+    *s=(struct NzSiblingResources){0};
+    p->sibling=NULL;
     return true;
 }
