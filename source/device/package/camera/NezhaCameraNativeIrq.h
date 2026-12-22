@@ -32,6 +32,12 @@ struct NezhaCameraNativeIrqFailureSnapshot {
 /* Call after the owned CSID reset has completed, before RDI0 starts.
  * The supplied MMIO contexts remain valid for the callback's boot-long
  * lifetime, matching the selected ArmCpu SPI interface. */
+/* Receiver 0 is the only default path. The capture coordinator must
+ * serialize opens, stops and retires, and supply distinct owned mappings. */
+bool nz_receiver_irq_open(unsigned index,struct NezhaCameraNativeIrq **owner,
+    const struct NezhaCameraRegisterIo *csid, const struct NezhaCameraRegisterIo *vfe,
+    struct NezhaCameraNativeIrqSetup *setup);
+void nz_receiver_irq_wake(struct NezhaCameraNativeIrq *owner);
 bool nezha_camera_native_irq_open(struct NezhaCameraNativeIrq **owner,
     const struct NezhaCameraRegisterIo *csid, const struct NezhaCameraRegisterIo *vfe,
     struct NezhaCameraNativeIrqSetup *setup);

@@ -44,7 +44,15 @@ struct NezhaCameraNativeIrq {
     bool used{}, armed{}, stopped{}, retired{};
 };
 
-static NezhaCameraNativeIrq irq;
+/* nezha DT, full CSID1080 receivers only. One static cookie per SPI,
+ * valid across sensor changes. Do not derive these non-linear SPIs. */
+static constexpr unsigned spi[]={0x259,0x25b,0x1af};
+static NezhaCameraNativeIrq receivers[sizeof(spi)/sizeof(spi[0])];
+static bool known(const NezhaCameraNativeIrq *p)
+{
+    for (const auto &slot:receivers) if (&slot==p) return true;
+    return false;
+}
 
 static void notify(NezhaCameraNativeIrq *owner)
 {
@@ -62,7 +70,7 @@ static bool pending(const NezhaCameraNativeIrq *owner)
 
 static void stop_sources(NezhaCameraNativeIrq *owner)
 {
-    // The caller qualified an otherwise idle, exclusive CSID0 instance.
+    // The caller qualified an otherwise idle, exclusive CSID instance.
     for (unsigned i = 0; i < 4; ++i)
         owner->csid.write(owner->csid.context, masks[i], owner->mask_before[i]);
 }
@@ -94,7 +102,7 @@ static void capture_failure(NezhaCameraNativeIrq *owner)
 static void drain_pending(NezhaCameraNativeIrq *owner)
 {
     bool should_notify = false;
-    /* CSID0 SPI 0x259 (INTID 633) is rising-edge triggered. Drain and ACK
+    /* Each CSID SPI is rising-edge triggered. Drain and ACK
      * until TOP_IRQ_STATUS & TopEvents drops to zero so an event arriving
      * during ACK never leaves the CSID IRQ line latched high across frames. */
     for (unsigned pass = 0; pass < MaxDrainPasses; ++pass) {
@@ -139,11 +147,26 @@ bool nezha_camera_native_irq_open(NezhaCameraNativeIrq **out,
     const NezhaCameraRegisterIo *csid, const NezhaCameraRegisterIo *vfe,
     NezhaCameraNativeIrqSetup *setup)
 {
+    return nz_receiver_irq_open(0,out,csid,vfe,setup);
+}
+
+bool nz_receiver_irq_open(unsigned index,NezhaCameraNativeIrq **out,
+    const NezhaCameraRegisterIo *csid,const NezhaCameraRegisterIo *vfe,
+    NezhaCameraNativeIrqSetup *setup)
+{
     if (!setup) return false;
     *setup = {NezhaIrqSetupInvalid, 0, 0, 0};
+    if (index>=sizeof(spi)/sizeof(spi[0])) return false;
+    auto &irq=receivers[index];
+    const unsigned intid=32u+spi[index];
     if (!out || *out || !csid || !csid->read || !csid->write || !vfe || !vfe->read ||
         (irq.used && (!irq.stopped || irq.armed || irq.handlers || (irq.fault && !irq.retired)))) {
         return false;
+    }
+    for (const auto &other:receivers) {
+        if (&other==&irq || !other.used || other.retired) continue;
+        if (csid->context==other.csid.context || csid->context==other.vfe.context ||
+            vfe->context==other.csid.context || vfe->context==other.vfe.context) return false;
     }
     uint32_t before[4];
     for (unsigned i = 0; i < 4; ++i) {
@@ -171,17 +194,17 @@ bool nezha_camera_native_irq_open(NezhaCameraNativeIrq **out,
     irq.vfe = *vfe;
     for (unsigned i = 0; i < 4; ++i) irq.mask_before[i] = before[i];
     *out = &irq;
-    // Stock CSID0 SPI 0x259, rising-edge. ArmCpu accepts the architectural INTID.
+    // Stock CSID rising edge. ArmCpu accepts the architectural INTID.
     if (!attached) {
-        const IOReturn status = armcpu_spi_attach(32u + 0x259u, true, interrupt,
+        const IOReturn status = armcpu_spi_attach(intid, true, interrupt,
             &irq, &irq.spi_readback, &irq.spi_route);
         if (status != kIOReturnSuccess) {
-            *setup = {NezhaIrqSetupAttach, 633, static_cast<uint32_t>(status), 0};
+            *setup = {NezhaIrqSetupAttach, intid, static_cast<uint32_t>(status), 0};
             return false;
         }
     }
     if ((irq.spi_readback & 7u) != 7u) {
-        *setup = {NezhaIrqSetupSpiReadback, 633, irq.spi_readback, 7};
+        *setup = {NezhaIrqSetupSpiReadback, intid, irq.spi_readback, 7};
         return false;
     }
     constexpr uint32_t BufferDone = 1u << 16;
@@ -204,7 +227,7 @@ bool nezha_camera_native_irq_open(NezhaCameraNativeIrq **out,
 
 bool nezha_camera_native_irq_next(NezhaCameraNativeIrq *owner, NezhaCamera1080Events *event)
 {
-    if (owner != &irq || !event || nezha_camera_native_irq_fault(owner)) return false;
+    if (!known(owner) || !event || nezha_camera_native_irq_fault(owner)) return false;
     if (!nezha_camera_irq_pop(&owner->queue, event)) *event = {};
     return true;
 }
@@ -238,7 +261,7 @@ static void try_rescue_latched_edge(NezhaCameraNativeIrq *owner)
 
 void nezha_camera_native_irq_wait(NezhaCameraNativeIrq *owner, unsigned milliseconds)
 {
-    if (owner != &irq || !milliseconds || milliseconds > 1000) return;
+    if (!known(owner) || !milliseconds || milliseconds > 1000) return;
     const uint32_t generation = __atomic_load_n(&owner->wake_generation, __ATOMIC_ACQUIRE);
     if (pending(owner)) {
         owner->idle_waits = 0;
@@ -264,17 +287,22 @@ void nezha_camera_native_irq_wait(NezhaCameraNativeIrq *owner, unsigned millisec
 
 void nezha_camera_native_irq_wake(void)
 {
-    notify(&irq);
+    nz_receiver_irq_wake(&receivers[0]);
+}
+
+void nz_receiver_irq_wake(NezhaCameraNativeIrq *owner)
+{
+    if (known(owner)) notify(owner);
 }
 
 uint32_t nezha_camera_native_irq_fault(const NezhaCameraNativeIrq *owner)
 {
-    return owner == &irq ? __atomic_load_n(&owner->fault, __ATOMIC_ACQUIRE) : UINT32_MAX;
+    return known(owner) ? __atomic_load_n(&owner->fault, __ATOMIC_ACQUIRE) : UINT32_MAX;
 }
 
 bool nezha_camera_native_irq_failure(const NezhaCameraNativeIrq *owner, NezhaCamera1080Events *event)
 {
-    if (owner != &irq || !event || !nezha_camera_native_irq_fault(owner)) return false;
+    if (!known(owner) || !event || !nezha_camera_native_irq_fault(owner)) return false;
     *event = owner->failure;
     return true;
 }
@@ -282,7 +310,7 @@ bool nezha_camera_native_irq_failure(const NezhaCameraNativeIrq *owner, NezhaCam
 bool nezha_camera_native_irq_failure_snapshot(const NezhaCameraNativeIrq *owner,
     NezhaCameraNativeIrqFailureSnapshot *snapshot)
 {
-    if (owner != &irq || !snapshot || !owner->stopped ||
+    if (!known(owner) || !snapshot || !owner->stopped ||
         __atomic_load_n(&owner->handlers, __ATOMIC_SEQ_CST) ||
         !nezha_camera_native_irq_fault(owner)) return false;
     *snapshot = owner->failure_snapshot;
@@ -291,7 +319,7 @@ bool nezha_camera_native_irq_failure_snapshot(const NezhaCameraNativeIrq *owner,
 
 bool nezha_camera_native_irq_stop(NezhaCameraNativeIrq *owner)
 {
-    if (owner != &irq || !owner->used) return false;
+    if (!known(owner) || !owner->used) return false;
     stop_sources(owner);
     __atomic_store_n(&owner->armed, false, __ATOMIC_SEQ_CST);
     notify(owner);
@@ -309,7 +337,9 @@ bool nezha_camera_native_irq_stop(NezhaCameraNativeIrq *owner)
 
 bool nezha_camera_native_irq_retire(NezhaCameraNativeIrq **owner)
 {
-    if (!owner || *owner != &irq || !irq.used || !irq.stopped ||
+    if (!owner || !known(*owner)) return false;
+    auto &irq=**owner;
+    if (!irq.used || !irq.stopped ||
         __atomic_load_n(&irq.armed, __ATOMIC_SEQ_CST) ||
         __atomic_load_n(&irq.handlers, __ATOMIC_SEQ_CST)) return false;
     // No MMIO after resource release. The saved failure has already been
