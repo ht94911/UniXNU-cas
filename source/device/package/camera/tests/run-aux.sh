@@ -25,7 +25,8 @@ run_case() {
     gcc "${common[@]}" "tests/$test.c" "${files[@]}" -o "$out/$test"
     (cd "$profiles"; "$out/$test")
 }
-run_case capture MainCapture Lens Rdi1080
+run_case capture MainCapture Lens Rdi1080 Cci
+run_case cci-clock Cci
 run_case stop-rx Camss1080 Rdi1080
 run_case aon
 run_case lens Lens Rdi1080

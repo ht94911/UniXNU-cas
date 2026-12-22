@@ -37,6 +37,7 @@ struct NezhaCameraMainCaptureIo {
      * only after the shared owner arms DMA and CSID. */
     struct NzSensor *secondary;
     const struct NzSensorBus *secondary_bus;
+    bool fast_table;
 };
 
 struct NezhaCameraMainMode {

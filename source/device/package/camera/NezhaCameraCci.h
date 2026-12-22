@@ -43,6 +43,17 @@ struct NezhaCameraCciObservation {
     bool needs_recovery;
 };
 
+/* Single worker owns this master. Only the sensor table may use fast
+ * timing. A failed transfer must pass through the usual reset path. */
+struct NzCciTableClock {
+    uint32_t saved[5];
+    const struct NezhaCameraRegisterIo *bus;
+    unsigned master;
+};
+bool nz_cci_table_start(struct NzCciTableClock *,const struct NezhaCameraRegisterIo *,
+    unsigned master,struct NezhaCameraCciObservation *);
+bool nz_cci_table_finish(struct NzCciTableClock *,struct NezhaCameraCciObservation *);
+
 /* The caller owns the powered controller's selected master, both idle queues,
  * and completion delivery. Up to three sequential bytes fit a FIFO word.
  * Register address and read share one locked repeated-START transaction. */

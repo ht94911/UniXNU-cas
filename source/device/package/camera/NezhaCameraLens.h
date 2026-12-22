@@ -69,6 +69,7 @@ enum NzWarmStatus { NzWarmRejected, NzWarmPending, NzWarmReady, NzWarmFault };
 bool nz_warm_begin(struct NzWarmup *,uint64_t,struct NzSensor *,const struct NzSensorBus *,
     enum NzLens,const uint8_t *,size_t,unsigned);
 enum NzWarmStatus nz_warm_step(struct NzWarmup *,uint64_t,unsigned);
+bool nz_warm_finish(struct NzWarmup *,uint64_t);
 bool nz_warm_cancel(struct NzWarmup *,uint64_t);
 
 bool nz_sensor_profile_valid(enum NzLens,const uint8_t *,size_t,unsigned);

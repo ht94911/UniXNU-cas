@@ -468,6 +468,54 @@ bool nezha_camera_cci_standard_timing(const struct NezhaCameraRegisterIo *io,
     return true;
 }
 
+/* nezha CCI0, XO-derived 37.5 MHz. The stock OVX and HPE modules select
+ * index 1. Both clock banks match cam_cci_set_clk_param in camera.ko. */
+static bool table_idle(const struct NezhaCameraRegisterIo *io,unsigned master)
+{
+    return !io->read(io->context,CciQueueCount+queue_offset(master,0)) &&
+        !io->read(io->context,CciQueueCount+queue_offset(master,1)) &&
+        !io->read(io->context,CciReadLevel+0x100u*master);
+}
+static bool table_write(const struct NzCciTableClock *c,const uint32_t words[5])
+{
+    const struct NezhaCameraRegisterIo *io=c->bus;
+    uint32_t base=CciSclControl+0x100u*c->master;
+    for (unsigned i=0;i<5;i++) io->write(io->context,base+4*i,words[i]);
+    for (unsigned i=0;i<5;i++) if (io->read(io->context,base+4*i)!=words[i]) return false;
+    return true;
+}
+bool nz_cci_table_finish(struct NzCciTableClock *c,struct NezhaCameraCciObservation *obs)
+{
+    if (!c || !c->bus || c->master>1 || !obs || obs->needs_recovery) return false;
+    if (!table_idle(c->bus,c->master) || !table_write(c,c->saved)) {
+        obs->needs_recovery=true;
+        return false;
+    }
+    *c=(struct NzCciTableClock){0};
+    return true;
+}
+bool nz_cci_table_start(struct NzCciTableClock *c,const struct NezhaCameraRegisterIo *io,
+    unsigned master,struct NezhaCameraCciObservation *obs)
+{
+    static const uint32_t fast[5]={0x00260038,0x00280028,0x00160023,62,0x63};
+    if (!c || c->bus || !io || !io->read || !io->write || master>1 || !obs ||
+        obs->needs_recovery || io->read(io->context,0)!=NezhaCameraCciCanoeVersion ||
+        !table_idle(io,master)) return false;
+    for (unsigned i=0;i<5;i++) {
+        c->saved[i]=io->read(io->context,CciSclControl+0x100u*master+4*i);
+        if (c->saved[i]==UINT32_MAX) return false;
+    }
+    /* Only enter from the known standard-mode bank after an identity
+     * read, never change timing on another firmware's clock assumption. */
+    if (c->saved[0]!=0x00c900ae || c->saved[1]!=0x00cc00e7 || c->saved[2]!=0x001600a2 ||
+        c->saved[3]!=227 || (c->saved[4]&~0x100u)!=0x63) return false;
+    c->bus=io;
+    c->master=master;
+    if (table_write(c,fast)) return true;
+    (void)nz_cci_table_finish(c,obs);
+    return false;
+}
+
 static bool wait_ack(const struct NezhaCameraRegisterIo *io, uint32_t ack,
                      struct NezhaCameraCciObservation *observation)
 {

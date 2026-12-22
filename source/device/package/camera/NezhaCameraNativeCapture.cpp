@@ -744,6 +744,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
     state.capture_io.tpg = pattern ? &state.reg[Tpg] : nullptr;
     state.capture_io.camss = &state.camss;
     state.capture_io.cci_queue_words = request->cci_queue_words;
+    state.capture_io.fast_table = !module && !pattern && request->consumer;
     bool okay = false;
     size_t writes = 0;
     do {

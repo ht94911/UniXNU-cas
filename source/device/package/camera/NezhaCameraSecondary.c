@@ -106,8 +106,22 @@ static bool prepare_sensor(struct NzSecondary *s,const struct NzBoardPort *port,
     }
     s->failed_at=0;
     s->bound=true;
-    bool ok=w?nz_warm_begin(w,lease,&s->sensor,&s->bus.ops,lens,program,length,variant):
-        nz_sensor_prepare(&s->sensor,&s->bus.ops,lens,program,length,variant);
+    bool ok;
+    if (w) ok=nz_warm_begin(w,lease,&s->sensor,&s->bus.ops,lens,program,length,variant);
+    else if (lens==NzTele && variant==2 && m->bus==NzCci && m->master==0) {
+        /* Identify at the established rate. Return to that rate before
+         * SEM1218S, exposure or stream commands touch this master. */
+        struct NzWarmup init={0};
+        struct NzCciTableClock timing={0};
+        ok=nz_warm_begin(&init,1,&s->sensor,&s->bus.ops,lens,program,length,variant);
+        if (ok) {
+            ok=nz_cci_table_start(&timing,&s->bus.regs,0,&s->bus.cci);
+            if (ok) {
+                ok=nz_warm_finish(&init,1);
+                if (!nz_cci_table_finish(&timing,&s->bus.cci)) ok=false;
+            } else (void)nz_warm_cancel(&init,1);
+        }
+    } else ok=nz_sensor_prepare(&s->sensor,&s->bus.ops,lens,program,length,variant);
     if (!ok) {
         unsigned ge=s->bus.geni.error,cc=s->bus.cci.phase,done=s->bus.geni.done;
         if (port->use_gpio) {

@@ -61,8 +61,16 @@ bool nezha_camera_main_capture_start(const struct NezhaCameraMainCaptureIo *io,
         }
 
         capture->stage = NezhaCaptureStandby;
+        struct NzCciTableClock timing={0};
+        if (io->fast_table && (chip!=NezhaCameraOvx10500uId ||
+            !nz_cci_table_start(&timing,io->cci,1,&capture->sensor_transfer))) {
+            capture->sensor_status=NezhaCciIoError;
+            return false;
+        }
         capture->sensor_status = nezha_camera_ovx10500u_apply_mode(io->cci, mode->standby,
             mode->standby_count, io->cci_queue_words, &capture->applied_writes, &capture->sensor_transfer);
+        if (io->fast_table && !nz_cci_table_finish(&timing,&capture->sensor_transfer) &&
+            capture->sensor_status==NezhaCciOk) capture->sensor_status=NezhaCciIoError;
         if (capture->sensor_status != NezhaCciOk) {
             return false;
         }

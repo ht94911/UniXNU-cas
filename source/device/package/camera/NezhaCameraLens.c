@@ -167,8 +167,12 @@ bool nz_sensor_prepare(struct NzSensor *s,const struct NzSensorBus *bus,enum NzL
 {
     struct NzWarmup w={0};
     if (!nz_warm_begin(&w,1,s,bus,lens,profile,bytes,variant)) return false;
+    return nz_warm_finish(&w,1);
+}
+bool nz_warm_finish(struct NzWarmup *w,uint64_t lease)
+{
     enum NzWarmStatus status;
-    do { status=nz_warm_step(&w,1,32); } while (status==NzWarmPending);
+    do { status=nz_warm_step(w,lease,32); } while (status==NzWarmPending);
     return status==NzWarmReady;
 }
 static bool counter_matches(const struct NzSensorBus *bus,const struct NzModule *m,
