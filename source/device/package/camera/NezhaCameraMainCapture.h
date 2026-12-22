@@ -32,6 +32,10 @@ struct NzRearDomain {
     void *lock_owner;
     bool (*lock)(void *);
     void (*unlock)(void *);
+    /* The final owner joins the fault IRQ before detach. On success
+     * retain the configuration lock through SMR/bank retirement. */
+    bool (*last_enter)(void *);
+    bool retiring;
     bool failed;
 };
 struct NezhaCameraMainCaptureIo {

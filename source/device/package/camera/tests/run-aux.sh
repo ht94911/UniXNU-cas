@@ -69,3 +69,4 @@ for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route
 done
 bash tests/run-receiver-irqs.sh
 bash tests/run-rear-memory.sh
+bash tests/run-rear-smmu.sh

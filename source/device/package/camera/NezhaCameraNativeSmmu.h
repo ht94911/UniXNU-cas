@@ -19,6 +19,12 @@ ArmSmmu4KStatus nezha_camera_native_smmu_prepare(struct NezhaCameraNativeSmmu **
 
 ArmSmmu4KStatus nezha_camera_native_smmu_bind(struct NezhaCameraNativeSmmu *state,
     const struct NezhaCameraNativeMemory *memory);
+/* Bind all held rear pools to the same immutable root. Fill receiver
+ * adapters before stream-on and retire only after all hardware drains. */
+struct NezhaCameraMainCaptureIo;
+ArmSmmu4KStatus nz_rear_smmu_bind(struct NezhaCameraNativeSmmu *,struct NzRearMemory *);
+bool nz_rear_smmu_path(struct NezhaCameraNativeSmmu *,unsigned,struct NezhaCameraMainCaptureIo *);
+
 /* The worker uses this pair around attachment. It installs the fault
  * interrupt and stock ACTLR under the same lock as context programming. */
 bool nezha_camera_native_smmu_capture_enter(void *state);

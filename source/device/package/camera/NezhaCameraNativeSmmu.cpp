@@ -2,6 +2,7 @@
 /* Shared resource binding follows the validated nezha audio/baseband
  * native adapters. Reuse ArmSmmu4K for context and route programming. */
 #include "NezhaCameraNativeSmmu.h"
+#include "NezhaCameraMainCapture.h"
 #include "ArmSmmu4KMmio.h"
 #include "Sm8850ResourcesNative.h"
 
@@ -24,6 +25,7 @@ constexpr uint32_t CameraActlr = 1;
 
 struct NezhaCameraNativeSmmu {
     Sm8850Resources *common{};
+    NzRearDomain *rear{};
     uint64_t lease{};
     Sm8850SmmuAssignment assignment{};
     ArmSmmu4KMmio map{};
@@ -231,6 +233,64 @@ const ArmSmmu4KIo *nezha_camera_native_smmu_io(const NezhaCameraNativeSmmu *stat
     return state == &domain && state->has_context ? &state->io : nullptr;
 }
 
+static bool rear_enter(void *cookie)
+{
+    auto *state=static_cast<NezhaCameraNativeSmmu *>(cookie);
+    if (state!=&domain || !state->rear || state->rear->failed || state->rear->retiring ||
+        !state->lease || !state->has_context || nezha_camera_native_smmu_fault(state)) return false;
+    if (!state->programming_started) return nezha_camera_native_smmu_capture_enter(cookie);
+    if (!state->rear->attachment.context_active || !state->rear->attachment.stream.attached ||
+        !__atomic_load_n(&state->irq_attached,__ATOMIC_SEQ_CST) || !lock(state)) return false;
+    if (nezha_camera_native_smmu_fault(state)) {unlock(state);return false;}
+    return true;
+}
+static bool rear_last_enter(void *cookie)
+{
+    auto *state=static_cast<NezhaCameraNativeSmmu *>(cookie);
+    return state==&domain && state->rear && state->rear->retiring &&
+        state->programming_started && nezha_camera_native_smmu_prepare_detach(state);
+}
+ArmSmmu4KStatus nz_rear_smmu_bind(NezhaCameraNativeSmmu *state,NzRearMemory *memory)
+{
+    if (state!=&domain || !domain.lease || domain.locked || domain.has_context ||
+        domain.rear || domain.programming_started) return ArmSmmu4KArgument;
+    auto *d=nz_rear_memory_domain(memory);
+    const auto *config=nz_rear_memory_config(memory);
+    const auto *plan=nz_rear_memory_plan(memory);
+    if (!d || !plan || d->plan!=plan || d->context || d->failed || d->retiring || !config ||
+        config->output_bits!=state->physical_bits || config->input_bits!=32 ||
+        config->table_physical!=plan->tables.root_physical || !plan->tables.table_pages ||
+        state->assignment.count!=1 || state->assignment.sid[0]!=NezhaCameraIfeSid) return ArmSmmu4KArgument;
+    state->context={};
+    state->context.lower=config;
+    state->context.lower_tables=&plan->tables;
+    state->context.asid=state->assignment.asid;
+    d->context=&state->context;
+    d->io=&state->io;
+    d->slot=state->assignment.slot[0];
+    d->bank=state->assignment.bank;
+    d->lock_owner=state;
+    d->lock=rear_enter;
+    d->unlock=nezha_camera_native_smmu_capture_leave;
+    d->last_enter=rear_last_enter;
+    state->has_context=true;
+    state->rear=d;
+    return ArmSmmu4KSuccess;
+}
+bool nz_rear_smmu_path(NezhaCameraNativeSmmu *s,unsigned index,NezhaCameraMainCaptureIo *io)
+{
+    if (s!=&domain || !s->rear || !s->lease || !io || io->rear || io->smmu || io->dma_enter ||
+        io->dma_leave || io->dma_owner || index>=s->rear->plan->paths || index>=NzDmaMaxReceivers ||
+        s->rear->owner[index] || s->rear->failed || s->rear->retiring) return false;
+    io->rear=s->rear;
+    io->receiver=index;
+    io->smmu=s->rear->io;
+    io->dma_owner=s;
+    io->dma_enter=s->rear->lock;
+    io->dma_leave=s->rear->unlock;
+    return true;
+}
+
 bool nezha_camera_native_smmu_capture_enter(void *cookie)
 {
     auto *state = static_cast<NezhaCameraNativeSmmu *>(cookie);
@@ -279,6 +339,11 @@ void nezha_camera_native_smmu_fault_info(const NezhaCameraNativeSmmu *state,
 bool nezha_camera_native_smmu_prepare_detach(NezhaCameraNativeSmmu *state)
 {
     if (state != &domain || !state->has_context || state->locked) return false;
+    if (state->rear) {
+        unsigned users=0;
+        for (auto *owner:state->rear->owner) if (owner) ++users;
+        if (state->rear->failed || users>1 || (users && !state->rear->retiring)) return false;
+    }
     if (!state->programming_started) return !state->actlr_touched;
     if (!retire_irq(*state) || !lock(state)) return false;
     const size_t bank = state->bank_base;
@@ -309,6 +374,11 @@ bool nezha_camera_native_smmu_release(NezhaCameraNativeSmmu **out, bool dma_deta
     if (!out || *out != &domain || !domain.lease) {
         return false;
     }
+    if (domain.rear) {
+        for (auto *owner:domain.rear->owner) if (owner) return false;
+        if (domain.rear->failed || domain.rear->attachment.context_active ||
+            domain.rear->attachment.stream.attempted || !dma_detached) return false;
+    }
     bool retired = dma_detached;
     if (retired && domain.programming_started) {
         /* DisableOwnedContext intentionally retains its translation image.
@@ -329,6 +399,12 @@ bool nezha_camera_native_smmu_release(NezhaCameraNativeSmmu **out, bool dma_deta
     }
     if (sm8850_resource_release(domain.common, CameraResource, CameraOwner, domain.lease, 1)) {
         return false;
+    }
+    if (domain.rear) {
+        const auto *plan=domain.rear->plan;
+        *domain.rear={};
+        domain.rear->plan=plan;
+        domain.rear=nullptr;
     }
     domain.lease = 0;
     domain.has_context = false;

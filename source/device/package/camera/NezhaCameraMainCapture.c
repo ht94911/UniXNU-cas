@@ -27,7 +27,7 @@ static bool rear_matches(const struct NezhaCameraMainCaptureIo *io,
 {
     const struct NzRearDomain *d=io->rear;
     if (!d) return ctx->lower_tables==&buffers->tables;
-    if (!d->plan || d->failed || d->plan->paths<2 || d->plan->paths>NzDmaMaxReceivers ||
+    if (!d->plan || d->failed || d->retiring || d->plan->paths<2 || d->plan->paths>NzDmaMaxReceivers ||
         io->receiver>=d->plan->paths || d->owner[io->receiver] || d->context!=ctx ||
         d->slot!=slot || d->bank!=bank || d->io!=io->smmu || !ctx->lower ||
         ctx->lower_tables!=&d->plan->tables || !ctx->lower_tables->table_pages ||
@@ -387,16 +387,22 @@ bool nezha_camera_main_capture_finish_stop(const struct NezhaCameraMainCaptureIo
     capture->queued_count = 0;
     capture->ready_frames = 0;
     if (capture->rear || capture->dma.context_active || capture->dma.needs_hardware_recovery) {
-        if (io->dma_enter != NULL && !io->dma_enter(io->dma_owner)) {
+        struct NzRearDomain *d=capture->rear;
+        bool final=d && d->last_enter;
+        if (final) for (unsigned i=0;i<NzDmaMaxReceivers;i++)
+            if (i!=capture->receiver && d->owner[i]) final=false;
+        if (final) d->retiring=true;
+        if (final ? !d->last_enter(d->lock_owner) :
+            (io->dma_enter != NULL && !io->dma_enter(io->dma_owner))) {
+            if (final) d->failed=true;
             capture->dma_status = ArmSmmu4KBusy;
             return false;
         }
         capture->dma_status = capture->rear ? leave_rear(io,capture,context,poll_budget) :
             nezha_camera_detach_ife_dma(io->smmu, context, poll_budget,
             &capture->dma, &capture->dma_readback);
-        if (io->dma_leave != NULL) {
+        if (io->dma_leave != NULL && (!final || capture->dma_status!=ArmSmmu4KSuccess))
             io->dma_leave(io->dma_owner);
-        }
         if (capture->dma_status != ArmSmmu4KSuccess) {
             return false;
         }

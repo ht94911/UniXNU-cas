@@ -465,6 +465,7 @@ bool nz_rear_memory_release(NzRearMemory **out,bool detached)
     if (!out || *out!=&rear_storage) return false;
     auto &m=rear_storage;
     if (!m.count || !m.main || (m.table_held && !detached) || m.domain.failed ||
+        m.domain.context || m.domain.lock_owner || m.domain.retiring ||
         m.domain.attachment.context_active || m.domain.attachment.needs_hardware_recovery ||
         m.domain.attachment.stream.attempted) return false;
     for (unsigned i=0;i<m.count;i++) if (m.domain.owner[i] || path_at(&m,i)->cpu) return false;
