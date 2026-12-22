@@ -96,12 +96,66 @@ bool nz_rear_bind(struct NzRearSession *s,struct NzRearMemory *pool,
     return true;
 }
 
+bool nz_rear_use_controls(struct NzRearSession *s,const struct NzRearControlIo *controls)
+{
+    if (!s || !s->bound || s->controls || s->delivery.busy || !controls ||
+        !controls->apply || !controls->read || !s->client->seed || !s->client->applied) return false;
+    s->controls=controls;
+    return true;
+}
+
+static bool update_secondary_exposure(struct NzRearSession *s)
+{
+    /* A cancellation does not undo a hardware transaction. Complete the
+     * readback of the old request independently of the new selection. */
+    const struct NzRearControlIo *io=s->controls;
+    for (unsigned i=0;i<2;i++) {
+        const struct NzPath *p=&s->paths.paths[i];
+        struct NzRearTransfer *t=&s->pending[i];
+        const uint32_t frame=s->delivery.source[i].capture->completed_frames;
+        if (!t->check_after || frame<t->check_after) continue;
+        struct NezhaCameraOvxControlReadback v={0};
+        if (!io->read(io->context,i,p->lens,&v)) return false;
+        if (!s->client->readback(i,p->token,frame,&v)) {
+            if (++t->mismatches>2 || frame==UINT32_MAX) return false;
+            t->check_after=frame+1;
+        } else t->check_after=0;
+    }
+    if (!s->handoff.route.requested) return true;
+    const unsigned to=s->handoff.route.target==NzWide?0u:1u;
+    const unsigned from=to^1u;
+    const struct NzPath *p=&s->paths.paths[to];
+    struct NzRearTransfer *t=&s->pending[to];
+    if (t->epoch==s->handoff.route.requested || t->check_after) return true;
+    const uint32_t seq=s->delivery.source[to].capture->completed_frames;
+    if (!seq) return true;
+    if (seq>UINT32_MAX-5u || s->paths.live!=s->paths.paths[from].token ||
+        p->token!=s->handoff.expected_path || p->lens!=s->handoff.route.target) return false;
+    /* Without a valid current sample, retain the target's own sensor
+     * readback instead of inventing a brightness estimate. */
+    struct NezhaCameraOvxControls proposed={0};
+    if (!s->client->seed(from,s->paths.live,s->delivery.source[from].capture->completed_frames,
+                         p->lens,&proposed)) return true;
+    if (!io->apply(io->context,to,p->lens,&proposed)) return false;
+    const uint32_t after=s->delivery.source[to].capture->completed_frames;
+    if (after<seq || after>UINT32_MAX-5u ||
+        !s->client->applied(to,p->token,after,&proposed)) return false;
+    *t=(struct NzRearTransfer){s->handoff.route.requested,after+2,0};
+    return true;
+}
 bool nz_rear_poll(struct NzRearSession *s,unsigned *published)
 {
     if (!published) return false;
     *published=0;
     if (!s || !s->bound || s->delivery.busy || !s->client || !s->delivery.out ||
         !s->client->sync(&s->delivery) || !s->delivery.out->running(s->delivery.out->context)) return false;
+    if (s->delivery.failed_mask || s->control_failure) return false;
+    if (s->controls && !update_secondary_exposure(s)) {
+        /* A write can have reached hardware even if its readback was lost.
+         * Do not issue it again or publish feedback for a partial update. */
+        s->control_failure=true;
+        return false;
+    }
     *published=nz_rear_service(&s->delivery);
     if (*published) s->last_shown=*published;
     /* A failed path stays pinned. The coordinator acknowledges a full

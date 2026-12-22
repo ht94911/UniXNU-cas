@@ -45,6 +45,9 @@ run_case lens-power LensPower Lens Rdi1080
 run_case lens-bus LensBus Cci Lens Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case dphy-exposure Lens Rdi1080
 run_case rear-exposure
+gcc "${common[@]}" -ffunction-sections -Wl,--gc-sections tests/rear-ports.c \
+    NezhaCamera{RearSession,Ovx10500u,Lens}.c -o "$out/rear-ports"
+"$out/rear-ports"
 run_case gpio-i2c Lens LensBus Cci Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case phy-votes Rpmh upstream/QcomRpmh.c
 run_case secondary-pins MainPins
@@ -71,7 +74,7 @@ for mode in normal AF-readonly copy-service-failure copy-service-reopen;do
     "$out/main" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done
-for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10 route11 route12 route13 route14 route15 route16 route17 route18 route19 route20 route21 route22 route23;do
+for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10 route11 route12 route13 route14 route15 route16 route17 route18 route19 route20 route21 route22 route23 route24 route25;do
     "$out/ports" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done

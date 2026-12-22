@@ -200,9 +200,9 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
 #ifdef NZ_TEST_SLOTS
  if (route_case) {
   unsigned lens=request->aux?request->aux->lens:NzWide;
-  if (route_case==22 || route_case==23) {
+  if (route_case>=22 && route_case<=25) {
     assert(runs==1);
-    session_test(request,route_case==22?NzUltra:NzTele);
+    session_test(request,route_case%2==0?NzUltra:NzTele);
     result->cleaned=true;
     return true;
   }
@@ -510,7 +510,7 @@ int main(int argc,char **argv)
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
-  assert(h->reserved[2]==(route_case>=22?9u:route_case>=20?8u:(route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
+  assert(h->reserved[2]==(route_case>=24?4u:route_case>=22?9u:route_case>=20?8u:(route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);

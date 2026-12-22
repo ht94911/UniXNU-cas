@@ -23,6 +23,18 @@ struct NzRearChannel {
     struct NezhaCameraNativeIrq *irq;
     struct NezhaCameraFrameMemoryIo frames;
 };
+/* Only the frame worker may apply exposure or advance the readback
+ * boundary. Neither operation is reachable directly from a device ioctl. */
+struct NzRearControlIo {
+    void *context;
+    bool (*apply)(void *,unsigned slot,enum NzLens,const struct NezhaCameraOvxControls *);
+    bool (*read)(void *,unsigned slot,enum NzLens,struct NezhaCameraOvxControlReadback *);
+};
+struct NzRearTransfer {
+    uint64_t epoch;
+    uint32_t check_after;
+    unsigned mismatches;
+};
 struct NzRearSession {
     struct NzRoutes paths;
     struct NzHandoff handoff;
@@ -30,14 +42,17 @@ struct NzRearSession {
     struct NzRearChannel channel[2];
     const struct NzRearPreview *client;
     struct NzRearMemory *pool;
+    const struct NzRearControlIo *controls;
+    struct NzRearTransfer pending[2];
     unsigned last_shown;
-    bool bound;
+    bool bound,control_failure;
 };
 /* Use the sequence and mach timestamp from the last delivered primary
  * frame. No synthetic first frame may be used to establish the epoch. */
 bool nz_rear_bind(struct NzRearSession *,struct NzRearMemory *,struct NezhaCameraNativeSmmu *,
     const struct NzRearPreview *,const struct NzRearInput inputs[2],
     uint32_t main_sequence,uint64_t main_ticks);
+bool nz_rear_use_controls(struct NzRearSession *,const struct NzRearControlIo *);
 bool nz_rear_poll(struct NzRearSession *,unsigned *published);
 bool nz_rear_unbind(struct NzRearSession *);
 #ifdef __cplusplus

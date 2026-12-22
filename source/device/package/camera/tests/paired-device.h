@@ -38,6 +38,34 @@ const struct NezhaCameraDmaPlan *nz_rear_memory_buffers(const struct NzRearMemor
 static void hw_write(void *ctx,uint32_t offset,uint32_t data)
 {assert(ctx && offset && data);}
 static void no_wait(void *ctx,unsigned ms){(void)ctx;(void)ms;assert(false);}
+struct ControlTrace {
+    enum NzLens aux;
+    unsigned step,writes,reads;
+    struct NezhaCameraOvxControls pending[2];
+};
+static bool pair_write(void *context,unsigned i,enum NzLens lens,const struct NezhaCameraOvxControls *v)
+{
+    struct ControlTrace *c=context;
+    assert(i<2 && lens==(i?c->aux:NzWide));
+    assert((i && (c->step==2 || c->step==6)) || (!i && c->step==11));
+    assert(v->gain_q8>=256 && v->frame_lines==(i?(lens==NzTele?9760u:5588u):2246u));
+    c->pending[i]=*v;
+    c->writes++;
+    return true;
+}
+static bool pair_read(void *context,unsigned i,enum NzLens lens,struct NezhaCameraOvxControlReadback *v)
+{
+    struct ControlTrace *c=context;
+    assert(i<2 && lens==(i?c->aux:NzWide));
+    assert((i && (c->step==4 || c->step==5 || c->step==8)) || (!i && c->step==13));
+    const struct NezhaCameraOvxControls *t=&c->pending[i];
+    *v=(struct NezhaCameraOvxControlReadback){.bytes_read=i?8u:11u,
+        .exposure_lines=t->exposure_lines,.frame_lines=t->frame_lines,
+        .analog_gain_q8=(uint16_t)t->gain_q8,.digital_gain_q10=1024};
+    if (c->step==4) v->analog_gain_q8^=8;
+    c->reads++;
+    return true;
+}
 static void session_test(const struct NezhaCameraNativeCaptureRequest *request,enum NzLens aux)
 {
     struct NzRearSession session={0};
@@ -95,11 +123,28 @@ static void session_test(const struct NezhaCameraNativeCaptureRequest *request,e
         .frame_lines=aux==NzTele?9760:5588,.analog_gain_q8=768,.digital_gain_q10=1024};
     assert(api->readback(0,session.paths.paths[0].token,1,&main));
     assert(api->readback(1,session.paths.paths[1].token,1,&other));
-    for(unsigned t=0;t<11;t++) {
+    const bool controlled=route_case==24 || route_case==25;
+    struct ControlTrace trace={.aux=aux};
+    const struct NzRearControlIo ports={&trace,pair_write,pair_read};
+    if (controlled) assert(nz_rear_use_controls(&session,&ports) && !nz_rear_use_controls(&session,&ports));
+    const unsigned last=controlled?14:10;
+    for(unsigned t=0;t<=last;t++) {
+        trace.step=t;
         /* A request for the auxiliary path waits out the first 3
          * frames. The original primary must still deliver during it. */
         unsigned slot=t<3?0:(t-2)%2;
-        if(t==0 || t>3) {
+        unsigned expected_token=t<3?1:t-1;
+        if (controlled) {
+            /* Cancel a target after the actual sensor write but before
+             * its readback. No stale image may take over on retry. */
+            slot=t>=10 && t<14;
+            expected_token=t<10?1:slot?3:4;
+            if (t==0 || t==3 || t==6 || t==11) {
+                struct hakios_camera_command cmd=nz_sensor_command(t==0 || t==6?aux:NzWide,
+                    t==0?2:t==3?1:t==6?3:4);
+                assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&cmd,0,NULL));
+            }
+        } else if(t==0 || t>3) {
             struct hakios_camera_command cmd=nz_sensor_command(t==0 || slot?aux:NzWide,t==0?2:t-1);
             assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&cmd,0,NULL));
         }
@@ -117,13 +162,17 @@ static void session_test(const struct NezhaCameraNativeCaptureRequest *request,e
         unsigned shown=0;
         assert(nz_rear_poll(&session,&shown) && shown==(1u<<slot));
         assert(!m.memory[0].held && !m.memory[1].held && !cap[0].cpu_frames && !cap[1].cpu_frames);
-        if (t==10) break;
+        if (t==last) break;
         assert(!methods->d_read(dev,&q,IO_NDELAY));
         const struct hakios_camera_frame *h=(void *)buf;
-        assert(h->reserved[1]==(slot?aux:NzWide) && h->reserved[2]==(t<3?1:t-1));
+        assert(h->reserved[1]==(slot?aux:NzWide) && h->reserved[2]==expected_token);
         assert(h->stride==(slot && aux==NzTele?5104u:5120u) && h->time>stamp);
         assert(buf[q.offset-1]==h->reserved[1] && buf[sizeof(*h)]==h->reserved[1]);
         stamp=h->time;
+    }
+    if (controlled) {
+        assert(trace.writes==3 && trace.reads==4 && session.handoff.route.active==4);
+        assert(!session.pending[0].check_after && !session.pending[1].check_after);
     }
     assert(session.delivery.recycled[0]+session.delivery.recycled[1]>0);
     assert(nz_rear_unbind(&session) && !session.bound);
