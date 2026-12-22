@@ -31,6 +31,8 @@ struct NezhaCameraFigBackend {
     /* Query with lens=0. Select returns immediately; only a completed
      * frame tagged with that token can change the displayed module. */
     NezhaFigStatus (*route)(void *,uint32_t,uint64_t,uint32_t *,uint64_t *);
+    /* Optional rear photo standby. Does not change the selected lens. */
+    bool (*standby)(void *,uint64_t);
 };
 
 /* Create one rear-wide stream for the already qualified main-sensor

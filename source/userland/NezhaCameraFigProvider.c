@@ -42,6 +42,8 @@ struct Stream {
     struct NezhaCameraPreview preview;
     struct NzZoom zoom;
     float saved_display_zoom;
+    uint64_t standby_token;
+    bool standby_accepted;
     struct NezhaCameraGraphOutput output[3];
     CFDictionaryRef configurations, handlers, enabled, colors;
     CFArrayRef formats;
@@ -572,6 +574,9 @@ static bool request_zoom(struct Stream *s,float x)
         unsigned lens=next.pending?next.pending:next.current;
         uint64_t token=next.pending?next.next:next.token;
         if (s->backend.route(s->backend.context,lens,token,NULL,NULL)) return false;
+        if (next.pending==NzWideAngle && next.current==NzMain &&
+            s->standby_accepted && s->standby_token==next.token)
+            (void)nz_zoom_warming(&next,token,next.requested_at+13000);
     }
     s->zoom=next;
     return true;
@@ -585,6 +590,8 @@ static NezhaFigStatus begin(struct Stream *s, bool graph)
         NezhaFigStatus result=s->backend.begin(s->backend.context);
         if (result) return result;
         s->collecting=true;
+        s->standby_token=0;
+        s->standby_accepted=false;
         unsigned mask=0;
         uint64_t token=0;
         if (s->backend.route && !s->backend.route(s->backend.context,0,0,&mask,&token) &&
@@ -1351,6 +1358,19 @@ static NezhaFigStatus deliver_stream(struct Stream *s,
                     (unsigned)s->zoom.current,(double)s->zoom.requested,(double)crop.digital);
                 nezha_camera_preview_init(&s->preview);
                 af_reset_session(&s->af);
+            }
+            /* One request per visible main epoch. Only a still-capable
+             * graph may initiate standby, not the idle torch or QR-only
+             * preview. Never let prime failure delay the current frame. */
+            if (s->backend.standby && !s->backend.front && s->zoom.current==NzMain &&
+                !s->zoom.pending && !s->stills && s->torch_level==0 &&
+                s->output[0].running && s->output[2].pool && s->output[2].handler &&
+                s->delivered[0]>=3 && s->standby_token!=s->zoom.token &&
+                (s->zoom.available&(1u<<NzWideAngle))) {
+                s->standby_token=s->zoom.token;
+                s->standby_accepted=s->backend.standby(s->backend.context,s->standby_token);
+                fprintf(stderr,"nezha-camera: main token=%llu ultra standby accepted=%u\n",
+                    (unsigned long long)s->standby_token,(unsigned)s->standby_accepted);
             }
             s->preview.optical_still=s->zoom.current==NzLong || s->zoom.current==NzWideAngle;
             s->preview.processing.zoom=crop.digital;

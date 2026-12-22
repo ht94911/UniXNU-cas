@@ -414,6 +414,19 @@ static int focus(void *context,const struct hakios_camera_command *command)
     return result;
 }
 
+static bool standby(void *ctx,uint64_t token)
+{
+    if (ctx!=&back || !token || token>UINT32_MAX) return false;
+    __block bool accepted=false;
+    dispatch_sync(reader.queue,^{
+        if (reader.port!=ctx || reader.fd<0 || reader.stopped_error || !reader.timer ||
+            reader.selected_lens!=NzMain || reader.selected_token!=token || reader.recovered_base_token) return;
+        struct hakios_camera_command c=nz_sensor_command(NzWideAngle,(uint32_t)token);
+        c.b=NzSensorStandby;
+        accepted=!ioctl(reader.fd,NEZHA_CAMERA_CONTROL_IOCTL,&c);
+    });
+    return accepted;
+}
 static int route(void *ctx,uint32_t lens,uint64_t token,uint32_t *available,uint64_t *active)
 {
     struct Port *context=ctx;
@@ -468,7 +481,7 @@ int nezha_camera_device_backend_bind(void)
     front_backend=(struct NezhaCameraFigBackend){.context=&front,.front=true,.begin=begin,
         .end=end,.bind_stream=bind_stream,.exposure=exposure,.route=route};
     const struct NezhaCameraFigBackend backend={.context=&back,
-        .front_port=access(front.path,F_OK)==0?&front_backend:NULL,.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus,.route=route};
+        .front_port=access(front.path,F_OK)==0?&front_backend:NULL,.begin=begin,.end=end,.bind_stream=bind_stream,.exposure=exposure,.focus=focus,.route=route,.standby=standby};
     const int status=nezha_camera_factory_bind(&backend,ready);
     if (status) { dispatch_release(reader.queue);reader.queue=NULL;free(reader.frame);reader.frame=NULL;return status; }
     reader.bound=true;
