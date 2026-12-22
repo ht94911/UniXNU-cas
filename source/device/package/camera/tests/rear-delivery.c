@@ -21,7 +21,8 @@ static struct Fixture rx[2];
 static struct NzRoutes paths;
 static struct NzHandoff hand;
 static struct NzRearDelivery delivery;
-static bool ae,want,cancel,staged;
+static bool ae,want,cancel,staged,inject;
+static void push_frame(unsigned,uint64_t);
 static unsigned commits,rejects;
 static uint64_t time_seen;
 static enum NzLens aux;
@@ -38,9 +39,21 @@ static bool stage(void *v,enum NzLens lens,const struct NzReadyFrame *frame,
 {
     (void)v;assert(!staged && frame->completed>time_seen);
     unsigned n=lens==NzWide?0:1;
-    assert(rx[n].held && data==rx[n].frame[rx[n].held-1]);
+    assert(rx[n].held && !(rx[n].held&(rx[n].held-1)));
+    for (unsigned i=0;i<3;i++) if (rx[n].held==(1u<<i)) assert(data==rx[n].frame[i]);
     assert(frame->bytes==layout->frame_bytes && layout->stride==(lens==NzTele?5104u:5120u));
     assert(!nz_rear_service(&delivery));
+    if (inject) {
+        inject=false;
+        const unsigned held=rx[n].held;
+        assert(delivery.service_copy && !delivery.service_copy(&delivery,data+1));
+        /* The peer completion is already queued. Inject a second
+         * completion on the held side during the same staging pass. */
+        push_frame(n,frame->completed+1);
+        assert(delivery.service_copy(&delivery,data));
+        assert(rx[n].held==held && !rx[1-n].held);
+        assert(delivery.recycled[0]==1 && delivery.recycled[1]==1);
+    }
     if (cancel && hand.route.requested) assert(nz_handoff_cancel(&hand,hand.route.requested));
     staged=true;
     return true;
@@ -61,16 +74,16 @@ static bool next(void *v,struct NezhaCamera1080Events *out)
 static uint32_t fault(void *v){return ((struct Fixture *)v)->fault;}
 static uint8_t *acquire(void *v,unsigned i)
 {
-    struct Fixture *f=v;assert(i<3 && !f->held && f->cap.cpu_frames==(1u<<i));
-    f->held=i+1;return f->frame[i];
+    struct Fixture *f=v;assert(i<3 && !(f->held&(1u<<i)) && f->cap.cpu_frames==(f->held|(1u<<i)));
+    f->held|=1u<<i;return f->frame[i];
 }
 static bool give_back(void *v,unsigned i,bool requeue)
 {
-    struct Fixture *f=v;assert(f->held==i+1 && requeue);
+    struct Fixture *f=v;assert((f->held&(1u<<i)) && requeue);
     if (f->fail_return) return false;
-    ++f->returns;f->held=0;return true;
+    ++f->returns;f->held&=~(1u<<i);return true;
 }
-static void frame(unsigned i,uint64_t t)
+static void push_frame(unsigned i,uint64_t t)
 {
     struct Fixture *f=rx+i;
     assert(!f->event.buffer_done);
@@ -120,23 +133,27 @@ static void trial(unsigned mode)
     rx[0].cap.completed_frames=1;
     assert(nz_handoff_open(&hand,&paths,0x1c,1));
     select_lens(aux,10);
-    frame(0,12);frame(1,11);
+    push_frame(0,12);push_frame(1,11);
     assert(nz_rear_service(&delivery)==1 && !delivery.failed_mask && hand.route.requested==2);
-    ae=true;want=false;frame(0,13);frame(1,14);
+    ae=true;want=false;push_frame(0,13);push_frame(1,14);
     assert(!nz_rear_service(&delivery) && rx[0].returns==2 && rx[1].returns==2);
-    want=true;cancel=true;frame(0,16);frame(1,15);
+    want=true;cancel=true;push_frame(0,16);push_frame(1,15);
     assert(nz_rear_service(&delivery)==1 && hand.route.lens==NzWide && rejects==1);
     cancel=false;
     for(unsigned i=0;i<120;i++) {
         uint64_t t=20+4*i;
-        select_lens(aux,t);frame(0,t+1);frame(1,t+1);
+        select_lens(aux,t);push_frame(0,t+1);push_frame(1,t+1);
         assert(nz_rear_service(&delivery)==2 && hand.route.lens==aux);
-        select_lens(NzWide,t+2);frame(0,t+3);frame(1,t+3);
+        select_lens(NzWide,t+2);push_frame(0,t+3);push_frame(1,t+3);
         assert(nz_rear_service(&delivery)==1 && hand.route.lens==NzWide);
     }
     assert(rx[0].returns==243 && rx[1].returns==243 && !delivery.failed_mask && commits==242);
+    inject=true;
+    push_frame(0,505);push_frame(1,504);
+    assert(nz_rear_service(&delivery)==1 && !delivery.failed_mask);
+    assert(!delivery.service_copy && !delivery.copy_source && !rx[0].held && !rx[1].held);
     select_lens(aux,510);
-    frame(0,512);frame(1,511);
+    push_frame(0,512);push_frame(1,511);
     if(mode==0) rx[1].fail_return=true;
     if(mode==1) rx[1].event.consumed_address=rx[0].event.consumed_address;
     if(mode==2) rx[1].fault=true;

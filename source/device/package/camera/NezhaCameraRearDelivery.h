@@ -40,6 +40,12 @@ struct NzRearDelivery {
     unsigned failed_mask;
     enum NezhaCameraFrameStatus status[2];
     bool busy;
+    /* Installed only for the synchronous staging call. The held
+     * mapping remains unavailable to either VFE while copying. */
+    bool (*service_copy)(struct NzRearDelivery *,const uint8_t *);
+    const uint8_t *copy_source;
+    unsigned copy_slot;
+    uint64_t recycled[2];
 };
 /* Service at most one buffer per path, never sleep. Return a published
  * path bit, or zero if neither can deliver a fresh frame. Check status

@@ -251,7 +251,8 @@ static bool paired_stage(void *ctx,enum NzLens lens,const struct NzReadyFrame *f
         size_t bytes=f->bytes-n;
         if (bytes>65536) bytes=65536;
         memcpy(staging+n,raw+n,bytes);
-        if (n && !(n%1048576) && !paired_running(NULL)) {
+        struct NzRearDelivery *p=preview.pair;
+        if (n+bytes<f->bytes && (p->service_copy ? !p->service_copy(p,raw):!paired_running(NULL))) {
             preview.staging_epoch=0;
             break;
         }

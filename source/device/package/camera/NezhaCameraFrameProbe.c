@@ -250,6 +250,7 @@ static bool rear_continues(void *context)
     const struct NzRearOutput *out=d->pair->out;
     return out->running(out->context);
 }
+static bool rear_service_copy(struct NzRearDelivery *,const uint8_t *);
 static bool rear_copy(void *context,const struct NezhaCameraRaw10Layout *layout,
     const uint8_t *raw,size_t bytes,uint64_t stamp,uint32_t sequence)
 {
@@ -272,7 +273,12 @@ static bool rear_copy(void *context,const struct NezhaCameraRaw10Layout *layout,
         active?h->route.active:h->route.requested,(uint32_t)bytes,
         out->exposure(out->context,path->lens,lease,sequence)};
     if (!active && !d->frame.exposure_confirmed) return true;
+    pair->service_copy=rear_service_copy;
+    pair->copy_source=raw;
+    pair->copy_slot=d->index;
     d->staged=out->stage(out->context,path->lens,&d->frame,layout,raw);
+    pair->service_copy=NULL;
+    pair->copy_source=NULL;
     return d->staged;
 }
 static bool rear_source_valid(struct NzRearDelivery *p,unsigned i)
@@ -289,6 +295,48 @@ static bool rear_source_valid(struct NzRearDelivery *p,unsigned i)
     for(unsigned j=0;j<3;j++) if (s->capture->layout.image_address[j]!=path->rdi.image_address[j]) return false;
     return true;
 }
+static void rear_failure(struct NzRearDelivery *p,unsigned i,enum NezhaCameraFrameStatus status)
+{
+    if (!(p->failed_mask&(1u<<i))) p->status[i]=status;
+    p->failed_mask|=1u<<i;
+    if (status==NezhaFramesSmmu) {
+        p->failed_mask=3;p->status[0]=p->status[1]=NezhaFramesSmmu;
+    }
+    if (p->selection->expected_path==p->source[i].lease || p->failed_mask==3)
+        (void)nz_handoff_cancel(p->selection,p->selection->route.requested);
+}
+
+static bool rear_service_copy(struct NzRearDelivery *p,const uint8_t *source)
+{
+    if (!p || !p->busy || !source || source!=p->copy_source || p->copy_slot>1 ||
+        p->service_copy!=rear_service_copy || !p->out->running(p->out->context)) return false;
+    for (unsigned pass=0;pass<2;pass++) {
+        unsigned i=p->copy_slot^pass;
+        if (p->failed_mask&(1u<<i)) continue;
+        struct NzRearSource *src=&p->source[i];
+        struct NzDispatch d={.pair=p,.index=i,.skip=true};
+        const struct NezhaCameraFrameConsumer consumer={&d,rear_continues,rear_copy};
+        if (!rear_source_valid(p,i)) {
+            rear_failure(p,i,NezhaFramesInvalid);continue;
+        }
+        struct NezhaCameraMainCapture *cap=src->capture;
+        enum NezhaCameraFrameStatus status;
+        unsigned recycled=0;
+        if (!pass) {
+            unsigned held=0;
+            while (held<3 && cap->cpu_frames!=(1u<<held)) ++held;
+            status=nezha_camera_frame_recycle_during_copy(src->io,cap,src->memory,&consumer,held,&recycled);
+        } else {
+            const uint32_t before=cap->completed_frames;
+            status=nezha_camera_frame_consume(src->io,cap,src->csid,src->memory,&consumer,0);
+            if (status==NezhaFramesOk) recycled=cap->completed_frames-before;
+        }
+        if (status!=NezhaFramesOk) rear_failure(p,i,status);
+        else p->recycled[i]+=recycled;
+    }
+    return !(p->failed_mask&(1u<<p->copy_slot)) && p->out->running(p->out->context);
+}
+
 unsigned nz_rear_service(struct NzRearDelivery *p)
 {
     if (!p || p->busy || !p->paths || !p->selection || !p->out ||
@@ -312,16 +360,9 @@ unsigned nz_rear_service(struct NzRearDelivery *p)
         struct NzDispatch d={.pair=p,.index=i,.skip=published!=0};
         const struct NezhaCameraFrameConsumer client={&d,rear_continues,rear_copy};
         if (!rear_continues(&d)) break;
-        p->status[i]=rear_source_valid(p,i)?
+        enum NezhaCameraFrameStatus status=rear_source_valid(p,i)?
             nezha_camera_frame_consume(src->io,src->capture,src->csid,src->memory,&client,0):NezhaFramesInvalid;
-        if (p->status[i]!=NezhaFramesOk) {
-            p->failed_mask|=1u<<i;
-            if (p->status[i]==NezhaFramesSmmu) {
-                p->failed_mask=3;p->status[i^1]=NezhaFramesSmmu;
-            }
-            if (p->selection->expected_path==src->lease)
-                (void)nz_handoff_cancel(p->selection,p->selection->route.requested);
-        }
+        if (status!=NezhaFramesOk) rear_failure(p,i,status);
         if (!d.staged) continue;
         /* Never expose a new epoch if release of the underlying DMA
          * mapping failed or the selection changed during the copy. */
