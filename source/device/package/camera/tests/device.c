@@ -112,6 +112,7 @@ bool nz_native_retire_standby(void) {return true;}
 void nezha_camera_native_capture_request_stop(void) { ++stops; }
 bool nezha_camera_native_capture_can_reopen(void) { return restart_allowed; }
 #ifdef NZ_TEST_SLOTS
+#include "paired-device.h"
 static void preview_test(const struct NezhaCameraNativeCaptureRequest *request,enum NzLens lens)
 {
     const struct NzRearPreview *api=request->paired_preview;
@@ -188,6 +189,12 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
 #ifdef NZ_TEST_SLOTS
  if (route_case) {
   unsigned lens=request->aux?request->aux->lens:NzWide;
+  if (route_case==22 || route_case==23) {
+    assert(runs==1);
+    session_test(request,route_case==22?NzUltra:NzTele);
+    result->cleaned=true;
+    return true;
+  }
   if (route_case==20 || route_case==21) {
    assert(runs==1);
    preview_test(request,route_case==20?NzUltra:NzTele);
@@ -492,7 +499,7 @@ int main(int argc,char **argv)
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
-  assert(h->reserved[2]==(route_case>=20?8u:(route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
+  assert(h->reserved[2]==(route_case>=22?9u:route_case>=20?8u:(route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);

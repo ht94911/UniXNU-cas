@@ -64,12 +64,13 @@ common+=(-I"$FIXTURE")
 gcc "${common[@]}" -Dmemcpy=nezha_camera_test_memcpy -c NezhaCameraNativeDevice.c -o "$out/device.o"
 units=("$out/device.o" NezhaCamera{Ovx10500u,Cci,AuxProfile,Lens,Rdi1080}.c tests/device.c -pthread)
 gcc "${common[@]}" "${units[@]}" -o "$out/main"
-gcc "${common[@]}" -DNZ_TEST_SLOTS "$out/profile.S" "${units[@]}" -o "$out/ports"
+gcc "${common[@]}" -DNZ_TEST_SLOTS "$out/profile.S" "${units[@]}" -ffunction-sections -Wl,--gc-sections \
+    NezhaCamera{FrameProbe,MainCapture,Camss1080,RearSession}.c -o "$out/ports"
 for mode in normal AF-readonly copy-service-failure copy-service-reopen;do
     "$out/main" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done
-for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10 route11 route12 route13 route14 route15 route16 route17 route18 route19 route20 route21;do
+for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10 route11 route12 route13 route14 route15 route16 route17 route18 route19 route20 route21 route22 route23;do
     "$out/ports" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done
