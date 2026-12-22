@@ -48,6 +48,7 @@ static struct {
 #include "NezhaCameraStreamLight.h"
 #include "NezhaIdleTorch.h"
 static int lamp_fd=-1;
+static unsigned acknowledged_level;
 static int reserve_lamp(void) { return open(back.path,O_RDONLY|O_NONBLOCK|O_CLOEXEC); }
 static int release_lamp(int fd) { return close(fd)?errno:0; }
 static int send_lamp(int fd,unsigned op,unsigned level)
@@ -80,18 +81,22 @@ bool nz_capture_light_command(unsigned op,unsigned level,unsigned duration,struc
 {
     if (!reader.queue || op==NzSystemLight || op>NzShutterLight) return false;
     __block int result=ENODEV;
+    __block unsigned actual=0;
     dispatch_sync(reader.queue,^{
         if (reader.stopped_error) return;
         if (!reader.port && reader.fd<0 && !reader.timer) {
             result=nz_idle_torch(&lamp_fd,&lamp_ops,op,level,duration);
-            return;
+        } else {
+            if (reader.port!=&back || reader.fd<0 || !reader.timer) return;
+            struct hakios_camera_command c={5,0,op,level,duration,0};
+            result=ioctl(reader.fd,NEZHA_CAMERA_CONTROL_IOCTL,&c)?errno:0;
         }
-        if (reader.port!=&back || reader.fd<0 || !reader.timer) return;
-        struct hakios_camera_command c={5,0,op,level,duration,0};
-        result=ioctl(reader.fd,NEZHA_CAMERA_CONTROL_IOCTL,&c)?errno:0;
+        if (op==NzViewfinderLight && !result) acknowledged_level=level;
+        if (op==NzQueryLight && result!=EALREADY) acknowledged_level=0;
+        actual=acknowledged_level;
     });
     bool torch=result==EALREADY && op==NzQueryLight;
-    if (out) *out=(struct NzLightRequest){1,op,level,duration,torch?NzViewfinderLight:0,torch?100u:0u};
+    if (out) *out=(struct NzLightRequest){1,op,level,duration,torch?NzViewfinderLight:0,torch?actual:0u};
     if (op) fprintf(stderr,"nezha-camera: stream light op=%u level=%u duration=%u status=%d\n",
         op,level,duration,result);
     return !result || torch;

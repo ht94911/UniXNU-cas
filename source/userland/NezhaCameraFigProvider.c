@@ -6,6 +6,7 @@
 #include <time.h>
 #ifdef NEZHA_CAMERA_LIGHT
 #include "NezhaCameraStreamLight.h"
+#include "NezhaIdleTorch.h"
 #endif
 #include "NezhaCameraRenderer.h"
 #include <Block.h>
@@ -957,7 +958,7 @@ static NezhaFigStatus stream_set(NezhaFigObject o,NezhaFigString key,const void 
 #ifdef NEZHA_CAMERA_LIGHT
                 if (n<0 || n>1 || (s->backend.front && n>0)) { result=Unsupported; return; }
                 if ((n>0 || s->torch_level>0) && !nz_capture_light_command(NzViewfinderLight,
-                    n>0?100:0,0,NULL)) { result=Unavailable; return; }
+                    nz_torch_level(n),0,NULL)) { result=Unavailable; return; }
 #endif
                 s->torch_level=n;
             }
