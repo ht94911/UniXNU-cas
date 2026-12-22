@@ -36,6 +36,7 @@ run_case aon
 run_case lens Lens Rdi1080
 run_case warm Lens Rdi1080
 run_case secondary Secondary Lens LensBus LensPower Cci MainPins Rdi1080 ../audio27/upstream/GeniI2c.c
+bash tests/run-tele-retain.sh
 run_case lens-power LensPower Lens Rdi1080
 run_case lens-bus LensBus Cci Lens Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case dphy-exposure Lens Rdi1080
@@ -62,7 +63,7 @@ for mode in normal AF-readonly copy-service-failure copy-service-reopen;do
     "$out/main" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done
-for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10 route11 route12 route13 route14 route15 route16 route17 route18;do
+for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10 route11 route12 route13 route14 route15 route16 route17 route18 route19;do
     "$out/ports" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done

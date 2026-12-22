@@ -39,7 +39,12 @@ struct Capture {
     NzBoardPort port{};
     NzPower power{};
     NzSemAf tele_af{};
-    NzSecondary secondary{};
+    /* Pointers in NzSecondary and NzSensorBus refer back into the same
+     * object. Each physical module keeps a fixed address for its lease. */
+    NzSecondary secondary{},tele{};
+    NzBoardPort tele_port{};
+    const NzAuxProfile *parked_tele{};
+    uint64_t tele_since{};
     NzWarmup warm{};
     const NzAuxProfile *prepared{};
     uint64_t warm_serial{},warm_start{};
@@ -383,12 +388,21 @@ static bool warm_permitted(uint64_t now,bool retained=false,uint64_t since=0)
 static bool release_main(Capture &s)
 {
     if (!s.parked_profile) return true;
-    if (!s.rpmh || !s.pins.reset_held || s.pins.module || s.cci_touched || s.af_ready) return false;
+    if (!s.rpmh || !s.pins.reset_held || s.pins.module || (s.cci_touched && s.master==1) || s.af_ready) return false;
     const NezhaCameraRegisterIo gpio{&s.gpio_window,read,write,wait},mclk{&s.mclk_window,read,write,wait};
     const NezhaCameraMainRailIo rails{s.rpmh,nezha_camera_rpmh_acquire,nezha_camera_rpmh_release};
     if (!nezha_camera_main_restore_pins(&gpio,&mclk,&rails,&s.pins)) return false;
     s.parked_profile=nullptr;
     s.parked_revision={};
+    return true;
+}
+static bool release_tele(Capture &s)
+{
+    if (s.tele_af.awake || s.tele.bus.cci.needs_recovery || s.tele.sensor.streaming) return false;
+    if (s.tele.module && (s.tele.module!=nz_module(NzTele) ||
+        !nz_secondary_shutdown(&s.tele,true,true))) return false;
+    s.parked_tele=nullptr;
+    s.tele_since=0;
     return true;
 }
 static bool release_standby(Capture &s)
@@ -399,7 +413,7 @@ static bool release_standby(Capture &s)
         geni_i2c_busy(&s.secondary.bus.geni) || !nz_secondary_shutdown(&s.secondary,true,true)))
         return false;
     if ((s.lease.owned || s.lease.ready) && !nz_qup_stop(&s.vote,&s.lease,true)) return false;
-    if (!nz_lens_power_retire(&s.power)) return false;
+    if (!s.tele.module && !nz_lens_power_retire(&s.power)) return false;
     s.prepared=nullptr;
     return true;
 }
@@ -438,17 +452,19 @@ static void standby_failed(Capture &s,const NezhaCameraNativeCaptureRequest &r)
 bool warm_slice(Capture &s)
 {
     const auto *r=s.control_request;
-    if (!r || !r->standby || !r->standby_event || s.capture.completed_frames<4 ||
+    if (!r || !r->standby_event || s.capture.completed_frames<4 ||
         __atomic_load_n(&s.stopped,__ATOMIC_ACQUIRE)) return false;
-    if (r->aux) {
-        if (s.parked_profile && !warm_permitted(warm_now_ms(),true,s.parked_since) && !release_main(s)) {
-            s.control_frame_status=NezhaFramesIo;
-            __atomic_store_n(&s.stopped,1u,__ATOMIC_RELEASE);
-        }
+    const uint64_t now=warm_now_ms();
+    /* Parked sensors never own this receiver or its AF worker. Revoke
+     * only their own pins and votes when thermal headroom disappears. */
+    if ((s.parked_tele && !warm_permitted(now,true,s.tele_since) && !release_tele(s)) ||
+        (s.parked_profile && !warm_permitted(now,true,s.parked_since) && !release_main(s)) ||
+        (r->aux && s.prepared && !warm_permitted(now,true,s.warm_start) && !release_standby(s))) {
+        s.control_frame_status=NezhaFramesIo;
+        __atomic_store_n(&s.stopped,1u,__ATOMIC_RELEASE);
         return false;
     }
-    if (s.warm_attempted && !s.warm.lease && !s.prepared) return false;
-    const uint64_t now=warm_now_ms();
+    if (r->aux || !r->standby || (s.warm_attempted && !s.warm.lease && !s.prepared)) return false;
     if (!s.warm_attempted) {
         if (!r->standby_event(NzStandbyWanted)) return false;
         s.warm_attempted=true;
@@ -487,9 +503,10 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
     }
     const bool paths_started = s.capture.rdi_started;
     if (!nezha_camera_main_capture_request_stop(&s.capture_io, &s.capture)) {
-        if (!nz_secondary_stop_failed_sensor(&s.secondary,&s.capture)) return false;
+        auto &active=s.capture.secondary==&s.tele.sensor?s.tele:s.secondary;
+        if (!nz_secondary_stop_failed_sensor(&active,&s.capture)) return false;
         result.sensor_status=NezhaCciIoError;
-        printf("NEZHA CAMERA: stop sensor reset module=%u\n",(unsigned)s.secondary.module->lens);
+        printf("NEZHA CAMERA: stop sensor reset module=%u\n",(unsigned)active.module->lens);
         if (!nezha_camera_main_capture_request_stop(&s.capture_io,&s.capture)) return false;
     }
     result.cleanup_step = NezhaNativeStopIrq;
@@ -564,12 +581,12 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
     if (!restore_vfe_bus(s)) return false;
     result.cleanup_step = NezhaNativeRestorePins;
     if (s.tele_af.awake) {
-        if (s.secondary.bus.cci.needs_recovery) {
+        if (s.tele.bus.cci.needs_recovery) {
             NezhaCameraCciObservation recovered{};
             if (nezha_camera_cci_recover_master(&s.reg[Cci],0,37500000,&recovered)!=NezhaCciOk) return false;
-            s.secondary.bus.cci={};
+            s.tele.bus.cci={};
         }
-        if (!nz_sem_stop(&s.reg[Cci],&s.tele_af,&s.secondary.bus.cci)) return false;
+        if (!nz_sem_stop(&s.reg[Cci],&s.tele_af,&s.tele.bus.cci)) return false;
     }
     if (s.af_ready && s.cci_touched) {
         /* OEM 0.6 exponential soft-parking (pure integer) before VAF shutdown. */
@@ -607,25 +624,35 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
         s.af_ready = false;
     }
     if (s.warm.lease && !nz_warm_cancel(&s.warm,s.warm.lease)) return false;
-    /* A reverse handoff can only carry a stopped JN5. This point follows
-     * IRQ join, DMA detach, buffer release and PHY retirement. Never
-     * retain a reset, a failed stream-off or an ambiguous bank. */
-    if (park && !result.irq_fault && !result.frames.fault && s.lease.ready &&
-        s.lease.gpio && !s.capture.stream_may_be_on && nz_secondary_warm_check(&s.secondary)) {
-        keep=true;
+    /* Past IRQ join, DMA detach, buffer release and PHY retirement.
+     * Keep only verified stopped modules. In particular, a clock lease
+     * for the alternate sensor must not imply either bus is usable. */
+    keep=keep && !result.irq_fault && !result.frames.fault && !s.capture.stream_may_be_on &&
+        !s.power.fault && !s.rpmh->unsettled && !s.capture.sensor_transfer.needs_recovery;
+    if (keep && park && park->lens==NzUltra && s.lease.ready && s.lease.gpio &&
+        nz_secondary_warm_check(&s.secondary)) {
         s.prepared=park;
         s.warm_start=warm_now_ms();
         printf("NEZHA CAMERA: ultra standby parked after stop\n");
     }
-    if (!keep && s.secondary.module) {
-        if (s.secondary.bus.cci.needs_recovery) {
-            NezhaCameraCciObservation recovered{};
-            if (nezha_camera_cci_recover_master(&s.reg[Cci],s.master,37500000,&recovered)!=NezhaCciOk) return false;
-        }
-        if (geni_i2c_busy(&s.secondary.bus.geni) || s.secondary.bus.geni.timeouts ||
-            !nz_secondary_shutdown(&s.secondary,true,true)) return false;
+    if (keep && park && park->lens==NzTele && s.cci_touched && !s.master &&
+        !s.tele_af.awake && nz_secondary_tele_idle(&s.tele,park->variant)) {
+        s.parked_tele=park;
+        s.tele_since=warm_now_ms();
+        printf("NEZHA CAMERA: tele standby parked after stop\n");
     }
-    if (!keep && (s.lease.ready || s.lease.owned) && !nz_qup_stop(&s.vote,&s.lease,true)) return false;
+    if (s.tele.bus.cci.needs_recovery) {
+        NezhaCameraCciObservation recovered{};
+        if (!s.cci_touched || s.master ||
+            nezha_camera_cci_recover_master(&s.reg[Cci],0,37500000,&recovered)!=NezhaCciOk) return false;
+        s.tele.bus.cci={};
+        s.parked_tele=nullptr;
+    }
+    if ((!keep || !s.parked_tele) && !release_tele(s)) return false;
+    if (s.secondary.module && s.secondary.module->lens==NzFront &&
+        (geni_i2c_busy(&s.secondary.bus.geni) || s.secondary.bus.geni.timeouts ||
+         !nz_secondary_shutdown(&s.secondary,true,true))) return false;
+    if ((!keep || !s.prepared) && !release_standby(s)) return false;
     if (!restore_cci(s)) return false;
     if (keep && main_profile && s.pins.reset_held && s.pins.running && !s.capture.stream_may_be_on &&
         result.revision.vendor_read && result.revision.version_read && !result.revision.stream_may_be_on &&
@@ -643,7 +670,7 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
     if (!nezha_camera_capture_resources_stop(&s.resources_io, &s.clear, profile,
         &result.resources, true, true)) return false;
     display_state("after-release");
-    if (keep) s.carry=true;
+    if (keep && (s.prepared || s.parked_profile || s.parked_tele)) s.carry=true;
     else {
         s.prepared=nullptr;
         if (!nezha_camera_native_rpmh_close(&s.rpmh)) return false;
@@ -656,7 +683,7 @@ bool cleanup(Capture &s, NezhaCameraNativeCaptureResult &result,
 bool nz_native_retire_standby(void)
 {
     if (!state.carry) return true;
-    if (state.running || !release_main(state) || !release_standby(state) || !nezha_camera_native_rpmh_close(&state.rpmh)) {
+    if (state.running || !release_main(state) || !release_tele(state) || !release_standby(state) || !nezha_camera_native_rpmh_close(&state.rpmh)) {
         __atomic_store_n(&state.used,true,__ATOMIC_RELEASE);
         return false;
     }
@@ -674,10 +701,13 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         !request->controls->complete || !request->controls->readback)) return false;
     *result = {};
     result->step = NezhaNativeProfile;
-    const bool resuming_main=state.carry && state.prepared && !request->aux &&
-        request->standby==state.prepared && request->standby_event && !request->test_pattern;
-    if (state.carry && (!state.prepared || (!resuming_main && state.prepared!=request->aux)) &&
-        !nz_native_retire_standby()) return false;
+    const bool same_rear=request->standby_event && request->consumer && !request->test_pattern &&
+        (!request->aux || request->aux==request->standby || request->aux==request->tele_profile) &&
+        (!state.prepared || state.prepared==request->standby) &&
+        (!state.parked_tele || state.parked_tele==request->tele_profile) &&
+        (!state.parked_profile || state.parked_profile==request->profile);
+    if (state.carry && !same_rear && !nz_native_retire_standby()) return false;
+    const bool resuming_main=state.carry && !request->aux;
     state.warm_attempted=false;
     const bool pattern = request->test_pattern;
     const auto *aux=request->aux;
@@ -688,6 +718,8 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         request->raw_sample || !nz_sensor_profile_valid(aux->lens,aux->program,aux->bytes,aux->variant)))
         return false;
     const bool qup=module && module->bus==NzQup;
+    auto &sensor_slot=hpe?state.tele:state.secondary;
+    auto &port=hpe?state.tele_port:state.port;
     state.master=module?module->master:1;
     if (!pattern && !aux && (request->cci_queue_words != NezhaCameraCciCanoeQueue0Words ||
         !nezha_camera_profile_open(request->profile, request->profile_bytes, &state.profile) || !state.profile.vendor)) return false;
@@ -766,8 +798,9 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
     result->step = NezhaNativeRpmhOwner;
     display_state("before-boot-proxy");
     const bool inherited=state.carry;
-    if (inherited && (!state.rpmh || state.rpmh->unsettled || !state.lease.gpio ||
-        !state.lease.ready || (!resuming_main && (!aux || aux->lens!=NzUltra)))) return false;
+    if (inherited && (!state.rpmh || state.rpmh->unsettled ||
+        (state.prepared && (!state.lease.gpio || !state.lease.ready)) ||
+        (state.parked_tele && (!state.tele.bound || state.tele_af.awake)))) return false;
     state.carry=false;
     if (!inherited && !nezha_camera_native_rpmh_open(&state.rpmh, request->command_database, request->database_bytes)) {
         if (state.rpmh && nezha_camera_native_rpmh_close(&state.rpmh)) {
@@ -823,7 +856,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             break;
         }
         result->rt0_qos = state.rt0_qos;
-        if (resuming_main) {
+        if (resuming_main && state.prepared) {
             if (warm_permitted(warm_now_ms(),true,state.warm_start) &&
                 nz_secondary_warm_check(&state.secondary) && request->standby_event(NzStandbyParked)) {
                 state.warm_attempted=true;
@@ -834,13 +867,27 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             if (!checkpoint(*request,*result,NezhaNativePins,module->reset_pin,module->mclk_pin,module->lens)) break;
             const NezhaCameraRegisterIo bus=qup?
                 NezhaCameraRegisterIo{&state.qup[module->lens==NzFront?1:0],read,write,wait}:state.reg[Cci];
-            if (inherited && nz_secondary_warm_check(&state.secondary)) {
-                /* This exact standby lease survived full CSID/PHY retirement. */
+            if (!qup && !prepare_cci(state,*result)) break;
+            if (hpe && state.parked_tele==aux && warm_permitted(warm_now_ms(),true,state.tele_since) &&
+                nz_secondary_tele_idle(&state.tele,aux->variant)) {
+                state.parked_tele=nullptr;
+                printf("NEZHA CAMERA: tele standby consumed\n");
+            } else if (qup && state.prepared==aux &&
+                warm_permitted(warm_now_ms(),true,state.warm_start) && nz_secondary_warm_check(&sensor_slot)) {
+                state.prepared=nullptr;
                 printf("NEZHA CAMERA: ultra standby consumed\n");
             } else {
-                /* If power or MCLK did not survive, cold init is legal only
-                 * after complete shutdown of the old lease. */
-                if (inherited && !release_standby(state)) break;
+                if (qup && state.prepared && !release_standby(state)) break;
+                if (hpe && state.parked_tele) {
+                    /* Never issue a second command on an uncertain CCI
+                     * queue. Confirm reset before releasing the old power. */
+                    if (state.tele.bus.cci.needs_recovery) {
+                        NezhaCameraCciObservation recovered{};
+                        if (nezha_camera_cci_recover_master(&state.reg[Cci],0,37500000,&recovered)!=NezhaCciOk) break;
+                        state.tele.bus.cci={};
+                    }
+                    if (!release_tele(state)) break;
+                }
                 if (qup) {
                     if (!nz_qup_start(&state.vote,module->base,&state.lease)) break;
                     if (!nz_qup_timing(&state.vote,&state.lease,&bus)) {
@@ -850,16 +897,16 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                             bus.read(bus.context,GENI_IF_DISABLE),bus.read(bus.context,0x40),bus.read(bus.context,0x7c));
                         break;
                     }
-                } else if (!prepare_cci(state,*result)) break;
-                state.port={{&state,secondary_gpio_read,secondary_gpio_write,wait},mclk,bus,
+                }
+                port={{&state,secondary_gpio_read,secondary_gpio_write,wait},mclk,bus,
                     state.rpmh,request->command_database,request->database_bytes,module->base,phy_address,wait_us,qup && state.lease.gpio};
-                if (!nz_secondary_prepare(&state.secondary,&state.port,&state.power,module->lens,
+                if (!nz_secondary_prepare(&sensor_slot,&port,&state.power,module->lens,
                     aux->program,aux->bytes,aux->variant)) {
                     printf("NEZHA CAMERA: secondary prepare failed module=%u bus=%u cci=%u geni=%u power=%u resource=%u mv=%u rpmh=%u at=%u done=%u\n",
-                        (unsigned)module->lens,(unsigned)module->bus,state.secondary.cci_phase,
-                        state.secondary.geni_error,(unsigned)state.power.fault,
+                        (unsigned)module->lens,(unsigned)module->bus,sensor_slot.cci_phase,
+                        sensor_slot.geni_error,(unsigned)state.power.fault,
                         state.power.failed_step,state.power.failed_mv,(unsigned)state.rpmh->status,
-                        state.secondary.failed_at,state.secondary.done);
+                        sensor_slot.failed_at,sensor_slot.done);
                     break;
                 }
             }
@@ -1041,30 +1088,30 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
             NezhaCamera1080Input{NezhaCamera1080Cphy, 0, 3, {0, 1, 2, 0}, state.profile.epd_mode};
         NezhaCameraMainMode mode{NezhaCameraOvx10500uId, width, height,
             state.writes, writes, input};
-        if (module && !nz_secondary_mode(&state.secondary,&mode,&state.capture_io)) break;
+        if (module && !nz_secondary_mode(&sensor_slot,&mode,&state.capture_io)) break;
         NezhaCameraStandbyControls initial{};
         state.capture_io.standby_controls = request->controls && !module ? &initial : nullptr;
         NezhaCameraOvxControls aux_set{2440,NzHpeFll,512};
         if (dphy) {
             const unsigned fll=nz_dphy_fll(module->lens);
             aux_set={fll/2,fll,512};
-            if (!nz_dphy_expose(&state.secondary.bus.ops,module,&aux_set,true)) {
+            if (!nz_dphy_expose(&sensor_slot.bus.ops,module,&aux_set,true)) {
                 result->status=NezhaFramesIo;
                 break;
             }
         }
-        if (hpe && !nz_hpe_set(&state.secondary.bus,&aux_set,true)) {
+        if (hpe && !nz_hpe_set(&sensor_slot.bus,&aux_set,true)) {
             result->status=NezhaFramesIo;
             break;
         }
         if (hpe && request->controls && request->controls->focus_state && aux->infinity) {
-            bool ready=nz_sem_start(&state.reg[Cci],&state.tele_af,aux,&state.secondary.bus.cci);
+            bool ready=nz_sem_start(&state.reg[Cci],&state.tele_af,aux,&sensor_slot.bus.cci);
             printf("NEZHA CAMERA: SEM1218S ready=%u awake=%u recovery=%u\n",
-                (unsigned)ready,(unsigned)state.tele_af.awake,(unsigned)state.secondary.bus.cci.needs_recovery);
-            if (state.secondary.bus.cci.needs_recovery) {
+                (unsigned)ready,(unsigned)state.tele_af.awake,(unsigned)sensor_slot.bus.cci.needs_recovery);
+            if (sensor_slot.bus.cci.needs_recovery) {
                 NezhaCameraCciObservation obs{};
                 if (nezha_camera_cci_recover_master(&state.reg[Cci],0,37500000,&obs)!=NezhaCciOk) break;
-                state.secondary.bus.cci={};
+                sensor_slot.bus.cci={};
             }
             request->controls->focus_state(request->controls->context,ready,0,NzSemLogicalMax,0,0);
         }
@@ -1128,24 +1175,24 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                     uint16_t pos=0;
                     if (hpe && state.tele_af.ready && sink->take_focus && sink->focus_state &&
                         sink->take_focus(sink->context,&pos)) {
-                        bool moved=nz_sem_move(&state.reg[Cci],&state.tele_af,pos,&state.secondary.bus.cci);
+                        bool moved=nz_sem_move(&state.reg[Cci],&state.tele_af,pos,&sensor_slot.bus.cci);
                         if (!moved) {
                             state.tele_af.ready=false;
                             printf("NEZHA CAMERA: SEM1218S feedback unavailable at step %u\n",pos);
                         }
                         sink->focus_state(sink->context,moved,0,NzSemLogicalMax,state.tele_af.position,seq);
-                        if (state.secondary.bus.cci.needs_recovery) {
+                        if (sensor_slot.bus.cci.needs_recovery) {
                             NezhaCameraCciObservation obs{};
                             if (nezha_camera_cci_recover_master(&state.reg[Cci],0,37500000,&obs)!=NezhaCciOk) {
                                 result->status=NezhaFramesIo;break;
                             }
-                            state.secondary.bus.cci={};
+                            sensor_slot.bus.cci={};
                         }
                     }
                     if (aux_read_at && seq>=aux_read_at) {
                         NezhaCameraOvxControlReadback snap{};
-                        const bool read_ok=hpe?nz_hpe_read(&state.secondary.bus,&snap):
-                            nz_lens_read_ae(&state.secondary.bus,&snap);
+                        const bool read_ok=hpe?nz_hpe_read(&sensor_slot.bus,&snap):
+                            nz_lens_read_ae(&sensor_slot.bus,&snap);
                         const bool match=read_ok && snap.frame_lines==aux_set.frame_lines &&
                             snap.exposure_lines==aux_set.exposure_lines &&
                             snap.analog_gain_q8==aux_set.gain_q8;
@@ -1158,7 +1205,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                                 snap.frame_lines,(unsigned)match);
                         }
                         if (!match) {
-                            if ((hpe?!state.secondary.bus.cci.needs_recovery:read_ok) && ++aux_mismatches<=2) {
+                            if ((hpe?!sensor_slot.bus.cci.needs_recovery:read_ok) && ++aux_mismatches<=2) {
                                 aux_read_at=seq+1;
                                 continue;
                             }
@@ -1169,9 +1216,9 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
                         aux_read_at=0;aux_mismatches=0;
                     } else if (!aux_read_at && sink->take(sink->context,&aux_set)) {
                         NezhaCameraOvxControlResult applied{};
-                        bool sent=hpe?nz_hpe_set(&state.secondary.bus,&aux_set,false):
-                            nz_dphy_expose(&state.secondary.bus.ops,module,&aux_set,false);
-                        applied.transfer=state.secondary.bus.cci;
+                        bool sent=hpe?nz_hpe_set(&sensor_slot.bus,&aux_set,false):
+                            nz_dphy_expose(&sensor_slot.bus.ops,module,&aux_set,false);
+                        applied.transfer=sensor_slot.bus.cci;
                         applied.applied_writes=sent?(hpe?2:module->lens==NzFront?8:5):0;
                         sink->complete(sink->context,sent?NezhaCciOk:NezhaCciIoError,&applied,seq);
                         if (!sent) {result->status=NezhaFramesIo;break;}
@@ -1354,23 +1401,17 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
     result->rpmh_ack = state.rpmh->last_command_status;
     result->rpmh_reply = state.rpmh->last_reply;
     if (state.capture.stage >= NezhaCaptureIdentity && !pattern) result->cci = state.capture.sensor_transfer;
-    const bool keep=okay && !module && !pattern && request->standby && state.prepared==request->standby &&
-        state.secondary.sensor.standby && !state.secondary.sensor.needs_reset && !state.warm.lease &&
-        request->standby_event && request->standby_event(NzStandbyTransfer) &&
-        warm_permitted(warm_now_ms(),true,state.warm_start);
     const uint64_t now=warm_now_ms();
-    /* A sequence mismatch never authorizes a frame or a DMA shortcut.
-     * Only keep idle sensor power on a healthy, previously live module.
-     * Full CSID reset, IRQ join, DMA drain and fresh ID are mandatory. */
     const bool retry=!okay && !state.cancelled && result->status==NezhaFramesSequence &&
         state.capture.rdi_started && state.capture.completed_frames && state.capture.stream_may_be_on &&
-        !state.secondary.sensor.needs_reset && !state.secondary.bus.failed;
-    const auto *park=(okay || retry) && aux && module && module->lens==NzUltra &&
-        request->standby==aux && request->standby_event &&
-        request->standby_event(retry?NzStandbyRetry:NzStandbyPark) &&
-        warm_permitted(now,true,now) ? aux : nullptr;
+        aux && aux==request->standby && module && module->lens==NzUltra &&
+        !sensor_slot.sensor.needs_reset && !sensor_slot.bus.failed;
+    const bool keep=(okay || retry) && !pattern && request->standby_event &&
+        request->standby_event(retry?NzStandbyRetry:NzRearSwitch) && warm_permitted(now,true,now);
+    const auto *park=keep && aux && (aux==request->standby || (hpe && aux==request->tele_profile)) ?
+        aux : nullptr;
     result->cleaned = cleanup(state, *result, gpio, mclk, rails, profile,
-        okay ? request->raw_sample : nullptr,keep,park,keep?request->profile:nullptr);
+        okay ? request->raw_sample : nullptr,keep,park,keep && !module?request->profile:nullptr);
     result->retry_standby=retry && park && result->cleaned && state.carry && state.prepared==park &&
         result->irq_stopped && result->csid_stop_acknowledged && !result->irq_fault &&
         !result->frames.fault && !result->smmu_fault.status;
@@ -1383,7 +1424,7 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
     __atomic_store_n(&state.running, false, __ATOMIC_RELEASE);
     if (request->consumer && result->cleaned && !result->frames.fault &&
         (!state.irq || nezha_camera_native_irq_retire(&state.irq)) &&
-        (state.carry || (!state.secondary.module && nz_lens_power_retire(&state.power)))) {
+        (state.carry || (!state.tele.module && !state.secondary.module && nz_lens_power_retire(&state.power)))) {
         state.capture = {};
         if (!state.parked_profile) state.pins = {};
         state.irq = nullptr;

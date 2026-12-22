@@ -34,6 +34,7 @@ struct NzSecondary {
  * sequence as a cold open. No RX or DMA resource belongs to this stage. */
 bool nz_secondary_warm_begin(struct NzSecondary *,const struct NzBoardPort *,struct NzPower *,
     const uint8_t *,size_t,struct NzWarmup *,uint64_t);
+bool nz_secondary_tele_idle(struct NzSecondary *,unsigned variant);
 bool nz_secondary_warm_check(struct NzSecondary *);
 bool nz_secondary_prepare(struct NzSecondary *, const struct NzBoardPort *,struct NzPower *,
     enum NzLens,const uint8_t *,size_t,unsigned);

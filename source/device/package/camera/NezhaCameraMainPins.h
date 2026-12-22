@@ -57,6 +57,8 @@ bool nz_secondary_pin(const struct NezhaCameraRegisterIo *,const struct NezhaCam
     struct NezhaCameraMainPins *,bool clock,bool active);
 bool nz_secondary_gpio_bus(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *,
     struct NzGpioI2c *,void (*)(void *,unsigned));
+bool nz_secondary_clock_live(const struct NezhaCameraRegisterIo *mclk,
+    const struct NezhaCameraMainPins *state);
 bool nz_secondary_bus_mux(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *);
 bool nz_secondary_tele_ldo(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *,bool);
 bool nz_secondary_restore(const struct NezhaCameraRegisterIo *,struct NezhaCameraMainPins *);

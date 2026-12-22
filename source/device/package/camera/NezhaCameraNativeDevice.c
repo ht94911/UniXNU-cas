@@ -73,6 +73,14 @@ static bool standby_event(unsigned event)
     lck_mtx_lock(&camera_mutex);
     const bool owner=opened && !failure && worker_active && producing==route.lens &&
         producing_token==route.active && route.negotiated && (route.available&(1u<<NzUltra));
+    if (event==NzRearSwitch) {
+        const bool switching_rear=opened && !failure && worker_active && route.negotiated &&
+            producing==route.lens && producing_token==route.active && route.requested &&
+            route.target!=producing && route.target>=NzWide && route.target<=NzTele &&
+            producing>=NzWide && producing<=NzTele && (route.available&(1u<<route.target));
+        lck_mtx_unlock(&camera_mutex);
+        return switching_rear;
+    }
     if (event==NzStandbyRetry) {
         const bool allow=owner && producing==NzUltra && !route.requested &&
             producing_token!=retried_token && !reading && !control_inflight;
@@ -88,7 +96,7 @@ static bool standby_event(unsigned event)
         /* Main has been selected, but its first frame has not published
          * yet. Do not advance route.active or tag any pixels here. */
         const bool valid=opened && !failure && worker_active && route.negotiated &&
-            producing==NzWide && route.lens==NzUltra && route.target==NzWide &&
+            producing==NzWide && (route.lens==NzUltra || route.lens==NzTele) && route.target==NzWide &&
             producing_token==route.requested && route.requested && !standby_failed &&
             !standby_requested && (route.available&(1u<<NzUltra));
         if (valid) standby_requested=standby_ready=true;
@@ -446,9 +454,11 @@ static void worker(void *argument,wait_result_t wait_result)
         request.aux=producing==NzWide?NULL:&aux_profiles[producing];
         request.controls=wide_controls;
         retiring_for_switch=standby_requested=standby_ready=standby_failed=false;
-        request.standby=(producing==NzWide || producing==NzUltra) &&
-            (route.available&(1u<<NzUltra)) ? &aux_profiles[NzUltra] : NULL;
-        request.standby_event=request.standby?standby_event:NULL;
+        request.standby=producing!=NzFront && (route.available&(1u<<NzUltra)) ?
+            &aux_profiles[NzUltra] : NULL;
+        request.tele_profile=producing!=NzFront && (route.available&(1u<<NzTele)) &&
+            aux_profiles[NzTele].variant==2 ? &aux_profiles[NzTele] : NULL;
+        request.standby_event=(request.standby || request.tele_profile)?standby_event:NULL;
         request.AF_enable=!request.aux;
         af_ready=focus_pending=controls_observed=control_inflight=false;
         if (!initial) control_pending=false;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraSecondary.h"
+#include "NezhaCameraHpe.h"
 
 /* cambistmclkcc-canoe.c at fc30e54174d2. The RCGs are not at fixed
  * 4 KiB intervals. Only expose CMD, CFG and the matching gate. */
@@ -148,6 +149,31 @@ bool nz_secondary_warm_begin(struct NzSecondary *s,const struct NzBoardPort *por
     if (!w || !lease || w->lease || !port || !port->use_gpio) return false;
     return prepare_sensor(s,port,power,NzUltra,program,length,0,w,lease);
 }
+/* Call with CCI0 master 0 prepared, AF stopped and the verified HPE
+ * variant still held. Use the mode-4 FLL and the actual exposure
+ * registers verified in the live HPE path. Its table does not write
+ * standard output-width registers 0x034c and 0x034e directly. */
+bool nz_secondary_tele_idle(struct NzSecondary *s,unsigned variant)
+{
+    const struct NzModule *m=nz_module(NzTele);
+    if (!s || !m || variant!=2 || !s->bound || !s->port || s->port->use_gpio ||
+        !s->power || s->power->fault || !(s->power->active&(1u<<NzTele)) ||
+        s->module!=m || s->sensor.module!=m || s->sensor.needs_reset ||
+        !s->sensor.standby || s->sensor.streaming || s->bus.module!=m ||
+        s->bus.failed || s->bus.cci.needs_recovery || !s->bus.ops.read_id ||
+        !s->bus.ops.frame_counter || !s->bus.ops.write || !s->pins.reset_held ||
+        s->pins.module!=NzTele || !nz_secondary_clock_live(&s->clock,&s->pins)) return false;
+    const uint8_t bank[]={0xfc,0xfc,0x40,0};
+    uint16_t id=0;
+    uint8_t count=0;
+    if (!s->bus.ops.write(s->bus.ops.ctx,m,bank,sizeof(bank)) ||
+        !s->bus.ops.read_id(s->bus.ops.ctx,m,m->chip_reg,&id) || id!=m->chip ||
+        !s->bus.ops.frame_counter(s->bus.ops.ctx,m,&count) || count!=255) return false;
+    struct NezhaCameraOvxControlReadback controls={0};
+    return nz_hpe_read(&s->bus,&controls) && controls.bytes_read==8 &&
+        controls.frame_lines==NzHpeFll;
+}
+
 bool nz_secondary_warm_check(struct NzSecondary *s)
 {
     uint16_t id=0;

@@ -43,9 +43,18 @@ int main(void)
         assert(nz_secondary_pin(&t,&m,&s,true,true) && clk[6]==1 && clk[1]==1);
         assert(nz_secondary_pin(&t,&m,&s,false,true));
         assert(nz_secondary_bus_mux(&t,&s));
+        assert(nz_secondary_clock_live(&m,&s));
+        clk[6]|=0x80000000u;
+        assert(!nz_secondary_clock_live(&m,&s));
+        clk[6]=1;clk[0]=1;
+        assert(!nz_secondary_clock_live(&m,&s));
+        clk[0]=0;clk[1]=0;
+        assert(!nz_secondary_clock_live(&m,&s));
+        clk[1]=1;
         assert(gpio[pins[lens][2]][0]==4 && gpio[pins[lens][3]][0]==4);
         assert(!nz_secondary_restore(&t,&s));
         assert(nz_secondary_pin(&t,&m,&s,true,false) && !clk[1] && clk[6]==0x80000000u);
+        assert(!nz_secondary_clock_live(&m,&s));
         assert(nz_secondary_pin(&t,&m,&s,false,false));
         if(lens==4)assert(nz_secondary_tele_ldo(&t,&s,false));
         assert(nz_secondary_restore(&t,&s));

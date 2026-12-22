@@ -353,6 +353,20 @@ bool nz_secondary_gpio_bus(const struct NezhaCameraRegisterIo *io,struct NezhaCa
     nz_wire_pause(b);
     return nz_wire_level(b,NzClockLine) && nz_wire_level(b,NzData);
 }
+bool nz_secondary_clock_live(const struct NezhaCameraRegisterIo *io,
+    const struct NezhaCameraMainPins *s)
+{
+    /* running belongs to the OVX enable sequence only. A secondary
+     * may inherit an enabled branch, so ownership bits alone do not
+     * establish its current state. Read its actual mux and gate. */
+    if (!s || !s->reset_held || !secondary(s->module) || !(s->pins_changed&(1u<<MainMclk)) ||
+        !registers_valid(io)) return false;
+    const uint32_t cmd=io->read(io->context,MclkCommand);
+    const uint32_t cfg=io->read(io->context,MclkConfig);
+    const uint32_t gate=io->read(io->context,MclkBranch);
+    return !(cmd&MclkUpdate) && (cfg&MclkRateMask)==MclkXo &&
+        (gate&(clock_off|MclkEnable))==MclkEnable;
+}
 bool nz_secondary_bus_mux(const struct NezhaCameraRegisterIo *io,struct NezhaCameraMainPins *s)
 {
     return registers_valid(io) && s && s->reset_held && secondary(s->module) &&

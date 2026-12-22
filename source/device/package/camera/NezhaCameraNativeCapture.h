@@ -70,10 +70,13 @@ struct NezhaCameraNativeCaptureRequest {
     /* Optional JN5 preparation on an already running main photo graph.
      * Never powers a receiver or publishes an auxiliary frame itself. */
     const struct NzAuxProfile *standby;
+    /* An explicit optical selection may keep the stopped HPE. This
+     * does not power the actuator or select a new lens on its own. */
+    const struct NzAuxProfile *tele_profile;
     bool (*standby_event)(unsigned event);
 };
 
-enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer, NzStandbyPark, NzStandbyParked, NzStandbyRetry };
+enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer, NzStandbyPark, NzStandbyParked, NzStandbyRetry, NzRearSwitch };
 bool nz_native_retire_standby(void);
 
 enum NezhaCameraNativeCaptureStep {

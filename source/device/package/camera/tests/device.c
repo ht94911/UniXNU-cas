@@ -117,6 +117,39 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
 #ifdef NZ_TEST_SLOTS
  if (route_case) {
   unsigned lens=request->aux?request->aux->lens:NzWide;
+  if (route_case==19) {
+   static const unsigned order[]={NzWide,NzUltra,NzWide,NzTele,NzWide,NzUltra,NzTele,
+       NzUltra,NzWide,NzTele,NzUltra,NzTele,NzWide};
+   const unsigned count=sizeof(order)/sizeof(order[0]);
+   assert(runs<=count && lens==order[runs-1] && request->standby_event);
+   assert(request->standby && request->standby->lens==NzUltra && request->tele_profile &&
+       request->tele_profile->lens==NzTele && request->tele_profile->variant==2);
+   if (lens!=NzWide) assert(request->aux==(lens==NzTele?request->tele_profile:request->standby));
+   if (lens==NzWide && runs>1) assert(request->standby_event(NzStandbyParked));
+   const unsigned pitch=lens==NzTele?5104:5120, size=pitch*3072;
+   const struct NezhaCameraRaw10Layout layout={lens==NzTele?4080:4096,3072,
+       lens==NzTele?5100:5120,pitch,size};
+   const dev_t dev=makedev(1,0);
+   capture_raw=malloc(size);assert(capture_raw);
+   memset(capture_raw,lens,size);copy_source=capture_raw;copy_chunks=0;
+   assert(request->consumer->deliver(NULL,&layout,capture_raw,size,100+runs,1));
+   assert(!request->standby_event(NzRearSwitch));
+   if (runs<count) {
+     size_t capacity=sizeof(struct hakios_camera_frame)+15728640;
+     uint8_t *buf=malloc(capacity);assert(buf);
+     struct uio q={buf,capacity,0};
+     assert(!methods->d_read(dev,&q,IO_NDELAY));
+     const struct hakios_camera_frame *h=(void *)buf;
+     assert(h->reserved[1]==lens && h->reserved[2]==runs && h->sequence==1 &&
+         h->stride==pitch && q.offset==sizeof(*h)+size && buf[q.offset-1]==lens);
+     free(buf);free(capture_raw);capture_raw=NULL;copy_source=NULL;
+     struct hakios_camera_command next=nz_sensor_command(order[runs],runs+1);
+     assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&next,0,NULL));
+     assert(!request->consumer->continuing(NULL) && request->standby_event(NzRearSwitch));
+   }
+   result->cleaned=true;
+   return true;
+  }
   if (runs==1 && route_case!=3) {
    assert(lens==NzWide && request->controls);
    const bool warm=route_case>=6;
@@ -383,13 +416,13 @@ int main(int argc,char **argv)
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
-  assert(h->reserved[2]==(route_case==10?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
+  assert(h->reserved[2]==((route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);
   assert(h->bayer==((route_case==1 || (route_case>=6 && route_case<9) || route_case==11)?1u:route_case==3?0u:3u));
   assert(raw[sizeof(*h)]==expected && raw[out.offset-1]==expected);
-  assert(runs==(route_case==10?13u:route_case==11?3u:(switched || route_case==9)?2u:route_case==3?1u:3u));
+  assert(runs==((route_case==10 || route_case==19)?13u:route_case==11?3u:(switched || route_case==9)?2u:route_case==3?1u:3u));
   assert(!methods->d_close(dev,0,0,NULL));
   free(capture_raw);free(raw);
   printf("PASS physical lens %u token/geometry/ownership case %u\n",expected,route_case);
