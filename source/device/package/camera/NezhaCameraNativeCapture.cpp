@@ -1359,11 +1359,21 @@ bool nezha_camera_native_capture(const NezhaCameraNativeCaptureRequest *request,
         request->standby_event && request->standby_event(NzStandbyTransfer) &&
         warm_permitted(warm_now_ms(),true,state.warm_start);
     const uint64_t now=warm_now_ms();
-    const auto *park=okay && aux && module && module->lens==NzUltra && request->standby==aux &&
-        request->standby_event && request->standby_event(NzStandbyPark) &&
+    /* A sequence mismatch never authorizes a frame or a DMA shortcut.
+     * Only keep idle sensor power on a healthy, previously live module.
+     * Full CSID reset, IRQ join, DMA drain and fresh ID are mandatory. */
+    const bool retry=!okay && !state.cancelled && result->status==NezhaFramesSequence &&
+        state.capture.rdi_started && state.capture.completed_frames && state.capture.stream_may_be_on &&
+        !state.secondary.sensor.needs_reset && !state.secondary.bus.failed;
+    const auto *park=(okay || retry) && aux && module && module->lens==NzUltra &&
+        request->standby==aux && request->standby_event &&
+        request->standby_event(retry?NzStandbyRetry:NzStandbyPark) &&
         warm_permitted(now,true,now) ? aux : nullptr;
     result->cleaned = cleanup(state, *result, gpio, mclk, rails, profile,
         okay ? request->raw_sample : nullptr,keep,park,keep?request->profile:nullptr);
+    result->retry_standby=retry && park && result->cleaned && state.carry && state.prepared==park &&
+        result->irq_stopped && result->csid_stop_acknowledged && !result->irq_fault &&
+        !result->frames.fault && !result->smmu_fault.status;
     result->rt0_qos = state.rt0_qos;
     result->work = state.work;
     if (!result->cleaned && result->cleanup_step == NezhaNativeReleaseMemory)

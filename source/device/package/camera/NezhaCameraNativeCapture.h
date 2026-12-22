@@ -73,7 +73,7 @@ struct NezhaCameraNativeCaptureRequest {
     bool (*standby_event)(unsigned event);
 };
 
-enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer, NzStandbyPark, NzStandbyParked };
+enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer, NzStandbyPark, NzStandbyParked, NzStandbyRetry };
 bool nz_native_retire_standby(void);
 
 enum NezhaCameraNativeCaptureStep {
@@ -110,6 +110,7 @@ struct NezhaCameraNativeCaptureResult {
     enum NezhaCameraNativeCleanupStep cleanup_step;
     unsigned capture_stage, sensor_status, dma_status;
     unsigned control_serviced_frames;
+    bool retry_standby; /* consumed only after a clean stop and fresh idle readback */
     struct NezhaCameraIfeBcmFailure bandwidth_failure;
     size_t applied_writes;
     size_t raw_sample_bytes;

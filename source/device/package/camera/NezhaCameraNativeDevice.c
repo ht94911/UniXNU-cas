@@ -59,7 +59,9 @@ static uint32_t staged_bytes;
 static const struct NezhaCameraNativeControlConsumer *wide_controls;
 /* All phase changes are under camera_mutex. Preparing a standby sensor
  * never changes the logical lens or the token on returned main frames. */
+static bool control_inflight;
 static bool standby_requested,standby_ready,standby_failed,retiring_for_switch;
+static uint64_t retried_token; /* under camera_mutex, once per published JN5 selection */
 static bool waiting_for_ultra(void)
 {
     return standby_requested && !standby_ready && !standby_failed &&
@@ -71,6 +73,12 @@ static bool standby_event(unsigned event)
     lck_mtx_lock(&camera_mutex);
     const bool owner=opened && !failure && worker_active && producing==route.lens &&
         producing_token==route.active && route.negotiated && (route.available&(1u<<NzUltra));
+    if (event==NzStandbyRetry) {
+        const bool allow=owner && producing==NzUltra && !route.requested &&
+            producing_token!=retried_token && !reading && !control_inflight;
+        lck_mtx_unlock(&camera_mutex);
+        return allow;
+    }
     if (event==NzStandbyPark) {
         bool park=owner && producing==NzUltra && route.requested && route.target==NzWide;
         lck_mtx_unlock(&camera_mutex);
@@ -107,7 +115,7 @@ static bool switching(void)
 }
 static uint64_t last_read;
 static struct NezhaCameraOvxControls pending_controls;
-static bool control_pending,control_inflight;
+static bool control_pending;
 static struct NezhaCameraOvxControlReadback observed_controls;
 static uint32_t controls_observed_after;
 static bool controls_observed;
@@ -427,6 +435,9 @@ static void worker(void *argument,wait_result_t wait_result)
         IOSleep(50);
     }
     bool okay=false,initial=true;
+    lck_mtx_lock(&camera_mutex);
+    retried_token=0;
+    lck_mtx_unlock(&camera_mutex);
     for (;;) {
         lck_mtx_lock(&camera_mutex);
         if (!opened) {lck_mtx_unlock(&camera_mutex);okay=true;break;}
@@ -445,6 +456,7 @@ static void worker(void *argument,wait_result_t wait_result)
         af_applied_after=0;
         frame_ready=false;
         lck_mtx_unlock(&camera_mutex);
+        result.retry_standby=false;
         okay=eligible && nezha_camera_native_capture(&request,&result);
         lck_mtx_lock(&camera_mutex);
         bool reopen=opened && !failure && nezha_camera_native_capture_can_reopen();
@@ -455,10 +467,18 @@ static void worker(void *argument,wait_result_t wait_result)
         /* A pinch can reverse between the final callback and DMA drain.
          * The old physical path is already stopped even if the logical
          * route is back to its original value. Reopen that route once. */
-        bool again=reopen && (switching() || (okay && retiring_for_switch && !route.requested));
+        const bool retry=reopen && !okay && result.retry_standby && result.cleaned &&
+            result.irq_stopped && result.csid_stop_acknowledged && !result.irq_fault &&
+            !result.frames.fault && !result.smmu_fault.status && result.status==NezhaFramesSequence &&
+            producing==NzUltra && route.lens==producing && route.active==producing_token &&
+            !route.requested && producing_token!=retried_token;
+        if (retry) retried_token=producing_token;
+        bool again=reopen && (retry || switching() || (okay && retiring_for_switch && !route.requested));
         if (again) read_wanted=true;
         lck_mtx_unlock(&camera_mutex);
         if (!again) break;
+        if (retry) printf("NEZHA CAMERA: ultra sequence restart token=%llu after frames=%u\n",
+            (unsigned long long)producing_token,result.frames.frames);
         if (result.irq_fault)
             printf("NEZHA CAMERA: route fault module=%u irq=%#x rx=%#x rdi=%#x frames=%u\n",
                 (unsigned)producing,result.irq_fault,result.irq_failure.rx_irq,

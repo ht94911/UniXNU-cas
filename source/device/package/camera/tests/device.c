@@ -171,6 +171,37 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
    result->cleaned=true;
    return true;
   }
+  if (route_case>=11 && route_case<=18) {
+   assert(lens==NzUltra && (runs==2 || runs==3));
+   struct NezhaCameraRaw10Layout layout={4096,3072,5120,5120,15728640};
+   capture_raw=malloc(layout.frame_bytes);assert(capture_raw);
+   memset(capture_raw,NzUltra,layout.frame_bytes);
+   copy_source=capture_raw;copy_chunks=0;
+   if (runs==2) assert(!request->standby_event(NzStandbyRetry));
+   assert(request->consumer->deliver(NULL,&layout,capture_raw,layout.frame_bytes,100+runs,1));
+   result->cleaned=true;
+   if (runs==3) {
+    assert(route_case==11);
+    assert(!request->standby_event(NzStandbyRetry));
+    return true;
+   }
+   assert(request->standby_event(NzStandbyRetry));
+   result->retry_standby=result->irq_stopped=result->csid_stop_acknowledged=true;
+   result->status=NezhaFramesSequence;
+   result->frames.frames=7;
+   switch(route_case) {
+    case 12: result->cleaned=false;break;
+    case 13: result->irq_stopped=false;break;
+    case 14: result->csid_stop_acknowledged=false;break;
+    case 15: result->irq_fault=2;break;
+    case 16: result->smmu_fault.status=1;break;
+    case 17: result->retry_standby=false;break;
+    case 18: result->status=NezhaFramesCache;break;
+    default: break;
+   }
+   free(capture_raw);capture_raw=NULL;copy_source=NULL;
+   return false;
+  }
   if (route_case==10) {
    /* The physical JN5 remains in standby on the reverse leg. New
     * frames must keep the independent, monotone logical route token. */
@@ -208,7 +239,7 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
    result->cleaned=true;
    return false;
   }
-  assert(lens==((route_case==1 || (route_case>=6 && route_case<9))?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide));
+  assert(lens==((route_case==1 || (route_case>=6 && route_case<9) || route_case==11)?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide));
   assert(request->controls!=NULL);
   struct NezhaCameraRaw10Layout layout={4096,3072,5120,5120,15728640};
   if (lens==NzTele) {
@@ -335,10 +366,20 @@ int main(int argc,char **argv)
   uint8_t *raw=malloc(sizeof(struct hakios_camera_frame)+15728640);assert(raw);
   struct uio out={raw,sizeof(struct hakios_camera_frame)+15728640,0};
   assert(!methods->d_read(dev,&out,0));
+  if (route_case>=12 && route_case<=18) {
+   /* The last already-completed frame is readable, but an unsafe or
+    * different failure must reach the old reader, not start a new RX. */
+   struct uio again={raw,sizeof(struct hakios_camera_frame)+15728640,0};
+   assert(runs==2 && methods->d_read(dev,&again,IO_NDELAY)==EIO);
+   assert(!methods->d_close(dev,0,0,NULL));
+   free(raw);
+   printf("PASS retry refused at recovery boundary %u\n",route_case);
+   return 0;
+  }
   const struct hakios_camera_frame *h=(void *)raw;
-  unsigned expected=(route_case==1 || (route_case>=6 && route_case<9))?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide;
+  unsigned expected=(route_case==1 || (route_case>=6 && route_case<9) || route_case==11)?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide;
   assert(h->reserved[0]==NZ_ROUTE_TAG && h->reserved[1]==expected);
-  const bool switched=route_case==1 || route_case==4 || (route_case>=6 && route_case<9);
+  const bool switched=route_case==1 || route_case==4 || (route_case>=6 && route_case<9) || route_case==11;
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
@@ -346,9 +387,9 @@ int main(int argc,char **argv)
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);
-  assert(h->bayer==((route_case==1 || (route_case>=6 && route_case<9))?1u:route_case==3?0u:3u));
+  assert(h->bayer==((route_case==1 || (route_case>=6 && route_case<9) || route_case==11)?1u:route_case==3?0u:3u));
   assert(raw[sizeof(*h)]==expected && raw[out.offset-1]==expected);
-  assert(runs==(route_case==10?13u:(switched || route_case==9)?2u:route_case==3?1u:3u));
+  assert(runs==(route_case==10?13u:route_case==11?3u:(switched || route_case==9)?2u:route_case==3?1u:3u));
   assert(!methods->d_close(dev,0,0,NULL));
   free(capture_raw);free(raw);
   printf("PASS physical lens %u token/geometry/ownership case %u\n",expected,route_case);
