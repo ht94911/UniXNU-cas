@@ -2,6 +2,7 @@
 #include "NezhaCameraNativeDevice.h"
 #include "NezhaCameraNativeCapture.h"
 #include "NezhaCameraRearPreview.h"
+#include "NezhaCameraRearExposure.h"
 #include "NezhaCameraControl.h"
 #include "NezhaCameraLightControl.h"
 #include "NezhaCameraRoute.h"
@@ -147,9 +148,8 @@ static uint64_t elapsed_ms(uint64_t start)
  * and the single staging slot use camera_mutex. Never hold it while
  * copying 15 MiB or calling sensor I/O. */
 struct NzPreviewSample {
-    uint64_t lease;
-    struct NezhaCameraOvxControlReadback exposure;
-    uint32_t after,focus_after;
+    struct NzRearExposure ae;
+    uint32_t focus_after;
     uint16_t low,high,position;
 };
 static struct {
@@ -185,19 +185,25 @@ static bool paired_wanted(void *ctx)
 }
 static bool pair_matches(unsigned i,uint64_t lease)
 {
-    return i<2 && lease && preview.pair && preview.samples[i].lease==lease &&
+    return i<2 && lease && preview.pair && preview.samples[i].ae.lease==lease &&
         preview.pair->paths->paths[i].token==lease;
 }
 static bool paired_readback(unsigned i,uint64_t lease,uint32_t seq,
     const struct NezhaCameraOvxControlReadback *value)
 {
     if (!seq || !pair_matches(i,lease)) return false;
-    struct NzPreviewSample *s=&preview.samples[i];
-    if (seq<s->after) return false;
-    s->after=seq;
-    if (value) s->exposure=*value;
-    else bzero(&s->exposure,sizeof(s->exposure));
-    return true;
+    return nz_rear_observe(&preview.samples[i].ae,lease,seq,value);
+}
+static bool paired_applied(unsigned i,uint64_t lease,uint32_t seq,const struct NezhaCameraOvxControls *plan)
+{
+    return pair_matches(i,lease) && nz_rear_expect(&preview.samples[i].ae,lease,seq,plan);
+}
+static bool paired_seed(unsigned i,uint64_t lease,uint32_t seq,enum NzLens target,
+    struct NezhaCameraOvxControls *out)
+{
+    return pair_matches(i,lease) && preview.pair->paths->live==lease &&
+        preview.pair->paths->paths[i^1].lens==target &&
+        nz_rear_seed(&preview.samples[i].ae,lease,seq,target,out);
 }
 static bool paired_focus(unsigned i,uint64_t lease,uint32_t seq,uint16_t low,uint16_t high,uint16_t position)
 {
@@ -221,9 +227,7 @@ static bool paired_exposure(void *ctx,enum NzLens lens,uint64_t lease,uint32_t s
         h->focus=s->position;
         h->sensor=(0xafu<<24)|((uint32_t)s->high<<12)|s->low;
     }
-    if (lens==NzWide) return nezha_camera_frame_exposure(h,&s->exposure,s->after,seq);
-    if (lens==NzUltra) return nz_dphy_frame(lens,h,&s->exposure,s->after,seq);
-    return lens==NzTele && nz_hpe_frame(h,&s->exposure,s->after,seq);
+    return nz_rear_exposure_frame(&s->ae,lease,seq,h);
 }
 static bool paired_stage(void *ctx,enum NzLens lens,const struct NzReadyFrame *f,
     const struct NezhaCameraRaw10Layout *layout,const uint8_t *raw)
@@ -309,11 +313,12 @@ static bool paired_begin(struct NzRearDelivery *p)
         header.sequence==p->paths->paths[0].last_seq && (route.available&(1u<<p->paths->paths[1].lens));
     if (valid) {
         preview.pair=p;p->out=&sink;
-        for (unsigned i=0;i<2;i++) preview.samples[i].lease=p->paths->paths[i].token;
-        if (controls_observed && !control_inflight && !control_pending) {
-            preview.samples[0].after=controls_observed_after;
-            preview.samples[0].exposure=observed_controls;
+        for (unsigned i=0;i<2;i++) {
+            preview.samples[i].ae.lease=p->paths->paths[i].token;
+            preview.samples[i].ae.lens=p->paths->paths[i].lens;
         }
+        if (controls_observed && !control_inflight && !control_pending)
+            (void)paired_readback(0,preview.samples[0].ae.lease,controls_observed_after,&observed_controls);
         if (af_ready && !focus_pending) {
             preview.samples[0].low=af_min_dac;preview.samples[0].high=af_max_dac;
             preview.samples[0].position=af_current_dac;preview.samples[0].focus_after=af_applied_after;
@@ -348,7 +353,7 @@ static bool paired_end(struct NzRearDelivery *p)
     lck_mtx_unlock(&camera_mutex);
     return ok;
 }
-static const struct NzRearPreview pair_api={paired_begin,paired_sync,paired_readback,paired_focus,paired_end};
+static const struct NzRearPreview pair_api={paired_begin,paired_sync,paired_readback,paired_focus,paired_end,paired_applied,paired_seed};
 
 static bool continuing(void *context)
 {

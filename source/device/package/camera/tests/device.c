@@ -143,6 +143,17 @@ static void preview_test(const struct NezhaCameraNativeCaptureRequest *request,e
         .frame_lines=lens==NzTele?9760:5588,.analog_gain_q8=768,.digital_gain_q10=1024};
     assert(!api->readback(1,wide,1,&main) && api->readback(0,wide,1,&main));
     assert(api->readback(1,aux,2,&extra) && !api->readback(1,aux,1,&extra));
+    struct NezhaCameraOvxControls seed={0};
+    assert(api->seed(0,wide,4,lens,&seed));
+    assert(!api->seed(1,aux,6,NzWide,&seed));
+    assert(seed.frame_lines==extra.frame_lines);
+    /* Programmed exposure may differ from the projected seed after
+     * statistics. Only the acknowledged hardware plan is authoritative. */
+    const struct NezhaCameraOvxControls applied={500,extra.frame_lines,768};
+    assert(api->applied(1,aux,3,&applied));
+    assert(!api->readback(1,aux,4,&extra));
+    assert(!pair.out->exposure(NULL,lens,aux,99));
+    assert(api->readback(1,aux,5,&extra));
     assert(api->focus(0,wide,1,10,700,300));
     assert(api->focus(1,aux,2,0,2048,455)==(lens==NzTele));
     for(unsigned i=0;i<7;i++) {
@@ -154,7 +165,7 @@ static void preview_test(const struct NezhaCameraNativeCaptureRequest *request,e
         assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&sel,0,NULL));
         assert(api->sync(&pair) && pair.out->wanted(NULL) && request->consumer->continuing(NULL));
         assert(!pair.out->exposure(NULL,target,p->token,2));
-        struct NzReadyFrame frame={p->token,i+5,mach_absolute_time(),2+i,layout->frame_bytes,true};
+        struct NzReadyFrame frame={p->token,i+8,mach_absolute_time(),2+i,layout->frame_bytes,true};
         assert(pair.out->exposure(NULL,target,p->token,(unsigned)frame.sequence));
         memset(capture_raw,target,layout->frame_bytes);copy_chunks=0;
         assert(pair.out->stage(NULL,target,&frame,layout,capture_raw));

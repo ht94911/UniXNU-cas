@@ -16,6 +16,10 @@ struct NzRearPreview {
     bool (*focus)(unsigned slot,uint64_t lease,uint32_t sequence,
         uint16_t min_dac,uint16_t max_dac,uint16_t current);
     bool (*end)(struct NzRearDelivery *);
+    bool (*applied)(unsigned slot,uint64_t lease,uint32_t sequence,
+        const struct NezhaCameraOvxControls *);
+    bool (*seed)(unsigned slot,uint64_t lease,uint32_t sequence,enum NzLens target,
+        struct NezhaCameraOvxControls *);
 };
 #ifdef __cplusplus
 }

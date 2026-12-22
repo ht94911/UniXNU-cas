@@ -44,6 +44,7 @@ bash tests/run-tele-retain.sh
 run_case lens-power LensPower Lens Rdi1080
 run_case lens-bus LensBus Cci Lens Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case dphy-exposure Lens Rdi1080
+run_case rear-exposure
 run_case gpio-i2c Lens LensBus Cci Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case phy-votes Rpmh upstream/QcomRpmh.c
 run_case secondary-pins MainPins
