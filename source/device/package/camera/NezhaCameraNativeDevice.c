@@ -69,8 +69,25 @@ static bool waiting_for_ultra(void)
 static bool standby_event(unsigned event)
 {
     lck_mtx_lock(&camera_mutex);
-    bool active=opened && !failure && worker_active && producing==NzWide &&
-        route.lens==NzWide && producing_token==route.active && standby_requested && !standby_failed;
+    const bool owner=opened && !failure && worker_active && producing==route.lens &&
+        producing_token==route.active && route.negotiated && (route.available&(1u<<NzUltra));
+    if (event==NzStandbyPark) {
+        bool park=owner && producing==NzUltra && route.requested && route.target==NzWide;
+        lck_mtx_unlock(&camera_mutex);
+        return park;
+    }
+    if (event==NzStandbyParked) {
+        /* Main has been selected, but its first frame has not published
+         * yet. Do not advance route.active or tag any pixels here. */
+        const bool valid=opened && !failure && worker_active && route.negotiated &&
+            producing==NzWide && route.lens==NzUltra && route.target==NzWide &&
+            producing_token==route.requested && route.requested && !standby_failed &&
+            !standby_requested && (route.available&(1u<<NzUltra));
+        if (valid) standby_requested=standby_ready=true;
+        lck_mtx_unlock(&camera_mutex);
+        return valid;
+    }
+    bool active=owner && producing==NzWide && standby_requested && !standby_failed;
     if (event==NzStandbyFailed) {
         standby_failed=true;
         standby_ready=false;
@@ -418,7 +435,8 @@ static void worker(void *argument,wait_result_t wait_result)
         request.aux=producing==NzWide?NULL:&aux_profiles[producing];
         request.controls=wide_controls;
         retiring_for_switch=standby_requested=standby_ready=standby_failed=false;
-        request.standby=producing==NzWide && (route.available&(1u<<NzUltra))?&aux_profiles[NzUltra]:NULL;
+        request.standby=(producing==NzWide || producing==NzUltra) &&
+            (route.available&(1u<<NzUltra)) ? &aux_profiles[NzUltra] : NULL;
         request.standby_event=request.standby?standby_event:NULL;
         request.AF_enable=!request.aux;
         af_ready=focus_pending=controls_observed=control_inflight=false;

@@ -171,6 +171,38 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
    result->cleaned=true;
    return true;
   }
+  if (route_case==10) {
+   /* The physical JN5 remains in standby on the reverse leg. New
+    * frames must keep the independent, monotone logical route token. */
+   dev_t dev=makedev(1,0);
+   const bool wide=(runs%2)==1;
+   assert(lens==(wide?NzWide:NzUltra) && request->standby && request->standby_event);
+   assert(request->standby_event(NzStandbyParked)==wide);
+   assert(!request->standby_event(NzStandbyParked));
+   assert(!request->standby_event(NzStandbyPark));
+   struct NezhaCameraRaw10Layout layout={4096,3072,5120,5120,15728640};
+   capture_raw=malloc(layout.frame_bytes);assert(capture_raw);
+   memset(capture_raw,lens,layout.frame_bytes);
+   copy_source=capture_raw;copy_chunks=0;
+   assert(request->consumer->deliver(NULL,&layout,capture_raw,layout.frame_bytes,100+runs,1));
+   assert(request->standby_event(NzStandbyWanted)==wide);
+   if (runs<13) {
+     size_t capacity=sizeof(struct hakios_camera_frame)+layout.frame_bytes;
+     uint8_t *buf=malloc(capacity);assert(buf);
+     struct uio q={buf,capacity,0};
+     assert(!methods->d_read(dev,&q,IO_NDELAY));
+     const struct hakios_camera_frame *h=(void *)buf;
+     assert(h->reserved[1]==lens && h->reserved[2]==runs && h->sequence==1);
+     free(buf);free(capture_raw);capture_raw=NULL;copy_source=NULL;
+     struct hakios_camera_command next=nz_sensor_command(wide?NzUltra:NzWide,runs+1);
+     assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&next,0,NULL));
+     assert(!request->consumer->continuing(NULL));
+     assert(request->standby_event(NzStandbyPark)==!wide);
+     assert(request->standby_event(NzStandbyTransfer)==wide);
+   }
+   result->cleaned=true;
+   return true;
+  }
   if (runs==2 && (route_case==2 || route_case==5)) {
    assert(lens==(route_case==5?NzTele:NzUltra) && request->controls!=NULL);
    result->cleaned=true;
@@ -310,13 +342,13 @@ int main(int argc,char **argv)
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
-  assert(h->reserved[2]==(route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
+  assert(h->reserved[2]==(route_case==10?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);
   assert(h->bayer==((route_case==1 || (route_case>=6 && route_case<9))?1u:route_case==3?0u:3u));
   assert(raw[sizeof(*h)]==expected && raw[out.offset-1]==expected);
-  assert(runs==((switched || route_case==9)?2u:route_case==3?1u:3u));
+  assert(runs==(route_case==10?13u:(switched || route_case==9)?2u:route_case==3?1u:3u));
   assert(!methods->d_close(dev,0,0,NULL));
   free(capture_raw);free(raw);
   printf("PASS physical lens %u token/geometry/ownership case %u\n",expected,route_case);

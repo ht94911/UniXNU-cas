@@ -73,7 +73,7 @@ struct NezhaCameraNativeCaptureRequest {
     bool (*standby_event)(unsigned event);
 };
 
-enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer };
+enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer, NzStandbyPark, NzStandbyParked };
 bool nz_native_retire_standby(void);
 
 enum NezhaCameraNativeCaptureStep {

@@ -58,7 +58,7 @@ for mode in normal AF-readonly copy-service-failure copy-service-reopen;do
     "$out/main" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done
-for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9;do
+for mode in route1 route2 route3 route4 route5 route6 route7 route8 route9 route10;do
     "$out/ports" "$mode" >"$out/$mode.log"
     tail -1 "$out/$mode.log"
 done
