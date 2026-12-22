@@ -38,6 +38,8 @@ struct NezhaCameraMainCaptureIo {
     struct NzSensor *secondary;
     const struct NzSensorBus *secondary_bus;
     bool fast_table;
+    /* The same powered OVX, verified idle with its original geometry. */
+    bool resume_table;
 };
 
 struct NezhaCameraMainMode {

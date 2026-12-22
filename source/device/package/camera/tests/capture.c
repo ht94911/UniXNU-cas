@@ -9,7 +9,7 @@
  * call order and make one sensor or DMA operation fail at a time. */
 static char operations[16];
 static unsigned operation_count;
-static bool fail_attach, fail_stop;
+static bool fail_attach, fail_stop, resume_main;
 static bool dma_locked, fail_lock;
 static enum NezhaCameraCciStatus controls_status;
 
@@ -44,6 +44,10 @@ enum NezhaCameraCciStatus nezha_camera_ovx10500u_read_identity(
     assert(cci != NULL && !dma_locked);
     event('i');
     *identity = (struct NezhaCameraOvxIdentity){.bytes = {0x12, 0x34}, .bytes_read = 2};
+    if (resume_main) {
+        identity->bytes[0]=NezhaCameraOvx10500uId>>8;
+        identity->bytes[1]=NezhaCameraOvx10500uId&255;
+    }
     return NezhaCciOk;
 }
 
@@ -307,6 +311,21 @@ int main(void)
     assert(nezha_camera_main_capture_request_stop(&initial_io, &capture));
     assert(nezha_camera_main_capture_finish_stop(&initial_io, &context, 100, &capture, true));
     assert(strcmp(operations, "imcarsxtd") == 0 && capture.stage == NezhaCaptureIdle);
+
+    /* Resume skips the 1903 writes, never the exposure, identity, DMA or RX checks. */
+    struct NezhaCameraMainCaptureIo reuse=initial_io;
+    struct NezhaCameraMainMode wide=mode;
+    wide.width=4096;wide.height=3072;wide.expected_identity=NezhaCameraOvx10500uId;
+    const struct NezhaCameraDmaPlan full={.frames={{0x1000000,0x1000000},{0x2000000,0x1000000}}};
+    const ArmSmmu4KContextConfig full_ctx={.lower_tables=&full.tables};
+    reuse.fast_table=true;reuse.resume_table=true;
+    operation_count=0;resume_main=true;
+    assert(nezha_camera_main_capture_start(&reuse,&wide,&full,&full_ctx,2,1,100,&capture));
+    assert(!strcmp(operations,"icars") && !capture.applied_writes);
+    assert(nezha_camera_main_capture_request_stop(&reuse,&capture));
+    assert(nezha_camera_main_capture_finish_stop(&reuse,&full_ctx,100,&capture,true));
+    assert(!strcmp(operations,"icarsxtd"));
+    operation_count=0;resume_main=false;
 
     /* The ready third mapping is not submitted at startup. It replaces
      * one matched completion before that completed mapping is returned. */

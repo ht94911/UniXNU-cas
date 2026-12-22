@@ -107,6 +107,26 @@ enum NezhaCameraCciStatus nezha_camera_ovx10500u_read_controls(
     return NezhaCciOk;
 }
 
+/* Use only after checking the chip ID and uninterrupted pin ownership.
+ * A mismatched geometry in standby needs a complete mode reapply. Never
+ * write a table over a streaming or non-responsive sensor. */
+enum NezhaCameraCciStatus nz_ovx_check_parked(const struct NezhaCameraRegisterIo *cci,
+    struct NezhaCameraCciObservation *obs,bool *match)
+{
+    if (!cci || !obs || !match || obs->needs_recovery) return NezhaCciInvalid;
+    *match=false;
+    uint8_t gate=0xff,wh[4]={0};
+    enum NezhaCameraCciStatus status=nezha_camera_cci_read_byte(cci,OvxMaster,OvxSlave,OvxStream,&gate,obs);
+    if (status!=NezhaCciOk) return status;
+    if (gate!=0) return NezhaCciBusy;
+    for (unsigned i=0;i<4;i+=2) {
+        status=nezha_camera_cci_read(cci,OvxMaster,OvxSlave,(uint16_t)(0x3808+i),wh+i,2,obs);
+        if (status!=NezhaCciOk) return status;
+    }
+    *match=wh[0]==0x10 && !wh[1] && wh[2]==0x0c && !wh[3];
+    return NezhaCciOk;
+}
+
 enum NezhaCameraCciStatus nezha_camera_ovx10500u_read_revision(
     const struct NezhaCameraRegisterIo *cci, struct NezhaCameraOvxRevision *revision)
 {

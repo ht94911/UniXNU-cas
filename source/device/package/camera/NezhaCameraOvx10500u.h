@@ -89,6 +89,8 @@ struct NezhaCameraOvxRevision {
 /* Run the stock revision discriminator on an identified, exclusively
  * owned sensor in standby. CSI receiver and DMA are still stopped.
  * stream_may_be_on requires recovery/stream-off after a failed command. */
+enum NezhaCameraCciStatus nz_ovx_check_parked(const struct NezhaCameraRegisterIo *,
+    struct NezhaCameraCciObservation *,bool *match);
 enum NezhaCameraCciStatus nezha_camera_ovx10500u_read_revision(
     const struct NezhaCameraRegisterIo *cci, struct NezhaCameraOvxRevision *revision);
 
