@@ -17,26 +17,12 @@ ArmSmmu4KStatus nezha_camera_build_frame_span_tables(const ArmSmmu4KConfig *conf
         tables, capacity_pages, out);
 }
 
-ArmSmmu4KStatus nezha_camera_build_frame_pool_span_tables(const ArmSmmu4KConfig *config,
-    const struct NezhaCameraFrameMapping *frames, unsigned frame_count,
-    uint32_t width, uint32_t height, const ArmSmmu4KRange *ranges, size_t range_count,
-    uint64_t *tables, size_t capacity_pages, struct NezhaCameraDmaPlan *out)
+/* A single IFE SID must resolve all active frames using one table root.
+ * Validate the full list, including physical overlap *between* paths. */
+static ArmSmmu4KStatus validate_spans(const struct NezhaCameraFrameMapping *frames,
+    unsigned frame_count, uint64_t bytes, const ArmSmmu4KRange *ranges, size_t range_count)
 {
-    if (out == NULL) {
-        return ArmSmmu4KArgument;
-    }
-    *out = (struct NezhaCameraDmaPlan){0};
-    if (config == NULL || frames == NULL || ranges == NULL || range_count == 0 ||
-        tables == NULL || config->input_bits != 32) {
-        return ArmSmmu4KArgument;
-    }
-
-    struct NezhaCameraRdi1080 layout;
-    if (!nezha_camera_rdi1080_pool_layout(width, height, frames, frame_count, &layout)) {
-        return ArmSmmu4KBadRange;
-    }
-    const uint64_t page_mask = TablePageBytes - 1u;
-    const uint64_t bytes = ((uint64_t)layout.layout.frame_bytes + page_mask) & ~page_mask;
+    const uint64_t page_mask=TablePageBytes-1u;
     size_t cursor = 0;
     for (unsigned frame = 0; frame < frame_count; ++frame) {
         const uint64_t start = frames[frame].iova;
@@ -75,6 +61,31 @@ ArmSmmu4KStatus nezha_camera_build_frame_pool_span_tables(const ArmSmmu4KConfig 
         }
     }
 
+    return ArmSmmu4KSuccess;
+}
+
+ArmSmmu4KStatus nezha_camera_build_frame_pool_span_tables(const ArmSmmu4KConfig *config,
+    const struct NezhaCameraFrameMapping *frames, unsigned frame_count,
+    uint32_t width, uint32_t height, const ArmSmmu4KRange *ranges, size_t range_count,
+    uint64_t *tables, size_t capacity_pages, struct NezhaCameraDmaPlan *out)
+{
+    if (out == NULL) {
+        return ArmSmmu4KArgument;
+    }
+    *out = (struct NezhaCameraDmaPlan){0};
+    if (config == NULL || frames == NULL || ranges == NULL || range_count == 0 ||
+        tables == NULL || config->input_bits != 32) {
+        return ArmSmmu4KArgument;
+    }
+
+    struct NezhaCameraRdi1080 layout;
+    if (!nezha_camera_rdi1080_pool_layout(width, height, frames, frame_count, &layout)) {
+        return ArmSmmu4KBadRange;
+    }
+    const uint64_t page_mask = TablePageBytes - 1u;
+    const uint64_t bytes = ((uint64_t)layout.layout.frame_bytes + page_mask) & ~page_mask;
+    ArmSmmu4KStatus valid=validate_spans(frames,frame_count,bytes,ranges,range_count);
+    if (valid!=ArmSmmu4KSuccess) return valid;
     ArmSmmu4KResult result;
     ArmSmmu4KStatus status = ArmSmmu4KBuild(config, ranges, range_count, tables, capacity_pages, &result);
     if (status != ArmSmmu4KSuccess) {
@@ -84,6 +95,31 @@ ArmSmmu4KStatus nezha_camera_build_frame_pool_span_tables(const ArmSmmu4KConfig 
         out->frames[i] = (struct NezhaCameraFrameMapping){frames[i].iova, bytes};
     out->tables = result;
     out->frame_count = frame_count;
+    return ArmSmmu4KSuccess;
+}
+
+/* Host-qualified layout only. The native single-stream allocator does
+ * not call this builder. Table ownership belongs to the whole set,
+ * never to one receiver. RDI still uses the actual width and pitch. */
+ArmSmmu4KStatus nz_rear_dma_plan(const ArmSmmu4KConfig *config,unsigned paths,
+    const ArmSmmu4KRange *ranges,size_t count,uint64_t *tables,size_t pages,
+    struct NzRearDmaPlan *out)
+{
+    if (!out) return ArmSmmu4KArgument;
+    *out=(struct NzRearDmaPlan){0};
+    if (!config || config->input_bits!=32 || (config->output_bits!=36 && config->output_bits!=40) ||
+        paths<2 || paths>NzDmaMaxReceivers || !ranges || !count || !tables || !pages)
+        return ArmSmmu4KArgument;
+    const unsigned frames=paths*NezhaCameraRdi1080MaxFrames;
+    if (count>(size_t)frames*(NzDmaRawBytes/TablePageBytes)) return ArmSmmu4KBudget;
+    struct NzRearDmaPlan plan={.paths=paths};
+    for (unsigned i=0;i<frames;i++)
+        plan.frames[i]=(struct NezhaCameraFrameMapping){(i+1u)*NzDmaSpacing,NzDmaRawBytes};
+    ArmSmmu4KStatus rc=validate_spans(plan.frames,frames,NzDmaRawBytes,ranges,count);
+    if (rc!=ArmSmmu4KSuccess) return rc;
+    rc=ArmSmmu4KBuild(config,ranges,count,tables,pages,&plan.tables);
+    if (rc!=ArmSmmu4KSuccess) return rc;
+    *out=plan;
     return ArmSmmu4KSuccess;
 }
 

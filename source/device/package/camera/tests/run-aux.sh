@@ -27,6 +27,8 @@ run_case() {
 }
 run_case capture MainCapture Lens Rdi1080 Cci
 run_case cci-clock Cci
+gcc "${common[@]}" -ffunction-sections -Wl,--gc-sections tests/rear-dma.c NezhaCamera{Dma,Rdi1080,Lens}.c "$SMMU/ArmSmmu4K.c" -o "$out/rear-dma"
+"$out/rear-dma"
 gcc "${common[@]}" -ffunction-sections -Wl,--gc-sections tests/parked.c NezhaCameraOvx10500u.c -o "$out/parked"
 "$out/parked"
 run_case stop-rx Camss1080 Rdi1080

@@ -50,6 +50,17 @@ ArmSmmu4KStatus nezha_camera_build_frame_tables(const ArmSmmu4KConfig *config,
     const struct NezhaCameraDmaBacking backing[2], uint32_t width, uint32_t height,
     uint64_t *tables, size_t capacity_pages, struct NezhaCameraDmaPlan *out);
 
+/* Exact same 16 MiB spacing as the single path. Leave each final
+ * MiB unmapped. Up to three independent RAW pools in one IFE domain. */
+enum { NzDmaMaxReceivers=3, NzDmaRawBytes=15u<<20, NzDmaSpacing=16u<<20 };
+struct NzRearDmaPlan {
+    struct NezhaCameraFrameMapping frames[NzDmaMaxReceivers*NezhaCameraRdi1080MaxFrames];
+    ArmSmmu4KResult tables;
+    unsigned paths;
+};
+ArmSmmu4KStatus nz_rear_dma_plan(const ArmSmmu4KConfig *,unsigned paths,
+    const ArmSmmu4KRange *,size_t count,uint64_t *tables,size_t pages,struct NzRearDmaPlan *);
+
 struct NezhaCameraDmaAttachment {
     unsigned bank;
     bool context_active;
