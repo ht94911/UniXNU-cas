@@ -37,7 +37,7 @@ struct NezhaCameraNativeIrq {
     NezhaCamera1080Events last_completed{};
     NezhaCameraNativeIrqFailureSnapshot failure_snapshot{};
     uint32_t fault{}, handlers{}, spi_readback{};
-    uint32_t wake_generation{};
+    uint32_t wake_generation{},draining{};
     uint32_t idle_waits{}, rescues{};
     uint64_t spi_route{};
     uint32_t mask_before[4]{};
@@ -131,6 +131,28 @@ static void drain_pending(NezhaCameraNativeIrq *owner)
     if (should_notify || __atomic_load_n(&owner->fault, __ATOMIC_ACQUIRE)) notify(owner);
 }
 
+/* The queue has one producer. Masking TOP does not revoke a pending
+ * GIC interrupt. Serialize the ISR with the worker's latched-edge rescue
+ * across sample, ACK and enqueue. A nested arrival requests a rescan,
+ * never spins on a preempted worker or acknowledges its event twice. */
+static void drain_exclusive(NezhaCameraNativeIrq *owner)
+{
+    constexpr uint32_t idle=0,owned=1,rescan=2;
+    if (__atomic_exchange_n(&owner->draining,rescan,__ATOMIC_ACQ_REL)!=idle) return;
+    for (unsigned attempt=0;attempt<MaxDrainPasses;++attempt) {
+        __atomic_store_n(&owner->draining,owned,__ATOMIC_RELEASE);
+        if (__atomic_load_n(&owner->armed,__ATOMIC_SEQ_CST)) drain_pending(owner);
+        uint32_t expected=owned;
+        if (__atomic_compare_exchange_n(&owner->draining,&expected,idle,false,
+                __ATOMIC_RELEASE,__ATOMIC_RELAXED)) return;
+    }
+    /* A continuously asserted source cannot monopolize the interrupt.
+     * Retain queued events and let the existing bounded rescue handle
+     * any still-latched status. */
+    __atomic_store_n(&owner->draining,idle,__ATOMIC_RELEASE);
+    notify(owner);
+}
+
 static void interrupt(void *cookie)
 {
     auto *owner = static_cast<NezhaCameraNativeIrq *>(cookie);
@@ -138,7 +160,7 @@ static void interrupt(void *cookie)
     if (__atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST)) {
         // Match Qualcomm's interrupt-driven completion delivery. Only
         // the normal worker acquires CPU frames and submits replacements.
-        drain_pending(owner);
+        drain_exclusive(owner);
     }
     __atomic_sub_fetch(&owner->handlers, 1u, __ATOMIC_SEQ_CST);
 }
@@ -160,7 +182,9 @@ bool nz_receiver_irq_open(unsigned index,NezhaCameraNativeIrq **out,
     auto &irq=receivers[index];
     const unsigned intid=32u+spi[index];
     if (!out || *out || !csid || !csid->read || !csid->write || !vfe || !vfe->read ||
-        (irq.used && (!irq.stopped || irq.armed || irq.handlers || (irq.fault && !irq.retired)))) {
+        (irq.used && (!irq.stopped || irq.armed ||
+         __atomic_load_n(&irq.handlers,__ATOMIC_SEQ_CST) ||
+         __atomic_load_n(&irq.draining,__ATOMIC_ACQUIRE) || (irq.fault && !irq.retired)))) {
         return false;
     }
     for (const auto &other:receivers) {
@@ -247,7 +271,7 @@ static void try_rescue_latched_edge(NezhaCameraNativeIrq *owner)
     }
     if (__atomic_load_n(&owner->handlers, __ATOMIC_SEQ_CST) == 0 &&
         __atomic_load_n(&owner->armed, __ATOMIC_SEQ_CST)) {
-        drain_pending(owner);
+        drain_exclusive(owner);
         ++owner->rescues;
         if (owner->rescues <= 8) {
             printf("NEZHA CAMERA: rescued latched CSID edge count=%u top=%#x\n",
@@ -324,7 +348,8 @@ bool nezha_camera_native_irq_stop(NezhaCameraNativeIrq *owner)
     __atomic_store_n(&owner->armed, false, __ATOMIC_SEQ_CST);
     notify(owner);
     for (unsigned ms = 0; ms <= 100; ++ms) {
-        if (__atomic_load_n(&owner->handlers, __ATOMIC_SEQ_CST) == 0) {
+        if (__atomic_load_n(&owner->handlers, __ATOMIC_SEQ_CST) == 0 &&
+            !__atomic_load_n(&owner->draining,__ATOMIC_ACQUIRE)) {
             for (unsigned i = 0; i < 4; ++i)
                 if (owner->csid.read(owner->csid.context, masks[i]) != owner->mask_before[i]) return false;
             owner->stopped = true;
@@ -341,7 +366,8 @@ bool nezha_camera_native_irq_retire(NezhaCameraNativeIrq **owner)
     auto &irq=**owner;
     if (!irq.used || !irq.stopped ||
         __atomic_load_n(&irq.armed, __ATOMIC_SEQ_CST) ||
-        __atomic_load_n(&irq.handlers, __ATOMIC_SEQ_CST)) return false;
+        __atomic_load_n(&irq.handlers, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&irq.draining,__ATOMIC_ACQUIRE)) return false;
     // No MMIO after resource release. The saved failure has already been
     // copied into the capture result; retain it here until the next open.
     irq.retired = true;
