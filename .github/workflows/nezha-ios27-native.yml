@@ -1,7 +1,7 @@
 name: nezha Unified Main001 (All Subsystems) native
 on:
   push:
-    branches: [codex/ios27-camera186-kernel-002-20261223]
+    branches: [codex/ios27-camera187-kernel-001-20261223]
   workflow_dispatch:
 permissions:
   contents: read
