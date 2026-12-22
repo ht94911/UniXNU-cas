@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraNativeDevice.h"
+#include "NezhaCameraRearPreview.h"
 #include "NezhaCameraAuxProfile.h"
 #ifndef NZ_TEST_SLOTS
 const uint8_t nz_aux_slots[3*NzAuxSlotBytes]={0};
@@ -110,6 +111,76 @@ bool nezha_camera_profile_open(const uint8_t *bytes,size_t capacity,struct Nezha
 bool nz_native_retire_standby(void) {return true;}
 void nezha_camera_native_capture_request_stop(void) { ++stops; }
 bool nezha_camera_native_capture_can_reopen(void) { return restart_allowed; }
+#ifdef NZ_TEST_SLOTS
+static void preview_test(const struct NezhaCameraNativeCaptureRequest *request,enum NzLens lens)
+{
+    const struct NzRearPreview *api=request->paired_preview;
+    assert(api && !request->aux);
+    dev_t dev=makedev(1,0);
+    const size_t cap=sizeof(struct hakios_camera_frame)+15728640;
+    uint8_t *buf=malloc(cap);assert(buf);
+    capture_raw=malloc(15728640);assert(capture_raw);
+    copy_source=capture_raw;copy_chunks=0;
+    memset(capture_raw,NzWide,15728640);
+    struct NzRoutes paths={0};
+    struct NzHandoff hand={0};
+    struct NzRearDelivery pair={.paths=&paths,.selection=&hand};
+    const struct NezhaCameraFrameMapping maps[]={{0x1000000,15728640},{0x2000000,15728640},
+        {0x3000000,15728640},{0x4000000,15728640},{0x5000000,15728640},{0x6000000,15728640}};
+    uint64_t wide=nz_reserve(&paths,0,NzWide,1,maps,3),aux=nz_reserve(&paths,1,lens,2,maps+3,3);
+    assert(wide && aux && !api->begin(&pair));
+    uint64_t stamp=mach_absolute_time(),retire=0;
+    assert(request->consumer->deliver(NULL,&paths.paths[0].rdi.layout,capture_raw,15728640,stamp,1));
+    assert(nz_first_frame(&paths,wide,1,stamp,15728640) && nz_publish(&paths,wide,&retire));
+    assert(api->begin(&pair) && api->sync(&pair) && pair.out);
+    struct uio q={buf,cap,0};
+    assert(!methods->d_read(dev,&q,IO_NDELAY));
+    assert(!pair.out->wanted(NULL));
+    struct NezhaCameraOvxControlReadback main={.bytes_read=11,.exposure_lines=123,.frame_lines=2246,
+        .analog_gain_q8=512,.digital_gain_q10=1024};
+    struct NezhaCameraOvxControlReadback extra={.bytes_read=8,.exposure_lines=500,
+        .frame_lines=lens==NzTele?9760:5588,.analog_gain_q8=768,.digital_gain_q10=1024};
+    assert(!api->readback(1,wide,1,&main) && api->readback(0,wide,1,&main));
+    assert(api->readback(1,aux,2,&extra) && !api->readback(1,aux,1,&extra));
+    assert(api->focus(0,wide,1,10,700,300));
+    assert(api->focus(1,aux,2,0,2048,455)==(lens==NzTele));
+    for(unsigned i=0;i<7;i++) {
+        const unsigned slot=(i==0 || i%2)?1:0;
+        const enum NzLens target=slot?lens:NzWide;
+        const struct NzPath *p=paths.paths+slot;
+        const struct NezhaCameraRaw10Layout *layout=&p->rdi.layout;
+        struct hakios_camera_command sel=nz_sensor_command(target,2+i);
+        assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&sel,0,NULL));
+        assert(api->sync(&pair) && pair.out->wanted(NULL) && request->consumer->continuing(NULL));
+        assert(!pair.out->exposure(NULL,target,p->token,2));
+        struct NzReadyFrame frame={p->token,i+5,mach_absolute_time(),2+i,layout->frame_bytes,true};
+        assert(pair.out->exposure(NULL,target,p->token,(unsigned)frame.sequence));
+        memset(capture_raw,target,layout->frame_bytes);copy_chunks=0;
+        assert(pair.out->stage(NULL,target,&frame,layout,capture_raw));
+        if (!i) {
+            struct hakios_camera_command back=nz_sensor_command(NzWide,1);
+            assert(!methods->d_ioctl(dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&back,0,NULL));
+        }
+        bool sent=pair.out->publish(NULL,&hand,&paths,slot,&frame);
+        pair.out->finish(NULL,sent);
+        if (!i) {
+            assert(!sent && paths.live==wide && pair.out->wanted(NULL));continue;
+        }
+        assert(sent && paths.live==p->token && hand.route.active==2+i);
+        if (i==6) break;
+        q=(struct uio){buf,cap,0};
+        assert(!methods->d_read(dev,&q,IO_NDELAY));
+        const struct hakios_camera_frame *h=(const void *)buf;
+        assert(h->reserved[1]==(unsigned)target && h->reserved[2]==2+i && h->time==frame.completed);
+        assert(h->stride==layout->stride && h->width==layout->width && q.offset==sizeof(*h)+frame.bytes);
+        assert(h->line_ns==(slot?(lens==NzTele?3410u:5955u):14841u));
+        assert(h->focus==(!slot?300u:lens==NzTele?455u:HAKIOS_CAMERA_NO_FOCUS));
+        assert(buf[q.offset-1]==target && h->gain==(slot?768u:512u));
+    }
+    assert(api->end(&pair) && !pair.out && !api->sync(&pair));
+    free(buf);
+}
+#endif
 bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *request,struct NezhaCameraNativeCaptureResult *result)
 {
  ++runs;assert(request->consumer && request->consumer->continuing(NULL));
@@ -117,6 +188,11 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
 #ifdef NZ_TEST_SLOTS
  if (route_case) {
   unsigned lens=request->aux?request->aux->lens:NzWide;
+  if (route_case==20 || route_case==21) {
+   assert(runs==1);
+   preview_test(request,route_case==20?NzUltra:NzTele);
+   result->cleaned=true;return true;
+  }
   if (route_case==19) {
    static const unsigned order[]={NzWide,NzUltra,NzWide,NzTele,NzWide,NzUltra,NzTele,
        NzUltra,NzWide,NzTele,NzUltra,NzTele,NzWide};
@@ -416,13 +492,13 @@ int main(int argc,char **argv)
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
-  assert(h->reserved[2]==((route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
+  assert(h->reserved[2]==(route_case>=20?8u:(route_case==10 || route_case==19)?13u:route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);
   assert(h->bayer==((route_case==1 || (route_case>=6 && route_case<9) || route_case==11)?1u:route_case==3?0u:3u));
   assert(raw[sizeof(*h)]==expected && raw[out.offset-1]==expected);
-  assert(runs==((route_case==10 || route_case==19)?13u:route_case==11?3u:(switched || route_case==9)?2u:route_case==3?1u:3u));
+  assert(runs==(route_case>=20?1u:(route_case==10 || route_case==19)?13u:route_case==11?3u:(switched || route_case==9)?2u:route_case==3?1u:3u));
   assert(!methods->d_close(dev,0,0,NULL));
   free(capture_raw);free(raw);
   printf("PASS physical lens %u token/geometry/ownership case %u\n",expected,route_case);

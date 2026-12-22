@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "NezhaCameraNativeDevice.h"
 #include "NezhaCameraNativeCapture.h"
+#include "NezhaCameraRearPreview.h"
 #include "NezhaCameraControl.h"
 #include "NezhaCameraLightControl.h"
 #include "NezhaCameraRoute.h"
@@ -142,11 +143,217 @@ static uint64_t elapsed_ms(uint64_t start)
     return ns/1000000;
 }
 
+/* This object lives on the device worker. Only selection, publication
+ * and the single staging slot use camera_mutex. Never hold it while
+ * copying 15 MiB or calling sensor I/O. */
+struct NzPreviewSample {
+    uint64_t lease;
+    struct NezhaCameraOvxControlReadback exposure;
+    uint32_t after,focus_after;
+    uint16_t low,high,position;
+};
+static struct {
+    struct NzRearDelivery *pair;
+    struct NzPreviewSample samples[2];
+    struct hakios_camera_frame staged;
+    uint64_t staging_epoch,selection_time;
+    bool copying;
+} preview;
+
+static bool paired_live(void)
+{
+    return preview.pair && opened && worker_active && !failure && route.negotiated &&
+        producing!=NzFront && route.lens==producing && route.active==producing_token &&
+        (!route.requested || route.target==NzWide ||
+         route.target==preview.pair->paths->paths[1].lens);
+}
+static bool paired_running(void *ctx)
+{
+    (void)ctx;
+    lck_mtx_lock(&camera_mutex);
+    const bool ok=paired_live() && (!header.sequence || elapsed_ms(last_read)<3000);
+    lck_mtx_unlock(&camera_mutex);
+    return ok;
+}
+static bool paired_wanted(void *ctx)
+{
+    (void)ctx;
+    lck_mtx_lock(&camera_mutex);
+    const bool ok=paired_live() && read_wanted && !frame_ready && !reading && !preview.copying;
+    lck_mtx_unlock(&camera_mutex);
+    return ok;
+}
+static bool pair_matches(unsigned i,uint64_t lease)
+{
+    return i<2 && lease && preview.pair && preview.samples[i].lease==lease &&
+        preview.pair->paths->paths[i].token==lease;
+}
+static bool paired_readback(unsigned i,uint64_t lease,uint32_t seq,
+    const struct NezhaCameraOvxControlReadback *value)
+{
+    if (!seq || !pair_matches(i,lease)) return false;
+    struct NzPreviewSample *s=&preview.samples[i];
+    if (seq<s->after) return false;
+    s->after=seq;
+    if (value) s->exposure=*value;
+    else bzero(&s->exposure,sizeof(s->exposure));
+    return true;
+}
+static bool paired_focus(unsigned i,uint64_t lease,uint32_t seq,uint16_t low,uint16_t high,uint16_t position)
+{
+    if (!pair_matches(i,lease) || seq<preview.samples[i].focus_after ||
+        preview.pair->paths->paths[i].lens==NzUltra || high>4095 || low>=high ||
+        position<low || position>high) return false;
+    struct NzPreviewSample *s=&preview.samples[i];
+    s->focus_after=seq;s->low=low;s->high=high;s->position=position;
+    return true;
+}
+static bool paired_exposure(void *ctx,enum NzLens lens,uint64_t lease,uint32_t seq)
+{
+    (void)ctx;
+    const unsigned i=lens==NzWide?0:1;
+    if (!pair_matches(i,lease) || lens!=preview.pair->paths->paths[i].lens) return false;
+    const struct NzPreviewSample *s=&preview.samples[i];
+    struct hakios_camera_frame *h=&preview.staged;
+    bzero(h,sizeof(*h));
+    h->focus=HAKIOS_CAMERA_NO_FOCUS;
+    if (s->high && (!s->focus_after || (seq>s->focus_after && seq-s->focus_after>1))) {
+        h->focus=s->position;
+        h->sensor=(0xafu<<24)|((uint32_t)s->high<<12)|s->low;
+    }
+    if (lens==NzWide) return nezha_camera_frame_exposure(h,&s->exposure,s->after,seq);
+    if (lens==NzUltra) return nz_dphy_frame(lens,h,&s->exposure,s->after,seq);
+    return lens==NzTele && nz_hpe_frame(h,&s->exposure,s->after,seq);
+}
+static bool paired_stage(void *ctx,enum NzLens lens,const struct NzReadyFrame *f,
+    const struct NezhaCameraRaw10Layout *layout,const uint8_t *raw)
+{
+    (void)ctx;
+    if (!layout || !raw || !f || !f->bytes || f->bytes>FrameBytes ||
+        f->bytes!=layout->frame_bytes || lens<NzWide || lens>NzTele) return false;
+    lck_mtx_lock(&camera_mutex);
+    const bool ok=paired_live() && !reading && !frame_ready && read_wanted &&
+        !preview.copying && f->completed>header.time;
+    if (ok) {
+        preview.copying=true;
+        preview.staging_epoch=f->epoch;
+    }
+    lck_mtx_unlock(&camera_mutex);
+    /* A withdrawn request is not a camera error. publish will discard it. */
+    if (!ok) return true;
+    struct hakios_camera_frame *h=&preview.staged;
+    memcpy(h->magic,HAKIOS_CAMERA_MAGIC,8);
+    h->header_bytes=sizeof(*h);h->width=layout->width;h->height=layout->height;
+    h->stride=layout->stride;h->format=1;h->black=64;
+    h->bayer=lens==NzWide?3:aux_profiles[lens].bayer;
+    h->time=f->completed;h->sequence=f->sequence;
+    for (size_t n=0;n<f->bytes;n+=65536) {
+        size_t bytes=f->bytes-n;
+        if (bytes>65536) bytes=65536;
+        memcpy(staging+n,raw+n,bytes);
+        if (n && !(n%1048576) && !paired_running(NULL)) {
+            preview.staging_epoch=0;
+            break;
+        }
+    }
+    return true;
+}
+static bool paired_commit(void *ctx,struct NzHandoff *h,struct NzRoutes *paths,
+    unsigned slot,const struct NzReadyFrame *f)
+{
+    (void)ctx;
+    lck_mtx_lock(&camera_mutex);
+    uint64_t old=0;
+    const bool ok=paired_live() && h==preview.pair->selection && paths==preview.pair->paths &&
+        preview.copying && f->epoch==preview.staging_epoch && read_wanted &&
+        !reading && !frame_ready && f->completed>header.time && preview.staged.time==f->completed &&
+        route.active==h->route.active && route.lens==h->route.lens &&
+        route.requested==h->route.requested && route.target==h->route.target &&
+        route.issued==h->route.issued && nz_handoff_publish(h,paths,slot,f,&old);
+    if (ok) {
+        if (old) {
+            route=h->route;producing=route.lens;producing_token=route.active;
+            const struct NzPreviewSample *s=&preview.samples[slot];
+            control_pending=control_inflight=focus_pending=controls_observed=false;
+            af_ready=s->high>s->low;af_min_dac=s->low;af_max_dac=s->high;
+            af_prev_dac=af_current_dac=s->position;af_applied_after=s->focus_after;
+        }
+        header=preview.staged;staged_bytes=f->bytes;
+        read_wanted=false;frame_ready=true;++staging_copies;
+    }
+    lck_mtx_unlock(&camera_mutex);
+    return ok;
+}
+static void paired_finish(void *ctx,bool committed)
+{
+    (void)ctx;
+    lck_mtx_lock(&camera_mutex);
+    preview.copying=false;preview.staging_epoch=0;
+    lck_mtx_unlock(&camera_mutex);
+    if (committed) wakeup(&frame_ready);
+}
+static bool paired_begin(struct NzRearDelivery *p)
+{
+    static const struct NzRearOutput sink={NULL,paired_running,paired_wanted,paired_exposure,
+        paired_stage,paired_finish,paired_commit};
+    if (!p || p->busy || !p->selection || !p->paths || p->out || p->failed_mask ||
+        !p->paths->live || p->paths->live!=p->paths->paths[0].token ||
+        !p->paths->paths[0].ready || p->paths->paths[0].lens!=NzWide ||
+        !p->paths->paths[1].token || (p->paths->paths[1].lens!=NzUltra &&
+        p->paths->paths[1].lens!=NzTele)) return false;
+    lck_mtx_lock(&camera_mutex);
+    bool valid=!preview.pair && opened && worker_active && !failure && !reading &&
+        producing==NzWide && route.lens==NzWide && producing_token==route.active &&
+        route.negotiated && header.sequence && header.time==p->paths->paths[0].last_time &&
+        header.sequence==p->paths->paths[0].last_seq && (route.available&(1u<<p->paths->paths[1].lens));
+    if (valid) {
+        preview.pair=p;p->out=&sink;
+        for (unsigned i=0;i<2;i++) preview.samples[i].lease=p->paths->paths[i].token;
+        if (controls_observed && !control_inflight && !control_pending) {
+            preview.samples[0].after=controls_observed_after;
+            preview.samples[0].exposure=observed_controls;
+        }
+        if (af_ready && !focus_pending) {
+            preview.samples[0].low=af_min_dac;preview.samples[0].high=af_max_dac;
+            preview.samples[0].position=af_current_dac;preview.samples[0].focus_after=af_applied_after;
+        }
+        preview.selection_time=mach_absolute_time();
+    }
+    lck_mtx_unlock(&camera_mutex);
+    return valid;
+}
+static bool paired_sync(struct NzRearDelivery *p)
+{
+    lck_mtx_lock(&camera_mutex);
+    bool ok=p && p==preview.pair && !p->busy && !preview.copying && paired_live();
+    if (ok) {
+        struct NzHandoff *h=p->selection;
+        h->route=route;
+        h->published_time=header.time;
+        h->selected_after=preview.selection_time;
+        h->expected_path=route.requested?p->paths->paths[route.target==NzWide?0:1].token:0;
+    }
+    lck_mtx_unlock(&camera_mutex);
+    return ok;
+}
+static bool paired_end(struct NzRearDelivery *p)
+{
+    lck_mtx_lock(&camera_mutex);
+    bool ok=p && p==preview.pair && !p->busy && !preview.copying;
+    if (ok) {
+        p->out=NULL;
+        bzero(&preview,sizeof(preview));
+    }
+    lck_mtx_unlock(&camera_mutex);
+    return ok;
+}
+static const struct NzRearPreview pair_api={paired_begin,paired_sync,paired_readback,paired_focus,paired_end};
+
 static bool continuing(void *context)
 {
     (void)context;
     lck_mtx_lock(&camera_mutex);
-    const bool move=switching();
+    const bool move=switching() && !paired_live();
     if (move && opened && worker_active) retiring_for_switch=true;
     const bool on=opened && !failure && !move && (!header.sequence || elapsed_ms(last_read)<3000);
     lck_mtx_unlock(&camera_mutex);
@@ -279,7 +486,8 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         else {
             struct NzRouteCommand select={1,NzRouteSelect,input->a,0,input->c};
             if (!nz_route_command(&route,&select)) rc=EINVAL;
-            else if (switching()) {
+            else if (switching() || preview.pair) {
+                if (preview.pair) preview.selection_time=mach_absolute_time();
                 frame_ready=false;read_wanted=true;
                 control_pending=focus_pending=false;
             }
@@ -459,6 +667,7 @@ static void worker(void *argument,wait_result_t wait_result)
         request.tele_profile=producing!=NzFront && (route.available&(1u<<NzTele)) &&
             aux_profiles[NzTele].variant==2 ? &aux_profiles[NzTele] : NULL;
         request.standby_event=(request.standby || request.tele_profile)?standby_event:NULL;
+        request.paired_preview=producing==NzWide && route.negotiated?&pair_api:NULL;
         request.AF_enable=!request.aux;
         af_ready=focus_pending=controls_observed=control_inflight=false;
         if (!initial) control_pending=false;
@@ -469,6 +678,7 @@ static void worker(void *argument,wait_result_t wait_result)
         result.retry_standby=false;
         okay=eligible && nezha_camera_native_capture(&request,&result);
         lck_mtx_lock(&camera_mutex);
+        if (preview.pair) {failure=EIO;okay=false;}
         bool reopen=opened && !failure && nezha_camera_native_capture_can_reopen();
         if (!okay && reopen && route.requested==producing_token && route.target==producing) {
             route.available&=~(1u<<(unsigned)producing);
@@ -589,7 +799,7 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     if (!made || (dev!=camera_dev && (!front_made || dev!=front_dev)) || opened || worker_active || reading) {
         lck_mtx_unlock(&camera_mutex);return EBUSY;
     }
-    if (restart_blocked) {
+    if (restart_blocked || preview.pair) {
         lck_mtx_unlock(&camera_mutex);return EIO;
     }
     retiring_for_switch=standby_requested=standby_ready=standby_failed=false;

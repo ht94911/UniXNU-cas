@@ -27,6 +27,10 @@ struct NzRearOutput {
     /* Called once for every successful stage, including stale or failed
      * returns. Commit and presentation are intentionally distinct. */
     void (*finish)(void *,bool commit);
+    /* Optional device-owned commit under the same lock as the logical
+     * zoom selector. Validate the request again after the RAW copy. */
+    bool (*publish)(void *,struct NzHandoff *,struct NzRoutes *,unsigned,
+        const struct NzReadyFrame *);
 };
 struct NzRearDelivery {
     struct NzRearSource source[2];

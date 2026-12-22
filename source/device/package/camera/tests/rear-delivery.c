@@ -92,7 +92,7 @@ static void trial(unsigned mode)
     domain.attachment.context_active=true;domain.attachment.bank=10;
     domain.attachment.stream=(ArmSmmu4KStreamState){.attached=1,.count=1,.bank=10,
         .streams={{80,NezhaCameraIfeSid}}};
-    struct NzRearOutput out={NULL,active,wanted,confirmed,stage,finish};
+    struct NzRearOutput out={NULL,active,wanted,confirmed,stage,finish,NULL};
     commits=rejects=time_seen=0;ae=cancel=staged=false;want=true;
     paths=(struct NzRoutes){0};hand=(struct NzHandoff){0};
     delivery=(struct NzRearDelivery){.paths=&paths,.selection=&hand,.out=&out};

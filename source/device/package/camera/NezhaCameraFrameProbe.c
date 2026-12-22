@@ -328,7 +328,9 @@ unsigned nz_rear_service(struct NzRearDelivery *p)
         uint64_t old=0;
         const bool commit=!(p->failed_mask&(1u<<i));
         bool accepted=commit && rear_continues(&d) && src->lease==d.frame.lease &&
-            nz_handoff_publish(p->selection,p->paths,i,&d.frame,&old);
+            (p->out->publish ?
+                p->out->publish(p->out->context,p->selection,p->paths,i,&d.frame) :
+                nz_handoff_publish(p->selection,p->paths,i,&d.frame,&old));
         p->out->finish(p->out->context,accepted);
         if (accepted) published=1u<<i;
     }

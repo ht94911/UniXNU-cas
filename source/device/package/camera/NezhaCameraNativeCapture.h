@@ -34,6 +34,7 @@ struct NezhaCameraNativeControlConsumer {
         uint16_t current_dac, uint32_t applied_after);
 };
 
+struct NzRearPreview;
 struct NezhaCameraNativeCaptureRequest {
     const uint8_t *profile;
     size_t profile_bytes;
@@ -73,6 +74,7 @@ struct NezhaCameraNativeCaptureRequest {
     /* An explicit optical selection may keep the stopped HPE. This
      * does not power the actuator or select a new lens on its own. */
     const struct NzAuxProfile *tele_profile;
+    const struct NzRearPreview *paired_preview;
     bool (*standby_event)(unsigned event);
 };
 
