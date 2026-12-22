@@ -220,6 +220,12 @@ int main(int argc,char **argv)
  assert(!methods->d_open(idle,0,0,NULL));
  struct hakios_camera_command torch={.command=NZ_CAMERA_LIGHT,.a=NzViewfinderLight,.b=100};
  assert(!methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL));
+ for(unsigned level=100;level<=1000;level+=100){
+  torch.b=level;
+  assert(!methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL));
+  torch.b=level+1;
+  assert(methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL)==EINVAL);
+ }
  torch.a=NzShutterLight;torch.b=400;torch.c=100;
  assert(methods->d_ioctl(idle,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&torch,0,NULL)==ENODEV);
  torch.a=NzViewfinderLight;torch.b=torch.c=0;

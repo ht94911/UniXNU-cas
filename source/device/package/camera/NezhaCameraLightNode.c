@@ -111,11 +111,9 @@ static int light_ioctl(dev_t d,u_long code,caddr_t data,int flags,struct proc *p
                 if (kernel_thread_start(nz_light_watchdog,NULL,&t)!=KERN_SUCCESS) err=EIO;
                 else { watching=true; thread_deallocate(t); }
             }
-            /* Android minimum: white=0 yellow=6 amber=0. 6/255 of
-             * 500 mA split two ways rounds down to 5 mA on each string.
-             * Keep first torch trials at this verified low level. */
-            bool pulse=q->op==NzShutterLight;
-            unsigned level=pulse?q->level:(q->level?100:0);
+            /* Camera-owned levels are already quantized by nz_stream_light_valid.
+             * The separate legacy system interface retains its original minimum. */
+            unsigned level=(q->op==NzSystemLight && q->level)?100:q->level;
             /* All three qcom,camera-flash nodes reference PMH0101
              * led-0 (sources 1 and 4), also the measured torch pair. */
             if (!err && !nz_light_set(&lamp,(enum NzLightUser)q->op,NzCameraEmitter,

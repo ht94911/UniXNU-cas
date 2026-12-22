@@ -103,5 +103,18 @@ int main(void)
             assert(nz_light_off(&l));
         }
     }
+    init(&l);
+    for(unsigned i=0;i<19;i++){
+        unsigned slot=i<10?i:18-i;
+        unsigned level=(slot+1)*100;
+        assert(nz_light_set(&l,NzCameraTorch,NzCameraEmitter,level,0,1+i,true));
+        assert(regs[0x42]==slot && regs[0x45]==slot && regs[0x4e]==9 && regs[0x49]==9);
+        assert(regs[0x43]==0 && regs[0x44]==0 && l.deadline==30001 && l.level==level);
+        unsigned saved=writes;
+        assert(nz_light_set(&l,NzCameraTorch,NzCameraEmitter,level,0,1+i,true));
+        assert(writes==saved);
+    }
+    assert(nz_light_tick(&l,30001,true) && !l.armed && !regs[0x46] && !regs[0x4e]);
+    puts("PASS 10 torch current steps, reverse ramp, duplicate write suppression and fixed watchdog");
     printf("PASS %u injected transaction failures, flash timer/cooldown, torch timeout, fault and temperature\n",n);
 }
