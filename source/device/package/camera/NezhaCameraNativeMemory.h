@@ -9,6 +9,22 @@ extern "C" {
 #endif
 
 struct NezhaCameraNativeMemory;
+struct NzRearMemory;
+struct NzRearDomain;
+
+/* One coordinator, one domain. Prepare inactive tables before holding
+ * references. The optional paths must be reclaimed on session close.
+ * Never mix these calls with single-path ownership of the same pool. */
+bool nz_rear_memory_prepare(struct NzRearMemory **,unsigned bits,unsigned paths);
+bool nz_rear_memory_hold(struct NzRearMemory *);
+const ArmSmmu4KConfig *nz_rear_memory_config(const struct NzRearMemory *);
+const struct NzRearDmaPlan *nz_rear_memory_plan(const struct NzRearMemory *);
+struct NezhaCameraNativeMemory *nz_rear_memory_path(struct NzRearMemory *,unsigned index);
+const struct NezhaCameraDmaPlan *nz_rear_memory_buffers(const struct NzRearMemory *,unsigned index);
+bool nz_rear_memory_relayout(struct NzRearMemory *,unsigned index,unsigned width,
+    bool receiver_drained);
+struct NzRearDomain *nz_rear_memory_domain(struct NzRearMemory *);
+bool nz_rear_memory_release(struct NzRearMemory **,bool dma_detached);
 
 enum NezhaCameraNativeMemoryStep {
     NezhaMemoryIdle, NezhaMemoryArguments, NezhaMemoryLayout,
