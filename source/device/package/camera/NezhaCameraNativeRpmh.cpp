@@ -147,6 +147,9 @@ bool nezha_camera_native_rpmh_close(NezhaCameraRpmh **owner)
             return false;
         }
     }
+    if (native.rpmh.sibling_phy || native.rpmh.sibling_ready ||
+        native.rpmh.sibling_dphy.voltage_changed || native.rpmh.sibling_dphy.mode_changed ||
+        native.rpmh.sibling_dphy.enable_changed) return false;
     for (const auto &phy : native.rpmh.phy) {
         if (phy.voltage_changed || phy.mode_changed || phy.enable_changed) return false;
     }

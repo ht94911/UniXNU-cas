@@ -186,6 +186,27 @@ int main(void)
         assert(!owner.shared_users[NezhaCameraMainVio]);
     }
     puts("PASS main and auxiliary power ownership in all four release orders");
+    assert(!nz_rear_phy_get(&owner,4));
+    assert(nz_select_phy_supply(&owner,0));
+    assert(nezha_camera_rpmh_acquire_phy(&owner,NezhaCameraPhy1p2));
+    assert(!nz_rear_phy_get(&owner,3));
+    assert(nezha_camera_rpmh_acquire_phy(&owner,NezhaCameraPhy0p9));
+    assert(rsc.on[3] && rsc.on[4] && !rsc.on[17]);
+    const unsigned primary_votes=rsc.votes;
+    assert(!nz_rear_phy_get(&owner,2) && nz_rear_phy_get(&owner,3));
+    assert(!nz_rear_phy_get(&owner,4) && !nz_rear_phy_put(&owner,4,true));
+    assert(!nezha_camera_rpmh_release_phy(&owner,NezhaCameraPhy1p2));
+    assert(nz_rear_phy_put(&owner,3,true) && rsc.votes==primary_votes);
+    for (unsigned i=0;i<3;i++) {
+        assert(nz_rear_phy_get(&owner,4) && rsc.on[17] && rsc.mv[17]==880);
+        assert(!nz_select_phy_supply(&owner,3) && !nz_rear_phy_put(&owner,4,false));
+        assert(!nezha_camera_rpmh_release_phy(&owner,NezhaCameraPhy0p9));
+        assert(owner.rail[4].address==owner.cphy_address && owner.selected_phy==0);
+        assert(nz_rear_phy_put(&owner,4,true) && !rsc.on[17] && rsc.on[3] && rsc.on[4]);
+    }
+    assert(nezha_camera_rpmh_release_phy(&owner,NezhaCameraPhy0p9));
+    assert(nezha_camera_rpmh_release_phy(&owner,NezhaCameraPhy1p2));
+    puts("PASS paired PHY votes, distinct D-PHY rail, held C-PHY, no third load and primary-last release");
     assert(nz_select_phy_supply(&owner,2));
     assert(nezha_camera_rpmh_acquire_phy(&owner,NezhaCameraPhy0p9));
     assert(rsc.mv[17]==880 && rsc.on[17] && !rsc.on[4]);

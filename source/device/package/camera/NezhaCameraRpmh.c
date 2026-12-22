@@ -520,7 +520,7 @@ bool nz_lens_vote(struct NezhaCameraRpmh *o,enum NzSupply id,unsigned mv)
 
 bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy)
 {
-    if (!owner || !owner->capture_resources || owner->unsettled ||
+    if (!owner || owner->sibling_phy || !owner->capture_resources || owner->unsettled ||
         (phy!=0 && phy!=2 && phy!=3 && phy!=4)) return false;
     struct NezhaCameraPhyRequest *r=&owner->phy[NezhaCameraPhy0p9];
     const bool dphy=phy==2 || phy==4;
@@ -537,18 +537,16 @@ bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy)
     return true;
 }
 
-bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail)
+static bool request_phy(struct NezhaCameraRpmh *owner,enum NezhaCameraPhyRail rail,
+    struct NezhaCameraPhyRequest *req,uint32_t address,bool dphy)
 {
-    if (!owner || !owner->capture_resources || (unsigned)rail >= 2 || owner->unsettled) return false;
-    struct NezhaCameraPhyRequest *req = &owner->phy[rail];
-    const unsigned index = FirstPhy + (unsigned)rail;
-    const uint32_t address = owner->rail[index].address;
+    const unsigned index=FirstPhy+(unsigned)rail;
     /* Actual csiphy0 DT loads: L1D 14660uA, L3I 151020uA. The stock
      * pmic7-ldo mode table maps DT2/DT3 to VRM4/VRM5, with 30000uA
      * threshold. Set mode and voltage before enable, as stock reorder. */
     unsigned mode = rail == NezhaCameraPhy1p2 ? 4u : 5u;
     unsigned millivolts = rail_profile[index].requested_mv;
-    if (rail==NezhaCameraPhy0p9 && (owner->selected_phy==2 || owner->selected_phy==4) &&
+    if (rail==NezhaCameraPhy0p9 && dphy &&
         req->millivolts>912) return false;
     if (req->voltage_changed || req->mode_changed || req->enable_changed ||
         (req->millivolts && (req->millivolts < rail_profile[index].min_mv ||
@@ -583,11 +581,8 @@ bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner, enum NezhaCame
     return true;
 }
 
-bool nezha_camera_rpmh_release_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail)
+static bool restore_phy(struct NezhaCameraRpmh *owner,struct NezhaCameraPhyRequest *req,uint32_t address)
 {
-    if (!owner || !owner->capture_resources || (unsigned)rail >= 2) return false;
-    struct NezhaCameraPhyRequest *req = &owner->phy[rail];
-    const uint32_t address = owner->rail[FirstPhy + (unsigned)rail].address;
     if (!req->voltage_changed && !req->mode_changed && !req->enable_changed) return true;
     if (owner->unsettled) return false;
     /* Disable first. A disabled stock VRM retains its programmed mode
@@ -606,6 +601,49 @@ bool nezha_camera_rpmh_release_phy(struct NezhaCameraRpmh *owner, enum NezhaCame
     }
     req->voltage_changed = req->mode_changed = req->enable_changed = false;
     owner->status = NezhaCameraRpmhOk;
+    return true;
+}
+
+bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner,enum NezhaCameraPhyRail rail)
+{
+    if (!owner || !owner->capture_resources || owner->sibling_phy || (unsigned)rail>=2 ||
+        owner->unsettled) return false;
+    return request_phy(owner,rail,&owner->phy[rail],owner->rail[FirstPhy+(unsigned)rail].address,
+        owner->selected_phy==2 || owner->selected_phy==4);
+}
+
+bool nezha_camera_rpmh_release_phy(struct NezhaCameraRpmh *owner,enum NezhaCameraPhyRail rail)
+{
+    if (!owner || !owner->capture_resources || owner->sibling_phy || (unsigned)rail>=2) return false;
+    return restore_phy(owner,&owner->phy[rail],owner->rail[FirstPhy+(unsigned)rail].address);
+}
+
+bool nz_rear_phy_get(struct NezhaCameraRpmh *o,unsigned phy)
+{
+    /* Each 1.2 V consumer requests 14660 uA in the live DT. The pair
+     * remains below 30000 uA. A third would require a new mode vote. */
+    if (!o || !o->capture_resources || o->unsettled || o->selected_phy || o->sibling_phy ||
+        o->sibling_ready || (phy!=3 && phy!=4) || !o->cphy_address ||
+        o->rail[FirstPhy+NezhaCameraPhy0p9].address!=o->cphy_address ||
+        !o->phy[0].enabled || o->phy[0].millivolts<1200 || o->phy[0].millivolts>1256 ||
+        o->phy[0].mode<4 || !o->phy[1].enabled || o->phy[1].millivolts<880 ||
+        o->phy[1].millivolts>920 || o->phy[1].mode<5) return false;
+    if (phy==4 && (!o->dphy_address || o->dphy_address==o->cphy_address ||
+        o->dphy_address==o->rail[FirstPhy].address || o->sibling_dphy.millivolts>912)) return false;
+    /* A partial request still owns its lease. Do not change either
+     * primary address or reuse L3I's software shadow for L3D. */
+    o->sibling_phy=phy;
+    if (phy==4 && !request_phy(o,NezhaCameraPhy0p9,&o->sibling_dphy,o->dphy_address,true)) return false;
+    o->sibling_ready=true;
+    return true;
+}
+
+bool nz_rear_phy_put(struct NezhaCameraRpmh *o,unsigned phy,bool stopped)
+{
+    if (!o || !stopped || o->unsettled || (phy!=3 && phy!=4) || o->sibling_phy!=phy) return false;
+    o->sibling_ready=false;
+    if (phy==4 && !restore_phy(o,&o->sibling_dphy,o->dphy_address)) return false;
+    o->sibling_phy=0;
     return true;
 }
 

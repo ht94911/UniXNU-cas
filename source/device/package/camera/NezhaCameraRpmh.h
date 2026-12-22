@@ -70,6 +70,9 @@ struct NezhaCameraRpmh {
      * The auxiliary manager already counts individual lens consumers. */
     uint8_t shared_users[3],shared_failed[3];
     struct NezhaCameraPhyRequest phy[2];
+    struct NezhaCameraPhyRequest sibling_dphy;
+    unsigned sibling_phy;
+    bool sibling_ready;
     struct NezhaCameraArcState arc[3];
     enum NezhaCameraRpmhStatus status;
     uint32_t last_address, last_value, last_irq, last_tcs_status, last_command_status, last_reply;
@@ -100,6 +103,11 @@ bool nezha_camera_rpmh_init_capture(struct NezhaCameraRpmh *owner,
     const uint8_t *db, size_t db_bytes);
 bool nz_resolve_lens_supplies(struct NezhaCameraRpmh *,const uint8_t *,size_t,enum NzLens);
 bool nz_lens_vote(struct NezhaCameraRpmh *,enum NzSupply,unsigned millivolts);
+/* One receiver beside the primary C-PHY. Its 1.2 V vote borrows
+ * the primary's L1D and the second C-PHY borrows L3I. D-PHY must
+ * hold the independent L3D. Release secondary before primary. */
+bool nz_rear_phy_get(struct NezhaCameraRpmh *,unsigned phy);
+bool nz_rear_phy_put(struct NezhaCameraRpmh *,unsigned phy,bool stopped);
 bool nz_select_phy_supply(struct NezhaCameraRpmh *owner,unsigned phy);
 bool nezha_camera_rpmh_acquire_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail);
 bool nezha_camera_rpmh_release_phy(struct NezhaCameraRpmh *owner, enum NezhaCameraPhyRail rail);
