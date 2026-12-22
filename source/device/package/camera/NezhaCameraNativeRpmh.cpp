@@ -135,6 +135,8 @@ bool nezha_camera_native_rpmh_close(NezhaCameraRpmh **owner)
     if (!owner || *owner != &native.rpmh || !native.lease || native.rpmh.unsettled) {
         return false;
     }
+    for (unsigned i=0;i<3;i++)
+        if (native.rpmh.shared_users[i] || native.rpmh.shared_failed[i]) return false;
     for (const auto &rail : native.rpmh.rail) {
         if (rail.voltage_changed || rail.enable_changed) {
             return false;

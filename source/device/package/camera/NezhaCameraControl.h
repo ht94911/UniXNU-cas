@@ -13,7 +13,7 @@
  * validates one ID, and select carries a new request generation. The
  * active ID and generation are confirmed on tagged completed frames. */
 #define NZ_SENSOR_CONTROL_V1 0x4e5a4301u
-enum { NzSensorCheck=1, NzSensorSelect=2 };
+enum { NzSensorCheck=1, NzSensorSelect=2, NzSensorStandby=3 };
 static inline struct hakios_camera_command nz_sensor_command(
     uint32_t lens,uint32_t sequence)
 {

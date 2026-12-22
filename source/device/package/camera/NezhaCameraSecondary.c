@@ -76,8 +76,8 @@ bool nz_secondary_shutdown(struct NzSecondary *s,bool detached,bool drained)
     return true;
 }
 
-bool nz_secondary_prepare(struct NzSecondary *s,const struct NzBoardPort *port,struct NzPower *power,
-    enum NzLens lens,const uint8_t *program,size_t length,unsigned variant)
+static bool prepare_sensor(struct NzSecondary *s,const struct NzBoardPort *port,struct NzPower *power,
+    enum NzLens lens,const uint8_t *program,size_t length,unsigned variant,struct NzWarmup *w,uint64_t lease)
 {
     const struct NzModule *m=nz_module(lens);
     if (!s || s->module || !port || !power || power->fault || !m || lens==NzWide ||
@@ -106,7 +106,9 @@ bool nz_secondary_prepare(struct NzSecondary *s,const struct NzBoardPort *port,s
     }
     s->failed_at=0;
     s->bound=true;
-    if (!nz_sensor_prepare(&s->sensor,&s->bus.ops,lens,program,length,variant)) {
+    bool ok=w?nz_warm_begin(w,lease,&s->sensor,&s->bus.ops,lens,program,length,variant):
+        nz_sensor_prepare(&s->sensor,&s->bus.ops,lens,program,length,variant);
+    if (!ok) {
         unsigned ge=s->bus.geni.error,cc=s->bus.cci.phase,done=s->bus.geni.done;
         if (port->use_gpio) {
             ge=s->bus.wire.error; cc=s->bus.wire.id; done=s->bus.wire.transactions;
@@ -120,6 +122,32 @@ bool nz_secondary_prepare(struct NzSecondary *s,const struct NzBoardPort *port,s
         return false;
     }
     return true;
+}
+bool nz_secondary_prepare(struct NzSecondary *s,const struct NzBoardPort *port,struct NzPower *power,
+    enum NzLens lens,const uint8_t *program,size_t length,unsigned variant)
+{
+    return prepare_sensor(s,port,power,lens,program,length,variant,NULL,0);
+}
+bool nz_secondary_warm_begin(struct NzSecondary *s,const struct NzBoardPort *port,struct NzPower *power,
+    const uint8_t *program,size_t length,struct NzWarmup *w,uint64_t lease)
+{
+    if (!w || !lease || w->lease || !port || !port->use_gpio) return false;
+    return prepare_sensor(s,port,power,NzUltra,program,length,0,w,lease);
+}
+bool nz_secondary_warm_check(struct NzSecondary *s)
+{
+    uint16_t id=0;
+    uint8_t counter=0;
+    const struct NzModule *m=nz_module(NzUltra);
+    if (!s || !m || !s->bound || !s->port || !s->port->use_gpio || !s->power ||
+        s->power->fault || !(s->power->active&(1u<<NzUltra)) || s->module!=m ||
+        s->sensor.module!=m || s->sensor.needs_reset || !s->sensor.standby ||
+        s->sensor.streaming || s->bus.failed || s->bus.module!=m ||
+        !s->bus.ops.read_id || !s->bus.ops.frame_counter || !s->bus.ops.write) return false;
+    const uint8_t bank[]={0xfc,0xfc,0x40,0};
+    return s->bus.ops.write(s->bus.ops.ctx,m,bank,sizeof(bank)) &&
+        s->bus.ops.read_id(s->bus.ops.ctx,m,m->chip_reg,&id) && id==m->chip &&
+        s->bus.ops.frame_counter(s->bus.ops.ctx,m,&counter) && counter==0xff;
 }
 bool nz_secondary_mode(struct NzSecondary *s,struct NezhaCameraMainMode *mode,
     struct NezhaCameraMainCaptureIo *io)

@@ -57,8 +57,34 @@ static enum NzLens producing;
 static uint64_t producing_token;
 static uint32_t staged_bytes;
 static const struct NezhaCameraNativeControlConsumer *wide_controls;
+/* All phase changes are under camera_mutex. Preparing a standby sensor
+ * never changes the logical lens or the token on returned main frames. */
+static bool standby_requested,standby_ready,standby_failed,retiring_for_switch;
+static bool waiting_for_ultra(void)
+{
+    return standby_requested && !standby_ready && !standby_failed &&
+        producing==NzWide && route.lens==NzWide && producing_token==route.active &&
+        route.requested && route.target==NzUltra;
+}
+static bool standby_event(unsigned event)
+{
+    lck_mtx_lock(&camera_mutex);
+    bool active=opened && !failure && worker_active && producing==NzWide &&
+        route.lens==NzWide && producing_token==route.active && standby_requested && !standby_failed;
+    if (event==NzStandbyFailed) {
+        standby_failed=true;
+        standby_ready=false;
+        active=false;
+    } else if (active && event==NzStandbyReady) standby_ready=true;
+    if (event==NzStandbyTransfer)
+        active=active && standby_ready && route.requested && route.target==NzUltra;
+    else if (route.requested && route.target!=NzUltra) active=false;
+    lck_mtx_unlock(&camera_mutex);
+    return active;
+}
 static bool switching(void)
 {
+    if (waiting_for_ultra()) return false;
     return route.requested ? (route.target!=producing || route.requested!=producing_token):
         (route.lens!=producing || route.active!=producing_token);
 }
@@ -87,7 +113,9 @@ static bool continuing(void *context)
 {
     (void)context;
     lck_mtx_lock(&camera_mutex);
-    const bool on=opened && !failure && !switching() && (!header.sequence || elapsed_ms(last_read)<3000);
+    const bool move=switching();
+    if (move && opened && worker_active) retiring_for_switch=true;
+    const bool on=opened && !failure && !move && (!header.sequence || elapsed_ms(last_read)<3000);
     lck_mtx_unlock(&camera_mutex);
     return on;
 }
@@ -192,6 +220,17 @@ static int device_ioctl(dev_t dev,u_long command,caddr_t data,int flags,struct p
         return live ? nz_capture_light(process,input) : ENODEV;
     }
     if (input->command==HAKIOS_CAMERA_SENSOR) {
+        if (input->b==NzSensorStandby) {
+            if (input->bytes || input->d!=NZ_SENSOR_CONTROL_V1 || input->a!=NzUltra || !input->c) return EINVAL;
+            lck_mtx_lock(&camera_mutex);
+            bool ok=dev==camera_dev && opened && worker_active && !failure && !standby_failed &&
+                producing==NzWide && route.negotiated && route.lens==NzWide &&
+                route.active==input->c && producing_token==route.active && !route.requested &&
+                (route.available&(1u<<NzUltra)) && request.standby && completed_reads>=2;
+            if (ok) standby_requested=true;
+            lck_mtx_unlock(&camera_mutex);
+            return ok?0:ENODEV;
+        }
         if (input->bytes || input->d!=NZ_SENSOR_CONTROL_V1 || input->a<NzFront ||
             input->a>NzTele || input->b!=(input->c?NzSensorSelect:NzSensorCheck)) return EINVAL;
         int rc=0;
@@ -339,7 +378,7 @@ static bool delivered(void *context,const struct NezhaCameraRaw10Layout *layout,
             }
         }
         lck_mtx_lock(&camera_mutex);
-        if (opened && complete && !switching() && (!route.requested ||
+        if (opened && complete && !switching() && (!route.requested || waiting_for_ultra() ||
             nz_route_complete(&route,producing,producing_token))) {
             header=completed;staged_bytes=(uint32_t)bytes;
             frame_ready=true;read_wanted=false;++staging_copies;
@@ -378,6 +417,9 @@ static void worker(void *argument,wait_result_t wait_result)
         producing_token=route.requested?route.requested:route.active;
         request.aux=producing==NzWide?NULL:&aux_profiles[producing];
         request.controls=wide_controls;
+        retiring_for_switch=standby_requested=standby_ready=standby_failed=false;
+        request.standby=producing==NzWide && (route.available&(1u<<NzUltra))?&aux_profiles[NzUltra]:NULL;
+        request.standby_event=request.standby?standby_event:NULL;
         request.AF_enable=!request.aux;
         af_ready=focus_pending=controls_observed=control_inflight=false;
         if (!initial) control_pending=false;
@@ -392,7 +434,11 @@ static void worker(void *argument,wait_result_t wait_result)
             route.available&=~(1u<<(unsigned)producing);
             route.target=0;route.requested=0;
         }
-        bool again=reopen && switching();
+        /* A pinch can reverse between the final callback and DMA drain.
+         * The old physical path is already stopped even if the logical
+         * route is back to its original value. Reopen that route once. */
+        bool again=reopen && (switching() || (okay && retiring_for_switch && !route.requested));
+        if (again) read_wanted=true;
         lck_mtx_unlock(&camera_mutex);
         if (!again) break;
         if (result.irq_fault)
@@ -402,6 +448,8 @@ static void worker(void *argument,wait_result_t wait_result)
         printf("NEZHA CAMERA: route drained module=%u token=%llu status=%u frames=%u\n",
             (unsigned)producing,(unsigned long long)producing_token,result.status,result.frames.frames);
     }
+    /* Covers a cancelled selection between the two capture calls. */
+    if (!nz_native_retire_standby()) { okay=false; result.cleaned=false; }
     printf("NEZHA CAMERA: native worker result=%u eligible=%u step=%u status=%u "
         "resources=%u/%u/%u frames=%u sensor=%u writes=%u irq=%#x smmu=%#x cleanup=%u/%u irq-stopped=%u resource-cleanup=%u/%u control-frames=%u\n",
         (unsigned)okay,(unsigned)eligible,result.step,result.status,
@@ -496,6 +544,7 @@ static int device_open(dev_t dev,int flags,int type,struct proc *process)
     if (restart_blocked) {
         lck_mtx_unlock(&camera_mutex);return EIO;
     }
+    retiring_for_switch=standby_requested=standby_ready=standby_failed=false;
     opened=true;capture_requested=worker_active=false;frame_ready=read_wanted=false;failure=0;
     staging_copies=staging_skipped=completed_reads=0;
     control_pending=control_inflight=false;

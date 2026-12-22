@@ -107,6 +107,7 @@ int uiomove(caddr_t source,int bytes,struct uio *uio)
 }
 bool nezha_camera_profile_open(const uint8_t *bytes,size_t capacity,struct NezhaCameraProfile *p)
 { assert(bytes && capacity==NezhaCameraProfileCapacity);p->vendor=3;p->width=4096;p->height=3072;return true; }
+bool nz_native_retire_standby(void) {return true;}
 void nezha_camera_native_capture_request_stop(void) { ++stops; }
 bool nezha_camera_native_capture_can_reopen(void) { return restart_allowed; }
 bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *request,struct NezhaCameraNativeCaptureResult *result)
@@ -118,7 +119,53 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
   unsigned lens=request->aux?request->aux->lens:NzWide;
   if (runs==1 && route_case!=3) {
    assert(lens==NzWide && request->controls);
-   struct hakios_camera_command select=nz_sensor_command(route_case>=4?NzTele:NzUltra,2);
+   const bool warm=route_case>=6;
+   dev_t main_dev=makedev(1,0);
+   struct hakios_camera_command select=nz_sensor_command(warm?NzUltra:route_case>=4?NzTele:NzUltra,2);
+   if(warm){
+    struct hakios_camera_command prime=nz_sensor_command(NzUltra,1);
+    prime.b=NzSensorStandby;
+    assert(request->standby && request->standby_event && !request->standby_event(NzStandbyWanted));
+    assert(methods->d_ioctl(main_dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&prime,0,NULL)==ENODEV);
+    const struct NezhaCameraRaw10Layout geom={4096,3072,5120,5120,15728640};
+    capture_raw=malloc(geom.frame_bytes);assert(capture_raw);
+    memset(capture_raw,NzWide,geom.frame_bytes);copy_source=capture_raw;copy_chunks=0;
+    uint8_t *buf=malloc(sizeof(struct hakios_camera_frame)+geom.frame_bytes);assert(buf);
+    for(unsigned i=1;i<=5;i++){
+     struct uio q={buf,sizeof(struct hakios_camera_frame)+geom.frame_bytes,0};
+     assert(methods->d_read(main_dev,&q,IO_NDELAY)==EAGAIN);
+     assert(request->consumer->deliver(NULL,&geom,capture_raw,geom.frame_bytes,i,i));
+     assert(!methods->d_read(main_dev,&q,IO_NDELAY));
+     const struct hakios_camera_frame *h=(void *)buf;
+     assert(h->reserved[1]==NzWide && h->reserved[2]==1 && h->sequence==i);
+     if (i==2){
+      assert(!methods->d_ioctl(main_dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&prime,0,NULL));
+      assert(request->standby_event(NzStandbyWanted));
+      assert(!methods->d_ioctl(main_dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&select,0,NULL));
+      assert(request->consumer->continuing(NULL) && !request->standby_event(NzStandbyTransfer));
+     }
+    }
+    free(capture_raw);capture_raw=NULL;copy_source=NULL;free(buf);
+    if (route_case==7) {
+      struct hakios_camera_command cancel=nz_sensor_command(NzWide,1);
+      assert(!methods->d_ioctl(main_dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&cancel,0,NULL));
+      assert(request->standby_event(NzStandbyReady) && !request->standby_event(NzStandbyTransfer));
+      assert(request->consumer->continuing(NULL));
+      select.c=3;
+      assert(!methods->d_ioctl(main_dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&select,0,NULL));
+    } else if(route_case==8) {
+      assert(!request->standby_event(NzStandbyFailed));
+    } else assert(request->standby_event(NzStandbyReady));
+    assert(request->standby_event(NzStandbyTransfer)==(route_case!=8));
+    assert(!request->consumer->continuing(NULL));
+    if (route_case==9) {
+     struct hakios_camera_command back=nz_sensor_command(NzWide,1);
+     assert(!methods->d_ioctl(main_dev,NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&back,0,NULL));
+     assert(!request->standby_event(NzStandbyTransfer));
+    }
+    result->cleaned=true;
+    return true;
+   }
    assert(!methods->d_ioctl(makedev(1,0),NEZHA_CAMERA_CONTROL_IOCTL,(caddr_t)&select,0,NULL));
    assert(!request->consumer->continuing(NULL));
    result->cleaned=true;
@@ -129,7 +176,7 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
    result->cleaned=true;
    return false;
   }
-  assert(lens==(route_case==1?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide));
+  assert(lens==((route_case==1 || (route_case>=6 && route_case<9))?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide));
   assert(request->controls!=NULL);
   struct NezhaCameraRaw10Layout layout={4096,3072,5120,5120,15728640};
   if (lens==NzTele) {
@@ -257,19 +304,19 @@ int main(int argc,char **argv)
   struct uio out={raw,sizeof(struct hakios_camera_frame)+15728640,0};
   assert(!methods->d_read(dev,&out,0));
   const struct hakios_camera_frame *h=(void *)raw;
-  unsigned expected=route_case==1?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide;
+  unsigned expected=(route_case==1 || (route_case>=6 && route_case<9))?NzUltra:route_case==3?NzFront:route_case==4?NzTele:NzWide;
   assert(h->reserved[0]==NZ_ROUTE_TAG && h->reserved[1]==expected);
-  const bool switched=route_case==1 || route_case==4;
+  const bool switched=route_case==1 || route_case==4 || (route_case>=6 && route_case<9);
   if (route_case==2) mask&=~(1u<<NzUltra);
   if (route_case==5) mask&=~(1u<<NzTele);
   assert(h->reserved[4]==mask);
-  assert(h->reserved[2]==(switched?2u:1u) && h->reserved[3]==0);
+  assert(h->reserved[2]==(route_case==7?3u:switched?2u:1u) && h->reserved[3]==0);
   assert(h->width==(expected==NzTele?4080u:4096u) && h->height==3072);
   assert(h->stride==(expected==NzTele?5104u:5120u));
   assert(out.offset==sizeof(*h)+(size_t)h->height*h->stride);
-  assert(h->bayer==(route_case==1?1u:route_case==3?0u:3u));
+  assert(h->bayer==((route_case==1 || (route_case>=6 && route_case<9))?1u:route_case==3?0u:3u));
   assert(raw[sizeof(*h)]==expected && raw[out.offset-1]==expected);
-  assert(runs==(switched?2u:route_case==3?1u:3u));
+  assert(runs==((switched || route_case==9)?2u:route_case==3?1u:3u));
   assert(!methods->d_close(dev,0,0,NULL));
   free(capture_raw);free(raw);
   printf("PASS physical lens %u token/geometry/ownership case %u\n",expected,route_case);

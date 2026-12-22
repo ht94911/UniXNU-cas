@@ -67,7 +67,14 @@ struct NezhaCameraNativeCaptureRequest {
     bool AF_enable;
     /* NULL selects the original paired OVX path. */
     const struct NzAuxProfile *aux;
+    /* Optional JN5 preparation on an already running main photo graph.
+     * Never powers a receiver or publishes an auxiliary frame itself. */
+    const struct NzAuxProfile *standby;
+    bool (*standby_event)(unsigned event);
 };
+
+enum { NzStandbyWanted, NzStandbyReady, NzStandbyFailed, NzStandbyTransfer };
+bool nz_native_retire_standby(void);
 
 enum NezhaCameraNativeCaptureStep {
     NezhaNativeIdle, NezhaNativeProfile, NezhaNativeSharedOwners, NezhaNativeResources,
