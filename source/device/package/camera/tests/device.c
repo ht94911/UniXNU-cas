@@ -200,6 +200,23 @@ bool nezha_camera_native_capture(const struct NezhaCameraNativeCaptureRequest *r
 #ifdef NZ_TEST_SLOTS
  if (route_case) {
   unsigned lens=request->aux?request->aux->lens:NzWide;
+  if (route_case==26 || route_case==27) {
+   assert(lens==NzWide && runs<=2);
+   if (runs==1) {
+    assert(request->paired_preview);
+    result->retry_single=true;
+    result->cleaned=route_case==26;
+    result->status=NezhaFramesIo;
+    return false;
+   }
+   assert(!request->paired_preview && route_case==26);
+   const struct NezhaCameraRaw10Layout geom={4096,3072,5120,5120,15728640};
+   capture_raw=malloc(geom.frame_bytes);assert(capture_raw);
+   memset(capture_raw,NzWide,geom.frame_bytes);copy_source=capture_raw;copy_chunks=0;
+   assert(request->consumer->deliver(NULL,&geom,capture_raw,geom.frame_bytes,100,1));
+   result->cleaned=true;
+   return true;
+  }
   if (route_case>=22 && route_case<=25) {
     assert(runs==1);
     session_test(request,route_case%2==0?NzUltra:NzTele);
@@ -492,7 +509,17 @@ int main(int argc,char **argv)
   assert(mask==(route_case==3?2u:28u));
   uint8_t *raw=malloc(sizeof(struct hakios_camera_frame)+15728640);assert(raw);
   struct uio out={raw,sizeof(struct hakios_camera_frame)+15728640,0};
+  if (route_case==27) {
+   assert(methods->d_read(dev,&out,0)==EIO && runs==1);
+   assert(!methods->d_close(dev,0,0,NULL));free(raw);
+   puts("PASS refused paired retry without clean shutdown");return 0;
+  }
   assert(!methods->d_read(dev,&out,0));
+  if (route_case==26) {
+   assert(runs==2 && raw[sizeof(struct hakios_camera_frame)]==NzWide);
+   assert(!methods->d_close(dev,0,0,NULL));free(raw);free(capture_raw);
+   puts("PASS clean paired resource refusal reopens once on primary");return 0;
+  }
   if (route_case>=12 && route_case<=18) {
    /* The last already-completed frame is readable, but an unsafe or
     * different failure must reach the old reader, not start a new RX. */

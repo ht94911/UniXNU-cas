@@ -192,7 +192,18 @@ static bool paired_readback(unsigned i,uint64_t lease,uint32_t seq,
     const struct NezhaCameraOvxControlReadback *value)
 {
     if (!seq || !pair_matches(i,lease)) return false;
-    return nz_rear_observe(&preview.samples[i].ae,lease,seq,value);
+    if (!nz_rear_observe(&preview.samples[i].ae,lease,seq,value)) return false;
+    /* A target seed may be read after the selection was cancelled.
+     * Only acknowledge the active path's client controls. */
+    if (value && preview.pair->paths->live==lease) {
+        lck_mtx_lock(&camera_mutex);
+        if (opened && producing==preview.samples[i].ae.lens && control_inflight) {
+            observed_controls=*value;controls_observed_after=seq;
+            controls_observed=true;control_inflight=false;
+        }
+        lck_mtx_unlock(&camera_mutex);
+    }
+    return true;
 }
 static bool paired_applied(unsigned i,uint64_t lease,uint32_t seq,const struct NezhaCameraOvxControls *plan)
 {
@@ -297,6 +308,20 @@ static void paired_finish(void *ctx,bool committed)
     lck_mtx_unlock(&camera_mutex);
     if (committed) wakeup(&frame_ready);
 }
+static bool paired_snapshot(uint32_t *seq,uint64_t *ticks)
+{
+    if (!seq || !ticks) return false;
+    lck_mtx_lock(&camera_mutex);
+    const bool ok=opened && !failure && worker_active && !preview.pair && !reading && !frame_ready &&
+        route.negotiated && route.active==producing_token && producing==NzWide &&
+        route.lens==NzWide && header.sequence && header.sequence<=UINT32_MAX && header.time &&
+        !control_inflight && !control_pending && !focus_pending && controls_observed &&
+        (!route.requested || route.target==NzUltra || route.target==NzTele);
+    if (ok) {*seq=(uint32_t)header.sequence;*ticks=header.time;}
+    lck_mtx_unlock(&camera_mutex);
+    return ok;
+}
+
 static bool paired_begin(struct NzRearDelivery *p)
 {
     static const struct NzRearOutput sink={NULL,paired_running,paired_wanted,paired_exposure,
@@ -318,7 +343,8 @@ static bool paired_begin(struct NzRearDelivery *p)
             preview.samples[i].ae.lens=p->paths->paths[i].lens;
         }
         if (controls_observed && !control_inflight && !control_pending)
-            (void)paired_readback(0,preview.samples[0].ae.lease,controls_observed_after,&observed_controls);
+            (void)nz_rear_observe(&preview.samples[0].ae,preview.samples[0].ae.lease,
+                controls_observed_after,&observed_controls);
         if (af_ready && !focus_pending) {
             preview.samples[0].low=af_min_dac;preview.samples[0].high=af_max_dac;
             preview.samples[0].position=af_current_dac;preview.samples[0].focus_after=af_applied_after;
@@ -353,7 +379,7 @@ static bool paired_end(struct NzRearDelivery *p)
     lck_mtx_unlock(&camera_mutex);
     return ok;
 }
-static const struct NzRearPreview pair_api={paired_begin,paired_sync,paired_readback,paired_focus,paired_end,paired_applied,paired_seed};
+static const struct NzRearPreview pair_api={paired_snapshot,paired_begin,paired_sync,paired_readback,paired_focus,paired_end,paired_applied,paired_seed};
 
 static bool continuing(void *context)
 {
@@ -656,7 +682,8 @@ static void worker(void *argument,wait_result_t wait_result)
         if (native_source_storage_boot_state==5 || native_source_storage_boot_state==6) break;
         IOSleep(50);
     }
-    bool okay=false,initial=true;
+    bool okay=false,initial=true,single=false;
+    enum NzLens previous=NzWide;
     lck_mtx_lock(&camera_mutex);
     retried_token=0;
     lck_mtx_unlock(&camera_mutex);
@@ -673,7 +700,8 @@ static void worker(void *argument,wait_result_t wait_result)
         request.tele_profile=producing!=NzFront && (route.available&(1u<<NzTele)) &&
             aux_profiles[NzTele].variant==2 ? &aux_profiles[NzTele] : NULL;
         request.standby_event=(request.standby || request.tele_profile)?standby_event:NULL;
-        request.paired_preview=producing==NzWide && route.negotiated?&pair_api:NULL;
+        request.paired_preview=producing==NzWide && route.negotiated && !single?&pair_api:NULL;
+        request.prefer_tele=previous==NzTele;
         request.AF_enable=!request.aux;
         af_ready=focus_pending=controls_observed=control_inflight=false;
         if (!initial) control_pending=false;
@@ -681,12 +709,16 @@ static void worker(void *argument,wait_result_t wait_result)
         af_applied_after=0;
         frame_ready=false;
         lck_mtx_unlock(&camera_mutex);
-        result.retry_standby=false;
+        result.retry_standby=result.retry_single=false;
         okay=eligible && nezha_camera_native_capture(&request,&result);
         lck_mtx_lock(&camera_mutex);
         if (preview.pair) {failure=EIO;okay=false;}
+        previous=producing;
         bool reopen=opened && !failure && nezha_camera_native_capture_can_reopen();
-        if (!okay && reopen && route.requested==producing_token && route.target==producing) {
+        const bool degrade=!single && reopen && result.retry_single && result.cleaned &&
+            !result.smmu_fault.status && !result.frames.fault && request.paired_preview;
+        if (degrade) single=true;
+        if (!degrade && !okay && reopen && route.requested==producing_token && route.target==producing) {
             route.available&=~(1u<<(unsigned)producing);
             route.target=0;route.requested=0;
         }
@@ -699,10 +731,12 @@ static void worker(void *argument,wait_result_t wait_result)
             producing==NzUltra && route.lens==producing && route.active==producing_token &&
             !route.requested && producing_token!=retried_token;
         if (retry) retried_token=producing_token;
-        bool again=reopen && (retry || switching() || (okay && retiring_for_switch && !route.requested));
+        bool again=reopen && (degrade || retry || switching() || (okay && retiring_for_switch && !route.requested));
         if (again) read_wanted=true;
         lck_mtx_unlock(&camera_mutex);
         if (!again) break;
+        if (degrade) printf("NEZHA CAMERA: paired fallback lens=%u status=%u\n",
+            (unsigned)producing,result.status);
         if (retry) printf("NEZHA CAMERA: ultra sequence restart token=%llu after frames=%u\n",
             (unsigned long long)producing_token,result.frames.frames);
         if (result.irq_fault)

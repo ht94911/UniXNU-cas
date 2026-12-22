@@ -9,6 +9,7 @@ extern "C" {
  * delivery. A client request outside the two active paths ends the pair
  * and goes through normal, validated drain and selection. */
 struct NzRearPreview {
+    bool (*snapshot)(uint32_t *seq,uint64_t *ticks);
     bool (*begin)(struct NzRearDelivery *);
     bool (*sync)(struct NzRearDelivery *);
     bool (*readback)(unsigned slot,uint64_t lease,uint32_t sequence,

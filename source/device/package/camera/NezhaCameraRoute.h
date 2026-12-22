@@ -22,7 +22,7 @@ static inline bool nz_route_command(struct NzRouteState *s,struct NzRouteCommand
             !q->token || q->token>UINT32_MAX) return false;
         if (s->lens==q->lens) {
             if (q->token!=s->active) return false;
-            s->requested=0;s->target=0;
+            s->requested=0;s->target=(enum NzLens)0;
         } else {
             if (q->token<=s->issued || (q->lens==NzFront)!=(s->lens==NzFront)) return false;
             s->target=(enum NzLens)q->lens;s->issued=s->requested=q->token;
@@ -34,7 +34,7 @@ static inline bool nz_route_command(struct NzRouteState *s,struct NzRouteCommand
 static inline bool nz_route_complete(struct NzRouteState *s,enum NzLens lens,uint64_t token)
 {
     if (s->target!=lens || !token || token!=s->requested) return false;
-    s->active=token;s->lens=lens;s->target=0;s->requested=0;
+    s->active=token;s->lens=lens;s->target=(enum NzLens)0;s->requested=0;
     return true;
 }
 #endif

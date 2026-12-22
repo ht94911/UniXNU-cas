@@ -75,6 +75,7 @@ struct NezhaCameraNativeCaptureRequest {
      * does not power the actuator or select a new lens on its own. */
     const struct NzAuxProfile *tele_profile;
     const struct NzRearPreview *paired_preview;
+    bool prefer_tele;
     bool (*standby_event)(unsigned event);
 };
 
@@ -115,6 +116,7 @@ struct NezhaCameraNativeCaptureResult {
     enum NezhaCameraNativeCleanupStep cleanup_step;
     unsigned capture_stage, sensor_status, dma_status;
     unsigned control_serviced_frames;
+    bool retry_single; /* degrade once, only after the pair is drained */
     bool retry_standby; /* consumed only after a clean stop and fresh idle readback */
     struct NezhaCameraIfeBcmFailure bandwidth_failure;
     size_t applied_writes;
