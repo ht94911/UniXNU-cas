@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 enum NezhaCameraCrmClock {
-    NezhaCameraCrmTfe0 = 0,
+    NezhaCameraCrmTfe0 = 0, NezhaCameraCrmTfe1 = 1, NezhaCameraCrmTfe2 = 2,
     NezhaCameraCrmCsid = 6,
     NezhaCameraCrmCphyRx = 7,
     NezhaCameraCrmCamnoc = 8,
@@ -34,9 +34,9 @@ struct NezhaCameraCrmParent {
                      unsigned source, unsigned l, unsigned alpha);
 };
 
-/* Stock Canoe parent-map decoder for the three clocks below. context points
+/* Stock Canoe parent-map decoder for the TFE, CSID and PHY clocks. context points
  * to a NezhaCameraRegisterIo relative to the complete CAMCC aperture. It
- * reads PLL0/3/6, so the C1-only +0x21000 page mapping is insufficient. */
+ * reads PLL0/3/4/5/6, so the C1-only +0x21000 page mapping is insufficient. */
 uint32_t nezha_camera_crm_canoe_parent_rate(void *context,
     enum NezhaCameraCrmClock clock, unsigned source, unsigned l, unsigned alpha);
 

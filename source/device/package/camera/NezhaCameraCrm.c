@@ -22,7 +22,7 @@ static const uint32_t bw_commit_valid = UINT32_C(3) << 29;
 
 static bool clock_valid(enum NezhaCameraCrmClock clock)
 {
-    return clock == NezhaCameraCrmTfe0 || clock == NezhaCameraCrmCsid ||
+    return (unsigned)clock <= NezhaCameraCrmTfe2 || clock == NezhaCameraCrmCsid ||
         clock == NezhaCameraCrmCphyRx;
 }
 
@@ -43,11 +43,13 @@ uint32_t nezha_camera_crm_canoe_parent_rate(void *context,
     }
     uint32_t pll;
     unsigned shift = 0, encoding = 0, divisor = 1;
-    if (clock == NezhaCameraCrmTfe0) {
+    if ((unsigned)clock <= NezhaCameraCrmTfe2) {
         if (source != 6) {
             return 0;
         }
-        pll = 0x3000;
+        /* Stock CRM VCD 0/1/2 each reference a distinct PLL even output. */
+        static const uint32_t tfe_pll[]={0x3000,0x4000,0x5000};
+        pll = tfe_pll[clock];
         shift = 10;
         encoding = 1;
         divisor = 2;

@@ -539,7 +539,7 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_release(
 }
 
 enum {
-    CamccTfeGdsc = 0x21004, CamccTfeStatus = 0x21008,
+
     RootForce = 1 << 1, RootFields = CamccRateMask | (1 << 20),
 };
 static const struct { uint32_t command, fields; } capture_roots[] = {
@@ -551,7 +551,7 @@ static const uint32_t capture_branches[] = {
     /* Stock CPAS clocks include QDSS debug XO (0x21330), independently
      * of CAMNOC DCD XO retained by the clock-controller probe. */
     0x2136c, 0x212f8, 0x212e4, 0x21330, 0x20018, 0x2001c, 0x20020,
-    0x212bc, 0x2105c, 0x21030, 0x21040, 0x21060, 0x21044,
+    0x212bc,
 };
 
 /* Canoe timer RCGs and branches from camcc-canoe.c fc30e54174d2.
@@ -567,10 +567,20 @@ static uint32_t timer_root(unsigned index)
     default: return 0;
     }
 }
-static uint32_t capture_branch(unsigned index,unsigned phy)
+/* fc30e54174d2 camcc-canoe.c, independently matched against nezha
+ * csid0/1/2 and ife0/1/2. These offsets are not uniformly spaced. */
+static const uint32_t tfe_gdsc[]={0x21004,0x21080,0x210e4};
+static const uint32_t local_gates[][5]={
+    {0x2105c,0x21030,0x21040,0x21060,0x21044},
+    {0x210d8,0x210ac,0x210bc,0x210dc,0x210c0},
+    {0x2113c,0x21110,0x21120,0x21140,0x21124}
+};
+enum { LocalFirst=8, CaptureGateCount=LocalFirst+5 };
+static bool common_gate(unsigned i) {return i<4 || i==6 || i==7;}
+static uint32_t capture_branch(unsigned index,unsigned phy,unsigned receiver)
 {
     if (index==4 || index==5) return timer_root(phy)+(index==4?0x18u:0x1cu);
-    return capture_branches[index];
+    return index>=LocalFirst ? local_gates[receiver][index-LocalFirst] : capture_branches[index];
 }
 static bool change_root(const struct NezhaCameraRegisterIo *io,
     struct NezhaCameraCaptureClocks *capture, unsigned index, uint32_t fields)
@@ -607,6 +617,8 @@ static bool change_root(const struct NezhaCameraRegisterIo *io,
     return true;
 }
 
+static enum NezhaCameraCamccStatus enable_capture_gates(
+    const struct NezhaCameraRegisterIo *io,struct NezhaCameraCaptureClocks *capture);
 enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
     const struct NezhaCameraRegisterIo *io, const struct NezhaCameraCamccLease *top,
     const struct NezhaCameraPll0Lease *pll, struct NezhaCameraCaptureClocks *capture)
@@ -614,15 +626,39 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
     if (!io_valid(io) || top == NULL || pll == NULL || capture == NULL || !top->top_ready || !pll->ready) {
         return NezhaCameraCamccInvalid;
     }
+    if (capture->primary || capture->receiver || capture->sibling[0] || capture->sibling[1])
+        return NezhaCameraCamccBusy;
     if (capture->ready || capture->gates.enabled_by_us || capture->roots ||
         capture->forced_roots || capture->tfe_owned || capture->retain_owned) {
         return NezhaCameraCamccBusy;
     }
     if (!timer_root(capture->phy_index)) return NezhaCameraCamccInvalid;
     capture->owned_phy=capture->phy_index;
+    return enable_capture_gates(io,capture);
+}
+
+enum NezhaCameraCamccStatus nz_camcc_acquire_sibling(const struct NezhaCameraRegisterIo *io,
+    struct NezhaCameraCaptureClocks *p,struct NezhaCameraCaptureClocks *s,unsigned rx,unsigned phy)
+{
+    if (!io_valid(io) || !p || !s || p==s || !rx || rx>2 || (phy!=3 && phy!=4))
+        return NezhaCameraCamccInvalid;
+    if (!p->ready || p->receiver || p->primary || p->owned_phy || p->sibling[rx-1] ||
+        s->primary || s->ready || s->receiver || s->sibling[0] || s->sibling[1] ||
+        s->gates.enabled_by_us || s->roots || s->forced_roots || s->tfe_owned || s->retain_owned)
+        return NezhaCameraCamccBusy;
+    for (unsigned i=0;i<2;i++) if (p->sibling[i] && p->sibling[i]->owned_phy==phy)
+        return NezhaCameraCamccBusy;
+    s->primary=p;s->receiver=rx;s->phy_index=s->owned_phy=phy;p->sibling[rx-1]=s;
+    return enable_capture_gates(io,s);
+}
+
+static enum NezhaCameraCamccStatus enable_capture_gates(const struct NezhaCameraRegisterIo *io,
+    struct NezhaCameraCaptureClocks *capture)
+{
+    const uint32_t gdsc=tfe_gdsc[capture->receiver];
     capture->failed_step = 1;
-    const uint32_t power = io->read(io->context, CamccTfeStatus);
-    const uint32_t control = io->read(io->context, CamccTfeGdsc);
+    const uint32_t power = io->read(io->context, gdsc+4);
+    const uint32_t control = io->read(io->context, gdsc);
     if (power == UINT32_MAX || control == UINT32_MAX) {
         return NezhaCameraCamccBusy;
     }
@@ -631,17 +667,17 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
             return NezhaCameraCamccBusy;
         }
         capture->tfe_owned = true;
-        change_bits(io, CamccTfeGdsc, CamccCollapse, 0);
-        if (!wait_bits(io, CamccTfeStatus, CamccPowerUp, CamccPowerUp)) {
+        change_bits(io, gdsc, CamccCollapse, 0);
+        if (!wait_bits(io, gdsc+4, CamccPowerUp, CamccPowerUp)) {
             return NezhaCameraCamccTimeout;
         }
         io->wait_ms(io->context, 1);
         if ((control & CamccRetain) == 0) {
             capture->retain_owned = true;
-            change_bits(io, CamccTfeGdsc, CamccRetain, CamccRetain);
+            change_bits(io, gdsc, CamccRetain, CamccRetain);
         }
     }
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < (capture->receiver?1u:3u); ++i) {
         capture->failed_step = i + 2;
         const uint32_t before = io->read(io->context, (i ? capture_roots[i].command : timer_root(capture->owned_phy)) + 4);
         if (before == UINT32_MAX) {
@@ -655,9 +691,10 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
             }
         }
     }
-    for (unsigned i = 0; i < sizeof(capture_branches) / sizeof(capture_branches[0]); ++i) {
+    for (unsigned i = 0; i < CaptureGateCount; ++i) {
+        if (capture->receiver && common_gate(i)) continue;
         capture->failed_step = i + 5;
-        if (!enable_branch(io, &capture->gates, capture_branch(i,capture->owned_phy), 1u << i, true)) {
+        if (!enable_branch(io, &capture->gates, capture_branch(i,capture->owned_phy,capture->receiver), 1u << i, true)) {
             return NezhaCameraCamccTimeout;
         }
     }
@@ -676,9 +713,14 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_release_capture(
     if (!consumers_quiescent || !timer_root(capture->owned_phy)) {
         return NezhaCameraCamccBusy;
     }
+    if (capture->receiver>2 || capture->sibling[0] || capture->sibling[1] ||
+        (capture->receiver ? (!capture->primary || capture->primary->sibling[capture->receiver-1]!=capture) :
+                              capture->primary!=NULL)) return NezhaCameraCamccBusy;
+    const uint32_t gdsc=tfe_gdsc[capture->receiver];
     capture->ready = false;
-    for (unsigned i = sizeof(capture_branches) / sizeof(capture_branches[0]); i != 0; --i) {
-        if (!disable_owned_branch(io, &capture->gates, capture_branch(i-1,capture->owned_phy), 1u << (i - 1), true)) {
+    for (unsigned i = CaptureGateCount; i != 0; --i) {
+        if (capture->receiver && common_gate(i-1)) continue;
+        if (!disable_owned_branch(io, &capture->gates, capture_branch(i-1,capture->owned_phy,capture->receiver), 1u << (i - 1), true)) {
             return NezhaCameraCamccTimeout;
         }
     }
@@ -692,18 +734,22 @@ enum NezhaCameraCamccStatus nezha_camera_camcc_release_capture(
         }
     }
     if (capture->retain_owned) {
-        change_bits(io, CamccTfeGdsc, CamccRetain, 0);
-        if (!wait_bits(io, CamccTfeGdsc, CamccRetain, 0)) {
+        change_bits(io, gdsc, CamccRetain, 0);
+        if (!wait_bits(io, gdsc, CamccRetain, 0)) {
             return NezhaCameraCamccTimeout;
         }
         capture->retain_owned = false;
     }
     if (capture->tfe_owned) {
-        change_bits(io, CamccTfeGdsc, CamccCollapse, CamccCollapse);
-        if (!wait_bits(io, CamccTfeStatus, CamccPowerDown, CamccPowerDown)) {
+        change_bits(io, gdsc, CamccCollapse, CamccCollapse);
+        if (!wait_bits(io, gdsc+4, CamccPowerDown, CamccPowerDown)) {
             return NezhaCameraCamccTimeout;
         }
         capture->tfe_owned = false;
+    }
+    if (capture->receiver) {
+        capture->primary->sibling[capture->receiver-1]=NULL;
+        capture->primary=NULL;capture->receiver=0;
     }
     return NezhaCameraCamccOk;
 }

@@ -43,7 +43,7 @@ run_case dphy-exposure Lens Rdi1080
 run_case gpio-i2c Lens LensBus Cci Rdi1080 ../audio27/upstream/GeniI2c.c
 run_case phy-votes Rpmh upstream/QcomRpmh.c
 run_case secondary-pins MainPins
-run_case camcc-lens Camcc
+run_case camcc-lens Camcc Crm
 run_case flash Flash
 run_case route
 run_case qup Qup

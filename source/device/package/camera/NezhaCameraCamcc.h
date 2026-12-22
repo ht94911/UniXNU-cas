@@ -38,6 +38,9 @@ struct NezhaCameraCaptureClocks {
     bool tfe_owned, retain_owned, ready;
     /* Zero selects the established main path. Never change while held. */
     unsigned phy_index, owned_phy;
+    /* Receiver zero keeps common clocks until its last sibling drains. */
+    unsigned receiver;
+    struct NezhaCameraCaptureClocks *primary, *sibling[2];
 };
 
 /* Board interface clocks that stock Canoe enables before touching the
@@ -68,6 +71,12 @@ enum NezhaCameraCamccStatus nezha_camera_interfaces_stop(
 enum NezhaCameraCamccStatus nezha_camera_camcc_acquire_capture(
     const struct NezhaCameraRegisterIo *io, const struct NezhaCameraCamccLease *top,
     const struct NezhaCameraPll0Lease *pll, struct NezhaCameraCaptureClocks *capture);
+/* Parent must own the common clocks and the PH0 primary receiver.
+ * Requires separately held CRM levels, PHY rails and bandwidth. Release
+ * the sibling even after a partially completed start. */
+enum NezhaCameraCamccStatus nz_camcc_acquire_sibling(const struct NezhaCameraRegisterIo *,
+    struct NezhaCameraCaptureClocks *primary,struct NezhaCameraCaptureClocks *capture,
+    unsigned receiver,unsigned phy);
 enum NezhaCameraCamccStatus nezha_camera_camcc_release_capture(
     const struct NezhaCameraRegisterIo *io, struct NezhaCameraCaptureClocks *capture,
     bool consumers_quiescent);
