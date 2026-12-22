@@ -54,7 +54,7 @@ ArmSmmu4KStatus nezha_camera_build_frame_tables(const ArmSmmu4KConfig *config,
  * MiB unmapped. Up to three independent RAW pools in one IFE domain. */
 enum { NzDmaMaxReceivers=3, NzDmaRawBytes=15u<<20, NzDmaSpacing=16u<<20 };
 struct NzRearDmaPlan {
-    struct NezhaCameraFrameMapping frames[NzDmaMaxReceivers*NezhaCameraRdi1080MaxFrames];
+    struct NezhaCameraFrameMapping frames[(unsigned)NzDmaMaxReceivers * (unsigned)NezhaCameraRdi1080MaxFrames];
     ArmSmmu4KResult tables;
     unsigned paths;
 };

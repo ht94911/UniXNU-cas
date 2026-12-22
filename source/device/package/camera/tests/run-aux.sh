@@ -25,6 +25,7 @@ run_case() {
     gcc "${common[@]}" "tests/$test.c" "${files[@]}" -o "$out/$test"
     (cd "$profiles"; "$out/$test")
 }
+bash tests/check-native-headers.sh
 run_case capture MainCapture Lens Rdi1080 Cci
 run_case cci-clock Cci
 gcc "${common[@]}" -ffunction-sections -Wl,--gc-sections tests/rear-delivery.c \
