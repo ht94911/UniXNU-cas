@@ -38896,7 +38896,6 @@ static void nm_v2_fill_base_limits(id device);
 // pick supported 8-bit BGRA/RGBA16F render targets instead of nil XR10 surfaces.
 - (BOOL)supportsExtendedXR10Formats { return NO; }
 - (BOOL)supportsExtendedYUVFormats { return NO; }
-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 // sampleTimestamps:gpuTimestamp: reports nanoseconds.
 - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
