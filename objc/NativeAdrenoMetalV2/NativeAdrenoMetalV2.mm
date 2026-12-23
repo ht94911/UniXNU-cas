@@ -10134,6 +10134,7 @@ struct NMV2FlatStitchNode {
     NSUInteger _offset;
     MTLDataType _dataType;
     NSUInteger _argumentIndex;
+    BOOL _hasExplicitArgumentIndex;
     NMV2StructType *_structType;
     NMV2ArrayType *_arrayType;
     NMV2PointerType *_pointerType;
@@ -18502,6 +18503,7 @@ struct NMV2ReflectionObjectBuilder {
                         m->_name = nm_v2_refl_cstr(sm.name, sizeof(sm.name));
                         m->_offset = sm.offset;
                         m->_dataType = (MTLDataType)sm.data_type;
+                        m->_hasExplicitArgumentIndex = (sm.argument_index != kNone);
                         m->_argumentIndex = (sm.argument_index == kNone) ? 0u : sm.argument_index;
                         id child = typeNode(sm.type_idx, depth + 1u);
                         if ([child isKindOfClass:[NMV2StructType class]]) m->_structType = child;
@@ -19351,6 +19353,321 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
 }
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
     [self setIntersectionFunctionTables:intersectionFunctionTables withRange:range];
+}
+@end
+
+static uint32_t nm_v2_build_argbuf_layout_from_struct_rec(
+    MTLStructType *structType,
+    uint64_t floorSize,
+    uint64_t floorAlign,
+    NMV2ArgBufTable &table,
+    uint32_t depth) {
+    if (!structType || depth > 16u || table.layouts.size() >= 256u) return UINT32_MAX;
+    NSArray<MTLStructMember *> *members = [structType members];
+    const uint32_t myLayoutIdx = (uint32_t)table.layouts.size();
+    table.layouts.push_back(NMV2ArgBufLayoutEntry{0u, 1u, 0u, 0u});
+
+    std::vector<NMV2ArgBufSlotEntry> localSlots;
+    std::unordered_set<uint32_t> usedArgIdx;
+    uint32_t nextAutoIdx = 0u;
+    uint64_t maxEnd = floorSize;
+    uint64_t maxAlign = (floorAlign > 0ULL && floorAlign <= 256ULL && (floorAlign & (floorAlign - 1ULL)) == 0ULL) ? floorAlign : 1ULL;
+
+    // Foreign MTLStructTypeInternal built from MTLArgumentDescriptor[] may carry offset==0 for all members;
+    // detect that case and pack sequentially with natural alignment, whereas shader-reflected NMV2StructType
+    // and pre-laid-out structs carry exact compiler byte offsets.
+    bool useSequentialOffsets = false;
+    if (![structType isKindOfClass:[NMV2StructType class]] && members.count > 1) {
+        bool allZero = true;
+        for (MTLStructMember *m in members) {
+            if (m && [m offset] != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        useSequentialOffsets = allZero;
+    }
+
+    auto allocIdx = [&](uint32_t req, bool hasExplicit) -> uint32_t {
+        if (hasExplicit && !usedArgIdx.count(req)) {
+            usedArgIdx.insert(req);
+            if (req >= nextAutoIdx && req < UINT32_MAX) nextAutoIdx = req + 1u;
+            return req;
+        }
+        while (usedArgIdx.count(nextAutoIdx)) {
+            if (nextAutoIdx == UINT32_MAX) return UINT32_MAX;
+            ++nextAutoIdx;
+        }
+        const uint32_t chosen = nextAutoIdx;
+        usedArgIdx.insert(chosen);
+        if (nextAutoIdx < UINT32_MAX) ++nextAutoIdx;
+        return chosen;
+    };
+
+    auto addLeafSlot = [&](uint32_t argIdx, uint32_t kind, uint64_t byteOff, uint64_t byteSize, uint32_t nestedLayout) {
+        if (argIdx == UINT32_MAX || byteOff > UINT32_MAX || byteSize > UINT32_MAX) return;
+        if (byteOff + byteSize > maxEnd) maxEnd = byteOff + byteSize;
+        if (localSlots.size() < 4096u) {
+            localSlots.push_back(NMV2ArgBufSlotEntry{
+                argIdx, kind, (uint32_t)byteOff, (uint32_t)byteSize, nestedLayout,
+            });
+        }
+    };
+
+    auto emitStructMembers = [&](auto &self,
+                                 MTLStructType *st,
+                                 uint64_t baseOff,
+                                 bool seqPack,
+                                 uint32_t recDepth) -> uint64_t {
+        if (!st || recDepth > 16u) return baseOff;
+        NSArray<MTLStructMember *> *mems = [st members];
+        uint64_t cursor = baseOff;
+        for (MTLStructMember *m in mems) {
+            if (!m) continue;
+            const MTLDataType dt = [m dataType];
+            const BOOL isNm = [m isKindOfClass:[NMV2StructMember class]];
+            const BOOL hasExplicit = isNm
+                ? ((NMV2StructMember *)m)->_hasExplicitArgumentIndex
+                : YES;
+            const NSUInteger rawArgIdx = [m argumentIndex];
+            const uint32_t reqIdx = (rawArgIdx <= UINT32_MAX) ? (uint32_t)rawArgIdx : 0u;
+
+            uint64_t elemSize = 0ULL, natAlign = 1ULL;
+            uint32_t kind = kNMV2ArgBufConstant;
+            if (nm_v2_argdesc_type_size_align(dt, elemSize, natAlign, kind)) {
+                if (natAlign > maxAlign) maxAlign = natAlign;
+                uint64_t off = baseOff + (uint64_t)[m offset];
+                if (seqPack) {
+                    const uint64_t mask = (natAlign > 0ULL) ? (natAlign - 1ULL) : 0ULL;
+                    off = (cursor + mask) & ~mask;
+                    cursor = off + elemSize;
+                }
+                uint32_t nestedLayout = UINT32_MAX;
+                if (dt == MTLDataTypePointer) {
+                    MTLPointerType *pt = [m pointerType];
+                    if (pt && [pt elementIsArgumentBuffer] && [pt elementStructType]) {
+                        nestedLayout = nm_v2_build_argbuf_layout_from_struct_rec(
+                            [pt elementStructType],
+                            (uint64_t)[pt dataSize],
+                            (uint64_t)[pt alignment],
+                            table,
+                            depth + 1u);
+                    }
+                }
+                const uint32_t idx = allocIdx(reqIdx, hasExplicit);
+                addLeafSlot(idx, kind, off, elemSize, nestedLayout);
+            } else if (dt == MTLDataTypeStruct) {
+                MTLStructType *sub = [m structType];
+                const uint64_t subBase = seqPack ? cursor : (baseOff + (uint64_t)[m offset]);
+                const uint64_t subEnd = self(self, sub, subBase, seqPack, recDepth + 1u);
+                if (subEnd > maxEnd) maxEnd = subEnd;
+                if (seqPack) cursor = subEnd;
+            } else if (dt == MTLDataTypeArray) {
+                MTLArrayType *at = [m arrayType];
+                if (!at) continue;
+                const uint64_t arrLen = (uint64_t)[at arrayLength];
+                const uint64_t stride = (uint64_t)[at stride];
+                const MTLDataType edt = [at elementType];
+                const uint64_t arrBase = seqPack ? cursor : (baseOff + (uint64_t)[m offset]);
+                const uint64_t idxStride = ([at argumentIndexStride] > 0) ? (uint64_t)[at argumentIndexStride] : 1ULL;
+                uint64_t eSize = 0ULL, eAlign = 1ULL;
+                uint32_t eKind = kNMV2ArgBufConstant;
+                if (nm_v2_argdesc_type_size_align(edt, eSize, eAlign, eKind)) {
+                    if (eAlign > maxAlign) maxAlign = eAlign;
+                    const uint64_t effStride = (stride > 0ULL) ? stride : eSize;
+                    if (arrLen > 0ULL && effStride > 0ULL && arrLen <= (UINT32_MAX - arrBase) / effStride) {
+                        const uint64_t arrEnd = arrBase + arrLen * effStride;
+                        if (arrEnd > maxEnd) maxEnd = arrEnd;
+                        if (seqPack) cursor = arrEnd;
+                    }
+                    const uint64_t emitCount = (arrLen < 1024ULL) ? arrLen : 1024ULL;
+                    for (uint64_t k = 0ULL; k < emitCount; ++k) {
+                        const uint64_t eOff = arrBase + k * effStride;
+                        const uint64_t kReq = (uint64_t)reqIdx + k * idxStride;
+                        const uint32_t slotIdx = allocIdx(
+                            (kReq <= UINT32_MAX) ? (uint32_t)kReq : UINT32_MAX,
+                            hasExplicit && (k == 0ULL || [at argumentIndexStride] > 0));
+                        uint32_t nestedLayout = UINT32_MAX;
+                        if (edt == MTLDataTypePointer) {
+                            MTLPointerType *ept = [at elementPointerType];
+                            if (ept && [ept elementIsArgumentBuffer] && [ept elementStructType]) {
+                                nestedLayout = nm_v2_build_argbuf_layout_from_struct_rec(
+                                    [ept elementStructType],
+                                    (uint64_t)[ept dataSize],
+                                    (uint64_t)[ept alignment],
+                                    table,
+                                    depth + 1u);
+                            }
+                        }
+                        addLeafSlot(slotIdx, eKind, eOff, eSize, nestedLayout);
+                    }
+                } else if (edt == MTLDataTypeStruct && [at elementStructType]) {
+                    const uint64_t emitCount = (arrLen < 64ULL) ? arrLen : 64ULL;
+                    if (arrLen > 0ULL && stride > 0ULL && arrLen <= (UINT32_MAX - arrBase) / stride) {
+                        const uint64_t arrEnd = arrBase + arrLen * stride;
+                        if (arrEnd > maxEnd) maxEnd = arrEnd;
+                        if (seqPack) cursor = arrEnd;
+                    }
+                    for (uint64_t k = 0ULL; k < emitCount; ++k) {
+                        const uint64_t eBase = (stride > 0ULL) ? (arrBase + k * stride) : cursor;
+                        const uint64_t eEnd = self(self, [at elementStructType], eBase, seqPack && stride == 0ULL, recDepth + 1u);
+                        if (eEnd > maxEnd) maxEnd = eEnd;
+                        if (seqPack && stride == 0ULL) cursor = eEnd;
+                    }
+                }
+            }
+        }
+        return (cursor > maxEnd) ? cursor : maxEnd;
+    };
+
+    emitStructMembers(emitStructMembers, structType, 0ULL, useSequentialOffsets, 0u);
+    if (maxEnd == 0ULL && localSlots.empty()) {
+        return UINT32_MAX;
+    }
+    if (maxAlign == 0ULL) maxAlign = 1ULL;
+    const uint64_t finMask = maxAlign - 1ULL;
+    if (maxEnd > UINT32_MAX - finMask) return UINT32_MAX;
+    const uint32_t encodedLen = (uint32_t)((maxEnd + finMask) & ~finMask);
+    const uint32_t slotStart = (uint32_t)table.slots.size();
+    table.slots.insert(table.slots.end(), localSlots.begin(), localSlots.end());
+    table.layouts[myLayoutIdx] = NMV2ArgBufLayoutEntry{
+        encodedLen,
+        (uint32_t)maxAlign,
+        slotStart,
+        (uint32_t)localSlots.size(),
+    };
+    return myLayoutIdx;
+}
+
+static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct_type(
+    MTLStructType *structType,
+    uint64_t minSize,
+    uint64_t minAlign) {
+    if (!structType) return nullptr;
+    auto table = std::make_shared<NMV2ArgBufTable>();
+    const uint32_t root = nm_v2_build_argbuf_layout_from_struct_rec(
+        structType, minSize, minAlign, *table, 0u);
+    if (root != 0u || table->layouts.empty()) return nullptr;
+    return table;
+}
+
+@interface NMV2IndirectArgumentBufferLayout : NMV2Object {
+@public
+    id<MTLDevice> _device;
+    MTLStructType *_structType;
+    std::shared_ptr<NMV2ArgBufTable> _table;
+    std::unordered_map<uint32_t, NMV2ArgBufSlotEntry> _slotMap;
+    NSUInteger _encodedLength;
+    NSUInteger _alignment;
+}
+- (void)setStructType:(MTLStructType *)structType withDevice:(id<MTLDevice>)device;
+- (MTLStructType *)structType;
+- (NSUInteger)encodedLength;
+- (NSUInteger)alignment;
+- (BOOL)bufferLayoutMatchesFrontEndLayout;
+@end
+
+@implementation NMV2IndirectArgumentBufferLayout
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLIndirectArgumentBufferLayout"; }
+
+- (void)setStructType:(MTLStructType *)structType withDevice:(id<MTLDevice>)device {
+    if (device) _device = device;
+    if (structType == _structType && _table) return;
+    _structType = structType;
+    _table = nm_v2_build_argbuf_table_from_struct_type(structType, 0ULL, 0ULL);
+    _slotMap.clear();
+    _encodedLength = 0;
+    _alignment = 1;
+    if (_table && !_table->layouts.empty()) {
+        const NMV2ArgBufLayoutEntry &lay = _table->layouts[0];
+        _encodedLength = (NSUInteger)lay.encoded_length;
+        _alignment = (NSUInteger)(lay.alignment ? lay.alignment : 1u);
+        for (uint32_t i = 0u; i < lay.slot_count; ++i) {
+            const NMV2ArgBufSlotEntry &s = _table->slots[lay.slot_start + i];
+            _slotMap[s.argument_index] = s;
+        }
+    }
+}
+
+- (MTLStructType *)structType { return _structType; }
+- (NSUInteger)encodedLength { return _encodedLength; }
+- (NSUInteger)alignment { return _alignment; }
+- (BOOL)bufferLayoutMatchesFrontEndLayout { return YES; }
+- (NSUInteger)hashValue { return 0; }
+- (NSUInteger)hashOffset { return 0; }
+- (NSUInteger)hashMask { return 0; }
+- (NSUInteger)hashSignature { return 0; }
+
+- (uint64_t)_readHandleAtIndex:(NSUInteger)index inBuffer:(id<MTLBuffer>)buffer atOffset:(NSUInteger)offset {
+    if (!buffer || index > UINT32_MAX || ![(id)buffer isKindOfClass:[NMV2Buffer class]]) return 0ULL;
+    auto it = _slotMap.find((uint32_t)index);
+    if (it == _slotMap.end()) return 0ULL;
+    const NMV2ArgBufSlotEntry &s = it->second;
+    if (s.byte_size < 8u) return 0ULL;
+    NMV2Buffer *nb = (NMV2Buffer *)buffer;
+    uint8_t *base = (uint8_t *)[nb contents];
+    if (!base || offset > nb->_length) return 0ULL;
+    const uint64_t rel = (uint64_t)offset + (uint64_t)s.byte_offset;
+    if (rel > nb->_length || 8ULL > nb->_length - rel) return 0ULL;
+    uint64_t val = 0ULL;
+    memcpy(&val, base + rel, sizeof(val));
+    return val;
+}
+
+- (uint64_t)virtualAddressForBufferAtIndex:(NSUInteger)index
+                  inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                  atOffset:(NSUInteger)offset {
+    return [self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForTextureAtIndex:(NSUInteger)index
+                       inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                       atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForSamplerAtIndex:(NSUInteger)index
+                       inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                       atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForRenderPipelineAtIndex:(NSUInteger)index
+                              inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                              atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForComputePipelineAtIndex:(NSUInteger)index
+                               inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                               atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForVisibleFunctionTableAtIndex:(NSUInteger)index
+                                    inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                                    atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForIndirectCommandBufferAtIndex:(NSUInteger)index
+                                     inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                                     atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForDepthStencilStateAtIndex:(NSUInteger)index
+                                 inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                                 atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForPrimitiveAccelerationStructureAtIndex:(NSUInteger)index
+                                              inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                                              atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForInstanceAccelerationStructureAtIndex:(NSUInteger)index
+                                             inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                                             atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
+}
+- (NSUInteger)uniqueIdentifierForIntersectionFunctionTableAtIndex:(NSUInteger)index
+                                         inIndirectArgumentBuffer:(id<MTLBuffer>)buffer
+                                                         atOffset:(NSUInteger)offset {
+    return (NSUInteger)[self _readHandleAtIndex:index inBuffer:buffer atOffset:offset];
 }
 @end
 
@@ -38935,6 +39252,38 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
 }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding {
+    if (!bufferBinding) return nil;
+    MTLStructType *st = [bufferBinding bufferStructType];
+    if (!st) return nil;
+    const uint64_t minSize = (uint64_t)[bufferBinding bufferDataSize];
+    const uint64_t minAlign = (uint64_t)[bufferBinding bufferAlignment];
+    auto table = nm_v2_build_argbuf_table_from_struct_type(st, minSize, minAlign);
+    if (!table || table->layouts.empty()) return nil;
+    return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self table:std::move(table) layoutIndex:0u];
+}
+- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout {
+    if (!layout) return nil;
+    if ([layout isKindOfClass:[NMV2IndirectArgumentBufferLayout class]]) {
+        NMV2IndirectArgumentBufferLayout *lay = (NMV2IndirectArgumentBufferLayout *)layout;
+        if (!lay->_table || lay->_table->layouts.empty()) return nil;
+        return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self table:lay->_table layoutIndex:0u];
+    }
+    SEL selSt = sel_registerName("structType");
+    if ([layout respondsToSelector:selSt]) {
+        id st = ((id (*)(id, SEL))objc_msgSend)(layout, selSt);
+        if ([st isKindOfClass:[MTLStructType class]]) {
+            auto table = nm_v2_build_argbuf_table_from_struct_type((MTLStructType *)st, 0ULL, 0ULL);
+            if (table && !table->layouts.empty()) {
+                return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self table:std::move(table) layoutIndex:0u];
+            }
+        }
+    }
+    return nil;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
+    return [self newIndirectArgumentEncoderWithLayout:layout];
+}
 // No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
@@ -38957,8 +39306,11 @@ static void nm_v2_fill_base_limits(id device);
     return nil;
 }
 - (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType {
-    (void)structType;
-    return nil;
+    if (!structType || ![structType isKindOfClass:[MTLStructType class]]) return nil;
+    NMV2IndirectArgumentBufferLayout *lay = [[NMV2IndirectArgumentBufferLayout alloc] init];
+    if (!lay) return nil;
+    [lay setStructType:(MTLStructType *)structType withDevice:(id<MTLDevice>)self];
+    return lay;
 }
 - (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
     (void)descriptor;

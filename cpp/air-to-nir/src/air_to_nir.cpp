@@ -6543,6 +6543,7 @@ private:
                         if (p.null_tex_cond) return p.null_tex_cond;
                         switch (p.kind) {
                             case PtrKind::Invalid:
+                            case PtrKind::PredicatedOff:
                                 return nir_imm_true(&b_);
                             case PtrKind::Texture:
                                 return nir_imm_bool(&b_, p.is_null_tex);
@@ -6577,11 +6578,13 @@ private:
                     if (inst.opcode == 32 || inst.opcode == 33) {
                         const bool is_ne = (inst.opcode == 33);
                         auto cmp_ptrs_eq = [&](auto &self, const PointerRef &a, const PointerRef &b) -> nir_def * {
-                            if (a.kind == PtrKind::Invalid && b.kind == PtrKind::Invalid) {
+                            const bool aNullKind = (a.kind == PtrKind::Invalid || a.kind == PtrKind::PredicatedOff);
+                            const bool bNullKind = (b.kind == PtrKind::Invalid || b.kind == PtrKind::PredicatedOff);
+                            if (aNullKind && bNullKind) {
                                 return nir_imm_true(&b_);
                             }
-                            if (a.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, b);
-                            if (b.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, a);
+                            if (aNullKind) return ptr_is_null(ptr_is_null, b);
+                            if (bNullKind) return ptr_is_null(ptr_is_null, a);
                             if (a.kind == PtrKind::Selected && a.sel_cond && a.sel_true && a.sel_false) {
                                 PointerRef at = *a.sel_true, af = *a.sel_false;
                                 if (!at.byte_offset) at.byte_offset = a.byte_offset;
