@@ -104,6 +104,7 @@ static bool g_is_icloud_daemon = false;
 static bool g_is_passd = false;
 static bool g_is_itunescloudd = false;
 static bool g_is_fp_guard_only = false;
+static bool g_is_weather_mescal = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_is_installd = false;
@@ -115,6 +116,7 @@ static volatile uint32_t g_kc_retry_cnt = 0u;
 static void rw_ensure_proc_flags(void);
 static volatile int g_itunescloudd_all_done = 0;
 static volatile int g_fp_guard_only_all_done = 0;
+static volatile int g_weather_mescal_all_done = 0;
 static volatile int g_mobilesms_all_done = 0;
 static volatile int g_incallservice_all_done = 0;
 
@@ -1918,6 +1920,39 @@ rw_proc_is_fp_guard_only(const char *proc)
 }
 
 static inline __attribute__((unused)) bool
+rw_proc_is_weather_mescal(const char *proc)
+{
+	static const char *const k_weather_procs[] = {
+		"com.apple.weatherkit.authservice",
+		"weatherd",
+		"Weather",
+		"WeatherWidget",
+	};
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	for (size_t i = 0u; i < sizeof(k_weather_procs) / sizeof(k_weather_procs[0]); i++) {
+		if (strcmp(proc, k_weather_procs[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_weather_mescal_image_wants_rehook(bool is_weather_mescal, const char *base)
+{
+	if (!is_weather_mescal || base == NULL || base[0] == '\0') {
+		return false;
+	}
+	return strcmp(base, "AppleMediaServices") == 0 ||
+	       strcmp(base, "WeatherKit") == 0 ||
+	       strcmp(base, "WeatherCore") == 0 ||
+	       strcmp(base, "WeatherFoundation") == 0 ||
+	       strcmp(base, "StoreServices") == 0;
+}
+
+static inline __attribute__((unused)) bool
 rw_store_proc_wants_fp_guard_w22(bool is_store_proc, bool is_passd, bool is_fp_guard_only)
 {
 	return rw_store_proc_wants_fp_guard(is_store_proc, is_passd, is_fp_guard_only);
@@ -2674,6 +2709,31 @@ hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
 		}
 	}
 	return orig_mescal_sigPromise != NULL ? orig_mescal_sigPromise(self, _cmd, data, type, bag) : nil;
+}
+
+static id (*orig_mescal_sigData)(id, SEL, id, NSInteger, id, NSError *__autoreleasing *);
+static id
+hook_mescal_sigData(id self, SEL _cmd, id data, NSInteger type, id bag, NSError *__autoreleasing *error)
+{
+	NSData *sig = rw_sapd_sign(data);
+	if (sig.length > 0) {
+		static uint32_t weather_sign_cnt = 0u;
+		if (g_is_weather_mescal) {
+			uint32_t n = __atomic_fetch_add(&weather_sign_cnt, 1u, __ATOMIC_RELAXED);
+			if (n < 8u) {
+				os_log(OS_LOG_DEFAULT,
+				    "nezha_store27[%{public}s]: mescal sync signatureFromData #%{public}u (%{public}lu -> %{public}lu B)",
+				    g_proc, n + 1u, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			}
+		}
+		rw_log("redwood_store[%s]: mescal signatureFromData %lu -> %lu B\n",
+		    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return sig;
+	}
+	return orig_mescal_sigData != NULL ? orig_mescal_sigData(self, _cmd, data, type, bag, error) : nil;
 }
 
 static id (*orig_fp_signData)(id, SEL, id, NSError *__autoreleasing *);
@@ -3825,6 +3885,8 @@ install_mescal_hooks(void)
 		    (IMP)hook_mescal_session_signBag, (IMP *)&orig_mescal_session_signBag) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true,
 		    (IMP)hook_mescal_sigPromise, (IMP *)&orig_mescal_sigPromise) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescal", "signatureFromData:type:bag:error:", true,
+		    (IMP)hook_mescal_sigData, (IMP *)&orig_mescal_sigData) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "signData:error:", false,
 		    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
@@ -3839,6 +3901,9 @@ install_mescal_hooks(void)
 		    (IMP)hook_fp_verifyPrime, (IMP *)&orig_fp_verifyPrime) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = 1;
+			if (g_is_weather_mescal) {
+				__atomic_store_n(&g_weather_mescal_all_done, 1, __ATOMIC_RELEASE);
+			}
 			rw_record_boot_hooks(RW_GRP_MESCAL, cnt);
 			if (g_store_verbose) {
 				rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
@@ -14602,6 +14667,11 @@ rw_install_all_objc_hooks(void)
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
+	if (g_is_weather_mescal) {
+		install_mescal_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
 	if (g_is_preferences || g_is_icloud_daemon) {
 		install_anisette_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
@@ -14723,6 +14793,9 @@ rw_store_hooks_complete_for_proc(void)
 	if (g_is_incallservice) {
 		return __atomic_load_n(&g_incallservice_all_done, __ATOMIC_ACQUIRE) != 0;
 	}
+	if (g_is_weather_mescal) {
+		return __atomic_load_n(&g_weather_mescal_all_done, __ATOMIC_ACQUIRE) != 0;
+	}
 	return !rw_store_should_register_late_hooks_w22(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
@@ -14793,6 +14866,9 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && g_is_incallservice && base != NULL && strcmp(base, "IDS") == 0) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (!complete && rw_weather_mescal_image_wants_rehook(g_is_weather_mescal, base)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && g_is_mobilesms && base != NULL &&
@@ -15167,6 +15243,7 @@ rw_ensure_proc_flags(void)
 		g_is_itunescloudd = rw_proc_is_itunescloudd_only(g_proc);
 		g_is_installd = (strcmp(g_proc, "installd") == 0);
 		g_is_fp_guard_only = rw_proc_is_fp_guard_only(g_proc) || g_is_installd;
+		g_is_weather_mescal = rw_proc_is_weather_mescal(g_proc);
 		g_is_akd = (strcmp(g_proc, "akd") == 0);
 		g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 		g_wants_vfx = false;
@@ -15186,7 +15263,7 @@ rw_ensure_proc_flags(void)
 		    strcmp(g_proc, "storekitd") == 0;
 		g_needs_fp_ipc_guard = (!g_fp_force_probe) &&
 		    (g_is_store_proc || g_is_akd || g_is_appleaccountd ||
-		     g_is_preferences || g_is_fp_guard_only);
+		     g_is_preferences || g_is_fp_guard_only || g_is_weather_mescal);
 		__atomic_store_n(&proc_flags_state, 2, __ATOMIC_RELEASE);
 	} else {
 		while (__atomic_load_n(&proc_flags_state, __ATOMIC_ACQUIRE) != 2) {
@@ -15265,6 +15342,20 @@ redwood_store26_init(void)
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[%s]: loaded (fp_guard_only=1 hooks=%s)\n", g_proc, hooks_buf);
 		}
+		if (!rw_store_hooks_complete_for_proc()) {
+			install_bundle_rehook();
+			rw_register_add_image_cb();
+		}
+		return;
+	}
+	if (g_is_weather_mescal) {
+		rw_install_all_objc_hooks();
+		install_fp_ipc_hooks();
+		rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
+		os_log(OS_LOG_DEFAULT, "nezha_store27[%{public}s]: loaded (weather_mescal=1 fp_ipc=%{public}d hooks=%{public}s)",
+		    g_proc, g_needs_fp_ipc_guard ? 1 : 0, hooks_buf);
+		rw_log("nezha_store27[%s]: loaded (weather_mescal=1 fp_ipc=%d hooks=%s)\n",
+		    g_proc, g_needs_fp_ipc_guard ? 1 : 0, hooks_buf);
 		if (!rw_store_hooks_complete_for_proc()) {
 			install_bundle_rehook();
 			rw_register_add_image_cb();

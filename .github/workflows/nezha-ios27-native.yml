@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 upd001 App Store Updates + Delta/updateProduct Mac CI
+name: nezha iPhone27 Store27 widgets27-001 WeatherKit Mescal + App Store Updates Mac CI
 on:
   push:
-    branches: [codex/ios27-store27-upd001-20261221]
+    branches: [codex/ios27-widgets27-001-store27-20261223]
   workflow_dispatch:
 permissions:
   contents: read
@@ -77,6 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 task/ci/test_app_updates.py --work "$RUNNER_TEMP/ios27/work/app-updates-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/app-updates-test.log"
+      - name: Verify WeatherKit sync Mescal hook and process isolation
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 task/ci/test_weather_mescal.py --work "$RUNNER_TEMP/ios27/work/weather-mescal-test" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/weather-mescal-test.log"
       - name: Build and verify the arm64e Store compatibility library
         if: ${{ !cancelled() }}
         run: |
