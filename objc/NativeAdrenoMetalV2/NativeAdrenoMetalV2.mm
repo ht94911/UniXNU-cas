@@ -1612,6 +1612,144 @@ static uint32_t nm_v2_ios27_patch_fb_branch(uintptr_t site) {
     return nm_v2_ios27_patch_branch_word(site, 0x37000608u, 0x6E42u, 0x6E41u);
 }
 
+// WeatherUI's embedded `MetalDeviceInfo` hardcodes `supportXR10` / `supportXR10ForDevice:` to YES
+// on iPhone arm64e without querying `[MTLDevice supportsExtendedXR10Formats]`. When Weather scrolls
+// to `NUNIAstronomyVistaView`, `WeatherUI` passes `colorSpace = 2` (`MTLPixelFormatBGR10_XR_sRGB`
+// 555) to `CLKUIMetalQuadView` -> `[CAMetalLayer setPixelFormat:555]`, and QuartzCore throws
+// `CAMetalLayerInvalid: 'unsupported extended range format'` because this Adreno 840 driver
+// intentionally withholds XR10 formats (`supportsExtendedXR10Formats == NO`).
+//
+// Redirecting `MetalDeviceInfo` to honor `[MTLDevice supportsExtendedXR10Formats]` and clamping
+// XR10 `CLKUIMetalQuadView` colorSpace values (2/3 -> 0 BGRA8Unorm_sRGB, 4 -> 1 BGRA8Unorm) routes
+// WeatherUI / ClockKitUI onto Apple's built-in sRGB BGRA8 fallback path with zero visual distortion
+// and zero impact on processes that do not load WeatherUI or ClockKitUI.
+struct NMV2Rect4d {
+    double x;
+    double y;
+    double w;
+    double h;
+};
+
+static inline NSInteger nm_v2_clamp_clkui_colorspace_for_no_xr10(NSInteger colorSpace) {
+    if (colorSpace == 2 || colorSpace == 3) return 0;
+    if (colorSpace == 4) return 1;
+    return colorSpace;
+}
+
+static BOOL nm_v2_metal_device_info_support_xr10(void *selfPtr, SEL _cmd) {
+    (void)selfPtr;
+    (void)_cmd;
+    return NO;
+}
+
+static BOOL nm_v2_metal_device_info_support_xr10_for_device(void *selfPtr,
+                                                            SEL _cmd,
+                                                            __unsafe_unretained id device) {
+    (void)selfPtr;
+    (void)_cmd;
+    SEL selSupp = sel_registerName("supportsExtendedXR10Formats");
+    if (device && [device respondsToSelector:selSupp]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(device, selSupp);
+    }
+    return NO;
+}
+
+static void *nm_v2_clkui_metal_quad_view_init_raw(void *selfPtr,
+                                                  SEL _cmd,
+                                                  NMV2Rect4d frame,
+                                                  void *identifier,
+                                                  NSUInteger options,
+                                                  NSInteger colorSpace,
+                                                  void *asyncRenderQueue) {
+    (void)_cmd;
+    const NSInteger safeCs = nm_v2_clamp_clkui_colorspace_for_no_xr10(colorSpace);
+    SEL origSel = sel_registerName(
+        "_nmv2_orig_initWithFrame:identifier:options:colorSpace:asyncRenderQueue:");
+    using OrigSendFn = void *(*)(void *, SEL, NMV2Rect4d, void *, NSUInteger, NSInteger, void *);
+    return reinterpret_cast<OrigSendFn>(objc_msgSend)(
+        selfPtr, origSel, frame, identifier, options, safeCs, asyncRenderQueue);
+}
+
+static void nm_v2_install_ios27_xr10_compat_hooks_if_needed(void) {
+    static std::atomic<uint32_t> sLastImageCount{0u};
+    const uint32_t curCount = _dyld_image_count();
+    if (curCount == sLastImageCount.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    static os_unfair_lock sHookLock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&sHookLock);
+    const uint32_t lockedCount = _dyld_image_count();
+    if (lockedCount == sLastImageCount.load(std::memory_order_relaxed)) {
+        os_unfair_lock_unlock(&sHookLock);
+        return;
+    }
+
+    bool hasTargetFramework = false;
+    for (uint32_t i = 0; i < lockedCount; ++i) {
+        const char *iname = _dyld_get_image_name(i);
+        if (!iname) continue;
+        if (strstr(iname, "/WeatherUI.framework/WeatherUI") != nullptr ||
+            strstr(iname, "/ClockKitUI.framework/ClockKitUI") != nullptr) {
+            hasTargetFramework = true;
+            break;
+        }
+    }
+
+    if (hasTargetFramework) {
+        SEL selSupportXR10 = sel_registerName("supportXR10");
+        SEL selSupportXR10Dev = sel_registerName("supportXR10ForDevice:");
+        SEL selQuadInit = sel_registerName(
+            "initWithFrame:identifier:options:colorSpace:asyncRenderQueue:");
+        SEL selQuadOrig = sel_registerName(
+            "_nmv2_orig_initWithFrame:identifier:options:colorSpace:asyncRenderQueue:");
+
+        unsigned int clsCount = 0;
+        Class *classes = objc_copyClassList(&clsCount);
+        uint32_t hookedMdi = 0;
+        uint32_t hookedQuad = 0;
+        if (classes) {
+            for (unsigned int i = 0; i < clsCount; ++i) {
+                Class c = classes[i];
+                const char *cname = class_getName(c);
+                if (!cname) continue;
+                if (strcmp(cname, "MetalDeviceInfo") == 0) {
+                    Method m1 = class_getInstanceMethod(c, selSupportXR10);
+                    if (m1 && method_getImplementation(m1) != (IMP)nm_v2_metal_device_info_support_xr10) {
+                        method_setImplementation(m1, (IMP)nm_v2_metal_device_info_support_xr10);
+                        ++hookedMdi;
+                    }
+                    Method m2 = class_getInstanceMethod(c, selSupportXR10Dev);
+                    if (m2 && method_getImplementation(m2) != (IMP)nm_v2_metal_device_info_support_xr10_for_device) {
+                        method_setImplementation(m2, (IMP)nm_v2_metal_device_info_support_xr10_for_device);
+                        ++hookedMdi;
+                    }
+                } else if (strcmp(cname, "CLKUIMetalQuadView") == 0) {
+                    Method m = class_getInstanceMethod(c, selQuadInit);
+                    if (m &&
+                        method_getImplementation(m) != (IMP)nm_v2_clkui_metal_quad_view_init_raw &&
+                        class_getInstanceMethod(c, selQuadOrig) == nullptr) {
+                        const char *types = method_getTypeEncoding(m);
+                        if (class_addMethod(c, selQuadOrig, method_getImplementation(m), types)) {
+                            method_setImplementation(m, (IMP)nm_v2_clkui_metal_quad_view_init_raw);
+                            ++hookedQuad;
+                        }
+                    }
+                }
+            }
+            free(classes);
+        }
+        if (hookedMdi > 0 || hookedQuad > 0) {
+            os_log(OS_LOG_DEFAULT,
+                   "NativeAdrenoMetalV2: installed iOS27 XR10 fallback hooks (MetalDeviceInfo=%u CLKUIMetalQuadView=%u)",
+                   hookedMdi, hookedQuad);
+        }
+    }
+
+    sLastImageCount.store(lockedCount, std::memory_order_release);
+    os_unfair_lock_unlock(&sHookLock);
+}
+
 // Configure iOS 27 (24A446) CoreAnimation / QuartzCore framebuffer format & pacing once per process.
 static void nm_v2_ios27_prepare_process(io_service_t port) {
     static dispatch_once_t once;
@@ -1620,6 +1758,7 @@ static void nm_v2_ios27_prepare_process(io_service_t port) {
                                  kCFPreferencesCurrentApplication);
         CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse,
                                  kCFPreferencesCurrentApplication);
+        nm_v2_install_ios27_xr10_compat_hooks_if_needed();
         const char *prog = getprogname();
         const bool isBackboard = (prog && strcmp(prog, "backboardd") == 0);
         if (!isBackboard) return;
@@ -34919,6 +35058,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 }
 
 - (id<MTLCommandQueue>)newCommandQueue {
+#if !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
+    nm_v2_install_ios27_xr10_compat_hooks_if_needed();
+#endif
     NMV2DeviceState *st = nm_v2_state(self);
     NMV2CommandQueue *q = [[NMV2CommandQueue alloc] init];
     if (!q) return nil;
@@ -37564,6 +37706,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
         return nil;
     }
+    if (descriptor.maxVertexAmplificationCount > 1) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"vertex amplification count > 1 is unsupported");
+        return nil;
+    }
     if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
         nm_v2_diag_logf("newRenderPipelineState -> nil (foreign vs class=%s)",
                         descriptor.vertexFunction ? class_getName(object_getClass(descriptor.vertexFunction)) : "nil");
@@ -38750,6 +38896,7 @@ static void nm_v2_fill_base_limits(id device);
 // pick supported 8-bit BGRA/RGBA16F render targets instead of nil XR10 surfaces.
 - (BOOL)supportsExtendedXR10Formats { return NO; }
 - (BOOL)supportsExtendedYUVFormats { return NO; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 // sampleTimestamps:gpuTimestamp: reports nanoseconds.
 - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }

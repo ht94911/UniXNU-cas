@@ -1727,6 +1727,14 @@ private:
             case AirArgKind::BaseInstance:
                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
                 break;
+            case AirArgKind::AmplificationId:
+                // Device enforces supportsVertexAmplificationCount(n) == (n == 1) and
+                // maxVertexAmplificationCount <= 1, so single-view amplification_id is always 0.
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
+                break;
+            case AirArgKind::AmplificationCount:
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
+                break;
             case AirArgKind::Position:
                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
                 break;

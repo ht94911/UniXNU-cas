@@ -242,6 +242,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ViewportIndex;
         } else if (key == "air.primitive_id") {
             arg.kind = AirArgKind::PrimitiveId;
+        } else if (key == "air.amplification_id") {
+            arg.kind = AirArgKind::AmplificationId;
+        } else if (key == "air.amplification_count") {
+            arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
             uint32_t gvid = UINT32_MAX;
