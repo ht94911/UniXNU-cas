@@ -175,6 +175,55 @@ static BOOL fixture_fsnode_orig_isEqual(id self, SEL selector, id other)
     return self == other;
 }
 
+
+static int fixture_union_statfs_errno = 0;
+static int fixture_union_stat_errno = 0;
+static int fixture_union_statfs_fn(const char *path, struct statfs *buf)
+{
+    if (fixture_union_statfs_errno != 0) { errno = fixture_union_statfs_errno; return -1; }
+    memset(buf, 0, sizeof(*buf));
+    if (strcmp(path, "/Applications/MobileCal.app") == 0 ||
+        strcmp(path, "/Applications/Weather.app") == 0) {
+        strlcpy(buf->f_mntonname, "/Applications", sizeof(buf->f_mntonname));
+        return 0;
+    }
+    if (strcmp(path, "/Applications/Batteries.app") == 0 ||
+        strcmp(path, "/System/Library/CoreServices/MobileCoreTypes.bundle") == 0) {
+        strlcpy(buf->f_mntonname, "/", sizeof(buf->f_mntonname));
+        return 0;
+    }
+    if (strcmp(path, "/System/Library/CoreServices/SpringBoard.app") == 0) {
+        strlcpy(buf->f_mntonname, "/System/Library/CoreServices", sizeof(buf->f_mntonname));
+        return 0;
+    }
+    if (strncmp(path, "/private/var/", 13) == 0) {
+        strlcpy(buf->f_mntonname, "/private/var", sizeof(buf->f_mntonname));
+        return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
+static int fixture_union_stat_fn(const char *path, struct stat *buf)
+{
+    if (fixture_union_stat_errno != 0) { errno = fixture_union_stat_errno; return -1; }
+    memset(buf, 0, sizeof(*buf));
+    if (strcmp(path, "/") == 0) { buf->st_dev = (dev_t)0x01000005u; return 0; }
+    if (strcmp(path, "/Applications") == 0) { buf->st_dev = (dev_t)0x2f000018u; return 0; }
+    if (strcmp(path, "/System/Library/CoreServices") == 0) { buf->st_dev = (dev_t)0x2f000016u; return 0; }
+    if (strcmp(path, "/private/var") == 0) { buf->st_dev = (dev_t)0x01000003u; return 0; }
+    errno = ENOENT;
+    return -1;
+}
+static unsigned fixture_getvolid_calls = 0;
+static BOOL fixture_orig_getVolumeIdentifier(id self, SEL selector, uint64_t *outVol, NSError *__autoreleasing *err)
+{
+    (void)self; (void)selector;
+    fixture_getvolid_calls++;
+    if (err) *err = nil;
+    if (outVol) *outVol = 0x2f000009ULL;
+    return YES;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -391,8 +440,62 @@ int main(void)
         assert(cs_sz == 1100000 && cs_reason == kNezhaCSReasonOK);
         close(open_cs_fd);
 
+        /* Verify union-mount volID normalization for __LSBundleFindWithNode (10 cases). */
+        uint64_t top_v = 0;
+        char mnt_out[64];
+        fixture_union_statfs_errno = 0;
+        fixture_union_stat_errno = 0;
+        /* U1: /Applications/MobileCal.app on lower staged_system_apps bindfs -> top /Applications bindfs */
+        assert(nezha_resolve_union_top_volid("/Applications/MobileCal.app", 0x2f000009ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x2f000018ULL && strcmp(mnt_out, "/Applications") == 0);
+        /* U2: /Applications/Weather.app on lower staged_system_apps bindfs -> top /Applications bindfs */
+        assert(nezha_resolve_union_top_volid("/Applications/Weather.app", 0x2f000009ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x2f000018ULL && strcmp(mnt_out, "/Applications") == 0);
+        /* U3: /Applications/Batteries.app on lower D16OS -> top D16SystemCryptex '/' */
+        assert(nezha_resolve_union_top_volid("/Applications/Batteries.app", 0x01000008ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x01000005ULL && strcmp(mnt_out, "/") == 0);
+        /* U4: /System/Library/CoreServices/MobileCoreTypes.bundle on lower D16OS -> top '/' */
+        assert(nezha_resolve_union_top_volid("/System/Library/CoreServices/MobileCoreTypes.bundle", 0x01000008ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x01000005ULL && strcmp(mnt_out, "/") == 0);
+        /* U5: SpringBoard.app already on top /System/Library/CoreServices bindfs -> unchanged (false) */
+        assert(!nezha_resolve_union_top_volid("/System/Library/CoreServices/SpringBoard.app", 0x2f000016ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x2f000016ULL);
+        /* U6: Third-party app on /private/var -> non-system mountpoint ignored */
+        assert(!nezha_resolve_union_top_volid("/private/var/containers/Bundle/Application/UUID/App.app", 0x01000003ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x01000003ULL);
+        /* U7: statfs failure leaves orig_vol untouched */
+        fixture_union_statfs_errno = EPERM;
+        assert(!nezha_resolve_union_top_volid("/Applications/MobileCal.app", 0x2f000009ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x2f000009ULL);
+        fixture_union_statfs_errno = 0;
+        /* U8: stat failure leaves orig_vol untouched */
+        fixture_union_stat_errno = ENOENT;
+        assert(!nezha_resolve_union_top_volid("/Applications/MobileCal.app", 0x2f000009ULL,
+            fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, mnt_out, sizeof(mnt_out)));
+        assert(top_v == 0x2f000009ULL);
+        fixture_union_stat_errno = 0;
+        /* U9: NULL / empty / relative paths rejected safely */
+        assert(!nezha_resolve_union_top_volid(NULL, 0x1234ULL, fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, NULL, 0));
+        assert(!nezha_resolve_union_top_volid("relative/path", 0x1234ULL, fixture_union_statfs_fn, fixture_union_stat_fn, &top_v, NULL, 0));
+        /* U10: Non-matching return address in nezha_fsnode_getVolumeIdentifier transparently forwards unchanged */
+        original_fsnode_getVolumeIdentifier = (IMP)fixture_orig_getVolumeIdentifier;
+        fixture_getvolid_calls = 0;
+        ls_present = true;
+        ls_slide = 0;
+        uint64_t fwd_vol = 0;
+        assert(nezha_fsnode_getVolumeIdentifier([NSObject new], @selector(getVolumeIdentifier:error:), &fwd_vol, NULL) == YES);
+        assert(fixture_getvolid_calls == 1 && fwd_vol == 0x2f000009ULL);
+        ls_present = false;
+
         assert([files removeItemAtURL:ct_root error:NULL]);
-        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 15 coretypes guard cases passed");
+        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 15 coretypes guard cases + 10 union volid cases passed");
     }
     return 0;
 }

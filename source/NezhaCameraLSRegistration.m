@@ -55,10 +55,10 @@
 
 static IMP original_seed,original_completion,original_listener_init,original_listener_accept,original_listener_resume;
 static IMP original_read_queries,original_read_store,original_rebuilt,original_fsnode_isEqual;
-static IMP original_fsnode_initWithPath,original_fsnode_initWithFSR;
+static IMP original_fsnode_initWithPath,original_fsnode_initWithFSR,original_fsnode_getVolumeIdentifier;
 static intptr_t ls_slide;
 static bool ls_present, installed,listener_observer_installed,listener_accept_installed,listener_resume_installed;
-static bool read_observers_installed,fsnode_guard_installed,fsnode_coretypes_guard_installed;
+static bool read_observers_installed,fsnode_guard_installed,fsnode_coretypes_guard_installed,fsnode_union_volid_guard_installed;
 static unsigned registration_attempted,completion_registration_attempted;
 static id (*original_defaults)(void);
 static bool (*original_register_url)(void *,NSURL *,uint32_t,id,NSError *__autoreleasing *);
@@ -740,6 +740,142 @@ static void install_fsnode_coretypes_guard(void)
     fputs("nezha-camera-ls: FSNode CoreTypes persisted-DB guard installed\n", stderr);
 }
 
+/* 24A446 CoreServices.framework (UUID 51e9d14e-5db6-374f-9908-c95386d54c0d):
+ * Inside __LSBundleFindWithNode (0x186dea878), LaunchServices fetches the
+ * lookup node's volume identifier via -[FSNode getVolumeIdentifier:error:] at
+ * 0x186dea93c (return address 0x186dea940) and compares it in
+ * _LSAliasAndInodeOnContainerMatchesNode (0x186deaf30, `cmp x21, x8` at
+ * 0x186deafb8) against the container's volume identifier cached by
+ * _LSContainerCheckState.
+ *
+ * On UniXNU iOS 27, `/` (D16SystemCryptex union-mounted over D16OS) and
+ * `/Applications` (addon bindfs overlays union-mounted over staged_system_apps
+ * bindfs) are stacked MNT_UNION mounts. A container created for `/` or
+ * `/Applications` caches the TOP union layer's st_dev, whereas bundles living
+ * on lower union layers report their own layer's st_dev. That single mismatch
+ * causes __LSBundleFindWithNode to fail for every built-in system .app/ during
+ * __LSServerItemInfoRegistration (0x186f3f4fc), leaving all 301 built-in
+ * system plugins (including CalendarWidgetExtension and WeatherWidget) with
+ * containingBundle == 0 so chronod and SpringBoard drop every system widget.
+ *
+ * Scope strictly to the exact __LSBundleFindWithNode call site (0x186dea940 +
+ * ls_slide), where the returned volID is used ONLY for container volID
+ * equality (never passed to fsgetpath), and only normalize lower-layer paths
+ * whose statfs mountpoint is a system union mountpoint (`/`, `/Applications`,
+ * or `/System/Library/CoreServices`). */
+static const uintptr_t kLSBundleFindGetVolIDReturnOffset = 0x186dea940ULL;
+
+typedef BOOL (*NezhaGetVolIDIMP)(id, SEL, uint64_t *, NSError *__autoreleasing *);
+
+static bool nezha_is_system_union_mountpoint(const char *mnt)
+{
+    if (!mnt || mnt[0] != '/') return false;
+    return strcmp(mnt, "/") == 0 ||
+           strcmp(mnt, "/Applications") == 0 ||
+           strcmp(mnt, "/System/Library/CoreServices") == 0;
+}
+
+static bool nezha_resolve_union_top_volid(const char *path,
+                                          uint64_t orig_vol,
+                                          int (*statfs_fn)(const char *, struct statfs *),
+                                          int (*stat_fn)(const char *, struct stat *),
+                                          uint64_t *out_top_vol,
+                                          char *out_mnt,
+                                          size_t out_mnt_size)
+{
+    if (out_top_vol) *out_top_vol = orig_vol;
+    if (out_mnt && out_mnt_size) out_mnt[0] = '\0';
+    if (!path || path[0] != '/' || !statfs_fn || !stat_fn) return false;
+    struct statfs sfs;
+    memset(&sfs, 0, sizeof(sfs));
+    if (statfs_fn(path, &sfs) != 0) return false;
+    if (!nezha_is_system_union_mountpoint(sfs.f_mntonname)) return false;
+    if (out_mnt && out_mnt_size) strlcpy(out_mnt, sfs.f_mntonname, out_mnt_size);
+    struct stat mnt_st;
+    memset(&mnt_st, 0, sizeof(mnt_st));
+    if (stat_fn(sfs.f_mntonname, &mnt_st) != 0) return false;
+    const uint64_t top_vol = (uint64_t)(uint32_t)mnt_st.st_dev;
+    if (top_vol == 0 || top_vol == orig_vol) return false;
+    if (out_top_vol) *out_top_vol = top_vol;
+    return true;
+}
+
+static BOOL nezha_fsnode_getVolumeIdentifier(id self, SEL selector,
+                                             uint64_t *outVolumeIdentifier,
+                                             NSError *__autoreleasing *error)
+{
+    const BOOL ok = ((NezhaGetVolIDIMP)original_fsnode_getVolumeIdentifier)(
+        self, selector, outVolumeIdentifier, error);
+    if (!ok || !outVolumeIdentifier || !ls_present) return ok;
+    const uintptr_t lr = (uintptr_t)ptrauth_strip(
+        __builtin_return_address(0), ptrauth_key_return_address);
+    const uintptr_t expected = (uintptr_t)(kLSBundleFindGetVolIDReturnOffset + (uintptr_t)ls_slide);
+    if (lr != expected) return ok;
+
+    char pathbuf[PATH_MAX];
+    memset(pathbuf, 0, sizeof(pathbuf));
+    bool got_path = false;
+    if ([self respondsToSelector:@selector(getFileSystemRepresentation:error:)] &&
+        [self getFileSystemRepresentation:pathbuf error:nil] && pathbuf[0] == '/') {
+        got_path = true;
+    } else if ([self respondsToSelector:@selector(URL)]) {
+        NSURL *url = [self URL];
+        const char *fsr = url ? url.fileSystemRepresentation : NULL;
+        if (fsr && fsr[0] == '/') {
+            strlcpy(pathbuf, fsr, sizeof(pathbuf));
+            got_path = true;
+        }
+    }
+    if (!got_path) return ok;
+
+    const uint64_t orig_vol = *outVolumeIdentifier;
+    uint64_t top_vol = orig_vol;
+    char mntbuf[PATH_MAX];
+    if (nezha_resolve_union_top_volid(pathbuf, orig_vol, statfs, stat,
+                                      &top_vol, mntbuf, sizeof(mntbuf))) {
+        *outVolumeIdentifier = top_vol;
+        static unsigned reported;
+        const unsigned n = __atomic_fetch_add(&reported, 1u, __ATOMIC_RELAXED);
+        if (n < 16u) {
+            os_log(OS_LOG_DEFAULT,
+                   "nezha-camera-ls: union-volid-norm #%u path=%{public}s mnt=%{public}s orig=0x%llx top=0x%llx",
+                   n + 1u, pathbuf, mntbuf,
+                   (unsigned long long)orig_vol, (unsigned long long)top_vol);
+            fprintf(stderr,
+                    "nezha-camera-ls: union-volid-norm #%u path=%s mnt=%s orig=0x%llx top=0x%llx\n",
+                    n + 1u, pathbuf, mntbuf,
+                    (unsigned long long)orig_vol, (unsigned long long)top_vol);
+        }
+    }
+    return ok;
+}
+
+static void install_fsnode_union_volid_guard(void)
+{
+    if (!ls_present || fsnode_union_volid_guard_installed) return;
+    Class fsnode = objc_getClass("FSNode");
+    if (!fsnode) return;
+    Method method = class_getInstanceMethod(fsnode, @selector(getVolumeIdentifier:error:));
+    if (!method) return;
+    IMP current = method_getImplementation(method);
+    const char *encoding = method_getTypeEncoding(method);
+    if (!current || !encoding || (encoding[0] != 'B' && encoding[0] != 'c')) return;
+    unsigned int mcount = 0;
+    Method *mlist = class_copyMethodList(fsnode, &mcount);
+    bool owned = false;
+    for (unsigned int i = 0; i < mcount; ++i) {
+        if (mlist[i] == method) { owned = true; break; }
+    }
+    free(mlist);
+    if (!owned) return;
+    original_fsnode_getVolumeIdentifier = current;
+    method_setImplementation(method, (IMP)nezha_fsnode_getVolumeIdentifier);
+    fsnode_union_volid_guard_installed = true;
+    os_log(OS_LOG_DEFAULT, "nezha-camera-ls: FSNode union volID guard installed (slide=%p)",
+           (void *)(uintptr_t)ls_slide);
+    fputs("nezha-camera-ls: FSNode union volID guard installed\n", stderr);
+}
+
 
 static bool ls_service_name(NSString *name)
 {
@@ -867,12 +1003,13 @@ static bool image_matches(const struct mach_header_64 *header)
 
 static void image_arrived(const struct mach_header *header,intptr_t slide)
 {
-    if (installed && listener_observer_installed && listener_accept_installed && listener_resume_installed && read_observers_installed && fsnode_guard_installed && fsnode_coretypes_guard_installed) return;
+    if (installed && listener_observer_installed && listener_accept_installed && listener_resume_installed && read_observers_installed && fsnode_guard_installed && fsnode_coretypes_guard_installed && fsnode_union_volid_guard_installed) return;
     if (image_matches((const struct mach_header_64 *)header)) { ls_present=true;ls_slide=slide; }
     if (!ls_present) return;
     install_read_observers();
     install_fsnode_bindfs_guard();
     install_fsnode_coretypes_guard();
+    install_fsnode_union_volid_guard();
     /* Foundation's native listener has a serviceName and resumes its real
      * libxpc connection. Observe that boundary only inside original lsd.
      * No new listener, endpoint, privilege option or bootstrap domain. */
