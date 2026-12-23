@@ -700,4 +700,233 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
     return NM_EMIT_OK;
 }
 
+static NmEmitStatus compute_tiled63_mip_single_plane(uint32_t width,
+                                                     uint32_t height,
+                                                     uint16_t pixel_format,
+                                                     uint32_t samples,
+                                                     uint32_t mips,
+                                                     uint32_t explicit_pitch0,
+                                                     NmA740Tiled63MipLayout *out_layout) {
+    const uint32_t base_cpp = base_cpp_tiled63(pixel_format);
+    if (base_cpp == 0u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    uint32_t bw = 1u, bh = 1u;
+    compressed_block_dims_tiled63(pixel_format, bw, bh);
+    const bool is_bc = (bw > 1u || bh > 1u);
+    if (is_bc && samples > 1u) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    const uint32_t cpp = base_cpp * samples;
+    const uint32_t cpp_shift = ctz_u32(cpp);
+
+    // Exact match to Mesa 85fda3b36405 fd6_layout.c:78-92 (fdl6_tile_alignment)
+    // and freedreno_layout.h:190-193 (fdl_pitch) with tile_all = true.
+    uint32_t pitchalign_rel = cpp_shift;
+    uint32_t height_align = 16u;
+    if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
+        pitchalign_rel = 1u;
+        height_align = 32u;
+    } else if (cpp == 2u) {
+        pitchalign_rel = 2u;
+    }
+    const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
+    const uint32_t nblocksx0 = is_bc ? ceil_div_u32(width, bw) : width;
+    const uint64_t raw_row0 = static_cast<uint64_t>(nblocksx0) * static_cast<uint64_t>(cpp);
+    const uint64_t min_pitch0_64 = align_up_u64(raw_row0, pitch_align_bytes);
+    if (min_pitch0_64 > 0x3FFFC0ULL) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    const uint32_t min_pitch0 = static_cast<uint32_t>(min_pitch0_64);
+    uint32_t pitch0 = min_pitch0;
+    if (explicit_pitch0 != 0u) {
+        if (explicit_pitch0 < min_pitch0 || (explicit_pitch0 % pitch_align_bytes) != 0u ||
+            explicit_pitch0 > 0x3FFFC0u) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        pitch0 = explicit_pitch0;
+    }
+
+    out_layout->cpp = cpp;
+    out_layout->pitchalign_rel = pitchalign_rel;
+    out_layout->pitch_align_bytes = pitch_align_bytes;
+    out_layout->height_align = height_align;
+    out_layout->mip_levels = mips;
+
+    uint64_t running = 0ULL;
+    for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+        const uint32_t lw = std::max(1u, width >> lvl);
+        const uint32_t lh = std::max(1u, height >> lvl);
+        const uint32_t min_p = std::max(1u, pitch0 >> lvl);
+        const uint64_t lp64 = align_up_u64(min_p, pitch_align_bytes);
+        if (lp64 > 0x3FFFC0ULL) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        const uint32_t lp = static_cast<uint32_t>(lp64);
+        const uint32_t nblocksy = is_bc ? ceil_div_u32(lh, bh) : lh;
+        const uint32_t lh_aligned = align_up_u32(align_up_u32(nblocksy, height_align), 4u);
+        const uint64_t lsize = static_cast<uint64_t>(lh_aligned) * static_cast<uint64_t>(lp);
+        if (running > UINT32_MAX || lsize > UINT32_MAX || running + lsize > UINT32_MAX) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_layout->level_width[lvl] = lw;
+        out_layout->level_height[lvl] = lh;
+        out_layout->level_pitch[lvl] = lp;
+        out_layout->level_height_aligned[lvl] = lh_aligned;
+        out_layout->level_offset[lvl] = static_cast<uint32_t>(running);
+        out_layout->level_size[lvl] = static_cast<uint32_t>(lsize);
+        running += lsize;
+    }
+    const uint64_t plane_size = align_up_u64(running, NM_A740_UBWC_BASE_ALIGN);
+    if (plane_size > UINT32_MAX) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    out_layout->depth_plane_size = static_cast<uint32_t>(plane_size);
+    out_layout->layer_size = static_cast<uint32_t>(plane_size);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_tiled63_mip_layout(uint32_t width,
+                                                uint32_t height,
+                                                uint16_t pixel_format,
+                                                uint32_t sample_count,
+                                                uint32_t mip_levels,
+                                                uint32_t layers,
+                                                NmA740Tiled63MipLayout *out_layout) {
+    if (!out_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_layout, 0, sizeof(*out_layout));
+    if (width == 0 || height == 0 || width > 16384u || height > 16384u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t samples = sample_count ? sample_count : 1u;
+    if (samples != 1u && samples != 2u && samples != 4u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const uint32_t mips = mip_levels ? mip_levels : 1u;
+    if (mips > NM_A740_TILED63_MAX_MIP_LEVELS) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (mips > 1u && samples > 1u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const uint32_t nlayers = layers ? layers : 1u;
+    if (nlayers > 2048u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t max_dim = std::max(width, height);
+    uint32_t max_mips = 1u;
+    while (max_dim > 1u) {
+        max_dim >>= 1u;
+        ++max_mips;
+    }
+    if (mips > max_mips) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    const uint16_t primary_fmt = (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)
+        ? static_cast<uint16_t>(NM_FMT_DEPTH32_FLOAT)
+        : pixel_format;
+    NmEmitStatus st = compute_tiled63_mip_single_plane(
+        width, height, primary_fmt, samples, mips, 0u, out_layout);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    uint64_t layer_size = out_layout->depth_plane_size;
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        NmA740Tiled63MipLayout s8{};
+        NmEmitStatus sst = compute_tiled63_mip_single_plane(
+            width, height, NM_FMT_STENCIL8, samples, mips, 0u, &s8);
+        if (sst != NM_EMIT_OK) {
+            return sst;
+        }
+        const uint64_t st_off = layer_size;
+        layer_size += static_cast<uint64_t>(s8.depth_plane_size);
+        if (layer_size > UINT32_MAX) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_layout->stencil_plane_offset = static_cast<uint32_t>(st_off);
+        out_layout->stencil_plane_size = s8.depth_plane_size;
+        out_layout->stencil_pitchalign_rel = s8.pitchalign_rel;
+        out_layout->stencil_pitch_align_bytes = s8.pitch_align_bytes;
+        for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+            out_layout->stencil_level_pitch[lvl] = s8.level_pitch[lvl];
+            out_layout->stencil_level_offset[lvl] = static_cast<uint32_t>(st_off + s8.level_offset[lvl]);
+            out_layout->stencil_level_size[lvl] = s8.level_size[lvl];
+        }
+    }
+    out_layout->layers = nlayers;
+    out_layout->layer_size = static_cast<uint32_t>(layer_size);
+    out_layout->total_bo_bytes = layer_size * static_cast<uint64_t>(nlayers);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_validate_tiled63_mip_surface(uint64_t bo_va,
+                                                  uint64_t size_bytes,
+                                                  uint32_t check_size,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  uint32_t stride_bytes,
+                                                  uint16_t pixel_format,
+                                                  uint32_t sample_count,
+                                                  uint32_t mip_levels,
+                                                  uint32_t layers,
+                                                  NmA740Tiled63MipLayout *out_layout) {
+    if (bo_va == 0 || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    NmA740Tiled63MipLayout tmp{};
+    NmA740Tiled63MipLayout *dst = out_layout ? out_layout : &tmp;
+    NmEmitStatus st = nm_a740_compute_tiled63_mip_layout(
+        width, height, pixel_format, sample_count, mip_levels, layers, dst);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    if (stride_bytes < dst->level_pitch[0] || (stride_bytes % dst->pitch_align_bytes) != 0u ||
+        stride_bytes > 0x3FFFC0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (stride_bytes != dst->level_pitch[0]) {
+        const uint32_t samples = sample_count ? sample_count : 1u;
+        const uint32_t mips = mip_levels ? mip_levels : 1u;
+        const uint32_t nlayers = layers ? layers : 1u;
+        const uint16_t primary_fmt = (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)
+            ? static_cast<uint16_t>(NM_FMT_DEPTH32_FLOAT)
+            : pixel_format;
+        NmA740Tiled63MipLayout rebuilt{};
+        st = compute_tiled63_mip_single_plane(
+            width, height, primary_fmt, samples, mips, stride_bytes, &rebuilt);
+        if (st != NM_EMIT_OK) {
+            return st;
+        }
+        uint64_t eff_layer = rebuilt.depth_plane_size;
+        if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            const uint64_t st_off = eff_layer;
+            eff_layer += static_cast<uint64_t>(dst->stencil_plane_size);
+            if (eff_layer > UINT32_MAX) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            rebuilt.stencil_plane_offset = static_cast<uint32_t>(st_off);
+            rebuilt.stencil_plane_size = dst->stencil_plane_size;
+            rebuilt.stencil_pitchalign_rel = dst->stencil_pitchalign_rel;
+            rebuilt.stencil_pitch_align_bytes = dst->stencil_pitch_align_bytes;
+            for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+                rebuilt.stencil_level_pitch[lvl] = dst->stencil_level_pitch[lvl];
+                rebuilt.stencil_level_offset[lvl] =
+                    static_cast<uint32_t>(st_off + (dst->stencil_level_offset[lvl] - dst->stencil_plane_offset));
+                rebuilt.stencil_level_size[lvl] = dst->stencil_level_size[lvl];
+            }
+        }
+        rebuilt.layers = nlayers;
+        rebuilt.layer_size = static_cast<uint32_t>(eff_layer);
+        rebuilt.total_bo_bytes = eff_layer * static_cast<uint64_t>(nlayers);
+        *dst = rebuilt;
+    }
+    if (check_size && size_bytes < dst->total_bo_bytes) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    return NM_EMIT_OK;
+}
+
 } // extern "C"

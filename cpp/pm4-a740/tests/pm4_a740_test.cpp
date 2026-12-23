@@ -14311,6 +14311,114 @@ int main(int argc, char **argv) {
             assert(found_fb_desc);
         }
 
+        // Weather/VFX TILE6_3 depth/stencil mipmap pyramid tests (16x16 Depth32Float_Stencil8 mips=4,
+        // 512x512 Depth32Float mips=10, 300x200 Depth16Unorm mips=5, 64x64 Stencil8 mips=4 layers=3,
+        // A8XX + A6XX TEX_MEMOBJ packing with TILE_ALL=1 & MIPLVLS, and MSAA+mips rejection).
+        {
+            NmA740Tiled63MipLayout ml{};
+            // Exact Weather/VFX descriptor: 16x16 Depth32Float_Stencil8 mips=4 layers=1
+            assert(nm_a740_compute_tiled63_mip_layout(
+                       16u, 16u, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 4u, 1u, &ml) == NM_EMIT_OK);
+            assert(ml.cpp == 4u && ml.pitchalign_rel == 2u && ml.pitch_align_bytes == 256u && ml.height_align == 16u);
+            assert(ml.mip_levels == 4u && ml.layers == 1u);
+            assert(ml.depth_plane_size == 16384u);
+            assert(ml.stencil_plane_offset == 16384u && ml.stencil_plane_size == 16384u);
+            assert(ml.stencil_pitchalign_rel == 1u && ml.stencil_pitch_align_bytes == 128u);
+            assert(ml.layer_size == 32768u && ml.total_bo_bytes == 32768ULL);
+            for (uint32_t l = 0u; l < 4u; ++l) {
+                assert(ml.level_width[l] == (16u >> l) && ml.level_height[l] == (16u >> l));
+                assert(ml.level_pitch[l] == 256u && ml.level_size[l] == 4096u);
+                assert(ml.level_offset[l] == l * 4096u);
+                assert((ml.level_offset[l] & 4095u) == 0u);
+                assert(ml.stencil_level_pitch[l] == 128u && ml.stencil_level_size[l] == 4096u);
+                assert(ml.stencil_level_offset[l] == 16384u + l * 4096u);
+                assert((ml.stencil_level_offset[l] & 4095u) == 0u);
+            }
+
+            // Parity with single-mip nm_a740_compute_tiled63_layout for all 4 depth/stencil formats
+            const uint16_t ds_fmts[] = {
+                NM_FMT_DEPTH16_UNORM, NM_FMT_DEPTH32_FLOAT, NM_FMT_STENCIL8, NM_FMT_DEPTH32_FLOAT_STENCIL8
+            };
+            for (uint16_t df : ds_fmts) {
+                NmA740Tiled63Layout s1{};
+                NmA740Tiled63MipLayout m1{};
+                assert(nm_a740_compute_tiled63_layout(128u, 96u, df, 1u, 3u, &s1) == NM_EMIT_OK);
+                assert(nm_a740_compute_tiled63_mip_layout(128u, 96u, df, 1u, 1u, 3u, &m1) == NM_EMIT_OK);
+                assert(m1.level_pitch[0] == s1.pixel_pitch);
+                assert(m1.level_height_aligned[0] == s1.pixel_height_aligned);
+                assert(m1.layer_size == s1.layer_size);
+                assert(m1.total_bo_bytes == s1.total_bo_bytes);
+            }
+
+            // NPOT 300x200 Depth16Unorm mips=5 layers=2: verify fdl_pitch(layout, level)
+            NmA740Tiled63MipLayout d16m{};
+            assert(nm_a740_compute_tiled63_mip_layout(300u, 200u, NM_FMT_DEPTH16_UNORM, 1u, 5u, 2u, &d16m) == NM_EMIT_OK);
+            assert(d16m.pitchalign_rel == 2u && d16m.pitch_align_bytes == 256u && d16m.height_align == 16u);
+            assert(d16m.level_pitch[0] == 768u && d16m.level_pitch[1] == 512u &&
+                   d16m.level_pitch[2] == 256u && d16m.level_pitch[3] == 256u && d16m.level_pitch[4] == 256u);
+            for (uint32_t l = 0u; l < 5u; ++l) {
+                assert((d16m.level_offset[l] & 4095u) == 0u);
+                assert((d16m.level_size[l] & 4095u) == 0u);
+            }
+            assert(d16m.total_bo_bytes == static_cast<uint64_t>(d16m.layer_size) * 2ULL);
+
+            // Reject MSAA + mipmaps and excessive mip count
+            assert(nm_a740_compute_tiled63_mip_layout(64u, 64u, NM_FMT_DEPTH32_FLOAT, 4u, 2u, 1u, &ml)
+                   == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            assert(nm_a740_compute_tiled63_mip_layout(16u, 16u, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 6u, 1u, &ml)
+                   == NM_EMIT_ERR_INVALID_ARGUMENT);
+
+            // A8XX descriptor packing for 16x16 Depth32Float_Stencil8 mips=4 (TILE_ALL=1, MIPLVLS=3, pitch=256*8)
+            NmA740TextureDescParams tp{};
+            tp.gpu_va = 0x100000ULL;
+            tp.width = 16u;
+            tp.height = 16u;
+            tp.depth_or_layers = 1u;
+            tp.stride_bytes = 256u;
+            tp.mip_levels = 4u;
+            tp.sample_count = 1u;
+            tp.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+            tp.layout = NM_LAYOUT_TILED_6_3;
+            tp.tex_type = NM_A740_TEX_2D;
+            tp.array_pitch_bytes = 32768u;
+            uint32_t desc_a8[16]{};
+            nm_a740_set_descriptor_chip_id(NM_ADRENO840_CHIP_ID);
+            assert(nm_a740_pack_texture_descriptor(&tp, desc_a8) == NM_EMIT_OK);
+            assert((desc_a8[4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK) == A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_3));
+            assert((desc_a8[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) != 0u);
+            assert((desc_a8[6] & A8XX_TEX_MEMOBJ_6_MIPLVLS__MASK) == A8XX_TEX_MEMOBJ_6_MIPLVLS(3u));
+            assert((desc_a8[6] & A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET__MASK) == A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(2u));
+            assert((desc_a8[6] & A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET__MASK) == A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(256u * 8u));
+            assert((desc_a8[7] & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK) == A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET(32768u));
+
+            // S8 plane view descriptor of mip levels 1..3 (8x8 mips=3, stride=128)
+            NmA740TextureDescParams sp = tp;
+            sp.gpu_va = 0x100000ULL + 16384ULL + 4096ULL;
+            sp.width = 8u;
+            sp.height = 8u;
+            sp.stride_bytes = 128u;
+            sp.mip_levels = 3u;
+            sp.pixel_format = NM_FMT_STENCIL8;
+            uint32_t sdesc_a8[16]{};
+            assert(nm_a740_pack_texture_descriptor(&sp, sdesc_a8) == NM_EMIT_OK);
+            assert((sdesc_a8[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) != 0u);
+            assert((sdesc_a8[6] & A8XX_TEX_MEMOBJ_6_MIPLVLS__MASK) == A8XX_TEX_MEMOBJ_6_MIPLVLS(2u));
+            assert((sdesc_a8[6] & A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET__MASK) == A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(1u));
+
+            // A6XX/A7XX descriptor packing parity
+            nm_a740_set_descriptor_chip_id(NM_ADRENO740_CHIP_ID);
+            uint32_t desc_a6[16]{};
+            assert(nm_a740_pack_texture_descriptor(&tp, desc_a6) == NM_EMIT_OK);
+            assert((desc_a6[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(3u));
+            assert((desc_a6[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+            nm_a740_set_descriptor_chip_id(NM_ADRENO840_CHIP_ID);
+
+            // Non-depth TILE6_3 color mipmaps remain rejected honestly
+            NmA740TextureDescParams cp = tp;
+            cp.pixel_format = NM_FMT_RGBA8_UNORM;
+            assert(nm_a740_pack_texture_descriptor(&cp, desc_a8) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+
         // Restore default descriptor chip_id
         nm_a740_set_descriptor_chip_id(NM_ADRENO740_CHIP_ID);
         std::printf("PASS: Adreno 840 (0x44050a31 a8xx_gen2) Gen8 PM4, Descriptors, GMEM 16MiB, FB-Fetch, & SDS\n");

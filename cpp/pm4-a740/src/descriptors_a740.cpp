@@ -1112,19 +1112,38 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         pitchalign_rel = ubwc.pitchalign_rel;
         pixel_va = params->gpu_va + ubwc.pixel_offset;
     } else if (is_tiled63) {
+        const bool is_ds_tiled =
+            (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+             params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+             params->pixel_format == NM_FMT_STENCIL8 ||
+             params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
         if (params->tex_type == NM_A740_TEX_1D ||
             params->tex_type == NM_A740_TEX_3D ||
-            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
+            params->tex_type == NM_A740_TEX_BUFFER ||
+            (mips > 1u && (!is_ds_tiled || samples > 1u))) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
-        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
-            params->gpu_va, 0u, 0u /* check_size=0 */,
-            params->width, params->height, params->stride_bytes,
-            params->pixel_format, samples, total_layers, &tiled);
-        if (tst != NM_EMIT_OK) {
-            return tst;
+        if (mips > 1u) {
+            NmA740Tiled63MipLayout tiled_mip{};
+            NmEmitStatus tst = nm_a740_validate_tiled63_mip_surface(
+                params->gpu_va, 0u, 0u /* check_size=0 */,
+                params->width, params->height, params->stride_bytes,
+                params->pixel_format, samples, mips, total_layers, &tiled_mip);
+            if (tst != NM_EMIT_OK) {
+                return tst;
+            }
+            pitchalign_rel = tiled_mip.pitchalign_rel;
+            tiled.layer_size = tiled_mip.layer_size;
+        } else {
+            NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+                params->gpu_va, 0u, 0u /* check_size=0 */,
+                params->width, params->height, params->stride_bytes,
+                params->pixel_format, samples, total_layers, &tiled);
+            if (tst != NM_EMIT_OK) {
+                return tst;
+            }
+            pitchalign_rel = tiled.pitchalign_rel;
         }
-        pitchalign_rel = tiled.pitchalign_rel;
     }
 
     const enum a6xx_tile_mode tile =

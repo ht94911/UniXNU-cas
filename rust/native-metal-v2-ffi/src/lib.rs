@@ -1954,8 +1954,60 @@ fn resource_create_view_impl(
                 1,
             )
             .is_some_and(|p| p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size));
+        let is_ds_parent = matches!(
+            parent_desc.pixel_format,
+            x if x == PixelFormat::Depth16Unorm as u16
+                || x == PixelFormat::Depth32Float as u16
+                || x == PixelFormat::Stencil8 as u16
+                || x == PixelFormat::Depth32FloatStencil8 as u16
+        );
+        let tiled63_ds_mip_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
+            && view_layout == ImageLayout::Tiled6_3 as u16
+            && is_ds_parent
+            && parent_samples == 1
+            && (byte_offset & 4095) == 0
+            && view_size_bytes > 0
+            && {
+                let is_plane_view = parent_desc.pixel_format
+                    == PixelFormat::Depth32FloatStencil8 as u16
+                    && (pixel_format == PixelFormat::Depth32Float as u16
+                        || pixel_format == PixelFormat::Stencil8 as u16);
+                let fmt_compat = is_plane_view || (parent_blk.2 != 0 && view_blk == parent_blk);
+                if !fmt_compat {
+                    false
+                } else {
+                    let mut max_dim = parent_desc.width.max(parent_desc.height);
+                    let mut max_mips = 1u32;
+                    while max_dim > 1 {
+                        max_dim >>= 1;
+                        max_mips += 1;
+                    }
+                    let eff_fmt = if is_plane_view {
+                        pixel_format
+                    } else {
+                        parent_desc.pixel_format
+                    };
+                    metal_plan::layout::compute_tiled63_mip_layout(
+                        parent_desc.width,
+                        parent_desc.height,
+                        eff_fmt,
+                        1,
+                        max_mips,
+                        1,
+                    )
+                    .is_some_and(|ml| {
+                        (0..(max_mips as usize)).any(|lvl| {
+                            ml.level_width[lvl] == width
+                                && ml.level_height[lvl] == height
+                                && ml.level_pitch[lvl] == stride_bytes
+                                && view_size_bytes >= u64::from(ml.level_size[lvl])
+                        })
+                    })
+                }
+            };
         if view_layout != parent_desc.layout
             || (!d32fs8_plane_ok
+                && !tiled63_ds_mip_ok
                 && ((!full_surface_ok && !tiled63_slice_ok)
                     || width != parent_desc.width
                     || height != parent_desc.height
@@ -16277,4 +16329,5 @@ mod tests {
         }
         nm_v2_device_destroy(dev);
     }
+
 }

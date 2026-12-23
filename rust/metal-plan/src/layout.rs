@@ -517,6 +517,199 @@ pub fn validate_tiled63_surface(
     Some(tiled)
 }
 
+pub const ADRENO740_TILED63_MAX_MIP_LEVELS: usize = 15;
+
+/// Bit-exact Rust mirror of `NmA740Tiled63MipLayout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tiled63MipLayout {
+    pub cpp: u32,
+    pub pitchalign_rel: u32,
+    pub pitch_align_bytes: u32,
+    pub height_align: u32,
+    pub mip_levels: u32,
+    pub layers: u32,
+    pub level_width: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub level_height: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub level_pitch: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub level_height_aligned: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub level_offset: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub level_size: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub depth_plane_size: u32,
+    pub stencil_plane_offset: u32,
+    pub stencil_plane_size: u32,
+    pub stencil_pitchalign_rel: u32,
+    pub stencil_pitch_align_bytes: u32,
+    pub stencil_level_pitch: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub stencil_level_offset: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub stencil_level_size: [u32; ADRENO740_TILED63_MAX_MIP_LEVELS],
+    pub layer_size: u32,
+    pub total_bo_bytes: u64,
+}
+
+fn compute_tiled63_mip_single_plane(
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    samples: u32,
+    mips: u32,
+) -> Option<Tiled63MipLayout> {
+    let base_cpp = base_cpp_tiled63(pixel_format);
+    if base_cpp == 0 {
+        return None;
+    }
+    let (bw, bh, bpb) = format_block_info(pixel_format);
+    if bpb == 0 || ((bw > 1 || bh > 1) && samples != 1) {
+        return None;
+    }
+    let cpp = base_cpp.checked_mul(samples)?;
+    let cpp_shift = cpp.trailing_zeros();
+    let (pitchalign_rel, height_align) =
+        if (is_r8g8_2comp_format(pixel_format) && samples == 1) || cpp == 1 {
+            (1u32, 32u32)
+        } else if cpp == 2 {
+            (2u32, 16u32)
+        } else {
+            (cpp_shift, 16u32)
+        };
+    let pitch_align_bytes = 1u32 << (pitchalign_rel + 6);
+    let blocks_x0 = ceil_div_u32(width, bw);
+    let pitch0_64 = align_up_u64(
+        u64::from(blocks_x0) * u64::from(cpp),
+        u64::from(pitch_align_bytes),
+    );
+    if pitch0_64 > 0x3F_FFC0 {
+        return None;
+    }
+    let pitch0 = pitch0_64 as u32;
+    let mut out = Tiled63MipLayout {
+        cpp,
+        pitchalign_rel,
+        pitch_align_bytes,
+        height_align,
+        mip_levels: mips,
+        layers: 1,
+        level_width: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        level_height: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        level_pitch: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        level_height_aligned: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        level_offset: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        level_size: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        depth_plane_size: 0,
+        stencil_plane_offset: 0,
+        stencil_plane_size: 0,
+        stencil_pitchalign_rel: 0,
+        stencil_pitch_align_bytes: 0,
+        stencil_level_pitch: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        stencil_level_offset: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        stencil_level_size: [0; ADRENO740_TILED63_MAX_MIP_LEVELS],
+        layer_size: 0,
+        total_bo_bytes: 0,
+    };
+    let mut running = 0u64;
+    for lvl in 0..(mips as usize) {
+        let lw = (width >> lvl).max(1);
+        let lh = (height >> lvl).max(1);
+        let min_p = (pitch0 >> lvl).max(1);
+        let lp64 = align_up_u64(u64::from(min_p), u64::from(pitch_align_bytes));
+        if lp64 > 0x3F_FFC0 {
+            return None;
+        }
+        let lp = lp64 as u32;
+        let blocks_y = ceil_div_u32(lh, bh);
+        let lh_aligned = align_up_u32(align_up_u32(blocks_y, height_align), 4);
+        let lsize = u64::from(lh_aligned).checked_mul(u64::from(lp))?;
+        let next = running.checked_add(lsize)?;
+        if running > u64::from(u32::MAX) || lsize > u64::from(u32::MAX) || next > u64::from(u32::MAX) {
+            return None;
+        }
+        out.level_width[lvl] = lw;
+        out.level_height[lvl] = lh;
+        out.level_pitch[lvl] = lp;
+        out.level_height_aligned[lvl] = lh_aligned;
+        out.level_offset[lvl] = running as u32;
+        out.level_size[lvl] = lsize as u32;
+        running = next;
+    }
+    let plane_size = align_up_u64(running, ADRENO740_UBWC_BASE_ALIGN);
+    if plane_size > u64::from(u32::MAX) {
+        return None;
+    }
+    out.depth_plane_size = plane_size as u32;
+    out.layer_size = plane_size as u32;
+    out.total_bo_bytes = plane_size;
+    Some(out)
+}
+
+/// Computes exact Adreno 740/840 `TILE6_3` (`TILE_ALL`) mipmap pyramid layout matching
+/// `nm_a740_compute_tiled63_mip_layout` and Mesa `fd6_layout.c`.
+pub fn compute_tiled63_mip_layout(
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+    mip_levels: u32,
+    layers: u32,
+) -> Option<Tiled63MipLayout> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let samples = if sample_count == 0 { 1 } else { sample_count };
+    if !matches!(samples, 1 | 2 | 4) {
+        return None;
+    }
+    let mips = if mip_levels == 0 { 1 } else { mip_levels };
+    if (mips as usize) > ADRENO740_TILED63_MAX_MIP_LEVELS || (mips > 1 && samples > 1) {
+        return None;
+    }
+    let nlayers = if layers == 0 { 1 } else { layers };
+    if nlayers > 2048 {
+        return None;
+    }
+    let mut max_dim = width.max(height);
+    let mut max_mips = 1u32;
+    while max_dim > 1 {
+        max_dim >>= 1;
+        max_mips += 1;
+    }
+    if mips > max_mips {
+        return None;
+    }
+    let primary_fmt = if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        PixelFormat::Depth32Float as u16
+    } else {
+        pixel_format
+    };
+    let mut out = compute_tiled63_mip_single_plane(width, height, primary_fmt, samples, mips)?;
+    let mut layer_size = u64::from(out.depth_plane_size);
+    if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        let s8 = compute_tiled63_mip_single_plane(
+            width,
+            height,
+            PixelFormat::Stencil8 as u16,
+            samples,
+            mips,
+        )?;
+        let st_off = layer_size;
+        layer_size = layer_size.checked_add(u64::from(s8.depth_plane_size))?;
+        if layer_size > u64::from(u32::MAX) {
+            return None;
+        }
+        out.stencil_plane_offset = st_off as u32;
+        out.stencil_plane_size = s8.depth_plane_size;
+        out.stencil_pitchalign_rel = s8.pitchalign_rel;
+        out.stencil_pitch_align_bytes = s8.pitch_align_bytes;
+        for lvl in 0..(mips as usize) {
+            out.stencil_level_pitch[lvl] = s8.level_pitch[lvl];
+            out.stencil_level_offset[lvl] = (st_off + u64::from(s8.level_offset[lvl])) as u32;
+            out.stencil_level_size[lvl] = s8.level_size[lvl];
+        }
+    }
+    out.layers = nlayers;
+    out.layer_size = layer_size as u32;
+    out.total_bo_bytes = layer_size.checked_mul(u64::from(nlayers))?;
+    Some(out)
+}
+
 pub const ADRENO740_MAX_MIP_LEVELS: usize = 15;
 
 /// Exact Adreno 740 linear mipmap + array-layer layout matching `nm_a740_compute_linear_mip_layout`
@@ -1551,5 +1744,71 @@ impl PipelineCacheKeyInput {
         out[0..8].copy_from_slice(&h0.to_le_bytes());
         out[8..16].copy_from_slice(&h1.to_le_bytes());
         Ok(PipelineCacheDigest(out))
+    }
+}
+
+#[cfg(test)]
+mod tiled63_mip_tests {
+    use super::*;
+    use native_metal_schema::PixelFormat;
+
+    #[test]
+    fn tiled63_mip_pyramid_matches_cpp_and_mesa() {
+        let ml = compute_tiled63_mip_layout(
+            16,
+            16,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            1,
+            4,
+            1,
+        )
+        .expect("16x16 D32FS8 mips=4");
+        assert_eq!(ml.cpp, 4);
+        assert_eq!(ml.pitchalign_rel, 2);
+        assert_eq!(ml.pitch_align_bytes, 256);
+        assert_eq!(ml.height_align, 16);
+        assert_eq!(ml.depth_plane_size, 16384);
+        assert_eq!(ml.stencil_plane_offset, 16384);
+        assert_eq!(ml.stencil_plane_size, 16384);
+        assert_eq!(ml.layer_size, 32768);
+        assert_eq!(ml.total_bo_bytes, 32768);
+        for lvl in 0..4usize {
+            assert_eq!(ml.level_width[lvl], 16 >> lvl);
+            assert_eq!(ml.level_height[lvl], 16 >> lvl);
+            assert_eq!(ml.level_pitch[lvl], 256);
+            assert_eq!(ml.level_offset[lvl], (lvl as u32) * 4096);
+            assert_eq!(ml.level_size[lvl], 4096);
+            assert_eq!(ml.stencil_level_pitch[lvl], 128);
+            assert_eq!(ml.stencil_level_offset[lvl], 16384 + (lvl as u32) * 4096);
+            assert_eq!(ml.stencil_level_size[lvl], 4096);
+        }
+
+        // Parity with single-mip compute_tiled63_layout
+        for fmt in [
+            PixelFormat::Depth16Unorm as u16,
+            PixelFormat::Depth32Float as u16,
+            PixelFormat::Stencil8 as u16,
+            PixelFormat::Depth32FloatStencil8 as u16,
+        ] {
+            let s1 = compute_tiled63_layout(128, 96, fmt, 1, 3).unwrap();
+            let m1 = compute_tiled63_mip_layout(128, 96, fmt, 1, 1, 3).unwrap();
+            assert_eq!(m1.level_pitch[0], s1.pixel_pitch);
+            assert_eq!(m1.level_height_aligned[0], s1.pixel_height_aligned);
+            assert_eq!(m1.layer_size, s1.layer_size);
+            assert_eq!(m1.total_bo_bytes, s1.total_bo_bytes);
+        }
+
+        // NPOT 300x200 Depth16Unorm mips=5 layers=2
+        let d16 = compute_tiled63_mip_layout(300, 200, PixelFormat::Depth16Unorm as u16, 1, 5, 2).unwrap();
+        assert_eq!(&d16.level_pitch[..5], &[768, 512, 256, 256, 256]);
+        for lvl in 0..5usize {
+            assert_eq!(d16.level_offset[lvl] & 4095, 0);
+            assert_eq!(d16.level_size[lvl] & 4095, 0);
+        }
+        assert_eq!(d16.total_bo_bytes, u64::from(d16.layer_size) * 2);
+
+        // MSAA + mips > 1 and excessive mip count rejected
+        assert!(compute_tiled63_mip_layout(64, 64, PixelFormat::Depth32Float as u16, 4, 2, 1).is_none());
+        assert!(compute_tiled63_mip_layout(16, 16, PixelFormat::Depth32FloatStencil8 as u16, 1, 6, 1).is_none());
     }
 }
