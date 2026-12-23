@@ -1,7 +1,7 @@
 {
   "files": {
-    "source/NezhaCameraLSRegistration.m": "ae1bf76f21fa8a31343622743e248b630d246643ffc589980d376dcf2d65866e",
-    "source/camera-ls-registration.m": "f6ad5d88a5b1fa2c6f4e341198cd2459273bdc36e6809070aa7857a7cf3b38c4",
+    "source/NezhaCameraLSRegistration.m": "997c9b7e811d2518d91698106cd2218990290d31f69b4972b1961aa3a5da30f4",
+    "source/camera-ls-registration.m": "2c2016b5341707008c20619f698c62de6f757022b07f2f4576718710e9a26305",
     "ci/artifacts.py": "288a7dceb2397abf69a4ff66d4828982652aa34f50641d6442fd74a9f455bd0c",
     "ci/artifact-recipient.pem": "6302bf5f0b65f5c47eada0bee438d633a741b315ac035026254664282f9f33e7"
   }

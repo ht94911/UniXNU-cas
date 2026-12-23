@@ -1,7 +1,7 @@
 name: nezha iOS27 libNezhaCameraLS27 bindfs + CoreTypes persisted-DB guard
 on:
   push:
-    branches: [codex/ios27-widgets27-001-ls-20261223]
+    branches: [codex/ios27-widgets27-002-ls-20261224]
 permissions:
   contents: read
 concurrency:

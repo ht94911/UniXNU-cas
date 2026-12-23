@@ -224,6 +224,110 @@ static BOOL fixture_orig_getVolumeIdentifier(id self, SEL selector, uint64_t *ou
     return YES;
 }
 
+
+static unsigned fixture_unlink_calls = 0;
+static char fixture_unlinked_path[PATH_MAX];
+static int fixture_unlink_fn(const char *path)
+{
+    fixture_unlink_calls++;
+    strlcpy(fixture_unlinked_path, path ? path : "", sizeof(fixture_unlinked_path));
+    return unlink(path);
+}
+
+static void fixture_put_u32(uint8_t *buf, size_t off, uint32_t v)
+{
+    memcpy(buf + off, &v, sizeof(v));
+}
+
+static size_t fixture_build_synthetic_csstore(uint8_t *buf, size_t cap,
+                                              const char *const *aliases,
+                                              const uint32_t *plugin_cbs,
+                                              size_t count)
+{
+    memset(buf, 0, cap);
+    fixture_put_u32(buf, 0x00u, 0x6c736462U); /* 'bdsl' */
+    /* Layout:
+     * 0x0014: Catalog table (hsz=0x48, idx at 0x0080, 2 units: Alias @ 0x0200, Plugin @ 0x1000)
+     * 0x0200: Alias table   (hsz=0x48, idx at 0x0280, units from 0x0400)
+     * 0x1000: Plugin table  (hsz=0x48, idx at 0x1080, units from 0x1400)
+     */
+    const uint32_t cat_base = 0x14u, cat_idx = 0x80u, cat_b0 = 0xa0u;
+    const uint32_t alias_base = 0x200u, alias_idx = 0x280u;
+    const uint32_t plugin_base = 0x1000u, plugin_idx = 0x1080u;
+
+    /* Catalog table */
+    fixture_put_u32(buf, cat_base, 0x40000000u);
+    fixture_put_u32(buf, cat_base + 4u, 0x48u);
+    fixture_put_u32(buf, cat_base + 0x48u, 2u);
+    fixture_put_u32(buf, cat_base + 0x4cu, cat_idx);
+    fixture_put_u32(buf, cat_idx, 1u);
+    fixture_put_u32(buf, cat_idx + 4u, 2u);
+    fixture_put_u32(buf, cat_idx + 8u, cat_b0);
+    fixture_put_u32(buf, cat_b0, 4u);
+    fixture_put_u32(buf, cat_b0 + 4u, alias_base);
+    fixture_put_u32(buf, cat_b0 + 8u, 8u);
+    fixture_put_u32(buf, cat_b0 + 12u, plugin_base);
+
+    /* Alias table header (whose unit header doubles as catalog unit!) */
+    fixture_put_u32(buf, alias_base, 0x40000007u);
+    fixture_put_u32(buf, alias_base + 4u, 0x48u);
+    memcpy(buf + alias_base + 8u, "Alias", 6u);
+    fixture_put_u32(buf, alias_base + 0x48u, (uint32_t)count);
+    fixture_put_u32(buf, alias_base + 0x4cu, alias_idx);
+    const uint32_t anb = (uint32_t)(count > 0u ? count : 1u);
+    fixture_put_u32(buf, alias_idx, anb);
+    uint32_t cur_ab = alias_idx + 4u + anb * 8u;
+    uint32_t cur_au = 0x400u;
+    for (size_t i = 0u; i < anb; ++i) {
+        fixture_put_u32(buf, alias_idx + 4u + i * 8u, 0u);
+        fixture_put_u32(buf, alias_idx + 8u + i * 8u, 0xffffffffu);
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t uid = (uint32_t)((i + 1u) * 4u);
+        const uint32_t b = (uid >> 2u) % anb;
+        fixture_put_u32(buf, alias_idx + 4u + b * 8u, 1u);
+        fixture_put_u32(buf, alias_idx + 8u + b * 8u, cur_ab);
+        fixture_put_u32(buf, cur_ab, uid);
+        fixture_put_u32(buf, cur_ab + 4u, cur_au);
+        cur_ab += 8u;
+        const uint32_t slen = (uint32_t)strlen(aliases[i]) + 1u;
+        fixture_put_u32(buf, cur_au, uid);
+        fixture_put_u32(buf, cur_au + 4u, slen);
+        memcpy(buf + cur_au + 8u, aliases[i], slen);
+        cur_au = (cur_au + 8u + slen + 3u) & ~3u;
+    }
+
+    /* Plugin table header */
+    fixture_put_u32(buf, plugin_base, 0x40000008u);
+    fixture_put_u32(buf, plugin_base + 4u, 0x48u);
+    memcpy(buf + plugin_base + 8u, "Plugin", 7u);
+    fixture_put_u32(buf, plugin_base + 0x48u, (uint32_t)count);
+    fixture_put_u32(buf, plugin_base + 0x4cu, plugin_idx);
+    const uint32_t pnb = (uint32_t)(count > 0u ? count : 1u);
+    fixture_put_u32(buf, plugin_idx, pnb);
+    uint32_t cur_pb = plugin_idx + 4u + pnb * 8u;
+    uint32_t cur_pu = 0x1400u;
+    for (size_t i = 0u; i < pnb; ++i) {
+        fixture_put_u32(buf, plugin_idx + 4u + i * 8u, 0u);
+        fixture_put_u32(buf, plugin_idx + 8u + i * 8u, 0xffffffffu);
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t uid = (uint32_t)((i + 1u) * 4u);
+        const uint32_t b = (uid >> 2u) % pnb;
+        fixture_put_u32(buf, plugin_idx + 4u + b * 8u, 1u);
+        fixture_put_u32(buf, plugin_idx + 8u + b * 8u, cur_pb);
+        fixture_put_u32(buf, cur_pb, uid);
+        fixture_put_u32(buf, cur_pb + 4u, cur_pu);
+        cur_pb += 8u;
+        fixture_put_u32(buf, cur_pu, uid);
+        fixture_put_u32(buf, cur_pu + 4u, 0xf0u);
+        fixture_put_u32(buf, cur_pu + 8u + 0x00u, uid); /* paid == alias uid */
+        fixture_put_u32(buf, cur_pu + 8u + 0xe0u, plugin_cbs[i]);
+        cur_pu += 0x100u;
+    }
+    return cur_pu;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -494,8 +598,79 @@ int main(void)
         assert(fixture_getvolid_calls == 1 && fwd_vol == 0x2f000009ULL);
         ls_present = false;
 
+        /* Verify self-healing CSStore2 broken-system-plugin detector (8 cases). */
+        uint8_t syn_cs[16384];
+        const char *const syn_aliases_broken[5] = {
+            "/Applications/MobileCal.app/PlugIns/CalendarWidgetExtension.appex/",
+            "/Applications/Weather.app/PlugIns/WeatherWidget.appex/",
+            "/Applications/Tips.app/PlugIns/TipsWidget.appex/",
+            "/System/Library/CoreServices/Foo.app/PlugIns/Bar.appex/",
+            "/private/var/containers/Bundle/Application/UUID/ThirdParty.app/PlugIns/W.appex/",
+        };
+        const uint32_t syn_cbs_broken[5] = { 0u, 0u, 0x84u, 0u, 0u };
+        const size_t syn_len_broken = fixture_build_synthetic_csstore(
+            syn_cs, sizeof(syn_cs), syn_aliases_broken, syn_cbs_broken, 5u);
+        /* S1: Counts exactly 3 broken built-in .app/ plugins (ignores healthy 0x84 & /private/var) */
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, syn_len_broken) == 3u);
+
+        /* S2: Healthy database (all built-in system .app/ plugins have cb != 0) returns 0 */
+        const uint32_t syn_cbs_ok[5] = { 0xc8u, 0xd0u, 0x84u, 0x438u, 0u };
+        const size_t syn_len_ok = fixture_build_synthetic_csstore(
+            syn_cs, sizeof(syn_cs), syn_aliases_broken, syn_cbs_ok, 5u);
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, syn_len_ok) == 0u);
+
+        /* S3: Non-.app/ system framework plugins with cb == 0 are NOT counted as broken */
+        const char *const syn_aliases_fw[2] = {
+            "/System/Library/Frameworks/Foo.framework/PlugIns/Bar.appex/",
+            "/System/Library/ExtensionKit/Extensions/Baz.appex/",
+        };
+        const uint32_t syn_cbs_fw[2] = { 0u, 0u };
+        const size_t syn_len_fw = fixture_build_synthetic_csstore(
+            syn_cs, sizeof(syn_cs), syn_aliases_fw, syn_cbs_fw, 2u);
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, syn_len_fw) == 0u);
+
+        /* S4: Corrupt magic / truncated buffer / NULL return 0 safely under ASan/UBSan */
+        assert(nezha_csstore_count_broken_system_plugins(NULL, 1024u) == 0u);
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, 16u) == 0u);
+        syn_cs[0] = 0x00u;
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, syn_len_broken) == 0u);
+
+        /* S5 & S6: Corrupt OOB idx_off / huge bcnt safely return 0 without OOB read */
+        fixture_build_synthetic_csstore(syn_cs, sizeof(syn_cs), syn_aliases_broken, syn_cbs_broken, 5u);
+        fixture_put_u32(syn_cs, 0x14u + 0x4cu, 0x7ffff000u);
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, syn_len_broken) == 0u);
+        fixture_build_synthetic_csstore(syn_cs, sizeof(syn_cs), syn_aliases_broken, syn_cbs_broken, 5u);
+        fixture_put_u32(syn_cs, 0x1080u + 4u, 0x00ffffffu);
+        assert(nezha_csstore_count_broken_system_plugins(syn_cs, syn_len_broken) == 0u);
+
+        /* S7: Self-heal directory check unlinks broken .csstore */
+        NSURL *heal_dir = [ct_root URLByAppendingPathComponent:@"heal_caches" isDirectory:YES];
+        assert([files createDirectoryAtURL:heal_dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+        NSURL *heal_cs = [heal_dir URLByAppendingPathComponent:@"com.apple.LaunchServices-33554481-v2.csstore"];
+        fixture_build_synthetic_csstore(syn_cs, sizeof(syn_cs), syn_aliases_broken, syn_cbs_broken, 5u);
+        assert([[NSData dataWithBytes:syn_cs length:syn_len_broken] writeToURL:heal_cs atomically:YES]);
+        fixture_unlink_calls = 0u;
+        fixture_unlinked_path[0] = '\0';
+        unsigned h_broken = 0u;
+        bool h_unlinked = false;
+        assert(nezha_check_and_heal_csstore_in_dir(heal_dir.fileSystemRepresentation,
+                                                   fixture_unlink_fn, &h_broken, &h_unlinked));
+        assert(h_broken == 3u && h_unlinked && fixture_unlink_calls == 1u);
+        assert(![files fileExistsAtPath:heal_cs.path]);
+
+        /* S8: Self-heal directory check preserves healthy .csstore untouched */
+        fixture_build_synthetic_csstore(syn_cs, sizeof(syn_cs), syn_aliases_broken, syn_cbs_ok, 5u);
+        assert([[NSData dataWithBytes:syn_cs length:syn_len_ok] writeToURL:heal_cs atomically:YES]);
+        fixture_unlink_calls = 0u;
+        h_broken = 99u;
+        h_unlinked = true;
+        assert(nezha_check_and_heal_csstore_in_dir(heal_dir.fileSystemRepresentation,
+                                                   fixture_unlink_fn, &h_broken, &h_unlinked));
+        assert(h_broken == 0u && !h_unlinked && fixture_unlink_calls == 0u);
+        assert([files fileExistsAtPath:heal_cs.path]);
+
         assert([files removeItemAtURL:ct_root error:NULL]);
-        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 15 coretypes guard cases + 10 union volid cases passed");
+        puts("Camera LS registration: 28 native consumer cases + 10 bindfs container guard cases + 15 coretypes guard cases + 10 union volid cases + 8 self-heal csstore cases passed");
     }
     return 0;
 }

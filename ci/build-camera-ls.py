@@ -42,7 +42,7 @@ try:
         '-framework', 'Foundation', '-o', host_ls
     ])
     host_out = run('host-ls-run', [host_ls])
-    assert b'10 bindfs container guard cases + 15 coretypes guard cases + 10 union volid cases passed' in host_out
+    assert b'10 bindfs container guard cases + 15 coretypes guard cases + 10 union volid cases + 8 self-heal csstore cases passed' in host_out
 
     sdk = run('sdk', ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path']).decode().strip()
     library = a.out / 'libNezhaCameraLS27.dylib'
@@ -65,6 +65,33 @@ try:
     assert 'Page size=4096' in sig
     (a.out / 'ls-signature.txt').write_text(sig)
 
+
+    dis = run('verify-lr-wrappers', ['xcrun', 'objdump', '-d', library]).decode('utf-8', errors='replace')
+    fn_insns = {}
+    cur_fn = None
+    for ln in dis.splitlines():
+        if ln.endswith(':') and '<' in ln and '>' in ln:
+            cur_fn = ln.split('<', 1)[1].split('>', 1)[0]
+            fn_insns[cur_fn] = []
+        elif cur_fn is not None:
+            fn_insns[cur_fn].append(ln)
+    for fn in ('_nezha_fsnode_getVolumeIdentifier', '_nezha_fsnode_isEqual',
+               '_nezha_fsnode_initWithPath', '_nezha_fsnode_initWithFSR'):
+        assert fn in fn_insns, f'Missing wrapper {fn} in arm64e dylib'
+        body = '\n'.join(fn_insns[fn])
+        assert 'chkstk' not in body, f'{fn} unexpectedly calls ___chkstk_darwin (clobbers x30!)'
+    gvi_lines = fn_insns['_nezha_fsnode_getVolumeIdentifier']
+    seen_lr_read = False
+    for ln in gvi_lines:
+        low = ln.lower()
+        if any(tok in low for tok in ('\tx30', ', x30', '\tlr', ', lr', 'xpaci')):
+            if 'stp' not in low and 'ldp' not in low:
+                seen_lr_read = True
+                break
+        if any(tok in low for tok in ('\tbl\t', '\tbl ', '\tblr', '\tblraa')):
+            raise AssertionError(f'_nezha_fsnode_getVolumeIdentifier called a helper before capturing x30: {ln}')
+    assert seen_lr_read, '_nezha_fsnode_getVolumeIdentifier did not capture x30 before calling original IMP'
+
     asm_path = a.out / 'LSRegistration.s'
     run('ls-assembly', [
         'xcrun', '--sdk', 'iphoneos', 'clang',
@@ -76,7 +103,7 @@ try:
         target='arm64e-apple-ios27.0',
         sdk=sdk,
         LS_library_sha256=sha(library),
-        host_cases='28+10+15+10',
+        host_cases='28+10+15+10+8',
         bindfs_container_guard=True,
         kLSContainerCleanupIsEqualReturnOffset='0x186f48b30',
         coretypes_clean_guard=True,
@@ -84,6 +111,8 @@ try:
         kLSCleanCoreTypesInitWithFSRReturnOffset='0x186eba9c8',
         union_volid_guard=True,
         kLSBundleFindGetVolIDReturnOffset='0x186dea940',
+        no_chkstk_lr_wrappers_verified=True,
+        self_heal_stale_csstore=True,
         page_bytes=4096,
         Apple_codesign_strict_passed=True,
     ), indent=2) + '\n')

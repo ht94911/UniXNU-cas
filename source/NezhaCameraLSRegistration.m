@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/stat.h>
@@ -800,18 +801,12 @@ static bool nezha_resolve_union_top_volid(const char *path,
     return true;
 }
 
-static BOOL nezha_fsnode_getVolumeIdentifier(id self, SEL selector,
-                                             uint64_t *outVolumeIdentifier,
-                                             NSError *__autoreleasing *error)
+/* Keep the large PATH_MAX / struct statfs stack buffers out of the wrapper
+ * function so arm64e clang never emits ___chkstk_darwin before capturing x30
+ * for __builtin_return_address(0). */
+__attribute__((noinline))
+static void nezha_fsnode_normalize_union_volid_slow(id self, uint64_t *outVolumeIdentifier)
 {
-    const BOOL ok = ((NezhaGetVolIDIMP)original_fsnode_getVolumeIdentifier)(
-        self, selector, outVolumeIdentifier, error);
-    if (!ok || !outVolumeIdentifier || !ls_present) return ok;
-    const uintptr_t lr = (uintptr_t)ptrauth_strip(
-        __builtin_return_address(0), ptrauth_key_return_address);
-    const uintptr_t expected = (uintptr_t)(kLSBundleFindGetVolIDReturnOffset + (uintptr_t)ls_slide);
-    if (lr != expected) return ok;
-
     char pathbuf[PATH_MAX];
     memset(pathbuf, 0, sizeof(pathbuf));
     bool got_path = false;
@@ -826,7 +821,7 @@ static BOOL nezha_fsnode_getVolumeIdentifier(id self, SEL selector,
             got_path = true;
         }
     }
-    if (!got_path) return ok;
+    if (!got_path) return;
 
     const uint64_t orig_vol = *outVolumeIdentifier;
     uint64_t top_vol = orig_vol;
@@ -846,8 +841,283 @@ static BOOL nezha_fsnode_getVolumeIdentifier(id self, SEL selector,
                     n + 1u, pathbuf, mntbuf,
                     (unsigned long long)orig_vol, (unsigned long long)top_vol);
         }
+    } else {
+        static unsigned skipped;
+        const unsigned s = __atomic_fetch_add(&skipped, 1u, __ATOMIC_RELAXED);
+        if (s < 8u) {
+            os_log(OS_LOG_DEFAULT,
+                   "nezha-camera-ls: union-volid-skip #%u path=%{public}s mnt=%{public}s orig=0x%llx top=0x%llx",
+                   s + 1u, pathbuf, mntbuf[0] ? mntbuf : "<none>",
+                   (unsigned long long)orig_vol, (unsigned long long)top_vol);
+        }
     }
+}
+
+static BOOL nezha_fsnode_getVolumeIdentifier(id self, SEL selector,
+                                             uint64_t *outVolumeIdentifier,
+                                             NSError *__autoreleasing *error)
+{
+    const uintptr_t lr = (uintptr_t)ptrauth_strip(
+        __builtin_return_address(0), ptrauth_key_return_address);
+    const BOOL ok = ((NezhaGetVolIDIMP)original_fsnode_getVolumeIdentifier)(
+        self, selector, outVolumeIdentifier, error);
+    if (!ok || !outVolumeIdentifier || !ls_present) return ok;
+    const uintptr_t expected = (uintptr_t)(kLSBundleFindGetVolIDReturnOffset + (uintptr_t)ls_slide);
+    if (lr != expected) return ok;
+    nezha_fsnode_normalize_union_volid_slow(self, outVolumeIdentifier);
     return ok;
+}
+
+/* Pure-C bounds-checked CSStore2 inspector: detects stale persisted .csstore
+ * databases built before the union-volid fix (where built-in /Applications or
+ * /System/Library/CoreServices .app/ plugins have containingBundle == 0 at
+ * Plugin unit offset 0xe0). Unlinks a stale .csstore once before lsd maps it;
+ * leaves healthy databases (broken == 0) completely untouched for cross-boot
+ * persistence. Returns 0 safely on any malformed or unrecognized input. */
+static bool nezha_cs2_read_u32(const uint8_t *data, size_t len, size_t off, uint32_t *out)
+{
+    if (!data || !out || off > len || (len - off) < 4u) return false;
+    uint32_t v = 0;
+    memcpy(&v, data + off, sizeof(v));
+    *out = v;
+    return true;
+}
+
+static bool nezha_cs2_parse_table_index(const uint8_t *data, size_t len, size_t base,
+                                        uint32_t *out_idx_off, uint32_t *out_nbuckets)
+{
+    uint32_t tid = 0, hsz = 0, cnt = 0, idx_off = 0, nbuckets = 0;
+    if (!nezha_cs2_read_u32(data, len, base, &tid)) return false;
+    if (!nezha_cs2_read_u32(data, len, base + 4u, &hsz)) return false;
+    if (hsz < 8u || hsz > 0x400u || base > len || (len - base) < (size_t)hsz + 8u) return false;
+    if (!nezha_cs2_read_u32(data, len, base + hsz, &cnt)) return false;
+    if (!nezha_cs2_read_u32(data, len, base + hsz + 4u, &idx_off)) return false;
+    if (!nezha_cs2_read_u32(data, len, idx_off, &nbuckets)) return false;
+    if (nbuckets == 0u || nbuckets > 131072u) return false;
+    if ((size_t)idx_off + 4u > len || (len - ((size_t)idx_off + 4u)) / 8u < (size_t)nbuckets) return false;
+    (void)cnt;
+    if (out_idx_off) *out_idx_off = idx_off;
+    if (out_nbuckets) *out_nbuckets = nbuckets;
+    return true;
+}
+
+static bool nezha_cs2_find_table(const uint8_t *data, size_t len,
+                                 const char *name, uint32_t *out_table_base)
+{
+    if (!data || !name || !out_table_base) return false;
+    const size_t name_len = strlen(name);
+    if (name_len == 0u || name_len >= 32u) return false;
+    uint32_t idx_off = 0, nbuckets = 0;
+    if (!nezha_cs2_parse_table_index(data, len, 0x14u, &idx_off, &nbuckets)) return false;
+    for (uint32_t b = 0u; b < nbuckets; ++b) {
+        uint32_t bcnt = 0, boff = 0;
+        if (!nezha_cs2_read_u32(data, len, (size_t)idx_off + 4u + (size_t)b * 8u, &bcnt)) return false;
+        if (!nezha_cs2_read_u32(data, len, (size_t)idx_off + 8u + (size_t)b * 8u, &boff)) return false;
+        if (boff == 0xffffffffu || bcnt == 0u) continue;
+        if (bcnt > 65536u || (size_t)boff > len || (len - (size_t)boff) / 8u < (size_t)bcnt) return false;
+        for (uint32_t k = 0u; k < bcnt; ++k) {
+            uint32_t uid = 0, uoff = 0, u_idx = 0, u_len = 0;
+            if (!nezha_cs2_read_u32(data, len, (size_t)boff + (size_t)k * 8u, &uid)) return false;
+            if (!nezha_cs2_read_u32(data, len, (size_t)boff + (size_t)k * 8u + 4u, &uoff)) return false;
+            (void)uid;
+            if (uoff == 0xffffffffu) continue;
+            if (!nezha_cs2_read_u32(data, len, uoff, &u_idx)) return false;
+            if (!nezha_cs2_read_u32(data, len, (size_t)uoff + 4u, &u_len)) return false;
+            (void)u_idx;
+            if ((size_t)uoff + 8u > len || (len - ((size_t)uoff + 8u)) < (size_t)u_len) continue;
+            const size_t check_n = u_len < 32u ? (size_t)u_len : 32u;
+            if (check_n > name_len &&
+                memcmp(data + (size_t)uoff + 8u, name, name_len) == 0 &&
+                data[(size_t)uoff + 8u + name_len] == '\0') {
+                *out_table_base = uoff;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool nezha_cs2_lookup_unit_in_bucket(const uint8_t *data, size_t len,
+                                            uint32_t idx_off, uint32_t bucket,
+                                            uint32_t target_uid,
+                                            const uint8_t **out_payload, uint32_t *out_plen)
+{
+    uint32_t bcnt = 0, boff = 0;
+    if (!nezha_cs2_read_u32(data, len, (size_t)idx_off + 4u + (size_t)bucket * 8u, &bcnt)) return false;
+    if (!nezha_cs2_read_u32(data, len, (size_t)idx_off + 8u + (size_t)bucket * 8u, &boff)) return false;
+    if (boff == 0xffffffffu || bcnt == 0u || bcnt > 65536u) return false;
+    if ((size_t)boff > len || (len - (size_t)boff) / 8u < (size_t)bcnt) return false;
+    for (uint32_t k = 0u; k < bcnt; ++k) {
+        uint32_t uid = 0, uoff = 0, u_idx = 0, u_len = 0;
+        if (!nezha_cs2_read_u32(data, len, (size_t)boff + (size_t)k * 8u, &uid)) return false;
+        if (uid != target_uid) continue;
+        if (!nezha_cs2_read_u32(data, len, (size_t)boff + (size_t)k * 8u + 4u, &uoff)) return false;
+        if (uoff == 0xffffffffu) return false;
+        if (!nezha_cs2_read_u32(data, len, uoff, &u_idx)) return false;
+        if (!nezha_cs2_read_u32(data, len, (size_t)uoff + 4u, &u_len)) return false;
+        (void)u_idx;
+        if ((size_t)uoff + 8u > len || (len - ((size_t)uoff + 8u)) < (size_t)u_len) return false;
+        *out_payload = data + (size_t)uoff + 8u;
+        *out_plen = u_len;
+        return true;
+    }
+    return false;
+}
+
+static bool nezha_cs2_is_system_app_plugin_alias(const uint8_t *alias, uint32_t alen)
+{
+    if (!alias || alen < 20u) return false;
+    size_t slen = alen;
+    while (slen > 0u && alias[slen - 1u] == '\0') slen--;
+    const bool is_apps = (slen > 14u && memcmp(alias, "/Applications/", 14u) == 0);
+    const bool is_cs = (slen > 29u && memcmp(alias, "/System/Library/CoreServices/", 29u) == 0);
+    if (!is_apps && !is_cs) return false;
+    return memmem(alias, slen, ".app/", 5u) != NULL;
+}
+
+static unsigned nezha_csstore_count_broken_system_plugins(const uint8_t *data, size_t len)
+{
+    if (!data || len < 0x100u) return 0u;
+    uint32_t magic = 0;
+    if (!nezha_cs2_read_u32(data, len, 0u, &magic) || magic != 0x6c736462U) return 0u;
+    uint32_t alias_base = 0, plugin_base = 0;
+    if (!nezha_cs2_find_table(data, len, "Alias", &alias_base)) return 0u;
+    if (!nezha_cs2_find_table(data, len, "Plugin", &plugin_base)) return 0u;
+
+    uint32_t a_idx = 0, a_nb = 0, p_idx = 0, p_nb = 0;
+    if (!nezha_cs2_parse_table_index(data, len, alias_base, &a_idx, &a_nb)) return 0u;
+    if (!nezha_cs2_parse_table_index(data, len, plugin_base, &p_idx, &p_nb)) return 0u;
+
+    unsigned broken = 0u;
+    for (uint32_t b = 0u; b < p_nb; ++b) {
+        uint32_t bcnt = 0, boff = 0;
+        if (!nezha_cs2_read_u32(data, len, (size_t)p_idx + 4u + (size_t)b * 8u, &bcnt)) return 0u;
+        if (!nezha_cs2_read_u32(data, len, (size_t)p_idx + 8u + (size_t)b * 8u, &boff)) return 0u;
+        if (boff == 0xffffffffu || bcnt == 0u) continue;
+        if (bcnt > 65536u || (size_t)boff > len || (len - (size_t)boff) / 8u < (size_t)bcnt) return 0u;
+        for (uint32_t k = 0u; k < bcnt; ++k) {
+            uint32_t puid = 0, uoff = 0, u_idx = 0, u_len = 0;
+            if (!nezha_cs2_read_u32(data, len, (size_t)boff + (size_t)k * 8u, &puid)) return 0u;
+            if (!nezha_cs2_read_u32(data, len, (size_t)boff + (size_t)k * 8u + 4u, &uoff)) return 0u;
+            (void)puid;
+            if (uoff == 0xffffffffu) continue;
+            if (!nezha_cs2_read_u32(data, len, uoff, &u_idx)) return 0u;
+            if (!nezha_cs2_read_u32(data, len, (size_t)uoff + 4u, &u_len)) return 0u;
+            (void)u_idx;
+            if (u_len < 0xe4u || (size_t)uoff + 8u > len || (len - ((size_t)uoff + 8u)) < (size_t)u_len) continue;
+            uint32_t paid = 0, cb = 0;
+            if (!nezha_cs2_read_u32(data, len, (size_t)uoff + 8u, &paid)) continue;
+            if (!nezha_cs2_read_u32(data, len, (size_t)uoff + 8u + 0xe0u, &cb)) continue;
+            if (cb != 0u || paid == 0u) continue;
+
+            const uint8_t *apayload = NULL;
+            uint32_t alen = 0u;
+            const uint32_t b1 = (paid >> 2u) % a_nb;
+            const uint32_t b2 = paid % a_nb;
+            bool found_alias = nezha_cs2_lookup_unit_in_bucket(
+                data, len, a_idx, b1, paid, &apayload, &alen);
+            if (!found_alias && b2 != b1) {
+                found_alias = nezha_cs2_lookup_unit_in_bucket(
+                    data, len, a_idx, b2, paid, &apayload, &alen);
+            }
+            if (found_alias && nezha_cs2_is_system_app_plugin_alias(apayload, alen)) {
+                broken++;
+            }
+        }
+    }
+    return broken;
+}
+
+static bool nezha_check_and_heal_csstore_in_dir(const char *caches_dir,
+                                                int (*unlink_fn)(const char *),
+                                                unsigned *out_broken,
+                                                bool *out_unlinked)
+{
+    if (out_broken) *out_broken = 0u;
+    if (out_unlinked) *out_unlinked = false;
+    if (!caches_dir || caches_dir[0] != '/' || !unlink_fn) return false;
+    DIR *dir = opendir(caches_dir);
+    if (!dir) return false;
+    bool inspected = false;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!nezha_csstore_name_matches(ent->d_name)) continue;
+        char full[PATH_MAX];
+        const int w = snprintf(full, sizeof(full), "%s/%s", caches_dir, ent->d_name);
+        if (w <= 0 || (size_t)w >= sizeof(full)) continue;
+        const int fd = open(full, O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < (off_t)0x100 || st.st_size > (off_t)(256 * 1024 * 1024)) {
+            close(fd);
+            continue;
+        }
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (map == MAP_FAILED) continue;
+        const unsigned broken = nezha_csstore_count_broken_system_plugins(
+            (const uint8_t *)map, (size_t)st.st_size);
+        munmap(map, (size_t)st.st_size);
+        inspected = true;
+        if (out_broken) *out_broken = broken;
+        if (broken > 0u) {
+            errno = 0;
+            const int rc = unlink_fn(full);
+            const int uerr = (rc == 0) ? 0 : errno;
+            if (out_unlinked) *out_unlinked = (rc == 0);
+            os_log(OS_LOG_DEFAULT,
+                   "nezha-camera-ls: stale-csstore-unlink broken=%u path=%{public}s err=%d",
+                   broken, full, uerr);
+            fprintf(stderr,
+                    "nezha-camera-ls: stale-csstore-unlink broken=%u path=%s err=%d\n",
+                    broken, full, uerr);
+        } else {
+            os_log(OS_LOG_DEFAULT,
+                   "nezha-camera-ls: csstore-plugins-ok path=%{public}s",
+                   full);
+        }
+        break;
+    }
+    closedir(dir);
+    return inspected;
+}
+
+static void nezha_self_heal_stale_csstore(void)
+{
+    unsigned broken = 0u;
+    bool unlinked = false;
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') {
+        char caches[PATH_MAX];
+        const int w = snprintf(caches, sizeof(caches), "%s/Library/Caches", home);
+        if (w > 0 && (size_t)w < sizeof(caches) &&
+            nezha_check_and_heal_csstore_in_dir(caches, unlink, &broken, &unlinked)) {
+            return;
+        }
+    }
+    static const char *const parents[] = {
+        "/private/var/mobile/Containers/Data/InternalDaemon",
+        "/private/var/containers/Data/InternalDaemon",
+        "/private/var/containers/Data/System"
+    };
+    for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); ++i) {
+        DIR *pdir = opendir(parents[i]);
+        if (!pdir) continue;
+        struct dirent *ent = NULL;
+        while ((ent = readdir(pdir)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            char caches[PATH_MAX];
+            const int w = snprintf(caches, sizeof(caches), "%s/%s/Library/Caches",
+                                   parents[i], ent->d_name);
+            if (w <= 0 || (size_t)w >= sizeof(caches)) continue;
+            if (nezha_check_and_heal_csstore_in_dir(caches, unlink, &broken, &unlinked)) {
+                closedir(pdir);
+                return;
+            }
+        }
+        closedir(pdir);
+    }
 }
 
 static void install_fsnode_union_volid_guard(void)
@@ -1110,5 +1380,6 @@ __attribute__((constructor)) static void initialize_camera_ls(void)
      * com.apple.lsd signature,CDHash,launchd parent and explicit mode6. */
     if (!name || strcmp(name,"lsd") || geteuid()!=501) return;
     setvbuf(stderr,NULL,_IONBF,0);
+    nezha_self_heal_stale_csstore();
     _dyld_register_func_for_add_image(image_arrived);
 }
