@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7011,6 +7011,60 @@
+@@ -7011,6 +7011,64 @@
  		imgp->ip_argspace -= new_ptr_size;
  		imgp->ip_envc++;
  	}
@@ -40,6 +40,10 @@
 +		{ "MobileSMS", sizeof("MobileSMS") - 1 },
 +		{ "identityservicesd", sizeof("identityservicesd") - 1 },
 +		{ "InCallService", sizeof("InCallService") - 1 },
++		{ "com.apple.weatherkit.authservice", sizeof("com.apple.weatherkit.authservice") - 1 },
++		{ "weatherd", sizeof("weatherd") - 1 },
++		{ "Weather", sizeof("Weather") - 1 },
++		{ "WeatherWidget", sizeof("WeatherWidget") - 1 },
 +		};
 +		bool matched_store_target = false;
 +		for (size_t i = 0; i < sizeof(store_targets) / sizeof(store_targets[0]); i++) {
@@ -91,7 +95,7 @@
  	native_ls_store_drop(p, scratch);
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1579,6 +1579,149 @@
+@@ -1579,6 +1579,165 @@
  	        (!strcmp(identity, "com.apple.lsd") && !memcmp(hash, lsd_hash, sizeof(hash))) ||
  	        (!strcmp(identity, "com.apple.camera") && !memcmp(hash, camera_hash, sizeof(hash))));
  }
@@ -229,6 +233,22 @@
 +		{ "com.apple.InCallService", {
 +		    0x2e, 0xd6, 0xee, 0x2b, 0x9d, 0x4f, 0xc3, 0x2f, 0x44, 0x49,
 +		    0x08, 0x1f, 0x4e, 0xca, 0xcd, 0x79, 0x55, 0xf8, 0x70, 0xb5
++		} },
++		{ "com.apple.weatherkit.authservice", {
++		    0xa8, 0x06, 0x48, 0x16, 0xa8, 0xe9, 0x4a, 0x4b, 0x34, 0xb3,
++		    0x5e, 0xb8, 0xee, 0x61, 0x9d, 0x8a, 0x2c, 0x90, 0xb4, 0xd0
++		} },
++		{ "com.apple.weatherd", {
++		    0x8c, 0x68, 0xca, 0xc0, 0x5f, 0x56, 0x71, 0xc1, 0x70, 0xe3,
++		    0x78, 0xce, 0x77, 0x42, 0x7c, 0x1a, 0xb7, 0xc9, 0xac, 0x33
++		} },
++		{ "com.apple.weather", {
++		    0x25, 0x90, 0xf6, 0xf4, 0x9b, 0xca, 0xf1, 0xb9, 0xe9, 0xc2,
++		    0x95, 0xfb, 0x12, 0x7c, 0x3f, 0xb3, 0x04, 0x2d, 0xe5, 0xbd
++		} },
++		{ "com.apple.weather.widget", {
++		    0x90, 0x12, 0x99, 0xe3, 0x0a, 0xb8, 0xe2, 0x83, 0xde, 0xff,
++		    0x87, 0x37, 0xd0, 0xf8, 0x2c, 0x05, 0xfb, 0x9b, 0xf2, 0x86
 +		} },
 +	};
 +	for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {

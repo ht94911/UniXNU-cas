@@ -47,8 +47,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +	uint32_t aborts = __atomic_load_n(&nezha_sb_abort_count, __ATOMIC_RELAXED);
 +	if (aborts == 0) {
-+		int err = native_gpu_addon_write(state_path, (const uint8_t *)"O\n", 2, 0644, vfs_context_kernel());
-+		printf("NEZHA LS STORE: marked healthy (O) before unmount err=%d\n", err);
++		int err = native_gpu_addon_write(state_path, (const uint8_t *)"W\n", 2, 0644, vfs_context_kernel());
++		printf("NEZHA LS STORE: marked healthy (W) before unmount err=%d\n", err);
 +	} else {
 +		printf("NEZHA LS STORE: keeping pending (P) due to SpringBoard aborts=%u\n", aborts);
 +	}
@@ -158,7 +158,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	/* Preserve LaunchServices DB only when built under bindfs persistent UUIDs (state == 'O'),
 +	 * fully populated (>= 1 MiB), not force-dropped, and previous persist boot completed cleanly. */
 +	static const uint64_t kMinPersistBytes = 1048576ULL;
-+	return !force_drop && prev_state == 'O' && total_files > 0u && max_bytes >= kMinPersistBytes;
++	return !force_drop && prev_state == 'W' && total_files > 0u && max_bytes >= kMinPersistBytes;
 +}
  static void
  native_ls_store_drop(proc_t p, user_addr_t scratch)
@@ -208,7 +208,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (nezha_ls_store_should_preserve(force_drop, prev_state, total_files, max_bytes)) {
 +		(void)native_gpu_addon_write(state_path, (const uint8_t *)"P\n", 2, 0644, ctx);
 +		nezha_ls_persist_active = 1;
-+		printf("NEZHA LS STORE: preserved files=%u max_bytes=%llu (state O->P)\n",
++		printf("NEZHA LS STORE: preserved files=%u max_bytes=%llu (state W->P)\n",
 +		    total_files, (unsigned long long)max_bytes);
 +		native_ls_store_status = -2;
 +		goto done;
@@ -220,9 +220,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			}
  		}
  	}
-+	(void)native_gpu_addon_write(state_path, (const uint8_t *)"O\n", 2, 0644, ctx);
++	(void)native_gpu_addon_write(state_path, (const uint8_t *)"W\n", 2, 0644, ctx);
 +	nezha_ls_persist_active = 0;
-+	printf("NEZHA LS STORE: dropped removed=%d files=%u max_bytes=%llu prev=0x%02x forced=%u (state->O)\n",
++	printf("NEZHA LS STORE: dropped removed=%d files=%u max_bytes=%llu prev=0x%02x forced=%u (state->W)\n",
 +	    removed, total_files, (unsigned long long)max_bytes, (unsigned)prev_state, (unsigned)force_drop);
  	native_ls_store_status = removed * 1000 + looked;
  done:

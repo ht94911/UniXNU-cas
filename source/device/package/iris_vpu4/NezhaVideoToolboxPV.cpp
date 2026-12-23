@@ -2762,7 +2762,8 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
              * advertising avc1-only to cameracaptured/Camera so still photos save cleanly as JPEG. */
             const bool isCamProc =
                 (strcmp(mProcName, "cameracaptured") == 0) ||
-                (strcmp(mProcName, "Camera") == 0);
+                (strcmp(mProcName, "Camera") == 0) ||
+                (strcmp(mProcName, "videocodecd") == 0);
             char encsXml[1024];
             static const char kEncFmt[] =
                 "<dict><key>VTCodecType</key><integer>%s</integer>"
