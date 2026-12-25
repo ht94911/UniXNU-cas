@@ -25,6 +25,9 @@ int nezha_gpu_platform_recover(uint64_t sqe_iova, uint64_t memptrs_iova);
 int nezha_gpu_platform_perf_start(void);
 int nezha_gpu_platform_perf_copy(uint64_t out[16]);
 int nezha_gpu_platform_perf_control(uint32_t mode,uint32_t milliseconds);
+int nezha_gpu_platform_oob_acquire(void);
+void nezha_gpu_platform_oob_release(void);
+uint32_t nezha_gpu_platform_ifpc_armed(void);
 #ifdef __cplusplus
 }
 #endif

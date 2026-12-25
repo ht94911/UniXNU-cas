@@ -368,6 +368,29 @@ def stage_ath12k(ath_kit: Path, out: Path) -> Path:
         'EXPORT_SYMBOL(ath12k_mac_op_vif_cfg_changed);',
         1,
     )
+    # Port missing elden_ath12k_ps_active update & confirmation log inside ath12k_mac_vif_setup_ps()
+    ps_old = (
+        '\tath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac vdev %d psmode %s\\n",\n'
+        '\t\t   arvif->vdev_id, psmode ? "enable" : "disable");\n'
+        '\n'
+        '\tret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);\n'
+        '\tif (ret)\n'
+        '\t\tath12k_warn(ar->ab, "failed to set sta power save mode %d for vdev %d: %d\\n",\n'
+        '\t\t\t    psmode, arvif->vdev_id, ret);'
+    )
+    ps_new = (
+        '\tret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);\n'
+        '\tif (ret)\n'
+        '\t\tath12k_warn(ar->ab, "failed to set sta power save mode %d for vdev %d: %d\\n",\n'
+        '\t\t\t    psmode, arvif->vdev_id, ret);\n'
+        '\telse {\n'
+        '\t\t__atomic_store_n(&elden_ath12k_ps_active, enable_ps ? 1 : 0, __ATOMIC_RELEASE);\n'
+        '\t\tath12k_info(ar->ab, "mac vdev %d psmode %s timeout %d ok\\n",\n'
+        '\t\t\t    arvif->vdev_id, psmode ? "enable" : "disable", enable_ps ? timeout : 0);\n'
+        '\t}'
+    )
+    assert mt.count(ps_old) == 1, 'mac.c vif_setup_ps anchor mismatch'
+    mt = mt.replace(ps_old, ps_new, 1)
     # 5 GHz / TX stall X-ray telemetry in mac.c (1 line per event, zero spam)
     vs_old = '\tret = ath12k_wmi_vdev_start(ar, &arg, restart);'
     vs_new = (

@@ -11,29 +11,41 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #include <kern/percpu.h>
  #include <kern/thread.h>
  #include <kern/timer_queue.h>
-@@ -479,6 +482,138 @@
+@@ -479,6 +482,228 @@
  }
  
  /*
-+ * nezha (SM8850 / Canoe 6+2) PSCI core retention idle state (ported from pandora 0215/0220
-+ * and UniXNU-myron 4ae097a zzz-myron-cpu-idle.patch to xnu-12377).
++ * nezha (SM8850 / Canoe 6+2) PSCI 1.1 core + OS-Initiated cluster retention idle states.
 + *
-+ * Live Android OEM DT (idle-states, entry-method "psci"):
-+ *   medium-cluster0-c4 (cpu0-5): arm,psci-suspend-param 0x4, min-residency 560 us
-+ *   large-cluster1-c4  (cpu6-7): arm,psci-suspend-param 0x4, min-residency 686 us
-+ * Bit 16 clear = standby/retention state (context preserved, local timer stays running).
-+ * Activated after boot by NezhaCpu.c (nezha-idle=1 default; nezha-idle=0 disables);
-+ * deactivated cleanly by nezha_idle_stop() on shutdown so PSCI reset is untouched;
-+ * auto-falls back to WFI if PSCI_FEATURES refuses CPU_SUSPEND or after 8 errors.
++ * Live Android OEM DT (evidence/n0-20261026/live-props.txt, /cpus/idle-states & /soc/psci):
++ *   medium-cluster0-c4 (cpu0-5): arm,psci-suspend-param 0x00000004 (ret),         min-residency  560 us
++ *   large-cluster1-c4  (cpu6-7): arm,psci-suspend-param 0x00000004 (ret),         min-residency  686 us
++ *   medium-cluster-cl5 (cpu0-5): arm,psci-suspend-param 0x01000054 (ret-pll-off), min-residency 9144 us
++ *   large-cluster-cl5  (cpu6-7): arm,psci-suspend-param 0x01000054 (ret-pll-off), min-residency 9144 us
++ * Both 0x4 and 0x01000054 have bit 30 clear (standby/retention: context preserved, no local-timer-stop).
++ * Boot-args:
++ *   nezha-idle=1         (default 1; 0 disables all PSCI retention)
++ *   nezha-idle-cluster=1 (default 1; 0 keeps per-core 0x4 Platform-Coordinated only)
++ * PSCI_SET_SUSPEND_MODE(OS_INITIATED=1) is called before nezha_idle_mode transitions 0->1 while all
++ * other CPUs are in plain WFI (ARM DEN0022D 5.18 precondition). On PSCI_DENIED (-3, sibling woke),
++ * the caller immediately falls back to per-core 0x4; >=8 non-DENIED errors cleanly disable OSI only.
 + */
-+#define NEZHA_IDLE_CPUS       8u
-+#define NEZHA_IDLE_STATE_RET  0x4u
++#define NEZHA_IDLE_CPUS        8u
++#define NEZHA_IDLE_STATE_RET   0x00000004u
++#define NEZHA_IDLE_STATE_CL5   0x01000054u
++#define NEZHA_IDLE_PSCI_DENIED (-3)
 +
 +static uint64_t nezha_idle_res[2];
++static uint64_t nezha_idle_cl_res;
 +static int nezha_idle_mode;
++static int nezha_idle_osi;
 +static int32_t nezha_idle_error;
++static int32_t nezha_idle_cl_error;
++static uint32_t nezha_idle_mask;
++static uint64_t nezha_idle_pop[NEZHA_IDLE_CPUS];
 +static uint64_t nezha_idle_ret[NEZHA_IDLE_CPUS], nezha_idle_ret_time[NEZHA_IDLE_CPUS];
 +static uint64_t nezha_idle_wfi_count[NEZHA_IDLE_CPUS], nezha_idle_fail[NEZHA_IDLE_CPUS];
++static uint64_t nezha_idle_cl_ret[2], nezha_idle_cl_time[2], nezha_idle_cl_denied[2], nezha_idle_cl_fail[2];
 +
 +static int32_t
 +nezha_idle_psci(uint64_t fn, uint64_t arg)
@@ -70,22 +82,36 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +	const int32_t set_mode = nezha_idle_psci(0x8400000au, 0x8400000fu);        /* PSCI_FEATURES(SET_SUSPEND_MODE) */
 +	const int32_t residency = nezha_idle_psci(0x8400000au, 0xc4000010u);       /* PSCI_FEATURES(STAT_RESIDENCY) */
 +	const int supported = (suspend >= 0) ? 1 : 0;
++	uint32_t want_cluster = 1u;
++	int osi = 0;
++	int32_t osi_rc = -1;
 +
++	(void)PE_parse_boot_argn("nezha-idle-cluster", &want_cluster, sizeof(want_cluster));
 +	printf("NEZHA IDLE: PSCI %u.%u; CPU_SUSPEND features 0x%x (OS-init %s, ext-id %s); SET_SUSPEND_MODE %d, STAT_RESIDENCY %d\n",
 +	    version >> 16, version & 0xffffu, (uint32_t)suspend,
 +	    (suspend >= 0 && (suspend & 2)) ? "yes" : "no",
 +	    (suspend >= 0 && (suspend & 1)) ? "yes" : "no", set_mode, residency);
 +	nanoseconds_to_absolutetime(560ull * 1000ull, &nezha_idle_res[0]);
 +	nanoseconds_to_absolutetime(686ull * 1000ull, &nezha_idle_res[1]);
++	nanoseconds_to_absolutetime(9144ull * 1000ull, &nezha_idle_cl_res);
++	if (supported && want_cluster != 0u && (suspend & 2) && set_mode == 0) {
++		osi_rc = nezha_idle_psci(0x8400000fu, 1u);                         /* PSCI_SET_SUSPEND_MODE(OS_INITIATED) */
++		if (osi_rc == 0) {
++			osi = 1;
++		}
++	}
++	__atomic_store_n(&nezha_idle_osi, osi, __ATOMIC_RELEASE);
 +	__atomic_store_n(&nezha_idle_mode, supported, __ATOMIC_RELEASE);
-+	printf("NEZHA IDLE: %s (DT ret 0x%x, min-residency 560/686 us)\n",
-+	    supported ? "core retention on" : "WFI only (PSCI unsupported)", NEZHA_IDLE_STATE_RET);
++	printf("NEZHA IDLE: %s (DT ret 0x%x 560/686us; OSI cl5 0x%x 9144us %s rc=%d arg=%u)\n",
++	    supported ? "core retention on" : "WFI only (PSCI unsupported)", NEZHA_IDLE_STATE_RET,
++	    NEZHA_IDLE_STATE_CL5, osi ? "on" : "off", osi_rc, want_cluster);
 +}
 +
 +void nezha_idle_stop(void);
 +void
 +nezha_idle_stop(void)
 +{
++	__atomic_store_n(&nezha_idle_osi, 0, __ATOMIC_RELEASE);
 +	__atomic_store_n(&nezha_idle_mode, 0, __ATOMIC_RELEASE);
 +}
 +
@@ -98,8 +124,52 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +		const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xffu) != 0;   /* Aff2 1: cpu 6-7 */
 +
 +		if (pop > now && pop - now >= nezha_idle_res[big]) {
-+			const int32_t r = nezha_idle_cpu_suspend(NEZHA_IDLE_STATE_RET);
++			const unsigned cl = (cpu >= 6u) ? 1u : 0u;
++			const uint32_t cl_mask = cl ? 0xc0u : 0x3fu;
++			const unsigned cl_lo = cl ? 6u : 0u;
++			const unsigned cl_hi = cl ? 8u : 6u;
++			int32_t r;
 +
++			__atomic_store_n(&nezha_idle_pop[cpu], pop, __ATOMIC_RELEASE);
++			const uint32_t after = __atomic_fetch_or(&nezha_idle_mask, 1u << cpu, __ATOMIC_ACQ_REL) | (1u << cpu);
++
++			if (__atomic_load_n(&nezha_idle_osi, __ATOMIC_ACQUIRE) == 1 &&
++			    (after & cl_mask) == cl_mask &&
++			    (pop - now) >= nezha_idle_cl_res) {
++				int cl_ok = 1;
++				for (unsigned c = cl_lo; c < cl_hi; c++) {
++					const uint64_t cp = __atomic_load_n(&nezha_idle_pop[c], __ATOMIC_ACQUIRE);
++					if (cp <= now || (cp - now) < nezha_idle_cl_res) {
++						cl_ok = 0;
++						break;
++					}
++				}
++				if (cl_ok) {
++					r = nezha_idle_cpu_suspend(NEZHA_IDLE_STATE_CL5);
++					if (r == 0) {
++						const uint64_t dt = mach_absolute_time() - now;
++						__atomic_store_n(&nezha_idle_pop[cpu], 0ull, __ATOMIC_RELAXED);
++						__atomic_fetch_and(&nezha_idle_mask, ~(1u << cpu), __ATOMIC_RELEASE);
++						nezha_idle_ret[cpu]++;
++						nezha_idle_ret_time[cpu] += dt;
++						__atomic_fetch_add(&nezha_idle_cl_ret[cl], 1ull, __ATOMIC_RELAXED);
++						__atomic_fetch_add(&nezha_idle_cl_time[cl], dt, __ATOMIC_RELAXED);
++						return;
++					}
++					if (r == NEZHA_IDLE_PSCI_DENIED) {
++						__atomic_fetch_add(&nezha_idle_cl_denied[cl], 1ull, __ATOMIC_RELAXED);
++					} else {
++						nezha_idle_cl_error = r;
++						if (__atomic_fetch_add(&nezha_idle_cl_fail[cl], 1ull, __ATOMIC_RELAXED) + 1ull >= 8ull) {
++							__atomic_store_n(&nezha_idle_osi, 0, __ATOMIC_RELEASE);
++						}
++					}
++				}
++			}
++
++			r = nezha_idle_cpu_suspend(NEZHA_IDLE_STATE_RET);
++			__atomic_store_n(&nezha_idle_pop[cpu], 0ull, __ATOMIC_RELAXED);
++			__atomic_fetch_and(&nezha_idle_mask, ~(1u << cpu), __ATOMIC_RELEASE);
 +			if (r == 0) {
 +				nezha_idle_ret[cpu]++;
 +				nezha_idle_ret_time[cpu] += mach_absolute_time() - now;
@@ -122,9 +192,11 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +nezha_idle_log(void)
 +{
 +	static uint64_t shown_ret[NEZHA_IDLE_CPUS], shown_time[NEZHA_IDLE_CPUS], shown_wfi[NEZHA_IDLE_CPUS];
++	static uint64_t shown_cl_ret[2], shown_cl_time[2], shown_cl_den[2];
 +	char line[384];
 +	int at = 0;
 +	uint64_t refused = 0;
++	uint64_t cl_ret[2], cl_avg[2], cl_den[2], cl_err[2];
 +
 +	for (unsigned c = 0; c < NEZHA_IDLE_CPUS && at < (int)sizeof(line) - 1; c++) {
 +		const uint64_t ret = nezha_idle_ret[c] - shown_ret[c];
@@ -141,21 +213,39 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +		    c, (unsigned long long)ret, (unsigned long long)(ret ? ns / 1000ull / ret : 0ull),
 +		    (unsigned long long)wfi);
 +	}
-+	printf("NEZHA IDLE: ret x avg / wfi:%s | mode %d refused %llu (last %d)\n",
++	for (unsigned cl = 0; cl < 2u; cl++) {
++		const uint64_t cr = __atomic_load_n(&nezha_idle_cl_ret[cl], __ATOMIC_RELAXED) - shown_cl_ret[cl];
++		const uint64_t ct = __atomic_load_n(&nezha_idle_cl_time[cl], __ATOMIC_RELAXED) - shown_cl_time[cl];
++		const uint64_t cd = __atomic_load_n(&nezha_idle_cl_denied[cl], __ATOMIC_RELAXED) - shown_cl_den[cl];
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(ct, &ns);
++		shown_cl_ret[cl] += cr;
++		shown_cl_time[cl] += ct;
++		shown_cl_den[cl] += cd;
++		cl_ret[cl] = cr;
++		cl_avg[cl] = cr ? ns / 1000ull / cr : 0ull;
++		cl_den[cl] = cd;
++		cl_err[cl] = __atomic_load_n(&nezha_idle_cl_fail[cl], __ATOMIC_RELAXED);
++	}
++	printf("NEZHA IDLE: ret x avg / wfi:%s | mode %d refused %llu (last %d) | osi %d cl0:%llux%lluus(d%llu/e%llu) cl1:%llux%lluus(d%llu/e%llu) cl_err %d\n",
 +	    line, __atomic_load_n(&nezha_idle_mode, __ATOMIC_RELAXED),
-+	    (unsigned long long)refused, nezha_idle_error);
++	    (unsigned long long)refused, nezha_idle_error,
++	    __atomic_load_n(&nezha_idle_osi, __ATOMIC_RELAXED),
++	    (unsigned long long)cl_ret[0], (unsigned long long)cl_avg[0], (unsigned long long)cl_den[0], (unsigned long long)cl_err[0],
++	    (unsigned long long)cl_ret[1], (unsigned long long)cl_avg[1], (unsigned long long)cl_den[1], (unsigned long long)cl_err[1],
++	    nezha_idle_cl_error);
 +}
 +
 +/*
   *	Routine:	cpu_idle
   *	Function:
   */
-@@ -622,7 +757,8 @@
+@@ -622,7 +847,8 @@
  #if HAS_RETENTION_STATE
  		arm64_retention_wfi();
  #else
 -		__builtin_arm_wfi();
-+		/* nezha-cpu-idle: PSCI core retention (0x4) when next timer >= 560/686 us */
++		/* nezha-cpu-idle: PSCI core (0x4) + OSI cluster (0x01000054) retention */
 +		nezha_idle_wfi((unsigned)cpu_data_ptr->cpu_number, cpu_data_ptr->rtcPop);
  #endif
  

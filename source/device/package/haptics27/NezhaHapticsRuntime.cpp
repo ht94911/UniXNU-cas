@@ -319,6 +319,7 @@ IOReturn powerMessage(void *,void *,UInt32 type,IOService *,void *,vm_size_t) {
     return kIOReturnSuccess;
 }
 void worker(void *,wait_result_t) {
+    thread_set_thread_name(current_thread(),"nezha-haptics");
     Sm8850SpmiOps io={nullptr,read32,write32,pauseUs,busAcquire,busRelease};
     PghOps ops={nullptr,nowUs,pauseUs,trace,nullptr};PghConfig cfg={};
     int quiesceError=0;

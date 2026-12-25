@@ -55,8 +55,8 @@ void run(void *v,wait_result_t) {
     char crashBaseline[161]={0},crashMessage[161]={0};
     bool crashBaselineSet=false,crashBaselinePresent=false,crashReported=false;
     int captureFrames=0;PE_parse_boot_argn("na-capture-probe",&captureFrames,sizeof captureFrames);
-    uint32_t idlePollMs=5u;PE_parse_boot_argn("nezha-audio-idle-ms",&idlePollMs,sizeof idlePollMs);
-    if (idlePollMs<1u) idlePollMs=1u; else if (idlePollMs>8u) idlePollMs=8u;
+    uint32_t idlePollMs=8u;PE_parse_boot_argn("nezha-audio-idle-ms",&idlePollMs,sizeof idlePollMs);
+    if (idlePollMs<1u) idlePollMs=1u; else if (idlePollMs>10u) idlePollMs=10u;
     bool probeSubmitted=false;uint32_t lastProbe=~0u;
     for (;;) {
         uint64_t now=na_native_now_us(nullptr)/1000;

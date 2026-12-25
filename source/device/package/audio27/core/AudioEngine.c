@@ -17,6 +17,7 @@ int na_engine_attach_control(NaEngine *e,NaGraph *g) {
 void na_engine_output_idle(NaEngine *e,int idle) {
     if (!e || e->output_idle==(uint32_t)!!idle) return;
     e->output_idle=!!idle;e->active[0]=0;e->staged[0]=0;e->activation_deadline[0]=0;
+    memset(e->slot_zero_clean,0,sizeof e->slot_zero_clean);
 }
 void na_engine_link(NaEngine *e,int online) {
     if (!e) return;
@@ -77,8 +78,9 @@ static int periods(NaEngine *e,unsigned direction,uint64_t now) {
         if (r==NA_BUSY) break;
         if (r) return fault(g,r);
         void *pcm=s->memory+index*s->stride;
+        const int silent_cached=(!direction && !s->capture && e->output_idle && index<NA_DMA_SLOTS && e->slot_zero_clean[index]);
         if (!e->staged[direction] || e->staged_sequence[direction]!=s->next) {
-          memset(pcm,0,s->period_bytes);
+          if (!silent_cached) memset(pcm,0,s->period_bytes);
           if (!s->capture) {
             if (s->next>UINT64_MAX/(s->period_bytes/s->frame_bytes)) {
                 na_stream_unsent(s,index);return fault(g,NA_OVERFLOW);
@@ -87,7 +89,11 @@ static int periods(NaEngine *e,unsigned direction,uint64_t now) {
           }
           if (!r) {e->staged[direction]=1;e->staged_sequence[direction]=s->next;}
         }
-        if (!r) r=g->ops.sync(g->ops.context,index*s->stride,s->period_bytes,1);
+        if (!r && !silent_cached) {
+            r=g->ops.sync(g->ops.context,index*s->stride,s->period_bytes,1);
+            if (!r && !direction && !s->capture && index<NA_DMA_SLOTS)
+                e->slot_zero_clean[index]=(uint8_t)(e->output_idle ? 1u:0u);
+        }
         if (r) {na_stream_unsent(s,index);return fault(g,r);}
         r=na_stream_commit(s,index);
         if (r) {na_stream_unsent(s,index);return fault(g,r);}

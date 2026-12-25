@@ -23,6 +23,7 @@ typedef struct {
     NaEngineOps ops;
     uint32_t active[2],stale_packets,rx_faults;
     uint32_t output_idle; /* running graph/DMA, silent PCM, amplifier off */
+    uint8_t slot_zero_clean[NA_DMA_SLOTS]; /* Phase 4: silent output slots already zeroed+cleaned to DRAM */
     uint32_t staged[2];
     uint64_t staged_sequence[2],activation_deadline[2];
     uint64_t periods_submitted[2];

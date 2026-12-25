@@ -647,6 +647,7 @@ static void
 nb_thread(void *arg, __unused wait_result_t wr)
 {
 	const int mode = (int)(uintptr_t)arg;
+	thread_set_thread_name(current_thread(), "nezha-battery");
 	nezha_battery_stage = 1;
 	nb_row(mode);
 	IOSleep(20000);   /* after touch/GPU start-up; this is not urgent */

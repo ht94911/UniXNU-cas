@@ -1350,6 +1350,7 @@ enum { NZ_TRACE_PRIORITY = 80 };
 
 static void nz_trace_thread(void *arg,wait_result_t result) {
     (void)arg;(void)result;
+    thread_set_thread_name(current_thread(),"nezha-inflow");
     uint64_t budget_ticks, summary_ticks, next_summary=0, emitted=0, batches=0, max_batch_ticks=0;
     nanoseconds_to_absolutetime(NSEC_PER_MSEC,&budget_ticks);
     nanoseconds_to_absolutetime(30ULL*NSEC_PER_SEC,&summary_ticks);
@@ -1726,6 +1727,7 @@ static void
 pt_thread(void *arg, wait_result_t result)
 {
 	unsigned mask = 0xf, delay_s = 25;   /* nezha: well after the HID device and the first UI frames */
+	thread_set_thread_name(current_thread(), "nezha-touch");
 	(void)arg;
 	(void)result;
 	(void)PE_parse_boot_argn("nezha_touch", &mask, sizeof(mask));
@@ -1787,13 +1789,19 @@ pt_thread(void *arg, wait_result_t result)
 	pt_step("running", 0);
 	printf("NEZHA TOUCH: running, polling GPIO %u\n", PT_IRQ);
 	nz_stage(7, 0);
-	uint64_t active_abs, idle_abs, next = mach_absolute_time(), last_irq = 0, recent_abs;
+	uint32_t deep_idle_ms = 12u;
+	(void)PE_parse_boot_argn("nezha-touch-idle-ms", &deep_idle_ms, sizeof(deep_idle_ms));
+	if (deep_idle_ms < 4u) deep_idle_ms = 4u; else if (deep_idle_ms > 16u) deep_idle_ms = 16u;
+	uint64_t active_abs, idle_abs, deep_idle_abs, next = mach_absolute_time(), last_irq = 0, recent_abs, deep_abs;
 	nanoseconds_to_absolutetime(4 * NSEC_PER_MSEC, &active_abs);
 	nanoseconds_to_absolutetime(8 * NSEC_PER_MSEC, &idle_abs);
+	nanoseconds_to_absolutetime((uint64_t)deep_idle_ms * NSEC_PER_MSEC, &deep_idle_abs);
 	nanoseconds_to_absolutetime(150 * NSEC_PER_MSEC, &recent_abs);
+	nanoseconds_to_absolutetime(1500 * NSEC_PER_MSEC, &deep_abs);
 	unsigned errors = 0, polls = 0, bad = 0;
 	for (;;) {
 		uint64_t now = mach_absolute_time();
+		bool had_activity = false;
 		if (++polls % 15000u == 0) {
 			printf("NEZHA TOUCH: %u reports (%u touch), %u errors\n", pt.reports,
 			    pt.touch_reports, errors);
@@ -1801,6 +1809,7 @@ pt_thread(void *arg, wait_result_t result)
 		for (unsigned k = 0; k < 4 && !(pt_rd(pt.tlmm, PT_GPIO(PT_IRQ) + 4) & 1u); k++) {
 			uint8_t code = 0;
 			last_irq = now;
+			had_activity = true;
 			if ((err = tc_read(&code))) {
 				if ((++errors % 100u) == 1) {
 					printf("NEZHA TOUCH: read error %d (%u)\n", err, errors);
@@ -1829,8 +1838,10 @@ pt_thread(void *arg, wait_result_t result)
 			nz_stage(-8, EIO);
 			break;
 		}
-		nz_trace_errors=errors;nz_publish_raw();
-		uint64_t period = (pt.active || now - last_irq < recent_abs) ? active_abs : idle_abs;
+		nz_trace_errors=errors;
+		if (had_activity || pt.active || (polls % 100u) == 1u) nz_publish_raw();
+		uint64_t period = (pt.active || now - last_irq < recent_abs) ? active_abs :
+		    (now - last_irq < deep_abs ? idle_abs : deep_idle_abs);
 		next += period;
 		now = mach_absolute_time();
 		if (next <= now) {
@@ -2066,6 +2077,7 @@ static void
 fk_thread(void *arg, wait_result_t result)
 {
 	static const char *names[3] = {"power", "volume-up", "volume-down"};
+	thread_set_thread_name(current_thread(), "nezha-keys");
 	int state[3] = {0, 0, 0}, last[3] = {0, 0, 0};
 	bool seen_up[3] = {false, false, false};
 	unsigned errors = 0, volup_home = 0;
