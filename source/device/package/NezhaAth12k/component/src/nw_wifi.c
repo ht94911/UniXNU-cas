@@ -393,7 +393,8 @@ void nw_board_mac(u8 *a) {
   }
   memcpy(a, made, 6); }
 
-void nw_wifi_irq_mode(int delivered) { lx_irq_polling(!delivered); }
+/* delivered>0: IRQ-driven; delivered==0: 1ms active poll; delivered<0: -delivered ms idle poll. */
+void nw_wifi_irq_mode(int delivered) { lx_irq_polling(delivered > 0 ? 0 : (delivered < 0 ? -delivered : 1)); }
 void nw_wifi_poll(void) { nw_mainline_poll(); nw_wifi_control_poll(); }
 void nw_wifi_irq_pending(uint32_t vectors) {
   if (!nw_board) return;

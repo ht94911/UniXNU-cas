@@ -18,6 +18,7 @@
 #error This source requires the selected native build's raw OSPtr convention; audit before changing flags.
 #endif
 extern "C" IOReturn nezha_audio_fix_host_clock(task_t);
+extern "C" void nezha_audio_worker_wake(void);
 namespace {
 IOBufferMemoryDescriptor *maps[3];
 NaRuntime *runtime;
@@ -41,6 +42,7 @@ IOReturn powerMessage(void *,void *,UInt32 type,IOService *,void *,vm_size_t) {
         na_runtime_disable(r); /* actual shutdown closes retained graphs */
     }
     nezha_audio_owner_unlock();
+    nezha_audio_worker_wake();
     // The original worker continues graph STOP/CLOSE/UNMAP and analog cleanup.
     // Wait outside its gate within the graph/endpoint budgets. A timeout never
     // establishes DMA quiescence or grants permission to reclaim a buffer.
@@ -191,6 +193,7 @@ public:
             nezha_audio_owner_lock();
             r=result(na_runtime_request(runtime,selector));
             nezha_audio_owner_unlock();
+            nezha_audio_worker_wake();
             if (selector==NaAudioStartOutput) {increment(OutputStarts);store(OutputResult,r);}
             if (selector==NaAudioStartInput) {increment(InputStarts);store(InputResult,r);}
         }

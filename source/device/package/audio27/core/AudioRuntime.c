@@ -21,7 +21,10 @@ static int playback(void *v,uint64_t relative,void *pcm,uint32_t bytes) {
     if (relative<r->relative_origin[0]) return NA_OWNERSHIP;
     relative-=r->relative_origin[0];
     if (relative>NA_AUDIO_MAX_FRAME-r->origin[0] || r->origin[0]+relative>NA_AUDIO_MAX_FRAME-bytes/4) return NA_OVERFLOW;
-    uint64_t start=r->origin[0]+relative;int16_t *out=pcm;unsigned missing=0;
+    uint64_t start=r->origin[0]+relative;
+    /* Phase 3: AudioEngine already zeroed pcm; skip 48,000/s discarded atomic ring reads while idle. */
+    if (r->engine.output_idle) {r->status.out_consumed=start+bytes/4;return NA_OK;}
+    int16_t *out=pcm;unsigned missing=0;
     for (unsigned i=0;i<bytes/4;++i) {
         int16_t l=0,rr=0;e=na_ring_take(r->output,start+i,&l,&rr);
         if (e==NA_MISSING || e==NA_BUSY) ++missing;else if (e) return e;

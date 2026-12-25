@@ -18,7 +18,7 @@ typedef struct {
     QsscSample values[3][QSSC_MOTION_HISTORY];
     uint32_t head[3],count[3];
     uint64_t epoch,sequence,last_frame;
-    uint32_t counter_hz,dropped,invalid;
+    uint32_t counter_hz,dropped,invalid,max_age_ms;
 } QsscMotion;
 int qssc_motion_begin(QsscMotion *,uint64_t epoch,uint32_t counter_hz);
 int qssc_motion_add(QsscMotion *,const QsscSample *);

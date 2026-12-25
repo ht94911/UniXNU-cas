@@ -713,24 +713,24 @@ static void rtWakeWorker(void)
         thread_wakeup_one(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeToken)));
 }
 
-static void rtWaitMs(unsigned ms)
+static bool rtWaitMs(unsigned ms)
 {
-    if (!ms) return;
-    if (__atomic_exchange_n(&gWakeToken, 0u, __ATOMIC_SEQ_CST)) return;
+    if (!ms) return false;
+    if (__atomic_exchange_n(&gWakeToken, 0u, __ATOMIC_SEQ_CST)) return true;
     __atomic_store_n(&gWaiting, 1u, __ATOMIC_SEQ_CST);
     if (__atomic_exchange_n(&gWakeToken, 0u, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&gWaiting, 0u, __ATOMIC_RELEASE);
-        return;
+        return true;
     }
     assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeToken)), THREAD_UNINT, ms, NSEC_PER_MSEC);
     if (__atomic_exchange_n(&gWakeToken, 0u, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&gWaiting, 0u, __ATOMIC_RELEASE);
         clear_wait(current_thread(), THREAD_AWAKENED);
-        return;
+        return true;
     }
     thread_block(THREAD_CONTINUE_NULL);
     __atomic_store_n(&gWaiting, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gWakeToken, 0u, __ATOMIC_RELEASE);
+    return __atomic_exchange_n(&gWakeToken, 0u, __ATOMIC_SEQ_CST) != 0u;
 }
 
 static uint64_t rtNowMs(void) { return nowMs(); }
@@ -1286,10 +1286,22 @@ static void wifi_thread(void *, wait_result_t)
     (void)PE_parse_boot_argn("awdl-probe", &awdlProbe, sizeof(awdlProbe));
     if (awdlProbe) nw_wifi_awdl_probe_set(awdlProbe >= 2u ? NW_AWDL_CMD_ALWAYS_ON : 1);
 
+    uint32_t wifiIdleMs = 8u;
+    (void)PE_parse_boot_argn("nezha-wifi-idle-ms", &wifiIdleMs, sizeof(wifiIdleMs));
+    if (wifiIdleMs < 1u) wifiIdleMs = 1u;
+    if (wifiIdleMs > 16u) wifiIdleMs = 16u;
+    uint32_t wifiPs = 1u, wifiPsMs = 100u;
+    (void)PE_parse_boot_argn("nezha-wifi-ps", &wifiPs, sizeof(wifiPs));
+    (void)PE_parse_boot_argn("nezha-wifi-ps-ms", &wifiPsMs, sizeof(wifiPsMs));
+    if (wifiPsMs < 20u) wifiPsMs = 20u;
+    if (wifiPsMs > 500u) wifiPsMs = 500u;
+    printf("NEZHA-WIFI7: thermal-opt idle_poll=%ums sta_ps=%u/%ums\n", wifiIdleMs, wifiPs ? 1u : 0u, wifiPsMs);
+
     bool netStarted = false, scanTriggered = false;
-    uint32_t lastScanLogged = 0;
+    bool idlePollActive = false, staPsApplied = false;
+    uint32_t lastScanLogged = 0, lastFramesSeen = 0, pmLogTick = 0;
     uint32_t lastState = 0xffffffffu, lastIp4 = 0, lastPhy = 0xffffffffu, lastBw = 0;
-    uint64_t nextDiagAt = nowMs() + 5000ull;
+    uint64_t nextDiagAt = nowMs() + 5000ull, lastActiveMs = nowMs(), ipUpSinceMs = 0;
 
     for (;;) {
         const int busy = nw_wifi_step();
@@ -1340,24 +1352,67 @@ static void wifi_thread(void *, wait_result_t)
                 lastBw = st.bw_mhz;
                 char linkText[128] = {};
                 nw_wifi_link_state(linkText, (int)sizeof(linkText));
-                printf("NEZHA-WIFI7: state=%u freq=%uMHz phy=%s bw=%uMHz txrate=%u00kbps rssi=%d bss=%d ip=%u.%u.%u.%u sup=%u link=[%s]\n",
-                       st.state, st.freq_mhz, phyName(st.phy_mode), st.bw_mhz, st.tx_rate_100kbps,
-                       (int)st.signal_dbm, nw_wifi_bss_count(),
-                       ip4 & 0xffu, (ip4 >> 8) & 0xffu, (ip4 >> 16) & 0xffu, (ip4 >> 24) & 0xffu,
-                       __atomic_load_n(&gSupplicantClients, __ATOMIC_ACQUIRE), linkText);
+                char pmText[96] = {};
+                if ((pmLogTick++ % 6u) == 0u) nw_wifi_pm_stats(pmText, (int)sizeof(pmText));
+                if (pmText[0]) {
+                    printf("NEZHA-WIFI7: state=%u freq=%uMHz phy=%s bw=%uMHz txrate=%u00kbps rssi=%d bss=%d ip=%u.%u.%u.%u sup=%u link=[%s] pm=[%s]\n",
+                           st.state, st.freq_mhz, phyName(st.phy_mode), st.bw_mhz, st.tx_rate_100kbps,
+                           (int)st.signal_dbm, nw_wifi_bss_count(),
+                           ip4 & 0xffu, (ip4 >> 8) & 0xffu, (ip4 >> 16) & 0xffu, (ip4 >> 24) & 0xffu,
+                           __atomic_load_n(&gSupplicantClients, __ATOMIC_ACQUIRE), linkText, pmText);
+                } else {
+                    printf("NEZHA-WIFI7: state=%u freq=%uMHz phy=%s bw=%uMHz txrate=%u00kbps rssi=%d bss=%d ip=%u.%u.%u.%u sup=%u link=[%s]\n",
+                           st.state, st.freq_mhz, phyName(st.phy_mode), st.bw_mhz, st.tx_rate_100kbps,
+                           (int)st.signal_dbm, nw_wifi_bss_count(),
+                           ip4 & 0xffu, (ip4 >> 8) & 0xffu, (ip4 >> 16) & 0xffu, (ip4 >> 24) & 0xffu,
+                           __atomic_load_n(&gSupplicantClients, __ATOMIC_ACQUIRE), linkText);
+                }
                 if (st.state == NW_STA_UP) {
                     logScanSummary();
                 }
+            }
+            /* Enable 802.11 dynamic STA Power Save after link + DHCP settle; reset on drop. */
+            if (st.state == NW_STA_UP && ip4 != 0u) {
+                if (!ipUpSinceMs) ipUpSinceMs = tNow;
+                if (wifiPs && !staPsApplied && (tNow - ipUpSinceMs) >= 2000ull) {
+                    staPsApplied = true;
+                    nw_wifi_set_power_save(1, (int)wifiPsMs);
+                    printf("NEZHA-WIFI7: enabling dynamic STA PS timeout=%ums\n", wifiPsMs);
+                }
+            } else {
+                ipUpSinceMs = 0;
+                staPsApplied = false;
             }
             nezha_wifi_diagnostic_publish(wifi_phase, st.state, nw_wifi_stats.last_err,
                                           nw_wifi_stats.frames, 0, 0, 0, wifi_bank, wifi_slot, "ath12k_running");
             (void)wifi_dma_health();
         }
 
+        const uint32_t framesNow = nw_wifi_stats.frames;
+        if (busy || pulled || framesNow != lastFramesSeen || !netStarted || lastState != NW_STA_UP || lastIp4 == 0u) {
+            lastFramesSeen = framesNow;
+            lastActiveMs = tNow;
+            if (idlePollActive) {
+                idlePollActive = false;
+                nw_wifi_irq_mode(0);
+            }
+        } else if (wifiIdleMs > 1u && !idlePollActive && (tNow - lastActiveMs) >= 120ull) {
+            idlePollActive = true;
+            nw_wifi_irq_mode(-(int)wifiIdleMs);
+        }
+
         if (!busy && !pulled) {
-            unsigned waitMs = nw_wifi_wait_ms(10u);
-            if (waitMs > 5u) waitMs = 5u;
-            if (waitMs) rtWaitMs(waitMs);
+            const unsigned maxCap = idlePollActive ? wifiIdleMs : 5u;
+            unsigned waitMs = nw_wifi_wait_ms(maxCap > 10u ? maxCap : 10u);
+            if (waitMs > maxCap) waitMs = maxCap;
+            if (waitMs && rtWaitMs(waitMs)) {
+                /* Woken by TX/control: snap immediately back to 1 ms polling. */
+                lastActiveMs = nowMs();
+                if (idlePollActive) {
+                    idlePollActive = false;
+                    nw_wifi_irq_mode(0);
+                }
+            }
         }
     }
 }

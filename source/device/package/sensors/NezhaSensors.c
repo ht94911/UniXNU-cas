@@ -36,6 +36,9 @@ static int sample(void *v,const QsscSample *s){
            !a->client.stream[QsscGyro].ready||!a->client.stream[QsscGravity].ready){
             qssc_motion_invalidate(&a->motion);return QsscOkay;
         }
+        a->motion.max_age_ms=(a->client.stream[QsscGameRv].interval_us>=100000u||
+            a->client.stream[QsscGameRv].configured_interval>=100000u||
+            a->client.stream[QsscGravity].configured_interval>=100000u)?300u:40u;
         int r=qssc_motion_add(&a->motion,s);if(r<0)return r;
         for(unsigned n=0;n<QSSC_MOTION_HISTORY;n++){
             QsscMotionFrame frame;r=qssc_motion_next(&a->motion,&frame);if(r==QsscAgain||r==QsscNoData)break;
@@ -63,8 +66,9 @@ static bool api_has(const char *apis,const char *name){
 }
 static int identity(void *v,uint32_t kind,const QsscAttributes *a){
     (void)v;
-    printf("NEZHA SENSORS ATTR: kind=%u model=%s type=%s api=%s available=%u stream=%u rates=%u\n",
-        kind,a->name,a->datatype,a->api,a->available,a->stream_type,a->rate_count);
+    printf("NEZHA SENSORS ATTR: kind=%u model=%s type=%s api=%s available=%u stream=%u rates=%u (f0=%#x f1=%#x f2=%#x)\n",
+        kind,a->name,a->datatype,a->api,a->available,a->stream_type,a->rate_count,
+        a->rate_count>0?a->rates[0]:0u,a->rate_count>1?a->rates[1]:0u,a->rate_count>2?a->rates[2]:0u);
     if(!a->available||!a->name_valid||!a->type_valid||!a->stream_valid)return QsscIdentity;
     if(kind==QsscAccel||kind==QsscGyro){
         if(strcmp(a->name,"lsm6dsv")||a->stream_type!=0||!a->rate_count||

@@ -30,6 +30,7 @@ static u32 g_seed = 0x2545f491u;
 static int g_depth;
 int lx_dispatching(void) { return g_depth != 0; }
 static int g_irq_polling = 1;
+static unsigned g_irq_poll_ms = 1u;
 static unsigned g_rcu_readers;
 static int g_rcu_lock, g_rcu_draining;
 static struct rcu_head *g_rcu_head, *g_rcu_tail;
@@ -312,7 +313,11 @@ void lx_free_irq(unsigned int irq, void *id) { for (int i = 0; i < 64; i++) if (
 void lx_disable_irq(unsigned int irq) { for (int i = 0; i < 64; i++) if (g_irq[i].used && g_irq[i].strict && g_irq[i].irq == irq) g_irq[i].disabled++; }
 void lx_enable_irq(unsigned int irq) { for (int i = 0; i < 64; i++) if (g_irq[i].used && g_irq[i].strict && g_irq[i].irq == irq && g_irq[i].disabled) g_irq[i].disabled--; }
 void lx_irq_raise(unsigned int irq) { for (int i = 0; i < 64; i++) if (g_irq[i].used && g_irq[i].irq == irq) g_irq[i].pending = 1; }
-void lx_irq_polling(int enabled) { g_irq_polling = enabled != 0; }
+/* enabled==0: IRQ-driven; enabled==1: 1 ms active poll; enabled>1: adaptive idle poll ms (1..16). */
+void lx_irq_polling(int enabled) {
+  if (enabled <= 0) { g_irq_polling = 0; g_irq_poll_ms = 1u; }
+  else { g_irq_polling = 1; g_irq_poll_ms = enabled > 16 ? 16u : (unsigned)enabled; }
+}
 
 unsigned lx_next_wait_ms(unsigned maximum) {
   u64 now = lx_now_ms();
@@ -335,7 +340,7 @@ unsigned lx_next_wait_ms(unsigned maximum) {
     u64 wait = delta / 1000000ULL + (delta % 1000000ULL != 0);
     if (wait < maximum) maximum = (unsigned)wait;
   }
-  return g_irq_polling && maximum > 1 ? 1 : maximum;
+  return g_irq_polling && maximum > g_irq_poll_ms ? g_irq_poll_ms : maximum;
 }
 
 void lx_irq_raise_all(void);
@@ -352,7 +357,7 @@ int lx_pump(void) {
   where(4, (const void *)lx_plat->poll);
   lx_plat->poll();
   /* Poll only until the board attaches real MSI delivery, or after its fallback. */
-  { static u64 last_raise; u64 t = lx_now_ms(); if (g_irq_polling && t != last_raise) { last_raise = t; lx_irq_raise_all(); } }
+  { static u64 last_raise; u64 t = lx_now_ms(); if (g_irq_polling && (t - last_raise) >= g_irq_poll_ms) { last_raise = t; lx_irq_raise_all(); } }
   for (int i = 0; i < 64; i++) if (g_irq[i].used && g_irq[i].pending && !g_irq[i].disabled && !is_running(&g_irq[i])) {
     g_irq[i].pending = 0; ran = 1;
     where(1, (const void *)g_irq[i].h);

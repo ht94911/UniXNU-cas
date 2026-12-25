@@ -35,7 +35,8 @@ int qssc_motion_next(QsscMotion *m,QsscMotionFrame *out){
                 m->dropped++;pop(m,2);continue;}
             return QsscAgain;
         }
-        uint64_t max_age=(uint64_t)m->counter_hz*40/1000;
+        uint32_t age_ms=m->max_age_ms?m->max_age_ms:40u;
+        uint64_t max_age=(uint64_t)m->counter_hz*age_ms/1000;
         if(q.ssc_ticks-gyro->ssc_ticks>max_age||q.ssc_ticks-gravity->ssc_ticks>max_age){
             // Wait for delayed source reports while their timelines haven't
             // crossed this frame. Later data cannot repair an old stale frame.

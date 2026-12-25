@@ -39,6 +39,7 @@ static inline void na_native_pil_preflight(NaAdsp *adsp,uint32_t *completed) {
 /* Start only after constructing the source-only driver's immutable plan and
  * acquiring the actual shared hardware leases. No implicit boot-arg defaults. */
 int nezha_audio_worker_start(NaDriver *);
+void nezha_audio_worker_wake(void);
 void nezha_audio_set_sensor_poll(void (*fn)(void *,uint64_t),void *context);
 /* Bounded read of the existing worker statistics for USB provider8/v6.
  * Does not acquire the audio owner lock or touch hardware. */

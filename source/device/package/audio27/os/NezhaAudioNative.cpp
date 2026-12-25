@@ -55,8 +55,8 @@ void run(void *v,wait_result_t) {
     char crashBaseline[161]={0},crashMessage[161]={0};
     bool crashBaselineSet=false,crashBaselinePresent=false,crashReported=false;
     int captureFrames=0;PE_parse_boot_argn("na-capture-probe",&captureFrames,sizeof captureFrames);
-    uint32_t idlePollMs=3u;PE_parse_boot_argn("nezha-audio-idle-ms",&idlePollMs,sizeof idlePollMs);
-    if (idlePollMs<1u) idlePollMs=1u; else if (idlePollMs>4u) idlePollMs=4u;
+    uint32_t idlePollMs=5u;PE_parse_boot_argn("nezha-audio-idle-ms",&idlePollMs,sizeof idlePollMs);
+    if (idlePollMs<1u) idlePollMs=1u; else if (idlePollMs>8u) idlePollMs=8u;
     bool probeSubmitted=false;uint32_t lastProbe=~0u;
     for (;;) {
         uint64_t now=na_native_now_us(nullptr)/1000;
@@ -317,4 +317,8 @@ extern "C" int nezha_audio_worker_start(NaDriver *d) {
     thread_deallocate(thread);return NA_OK;
 }
 
+extern "C" void nezha_audio_worker_wake(void) {
+    NaDriver *d=__atomic_load_n(&worker,__ATOMIC_ACQUIRE);
+    if (d) thread_wakeup((event_t)d);
+}
 extern "C" void nezha_audio_set_sensor_poll(void (*fn)(void *,uint64_t),void *context) {sensorPollFn=fn;sensorPollCtx=context;}

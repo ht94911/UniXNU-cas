@@ -58,7 +58,9 @@ int main(void) {
     assert(shared_level_for(579000000)==11 && shared_level_for(1200000000)==18);
     assert(shared_level_for(UINT64_MAX)==18);++cases;
     assert(sample(&s,3,0,80000,0,1,0)==1);++cases;
-    assert(sample(&s,3,50,0,0,1,0)==5);
+    assert(sample(&s,1,120,0,0,1,0)==1);
+    assert(sample(&s,1,300,0,0,1,0)==10);
+    assert(sample(&s,3,50,0,1,1,0)==5);
     assert(sample(&s,3,120,0,1,1,0)==8);
     assert(sample(&s,3,250,0,1,1,0)==10);++cases;
     memset(&s,0,sizeof(s));

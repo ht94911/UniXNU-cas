@@ -11,6 +11,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSData.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 #endif
 #include "NezhaSensors.h"
 extern "C" int printf(const char *,...);
@@ -84,8 +85,8 @@ class NativeNezhaSensor : public IOHIDEventService {
     struct nezha_sensor_hid_ops backend={};
     QsscSample latest={},queue[NEZHA_SENSOR_EVENTS]={};
     uint64_t epoch=0,dispatched=0,lastSequence=0,flushSerial=0;
-    uint32_t kind=0,interval=20000,batch=0,head=0,count=0,detectionMode=1;
-    bool ready=false,stopped=false,registered=false,wakeup=false,priming=true,copyLogged=false;
+    uint32_t kind=0,interval=20000,batch=0,head=0,count=0,detectionMode=1,rawDemand=1;
+    bool ready=false,stopped=false,registered=false,wakeup=false,priming=true,copyLogged=false,explicitControl=false;
     int error=0;
     int32_t requestDemand(uint32_t consumer,QsscDemand d){
         return kind==NEZHA_SENSOR_FUSION_KIND?backend.motion(backend.context,consumer,d):backend.request(backend.context,kind,consumer,d);
@@ -107,7 +108,9 @@ class NativeNezhaSensor : public IOHIDEventService {
         if(arg->client)consumer=arg->client->consumer;
         int32_t r=self->requestDemand(consumer,demand);
         if(!r){if(arg->client){arg->client->interval=nextInterval;arg->client->batch=nextBatch;}
-            else{self->interval=nextInterval;self->batch=nextBatch;self->detectionMode=nextMode;}}
+            else{self->interval=nextInterval;self->batch=nextBatch;self->detectionMode=nextMode;self->explicitControl=true;
+                const uint32_t activeNow=(nextInterval!=0&&(self->clientCount||self->priming)&&(self->kind!=QsscProximityKind||nextMode!=0))?1u:0u;
+                __atomic_store_n(&self->rawDemand,activeNow,__ATOMIC_RELEASE);}}
         IOLockUnlock(self->clientLock);
         printf("NEZHA SENSORS HID: control kind=%u consumer=%u interval=%u batch=%u mode=%u rc=%d\n",
             self->kind,consumer,nextInterval,nextBatch,nextMode,r);
@@ -126,7 +129,8 @@ class NativeNezhaSensor : public IOHIDEventService {
         if(self->count==NEZHA_SENSOR_EVENTS){self->ready=false;self->latest.valid=false;self->error=QsscCapacity;self->backend.fault(self->backend.context,self->error);return kIOReturnNoResources;}
         self->lastSequence=s->sequence;self->latest=*s;
         self->queue[(self->head+self->count)%NEZHA_SENSOR_EVENTS]=*s;self->count++;
-        self->timer->setTimeoutUS(1);return kIOReturnSuccess;
+        if(self->count==1u)self->timer->setTimeoutUS(1);
+        return kIOReturnSuccess;
     }
     struct State {uint64_t epoch;bool ready;int error;};
     static IOReturn state(OSObject *object,void *value,void *,void *,void *){
@@ -144,10 +148,27 @@ class NativeNezhaSensor : public IOHIDEventService {
         uint8_t payload[60];if(!ready||stopped||!motion.valid||qssc_motion_payload(&motion,payload,sizeof payload))return nullptr;
         return nezha_sensor_original_vendor(motion.timestamp,0xff0c,5,1,payload,sizeof payload,0);
     }
+    static uint32_t sensorIdleOptEnabled(){
+        static int cached=-1;
+        if(cached<0){
+            uint32_t v=1u;
+#ifndef NEZHA_SENSORS_HID_HOST
+            (void)PE_parse_boot_argn("nezha-sensor-idle-opt",&v,sizeof v);
+#endif
+            cached=v!=0u?1:0;
+        }
+        return (uint32_t)cached;
+    }
     void finishPrime(){
         IOLockLock(clientLock);
-        if(priming){priming=false;if(!clientCount){QsscDemand off={interval,batch,false,wakeup};
-            if(requestDemand(kind==NEZHA_SENSOR_FUSION_KIND?1:0,off)){error=QsscConsumer;backend.fault(backend.context,error);}}}
+        if(priming){priming=false;
+            if(sensorIdleOptEnabled()&&kind!=QsscProximityKind&&!explicitControl)interval=0;
+            if(!clientCount||interval==0){
+                __atomic_store_n(&rawDemand,0u,__ATOMIC_RELEASE);
+                QsscDemand off={interval,batch,false,wakeup};
+                if(requestDemand(kind==NEZHA_SENSOR_FUSION_KIND?1:0,off)){error=QsscConsumer;backend.fault(backend.context,error);}
+            }
+        }
         IOLockUnlock(clientLock);
     }
     static IOReturn acceptMotion(OSObject *object,void *value,void *,void *,void *){
@@ -236,9 +257,11 @@ protected:
         if(index==QSSC_CONSUMERS||!IOHIDEventService::handleOpen(client,options,argument))return false;
         if(existing)return true;
         IOLockLock(clientLock);
+        if(priming&&sensorIdleOptEnabled()&&kind!=QsscProximityKind&&!explicitControl)interval=0;
         QsscDemand d={interval,batch,interval!=0&&(kind!=QsscProximityKind||detectionMode!=0),wakeup};
         int32_t r=requestDemand(kind==NEZHA_SENSOR_FUSION_KIND?1:0,d);
-        if(!r){clients[index]=client;clientCount++;priming=false;}
+        if(!r){clients[index]=client;clientCount++;priming=false;
+            __atomic_store_n(&rawDemand,d.active?1u:0u,__ATOMIC_RELEASE);}
         printf("NEZHA SENSORS HID: open kind=%u interval=%u clients=%u rc=%d\n",kind,interval,clientCount,r);
         IOLockUnlock(clientLock);
         if(r){IOHIDEventService::handleClose(client,options);return false;}
@@ -248,7 +271,8 @@ protected:
         IOHIDEventService::handleClose(client,options);
         IOLockLock(clientLock);
         for(unsigned n=0;n<QSSC_CONSUMERS;n++)if(clients[n]==client){clients[n]=nullptr;clientCount--;break;}
-        if(!clientCount&&!priming){QsscDemand d={interval,batch,false,wakeup};
+        if(!clientCount&&!priming){__atomic_store_n(&rawDemand,0u,__ATOMIC_RELEASE);
+            QsscDemand d={interval,batch,false,wakeup};
             int32_t r=requestDemand(kind==NEZHA_SENSOR_FUSION_KIND?1:0,d);if(r){error=QsscConsumer;backend.fault(backend.context,error);}}
         printf("NEZHA SENSORS HID: close kind=%u clients=%u\n",kind,clientCount);
         IOLockUnlock(clientLock);
@@ -268,7 +292,9 @@ public:
             setProperty("NezhaSensorKind",kind,32)&&setProperty("NezhaSensorEpoch",epoch,64);
     }
     IOWorkLoop *getWorkLoop() const override{return loop;}
-    bool beginSampling(){QsscDemand d={interval,batch,true,wakeup};
+    bool wantsRaw() const {return !sensorIdleOptEnabled() || __atomic_load_n(&rawDemand,__ATOMIC_ACQUIRE)!=0u;}
+    bool beginSampling(){__atomic_store_n(&rawDemand,1u,__ATOMIC_RELEASE);
+        QsscDemand d={interval,batch,true,wakeup};
         return requestDemand(kind==NEZHA_SENSOR_FUSION_KIND?1:0,d)==0;}
     int submit(const QsscSample *s){return gate->runAction(&NativeNezhaSensor::accept,const_cast<QsscSample *>(s))==kIOReturnSuccess?0:QsscConsumer;}
     int submitMotion(const QsscMotionFrame *f){return gate->runAction(&NativeNezhaSensor::acceptMotion,const_cast<QsscMotionFrame *>(f))==kIOReturnSuccess?0:QsscConsumer;}
@@ -285,11 +311,12 @@ public:
         for(auto &f:fast)if(f.active&&f.client==client){*context=&f;IOLockUnlock(clientLock);return true;}
         for(auto &f:fast)if(!f.active){slot=&f;break;}
         if(!slot){IOLockUnlock(clientLock);return false;}
-        unsigned n=(unsigned)(slot-fast);QsscDemand d={interval,batch,true,wakeup};
+        unsigned n=(unsigned)(slot-fast);const uint32_t fi=interval?interval:20000u;
+        QsscDemand d={fi,batch,true,wakeup};
         int32_t r=requestDemand(n+2,d);
-        if(!r){slot->client=client;slot->consumer=n+2;slot->interval=interval;slot->batch=batch;
+        if(!r){slot->client=client;slot->consumer=n+2;slot->interval=fi;slot->batch=batch;
             slot->sequence=0;slot->active=true;*context=slot;}
-        printf("NEZHA SENSORS HID: fast-open kind=%u consumer=%u interval=%u rc=%d\n",kind,n+2,interval,r);
+        printf("NEZHA SENSORS HID: fast-open kind=%u consumer=%u interval=%u rc=%d\n",kind,n+2,fi,r);
         IOLockUnlock(clientLock);return !r;
     }
     void closeForClient(IOService *client,void *context,IOOptionBits) override{
@@ -365,7 +392,9 @@ extern "C" bool nezha_sensor_hid_prepare(void *provider,const struct nezha_senso
 }
 extern "C" int nezha_sensor_hid_sample(const QsscSample *s){
     if(!s||s->kind>=QSSC_OUTPUT_COUNT||!services[s->kind])return QsscArgument;
-    int result=services[s->kind]->submit(s);if(result)return result;
+    if(services[s->kind]->wantsRaw()){
+        int result=services[s->kind]->submit(s);if(result)return result;
+    }
     return s->kind==QsscGravity?nezha_sensor_orientation_sample(s):0;
 }
 extern "C" int nezha_sensor_hid_motion(const QsscMotionFrame *f){return f&&services[QSSC_OUTPUT_COUNT]?services[QSSC_OUTPUT_COUNT]->submitMotion(f):QsscArgument;}

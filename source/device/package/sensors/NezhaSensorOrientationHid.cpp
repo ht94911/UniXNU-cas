@@ -12,6 +12,7 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 #endif
 #include "NezhaSensors.h"
 #include "NezhaSensorOrientation.h"
@@ -71,11 +72,28 @@ class NativeNezhaOrientation : public IOHIDDevice {
             meta->getClassSize(),(unsigned long long)supported,NezhaOrientationUsagePage,NezhaOrientationUsage);
         return true;
     }
+    static uint32_t orientationIdleOptEnabled(){
+        static int cached=-1;
+        if(cached<0){
+            uint32_t v=1u;
+#ifndef NEZHA_SENSORS_ORIENTATION_HOST
+            (void)PE_parse_boot_argn("nezha-sensor-idle-opt",&v,sizeof v);
+#endif
+            cached=v!=0u?1:0;
+        }
+        return (uint32_t)cached;
+    }
+    static uint32_t sourceInterval(uint32_t value){
+        if(!value)return 0;
+        /* Phase 3: iOS sends ReportInterval=1 as an enable sentinel for discrete
+         * 250 ms orientation detection. Clamping 1 us to 5000 us kept QSH gravity
+         * running at 200 Hz nonstop while idle (gravity.rates = [5 Hz, 200 Hz]).
+         * Map enable/default to 200000 us (5 Hz, matching Android OrientationEventListener). */
+        if(orientationIdleOptEnabled()&&(value==1u||value>=20000u))return 200000u;
+        return value<5000u?5000u:(value>50000u?50000u:value);
+    }
     int32_t demand(uint32_t value){
-        // Preserve every interval allowed by the report descriptor. The discrete
-        // classifier uses the measured200Hz gravity source at most, and
-        // needs at least20Hz to evaluate250ms direction stability.
-        uint32_t source=value?(value<5000?5000:value>50000?50000:value):0;
+        uint32_t source=sourceInterval(value);
         QsscDemand d={source,0,value!=0,false};
         return backend.request(backend.context,QsscGravity,1,d);
     }
@@ -86,7 +104,7 @@ class NativeNezhaOrientation : public IOHIDDevice {
         // before the shared board adapter has enabled its command queue.
         int32_t result=next>1000000?kIOReturnBadArgument:self->activated?self->demand(next):0;
         printf("NEZHA SENSORS ORIENTATION: interval=%u source=%u rc=%d\n",next,
-            next?(next<5000?5000:next>50000?50000:next):0,result);
+            sourceInterval(next),result);
         if(result)return result;
         IOLockLock(self->settings);self->interval=next;IOLockUnlock(self->settings);
         if(!next){self->clearBeforeReport|=self->ready;self->ready=false;nezha_orientation_invalidate(&self->filter);}

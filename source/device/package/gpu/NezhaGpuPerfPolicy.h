@@ -41,11 +41,14 @@ static inline uint32_t nezha_gpu_perf_dynamic_level(
             if(current>1 && ++state->down_windows>=2u)wanted=1u;
         }
     }
+    /* Phase 3: Only apply mid-tier floor_lv when work is still pending or sustained
+     * heavy (>=30% busy). Tiny non-pending static desktop swaps (~2 ms @ 160 MHz)
+     * rely on upward_level/frame_boost/touch_hold so idle stays at level 1 (160 MHz). */
     if(recent) {
         uint32_t floor_lv=1u;
-        if(busy_permille>=180u)floor_lv=10u;
-        else if(busy_permille>=100u)floor_lv=8u;
-        else if(busy_permille>=40u)floor_lv=5u;
+        if(busy_permille>=300u || (pending && busy_permille>=180u))floor_lv=10u;
+        else if(pending && busy_permille>=100u)floor_lv=8u;
+        else if(pending && busy_permille>=40u)floor_lv=5u;
         else if(pending)floor_lv=3u;
         if(wanted<floor_lv)wanted=floor_lv;
     }

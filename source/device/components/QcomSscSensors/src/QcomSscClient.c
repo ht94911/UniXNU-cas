@@ -50,9 +50,19 @@ static void merge(QsscClient *c,unsigned k){
         if(!interval||d.interval_us<interval)interval=d.interval_us;if(d.batch_us<batch)batch=d.batch_us;wake|=d.wakeup;}
     // A game-RV consumer requires all three motion sources. Keep its demand
     // separate from raw gyro and the independent diagnostic gravity service.
-    if(k==QsscGyro||k==QsscGravity)for(unsigned n=0;n<QSSC_CONSUMERS;n++){
-        QsscDemand d=c->stream[QsscGameRv].demands[n];if(!d.active)continue;
-        if(!interval||d.interval_us<interval)interval=d.interval_us;if(d.batch_us<batch)batch=d.batch_us;wake|=d.wakeup;
+    /* Phase 3: When only GameRv wants gyro at idle cadence (>=100 ms / <=10 Hz),
+     * allow 50 ms hardware FIFO batching (<=12 samples << 1000 B QSSC payload) to cut
+     * ADSP->AP QRTR interrupts; snap to batch=0 on active 50/60 Hz or raw gyro. */
+    if(k==QsscGyro||k==QsscGravity){
+        const bool hadDirect=(interval!=0);
+        for(unsigned n=0;n<QSSC_CONSUMERS;n++){
+            QsscDemand d=c->stream[QsscGameRv].demands[n];if(!d.active)continue;
+            uint32_t eff_batch=d.batch_us;
+            if(k==QsscGyro && !hadDirect && d.interval_us>=100000u && eff_batch<50000u)eff_batch=50000u;
+            if(!interval||d.interval_us<interval)interval=d.interval_us;
+            if(eff_batch<batch)batch=eff_batch;
+            wake|=d.wakeup;
+        }
     }
     s->interval_us=interval;s->batch_us=interval?batch:0;s->wakeup=wake;
     if(k==QsscAccel||k==QsscGyro){unsigned cal=k==QsscAccel?QsscAccelCal:QsscGyroCal;

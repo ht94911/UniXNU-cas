@@ -4265,9 +4265,45 @@ static void shared_perf_thread(void *arg,wait_result_t result)
     }
     thread_terminate(current_thread());thread_block(THREAD_CONTINUE_NULL);
 }
+/* Phase 3 Thermal/Idle Opt (adapted from ios-hyper adreno_gen8.c clock_gating_on /
+ * Linux a8xx_set_hwcg(true)): enable Adreno 840 hardware clock gating after CP/SMMU
+ * self-tests and pwrup_list complete, with 1 ms P2S ack check & automatic revert. */
+static void nezha_gpu_enable_hwcg(void)
+{
+    uint32_t hwcg = 1u;
+    (void)PE_parse_boot_argn("nezha-gpu-hwcg", &hwcg, sizeof(hwcg));
+    if (!hwcg) {
+        printf("NEZHA A840: HWCG disabled (nezha-gpu-hwcg=0)\n");
+        return;
+    }
+    gw(CP_APERTURE_CNTL_HOST, 0u);
+    gmu_wr(0x23b09u, 0x00020202u); /* GPU_GMU_AO_GMU_CGC_MODE_CNTL */
+    gmu_wr(0x23b0au, 0x00110111u); /* GPU_GMU_AO_GMU_CGC_DELAY_CNTL */
+    gmu_wr(0x23b0bu, 0x00055555u); /* GPU_GMU_AO_GMU_CGC_HYST_CNTL */
+    gw(0x0009au, 1u);              /* RBBM_CLOCK_CNTL_GLOBAL */
+    gw(0x0009bu, 1u);              /* RBBM_CGC_GLOBAL_LOAD_CMD */
+    gw(0x0009cu, 1u);              /* RBBM_CGC_P2S_TRIG_CMD */
+    bool ok = false;
+    uint32_t p2s = 0;
+    for (int i = 0; i < 100; ++i) {
+        p2s = gr(0x0009fu);        /* RBBM_CGC_P2S_STATUS */
+        if (p2s & 1u) { ok = true; break; }
+        delay(10);
+    }
+    if (!ok) {
+        printf("NEZHA A840: HWCG P2S timeout (status=%#x), reverting off\n", p2s);
+        gw(0x0009bu, 0u);
+        gw(0x0009au, 0u);
+        return;
+    }
+    gw(0x0009au, 0u);
+    printf("NEZHA A840: HWCG on (p2s=%#x rbbm=%#x gbif_cx=%#x)\n",
+           p2s, gr(RBBM_STATUS_A8XX), gr(0x3c00u));
+}
 int nezha_gpu_platform_perf_start(void)
 {
     if(!shared_prepared || !shared_cp_programmed || shared_perf_started)return EBUSY;
+    nezha_gpu_enable_hwcg();
     thread_t thread;
     if(kernel_thread_start(shared_perf_thread,NULL,&thread)!=KERN_SUCCESS)return EIO;
     thread_deallocate(thread);shared_perf_started=1;return 0;
