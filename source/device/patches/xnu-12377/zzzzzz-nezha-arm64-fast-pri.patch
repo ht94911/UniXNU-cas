@@ -1,29 +1,41 @@
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
---- a/osfmk/kern/sched_prim.c	2026-12-17 15:52:03.951565519 +0800
-+++ b/osfmk/kern/sched_prim.c	2026-12-17 15:52:03.951565519 +0800
-@@ -5097,6 +5097,59 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5097,6 +5097,71 @@
   *	The thread must be locked.  The pset must be locked,
   *	and the resulting pset is locked on return.
   */
 +/*
-+ * nezha (SM8850 6+2, adapted from ios-hyper 0004-mach.patch): ADT places all 8 CPUs in one
-+ * cluster, so sched_edge falls through to choose_processor() treating 6 main cores (phys 0x0..0x500)
-+ * and 2 Prime cores (phys 0x10000/0x10100, MPIDR Aff2 == 1) as homogeneous. Prefer idle Prime cores
-+ * for sched_pri >= nezha-fast-pri (default BASEPRI_USER_INITIATED = 37: backboardd, SpringBoard,
-+ * foreground UI) and idle main cores for lower priorities; falls through unchanged when busy.
-+ * Boot-arg nezha-fast-pri=0 disables.
++ * nezha (SM8850 6+2, adapted from ios-hyper 0004-mach.patch & Android OEM Canoe 6+2 WALT):
++ * ADT places all 8 CPUs in one cluster, so sched_edge falls through to choose_processor()
++ * treating 6 main cores (phys 0x0..0x500, dyn power coeff 238) and 2 Prime cores
++ * (phys 0x10000/0x10100, MPIDR Aff2 == 1, dyn power coeff 588 = 2.47x) as homogeneous.
++ * Prefer idle Prime cores ONLY for userland threads with sched_pri >= nezha-fast-pri
++ * (default BASEPRI_USER_INITIATED = 37: backboardd, SpringBoard, foreground UI, Metal),
++ * while steering kernel_task polling/IOKit threads (BASEPRI_KERNEL = 81) and lower-priority
++ * threads to idle main cores cpu0-5 unless nezha-fast-kern=1 is explicitly set.
++ * Falls through unchanged when preferred cores are busy (zero 8-core peak throughput loss).
++ * Boot-arg nezha-fast-pri=0 disables entirely; nezha-fast-kern=1 restores legacy kernel routing.
 + */
 +static TUNABLE(uint32_t, nezha_fast_pri, "nezha-fast-pri", BASEPRI_USER_INITIATED);
++static TUNABLE(uint32_t, nezha_fast_kern, "nezha-fast-kern", 0);
 +static uint64_t nezha_fast_mask;
 +static uint64_t nezha_other_mask;
 +static bool nezha_fast_looked;
 +
 +uint64_t nezha_fast_cores(void);
 +uint32_t nezha_fast_cores_pri(void);
++uint32_t nezha_fast_cores_kern(void);
 +uint32_t
 +nezha_fast_cores_pri(void)
 +{
 +	return nezha_fast_pri;
++}
++
++uint32_t
++nezha_fast_cores_kern(void)
++{
++	return nezha_fast_kern;
 +}
 +
 +uint64_t
@@ -61,15 +73,17 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  processor_t
  choose_processor(
  	processor_set_t         starting_pset,
-@@ -5109,6 +5162,43 @@
+@@ -5108,6 +5173,44 @@
+ 	processor_set_t nset;
  
  	assert3u(thread->sched_pri, <=, MAXPRI);
- 
++
 +	if (nezha_fast_pri != 0 && thread->sched_pri < BASEPRI_RTQUEUES) {
 +		uint64_t fast = nezha_fast_cores();
 +
 +		if (fast != 0) {
-+			const bool high = (uint32_t)thread->sched_pri >= nezha_fast_pri;
++			const bool is_kern = (get_threadtask(thread) == kernel_task);
++			const bool high = (!is_kern || nezha_fast_kern != 0) && (uint32_t)thread->sched_pri >= nezha_fast_pri;
 +			const uint64_t kind = high ? fast : nezha_other_mask;
 +			int first = lsb_first(kind);
 +			processor_set_t want_pset = first >= 0 && processor_array[first] != PROCESSOR_NULL ?
@@ -101,7 +115,6 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 +			}
 +		}
 +	}
-+
+ 
  	/*
  	 * At this point, we may have a processor hint, and we may have
- 	 * an initial starting pset. If the hint is not in the pset, or

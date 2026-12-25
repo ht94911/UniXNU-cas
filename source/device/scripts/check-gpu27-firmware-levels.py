@@ -57,9 +57,9 @@ int main(void) {
     assert(sizeof(shared_opp_bw)==NGPU-1 && shared_opp_bw[17]==11);++cases;
     assert(shared_level_for(579000000)==11 && shared_level_for(1200000000)==18);
     assert(shared_level_for(UINT64_MAX)==18);++cases;
-    assert(sample(&s,3,0,80000,0,1,0)==3);++cases;
-    assert(sample(&s,3,0,0,0,1,0)==5);
-    assert(sample(&s,3,0,0,1,1,0)==8);
+    assert(sample(&s,3,0,80000,0,1,0)==1);++cases;
+    assert(sample(&s,3,50,0,0,1,0)==5);
+    assert(sample(&s,3,120,0,1,1,0)==8);
     assert(sample(&s,3,250,0,1,1,0)==10);++cases;
     memset(&s,0,sizeof(s));
     assert(sample(&s,10,600,0,1,1,0)==13);++cases;
@@ -73,9 +73,9 @@ int main(void) {
     for(unsigned i=0;i<4;++i)assert(sample(&s,18,100,0,1,1,0)==18);
     assert(sample(&s,18,100,0,1,1,0)==17);++cases;
     memset(&s,0,sizeof(s));
-    assert(sample(&s,18,0,80000,0,1,0)==3);++cases;
+    assert(sample(&s,18,0,80000,0,1,0)==1);++cases;
     assert(sample(&s,10,999,0,1,0,0)==10);
-    assert(sample(&s,18,999,80000,0,0,0)==3);++cases;
+    assert(sample(&s,18,999,80000,0,0,0)==1);++cases;
     memset(&s,0,sizeof(s));
     assert(sample(&s,10,900,0,1,1,9)==9);
     assert(sample(&s,9,900,0,1,1,0)==18);++cases;

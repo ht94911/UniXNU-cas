@@ -15,6 +15,7 @@
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 #include "NezhaPower.h"
+#include "NezhaBatteryPublishPolicy.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void np_battery_static_init(void) __asm__("__GLOBAL__sub_I_NezhaBatteryService.cpp");
@@ -24,6 +25,8 @@ class NezhaPowerSource : public IOPMPowerSource {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
     bool published = false;
+    bool hasLastPublished = false;
+    NpSnapshot lastPublished = {};
     bool timerAdded = false;
     bool pmInitialized = false;
     unsigned pmPending = 0, pmTarget = 1, shutdownKind = 0;
@@ -85,6 +88,9 @@ class NezhaPowerSource : public IOPMPowerSource {
         const auto &g = s.gauge;
         const bool gauge = (s.valid & NP_GAUGE_REQUIRED) == NP_GAUGE_REQUIRED;
         if (!published && !gauge) return;
+        if (published && !np_battery_should_publish(hasLastPublished, &lastPublished, &s)) return;
+        lastPublished = s;
+        hasLastPublished = true;
         flag("BatteryDataStale", !gauge);
         number("NezhaPowerValidFields", s.valid);
         number("NezhaPowerFaults", s.faults);

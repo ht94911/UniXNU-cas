@@ -9,3 +9,4 @@ inline int kernel_thread_start(void (*)(void *,wait_result_t),void *,thread_t *o
 inline void thread_deallocate(thread_t){}
 inline void thread_terminate(thread_t){}
 inline thread_t current_thread(){return nullptr;}
+inline void thread_set_thread_name(thread_t,const char *){}

@@ -1,0 +1,162 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -35,6 +35,9 @@
+ #include <kern/kalloc.h>
+ #include <kern/machine.h>
+ #include <kern/cpu_number.h>
++#include <kern/clock.h>
++#include <kern/misc_protos.h>
++#include <pexpert/pexpert.h>
+ #include <kern/percpu.h>
+ #include <kern/thread.h>
+ #include <kern/timer_queue.h>
+@@ -479,6 +482,138 @@
+ }
+ 
+ /*
++ * nezha (SM8850 / Canoe 6+2) PSCI core retention idle state (ported from pandora 0215/0220
++ * and UniXNU-myron 4ae097a zzz-myron-cpu-idle.patch to xnu-12377).
++ *
++ * Live Android OEM DT (idle-states, entry-method "psci"):
++ *   medium-cluster0-c4 (cpu0-5): arm,psci-suspend-param 0x4, min-residency 560 us
++ *   large-cluster1-c4  (cpu6-7): arm,psci-suspend-param 0x4, min-residency 686 us
++ * Bit 16 clear = standby/retention state (context preserved, local timer stays running).
++ * Activated after boot by NezhaCpu.c (nezha-idle=1 default; nezha-idle=0 disables);
++ * deactivated cleanly by nezha_idle_stop() on shutdown so PSCI reset is untouched;
++ * auto-falls back to WFI if PSCI_FEATURES refuses CPU_SUSPEND or after 8 errors.
++ */
++#define NEZHA_IDLE_CPUS       8u
++#define NEZHA_IDLE_STATE_RET  0x4u
++
++static uint64_t nezha_idle_res[2];
++static int nezha_idle_mode;
++static int32_t nezha_idle_error;
++static uint64_t nezha_idle_ret[NEZHA_IDLE_CPUS], nezha_idle_ret_time[NEZHA_IDLE_CPUS];
++static uint64_t nezha_idle_wfi_count[NEZHA_IDLE_CPUS], nezha_idle_fail[NEZHA_IDLE_CPUS];
++
++static int32_t
++nezha_idle_psci(uint64_t fn, uint64_t arg)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = arg;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++static int32_t
++nezha_idle_cpu_suspend(uint64_t state)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000001ULL;   /* CPU_SUSPEND, SMC64 */
++	register uint64_t x1 __asm__("x1") = state;
++	register uint64_t x2 __asm__("x2") = 0;               /* standby: entry point unused */
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++void nezha_idle_start(void);
++void
++nezha_idle_start(void)
++{
++	const uint32_t version = (uint32_t)nezha_idle_psci(0x84000000u, 0);        /* PSCI_VERSION */
++	const int32_t suspend = nezha_idle_psci(0x8400000au, 0xc4000001u);         /* PSCI_FEATURES(CPU_SUSPEND) */
++	const int32_t set_mode = nezha_idle_psci(0x8400000au, 0x8400000fu);        /* PSCI_FEATURES(SET_SUSPEND_MODE) */
++	const int32_t residency = nezha_idle_psci(0x8400000au, 0xc4000010u);       /* PSCI_FEATURES(STAT_RESIDENCY) */
++	const int supported = (suspend >= 0) ? 1 : 0;
++
++	printf("NEZHA IDLE: PSCI %u.%u; CPU_SUSPEND features 0x%x (OS-init %s, ext-id %s); SET_SUSPEND_MODE %d, STAT_RESIDENCY %d\n",
++	    version >> 16, version & 0xffffu, (uint32_t)suspend,
++	    (suspend >= 0 && (suspend & 2)) ? "yes" : "no",
++	    (suspend >= 0 && (suspend & 1)) ? "yes" : "no", set_mode, residency);
++	nanoseconds_to_absolutetime(560ull * 1000ull, &nezha_idle_res[0]);
++	nanoseconds_to_absolutetime(686ull * 1000ull, &nezha_idle_res[1]);
++	__atomic_store_n(&nezha_idle_mode, supported, __ATOMIC_RELEASE);
++	printf("NEZHA IDLE: %s (DT ret 0x%x, min-residency 560/686 us)\n",
++	    supported ? "core retention on" : "WFI only (PSCI unsupported)", NEZHA_IDLE_STATE_RET);
++}
++
++void nezha_idle_stop(void);
++void
++nezha_idle_stop(void)
++{
++	__atomic_store_n(&nezha_idle_mode, 0, __ATOMIC_RELEASE);
++}
++
++void nezha_idle_wfi(unsigned cpu, uint64_t pop);
++void
++nezha_idle_wfi(unsigned cpu, uint64_t pop)
++{
++	if (cpu < NEZHA_IDLE_CPUS && __atomic_load_n(&nezha_idle_mode, __ATOMIC_ACQUIRE) == 1) {
++		const uint64_t now = mach_absolute_time();
++		const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xffu) != 0;   /* Aff2 1: cpu 6-7 */
++
++		if (pop > now && pop - now >= nezha_idle_res[big]) {
++			const int32_t r = nezha_idle_cpu_suspend(NEZHA_IDLE_STATE_RET);
++
++			if (r == 0) {
++				nezha_idle_ret[cpu]++;
++				nezha_idle_ret_time[cpu] += mach_absolute_time() - now;
++				return;
++			}
++			nezha_idle_error = r;
++			if (++nezha_idle_fail[cpu] >= 8) {
++				__atomic_store_n(&nezha_idle_mode, 0, __ATOMIC_RELAXED);
++			}
++		}
++	}
++	if (cpu < NEZHA_IDLE_CPUS) {
++		nezha_idle_wfi_count[cpu]++;
++	}
++	__builtin_arm_wfi();
++}
++
++void nezha_idle_log(void);
++void
++nezha_idle_log(void)
++{
++	static uint64_t shown_ret[NEZHA_IDLE_CPUS], shown_time[NEZHA_IDLE_CPUS], shown_wfi[NEZHA_IDLE_CPUS];
++	char line[384];
++	int at = 0;
++	uint64_t refused = 0;
++
++	for (unsigned c = 0; c < NEZHA_IDLE_CPUS && at < (int)sizeof(line) - 1; c++) {
++		const uint64_t ret = nezha_idle_ret[c] - shown_ret[c];
++		const uint64_t wfi = nezha_idle_wfi_count[c] - shown_wfi[c];
++		const uint64_t dt = nezha_idle_ret_time[c] - shown_time[c];
++		uint64_t ns = 0;
++
++		absolutetime_to_nanoseconds(dt, &ns);
++		shown_ret[c] += ret;
++		shown_wfi[c] += wfi;
++		shown_time[c] += dt;
++		refused += nezha_idle_fail[c];
++		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%llux%lluus/%llu",
++		    c, (unsigned long long)ret, (unsigned long long)(ret ? ns / 1000ull / ret : 0ull),
++		    (unsigned long long)wfi);
++	}
++	printf("NEZHA IDLE: ret x avg / wfi:%s | mode %d refused %llu (last %d)\n",
++	    line, __atomic_load_n(&nezha_idle_mode, __ATOMIC_RELAXED),
++	    (unsigned long long)refused, nezha_idle_error);
++}
++
++/*
+  *	Routine:	cpu_idle
+  *	Function:
+  */
+@@ -622,7 +757,8 @@
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
+ #else
+-		__builtin_arm_wfi();
++		/* nezha-cpu-idle: PSCI core retention (0x4) when next timer >= 560/686 us */
++		nezha_idle_wfi((unsigned)cpu_data_ptr->cpu_number, cpu_data_ptr->rtcPop);
+ #endif
+ 
+ #if defined(APPLETYPHOON)

@@ -808,18 +808,20 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)
 void nativeAdrenoMailboxPoller(void *,wait_result_t)
 {
     thread_set_thread_name(current_thread(),"gpu-mailbox");
-    uint32_t last=0;
+    uint32_t last=0,idleTicks=0;
     for(;;) {
         /* A request is a store into the shared page, so nothing can signal it; the page being mapped can. */
         if(!gMailboxMapped) {
             IOLockLock(g.lock);
             while(!gMailboxMapped)IOLockSleep(g.lock,&gMailboxMapped,THREAD_UNINT);
             IOLockUnlock(g.lock);
+            idleTicks=0;
         }
-        IOSleep(1);
-        if(!gMailboxOwner || !gMailboxWords)continue;
+        IOSleep(idleTicks>=50u?8u:1u);
+        if(!gMailboxOwner || !gMailboxWords){if(idleTicks<50u)idleTicks++;continue;}
         const uint32_t request=gMailboxWords[1];
-        if(request==last || request==gMailboxWords[2])continue;
+        if(request==last || request==gMailboxWords[2]){if(idleTicks<50u)idleTicks++;continue;}
+        idleTicks=0;
         last=request;
         const uint32_t method=gMailboxWords[3],in_size=gMailboxWords[5],out_size=gMailboxWords[6];
         IOReturn status=kIOReturnBadArgument;

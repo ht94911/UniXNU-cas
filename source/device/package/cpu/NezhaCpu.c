@@ -66,9 +66,13 @@ extern void thread_deallocate(thread_t);
 #ifndef NEZHA_CPU_IOS27
 extern uint64_t nezha_cpu_idle_mach(int cpu);
 extern void nezha_cpu_recommend(uint64_t cores);
-extern void nezha_idle_start(void);
-extern void nezha_idle_log(void);
 #endif
+extern void nezha_idle_start(void) __attribute__((weak_import));
+extern void nezha_idle_stop(void) __attribute__((weak_import));
+extern void nezha_idle_log(void) __attribute__((weak_import));
+extern uint64_t nezha_fast_cores(void) __attribute__((weak_import));
+extern uint32_t nezha_fast_cores_pri(void) __attribute__((weak_import));
+extern uint32_t nezha_fast_cores_kern(void) __attribute__((weak_import));
 /* package/gpu/NezhaGpu.c (pandora 0213 GPU cap); weak so this file does not need the GPU archive */
 extern uint32_t pandora_gpu_thermal_top __attribute__((weak_import));
 extern const uint32_t pandora_gpu_level_count __attribute__((weak_import));
@@ -223,7 +227,7 @@ cpu_domains_default(void)
 	struct cpu_domain *d0 = &cpu_dom[0], *d1 = &cpu_dom[1];
 	d0->levels = sizeof(pandora_khz0) / 4;
 	memcpy(d0->khz, pandora_khz0, sizeof(pandora_khz0));
-	d0->first = 0; d0->count = 6; d0->top = d0->levels - 1; d0->fixed = ~0u; d0->floor_khz = 691200;
+	d0->first = 0; d0->count = 6; d0->top = d0->levels - 1; d0->fixed = ~0u; d0->floor_khz = 537600;
 	d1->levels = sizeof(pandora_khz1) / 4;
 	memcpy(d1->khz, pandora_khz1, sizeof(pandora_khz1));
 	d1->first = 6; d1->count = 2; d1->top = d1->levels - 1; d1->fixed = ~0u; d1->floor_khz = 768000;
@@ -601,7 +605,7 @@ static int32_t th_bat_last_centi_c = INT32_MIN;
 static uint32_t th_bat_stale_rounds;
 static uint32_t th_seen_cpu_mask, th_seen_gpu_mask;
 static uint32_t th_applied_mhz[3];
-static uint32_t nz_cputop_sec;
+static uint32_t nz_cputop_sec = 60u;
 extern void nezha_proc_cpu_top(char *line, size_t size, unsigned shown, bool emit) __attribute__((weak_import));
 extern void nezha_kernel_threads_top(char *line, size_t size, unsigned shown) __attribute__((weak_import));
 static int32_t th_max = INT32_MIN, th_win_max = INT32_MIN;
@@ -1099,7 +1103,7 @@ cpu_loop(void)
     uint64_t stamp;
 	uint32_t tlog = 0;
 	nanoseconds_to_absolutetime(2000 * NSEC_PER_MSEC, &two);
-	nanoseconds_to_absolutetime(10000 * NSEC_PER_MSEC, &ten);
+	nanoseconds_to_absolutetime(30000 * NSEC_PER_MSEC, &ten);
 	for (int c = 0; c < 8; c++) {
 #ifdef NEZHA_CPU_IOS27
         (void)cpu27_busy((unsigned)c);
@@ -1115,9 +1119,12 @@ cpu_loop(void)
 	/* n5-metal-018: the touch boost is a floor at nezha-cpufreq-boost-mhz0/1 (default 1996 / 2227 MHz, the scaling_max_freq Android's
 	 * thermal engine keeps on policy0 / policy6 of this phone in normal use), not the top level; the frame floor default drops to 35 %.
 	 * 017 held 3.6 / 4.3 GHz through every interaction and reached 105 C. */
-	uint32_t boost_ms = 500, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 2496, 2880 };
+	uint32_t boost_ms = 250, frame_ms = 300, frame_pct = 35, boost_mhz[2] = { 1996, 2438 };
+	uint32_t max1_mhz = 4186u;
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz0", &boost_mhz[0], sizeof(boost_mhz[0]));
 	(void)PE_parse_boot_argn("nezha-cpufreq-boost-mhz1", &boost_mhz[1], sizeof(boost_mhz[1]));
+	(void)PE_parse_boot_argn("nezha-cpu-max1-mhz", &max1_mhz, sizeof(max1_mhz));
+	const uint32_t max1_level = max1_mhz ? nz27_cpu_ceiling(cpu_dom[1].khz, cpu_dom[1].levels, max1_mhz * 1000u) : cpu_dom[1].top;
 	(void)PE_parse_boot_argn("nezha-th-soft", &th_soft, sizeof(th_soft));
 	(void)PE_parse_boot_argn("nezha-th-hard", &th_hard, sizeof(th_hard));
 	(void)PE_parse_boot_argn("nezha-th-gpu-soft", &th_gpu_soft, sizeof(th_gpu_soft));
@@ -1139,6 +1146,9 @@ cpu_loop(void)
 	if (frame_pct > 100) {
 		frame_pct = 100;
 	}
+	printf("NEZHA CPU: WALT gov active: hispeed 1324/2438 MHz, boost %u/%u MHz %ums, frame %ums/%u%%, max1=%uMHz(lv%u), down=2, quiet=3\n",
+	    boost_mhz[0], boost_mhz[1], boost_ms, frame_ms, frame_pct,
+	    max1_mhz ? cpu_dom[1].khz[max1_level] / 1000u : cpu_dom[1].khz[cpu_dom[1].top] / 1000u, max1_level);
 	uint64_t boost_abs = 0, frame_abs = 0, boost_end = 0, frame_end = 0;
 	nanoseconds_to_absolutetime((uint64_t)boost_ms * NSEC_PER_MSEC, &boost_abs);
 	nanoseconds_to_absolutetime((uint64_t)frame_ms * NSEC_PER_MSEC, &frame_abs);
@@ -1146,7 +1156,7 @@ cpu_loop(void)
 	uint32_t submits = cpu_gpu_activity(), recent = 0;
 	for (uint64_t round = 0;; round++) {
 #ifdef NEZHA_CPU_IOS27
-        if(__atomic_load_n(&system_inshutdown,__ATOMIC_RELAXED))return;
+        if(__atomic_load_n(&system_inshutdown,__ATOMIC_RELAXED)){if(&nezha_idle_stop)nezha_idle_stop();return;}
 #endif
 		IOSleep(16);
 		now = mach_absolute_time();
@@ -1249,6 +1259,9 @@ cpu_loop(void)
 			if (cpu_scap[d] < top) {
 				top = cpu_scap[d];   /* n5-metal-018 thermal stage */
 			}
+			if (d == 1u && dm->fixed == ~0u && max1_mhz && max1_level < top) {
+				top = max1_level;
+			}
 			uint32_t want;
 			if (dm->fixed != ~0u) {
 				want = dm->fixed < top ? dm->fixed : top;
@@ -1256,38 +1269,20 @@ cpu_loop(void)
 					continue;
 				}
 			} else {
-				/* schedutil: 1.25 x what was used at the current clock; nearly always busy: at least twice */
-				uint64_t need = (uint64_t)dm->khz[lv(d, dm->level)] * busy * 5 / 4 / 1000;
-				if (busy >= 900 && need < 2ull * dm->khz[lv(d, dm->level)]) {
-					need = 2ull * dm->khz[lv(d, dm->level)];
-				}
-				dm->quiet = busy < 100 ? dm->quiet + 1 : 0;
-				const uint32_t floor = dm->quiet >= 12 ? 0 : (dm->floor < top ? dm->floor : top);
-				want = floor;
-				while (want < top && dm->khz[want] < need) {
-					want++;
-				}
-				if (framing) {
-					while (want < top && (uint64_t)dm->khz[want] * 100 < (uint64_t)dm->khz[top] * frame_pct) {
-						want++;
-					}
-				}
-				if (boosting && want < boost_floor[d]) {
-					want = boost_floor[d] < top ? boost_floor[d] : top;
-				}
-				if (dm->level > top) {
-					dm->down_windows = 0;
-				} else if (want > dm->level) {
-					dm->down_windows = 0;
-				} else if (want < dm->level) {
-					dm->want_max_down = dm->down_windows ? (want > dm->want_max_down ? want : dm->want_max_down) : want;
-					if (++dm->down_windows < 4) {
-						continue;
-					}
-					want = dm->want_max_down < top ? dm->want_max_down : top;
-					dm->down_windows = 0;
-				} else {
-					dm->down_windows = 0;
+				const struct nz27_cpu_gov_cfg gcfg = {
+					.hispeed_khz = d ? 2438400u : 1324800u,
+					.floor_level = dm->floor,
+					.boost_level = boost_floor[d],
+					.frame_pct = d ? (frame_pct > 30u ? 30u : frame_pct) : frame_pct,
+					.quiet_windows = 3u,
+					.down_hyst = 2u,
+				};
+				struct nz27_cpu_gov_state gst = { dm->quiet, dm->down_windows, dm->want_max_down };
+				want = nz27_cpu_gov_step(dm->khz, dm->levels, dm->level, top, busy, boosting, framing, &gcfg, &gst);
+				dm->quiet = gst.quiet;
+				dm->down_windows = gst.down_windows;
+				dm->want_max_down = gst.want_max_down;
+				if (want == dm->level) {
 					continue;
 				}
 			}
@@ -1373,9 +1368,9 @@ cpu_loop(void)
 		}
 		if (now - last_ten >= ten) {
 			last_ten = now;
-#ifndef NEZHA_CPU_IOS27
-			nezha_idle_log();
-#endif
+			if (&nezha_idle_log) {
+				nezha_idle_log();
+			}
 		}
 	}
 }
@@ -1386,7 +1381,7 @@ cpu_thermal_only(void)
 {
 	for (uint64_t round = 0;; round++) {
 #ifdef NEZHA_CPU_IOS27
-        if(__atomic_load_n(&system_inshutdown,__ATOMIC_RELAXED))return;
+        if(__atomic_load_n(&system_inshutdown,__ATOMIC_RELAXED)){if(&nezha_idle_stop)nezha_idle_stop();return;}
 #endif
 		IOSleep(100);
 		cpu_thermal();
@@ -1396,10 +1391,10 @@ cpu_thermal_only(void)
 		if (round % (round < 640 ? 20 : 100) == 0) {
 			cpu_t_log();   /* raw sensors every 2 s, every 10 s after ~64 s */
 		}
-		if (round % 100 == 0) {
-#ifndef NEZHA_CPU_IOS27
-			nezha_idle_log();
-#endif
+		if (round % 300 == 0) {
+			if (&nezha_idle_log) {
+				nezha_idle_log();
+			}
 		}
 	}
 }
@@ -1407,8 +1402,9 @@ cpu_thermal_only(void)
 static void
 cpu_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	int idle = 0, test = 0, thermal = -1;
+	int idle = 1, test = 0, thermal = -1;
 	const ml_topology_info_t *t = ml_get_topology_info();
+	thread_set_thread_name(current_thread(), "nezha-cpu");
 	native_cpufreq_stage = 1;
 	IOSleep(3000);
 #ifdef NEZHA_CPU_IOS27
@@ -1425,11 +1421,16 @@ cpu_thread(__unused void *arg, __unused wait_result_t wr)
 			    t->cpus[i].cluster_id, (int)t->cpus[i].cluster_type);
 		}
 	}
-#ifndef NEZHA_CPU_IOS27
-	if (PE_parse_boot_argn("nezha-idle", &idle, sizeof(idle)) && idle == 1) {
+	(void)PE_parse_boot_argn("nezha-idle", &idle, sizeof(idle));
+	if (idle == 1 && &nezha_idle_start) {
 		nezha_idle_start();
+	} else {
+		printf("NEZHA IDLE: disabled by boot-arg nezha-idle=%d\n", idle);
 	}
-#endif
+	if (&nezha_fast_cores && &nezha_fast_cores_pri && &nezha_fast_cores_kern) {
+		printf("NEZHA CPU: fast_pri=%u fast_kern=%u fast_mask=0x%llx\n",
+		    nezha_fast_cores_pri(), nezha_fast_cores_kern(), (unsigned long long)nezha_fast_cores());
+	}
 	(void)PE_parse_boot_argn("nezha-thermal", &thermal, sizeof(thermal));
 	nz_thermal_on = thermal != 0;
 #ifdef NEZHA_CPU_IOS27

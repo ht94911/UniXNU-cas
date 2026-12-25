@@ -55,6 +55,8 @@ void run(void *v,wait_result_t) {
     char crashBaseline[161]={0},crashMessage[161]={0};
     bool crashBaselineSet=false,crashBaselinePresent=false,crashReported=false;
     int captureFrames=0;PE_parse_boot_argn("na-capture-probe",&captureFrames,sizeof captureFrames);
+    uint32_t idlePollMs=3u;PE_parse_boot_argn("nezha-audio-idle-ms",&idlePollMs,sizeof idlePollMs);
+    if (idlePollMs<1u) idlePollMs=1u; else if (idlePollMs>4u) idlePollMs=4u;
     bool probeSubmitted=false;uint32_t lastProbe=~0u;
     for (;;) {
         uint64_t now=na_native_now_us(nullptr)/1000;
@@ -198,9 +200,17 @@ void run(void *v,wait_result_t) {
             if (e) {na_runtime_disable(&d->runtime);printf("NEZHA AUDIO27: service publish failed %d\n",e);publicationFailed=true;}
             service=!publicationFailed;
         }
-        // One owner handles ADSP events and audio periods. This is the same
-        // bounded kernel-thread wait facility used by sheng/other drivers.
-        assert_wait_timeout((event_t)d,THREAD_UNINT,1,kMillisecondScale);
+        // One owner handles ADSP events and audio periods. Back off to idlePollMs (default 3 ms)
+        // only when audio playback/capture/route/probe are completely idle, letting the core enter
+        // PSCI retention while preserving 40 ms DMA flight and RX intent headroom; snap back to 1 ms on demand.
+        const uint32_t req=__atomic_load_n(&d->runtime.request,__ATOMIC_ACQUIRE);
+        const uint32_t pstate=__atomic_load_n(&d->runtime.probe.state,__ATOMIC_ACQUIRE);
+        const bool audioIdle=(idlePollMs>1u) && (d->stage==5u) && service && !req &&
+            d->runtime.output_idle_ready && !d->runtime.output_stop_pending &&
+            !d->runtime.status.route_pending &&
+            !(pstate>=(uint32_t)NaProbeStarting && pstate<=(uint32_t)NaProbeDraining) &&
+            (!d->input_enabled || d->graph[1].stage==(uint32_t)NaGraphOff || d->graph[1].stage==(uint32_t)NaGraphPaused);
+        assert_wait_timeout((event_t)d,THREAD_UNINT,audioIdle ? idlePollMs : 1u,kMillisecondScale);
         thread_block(THREAD_CONTINUE_NULL);
     }
     // Publication failed before HAL could request data. Metadata/leases remain

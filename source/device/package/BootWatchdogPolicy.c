@@ -49,6 +49,7 @@ static const char lite_jobs[]=
 // isolation and launch compatibility together with Bluetooth024 and ALS017.
 // Keep the loader line bounded and its normal explicit override precedence.
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured,com.apple.CommCenter,com.apple.sharingd sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1 sheng-smp=1 armcpu-self-ipi=1 armcpu-spi-ipi=0 armcpu-edge=1 -enable_kprintf_spam nezha-gpu=1 sheng-vsync=120 sheng-vsync-fixed=1 nezha-cpufreq=3 nezha-thermal=1 aa27-input=1 nezha-icon-memory=1 nezha_wifi=1 nezha-bluetooth=1 log-bluetooth=2 sheng-no-lc=1 na=2 btlog=6e867a03861204a13d2436890557d50b1433334c";
+static const char nezha_idle_trim_jobs[]="com.apple.lskdd,com.apple.prngseedd";
 static char policy[2048],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
@@ -134,6 +135,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("sheng-lite",&lite,sizeof(lite));if(lite!=1)lite=0;
+ int idle_trim=1;PE_parse_boot_argn("nezha-idle-job-trim",&idle_trim,sizeof(idle_trim));if(idle_trim!=0)idle_trim=1;
  baseband_on=nezha_baseband_enabled()==1;
  if(enabled!=1)enabled=0;
  for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
@@ -147,10 +149,11 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
- if(!enabled && !jobs[0] && !lite && !baseband_on)return 0;   // rewrite: an older boot's file may disable CommCenter
+ if(!enabled && !jobs[0] && !lite && !idle_trim && !baseband_on)return 0;   // rewrite: an older boot's file may disable CommCenter
  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(idle_trim)for(const char *c=nezha_idle_trim_jobs;*c;) {if((error=append_job(&c)))return error;}
  for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
  strlcat(policy,policy_tail,sizeof(policy));
  const char *directory="/private/var/db/com.apple.xpc.launchd";

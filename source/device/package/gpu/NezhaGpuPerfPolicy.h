@@ -16,24 +16,37 @@ static inline uint32_t nezha_gpu_perf_dynamic_level(
     uint32_t busy_permille,uint64_t window_us,int counter_valid,
     uint64_t since_submit_us,int pending)
 {
-    const int recent=pending || since_submit_us<80000;
-    const int active=pending || (counter_valid && busy_permille);
+    /* Phase 1 Thermal/Idle Opt: 35 ms recent window covers >=30fps interactive work while
+     * letting ~10.5fps static desktop swaps (~95 ms cadence, <4% busy) drop to OEM min level 1 (160 MHz). */
+    const int recent=pending || since_submit_us<35000;
+    const int active=pending || (counter_valid && busy_permille>=40u);
     uint32_t wanted=current;
     if(!counter_valid) {
         state->busy_run_us=0;state->down_windows=0;
-        wanted=recent?current:3;
+        wanted=recent?current:1u;
     } else {
         state->busy_run_us=busy_permille>=950?state->busy_run_us+window_us:0;
         if(busy_permille>850 || state->busy_run_us>=50000)wanted=top;
         else if(upward_level>current)wanted=upward_level;
         else if(active) {
+            const uint32_t down_req=(!pending && busy_permille<40u)?2u:(4u+state->hold_window);
             if(current>1 && needed_hz*10<=(uint64_t)lower_hz*8) {
-                if(++state->down_windows>=4+state->hold_window)wanted=current-1;
+                if(++state->down_windows>=down_req)wanted=current-1;
             } else state->down_windows=0;
-        } else if(!recent)wanted=3;
+        } else if(!recent) {
+            state->down_windows=0;
+            wanted=1u;
+        } else {
+            /* Recent tiny submit (<4% busy, !pending): step down cleanly to level 1 (160 MHz). */
+            if(current>1 && ++state->down_windows>=2u)wanted=1u;
+        }
     }
     if(recent) {
-        const uint32_t floor_lv=(busy_permille>=180u)?10u:((pending || busy_permille>=100u)?8u:5u);
+        uint32_t floor_lv=1u;
+        if(busy_permille>=180u)floor_lv=10u;
+        else if(busy_permille>=100u)floor_lv=8u;
+        else if(busy_permille>=40u)floor_lv=5u;
+        else if(pending)floor_lv=3u;
         if(wanted<floor_lv)wanted=floor_lv;
     }
     if(wanted>top)wanted=top;

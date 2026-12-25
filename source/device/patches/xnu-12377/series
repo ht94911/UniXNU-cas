@@ -55,5 +55,6 @@ zzzzzz-nezha-strip-dev-overhead.patch
 zzzzzz-nezha-arm64-range-tlbi.patch
 zzzzzz-nezha-arm64-fast-pri.patch
 zzzzzz-nezha-cputop.patch
+zzzzzz-nezha-cpu-idle.patch
 zzzzzzz-nezha-bindfs-voluuid.patch
 zzzzzzz-nezha-iconcache-ls-persist.patch

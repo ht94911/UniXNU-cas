@@ -1238,6 +1238,7 @@ void invalidate(uint32_t fault) {
     IOLockUnlock(controlLock);
 }
 void worker(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "nezha-power27");
     __atomic_store_n(&lifecycle, 1, __ATOMIC_RELEASE);
     source = np_battery_service_create();
     if(io.control_mode>=2) {

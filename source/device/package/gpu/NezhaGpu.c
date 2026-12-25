@@ -4165,6 +4165,7 @@ int nezha_gpu_platform_perf_control(uint32_t mode,uint32_t ms)
 static void shared_perf_thread(void *arg,wait_result_t result)
 {
     (void)arg;(void)result;
+    thread_set_thread_name(current_thread(),"nezha-gpu-dcvs");
     uint32_t cur=shared_boot_perf,bw=shared_boot_bw,changes=0,failures=0;uint64_t last=perf_now_us(),prev=0;
     uint64_t bandwidth_hold=0,touch_hold=0;struct nezha_gpu_vote_recovery recovery={0};
     struct nezha_gpu_perf_dynamic_state dynamic={0};

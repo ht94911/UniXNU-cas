@@ -55,3 +55,84 @@ static inline bool nz27_tsens_silent_hold(uint32_t seen_mask, uint32_t now_valid
 {
     return (seen_mask & ~now_valid_mask) != 0u;
 }
+
+/* Phase 1+2 Thermal/Idle Opt: Android OEM SM8850 (Canoe 6+2) WALT-adapted CPU DVFS helper.
+ * Pure, deterministic, host-testable policy preserving full firmware OPP table access while:
+ *  - stepping up to OEM hispeed_freq (1324.8 / 2438.4 MHz) at busy >= 85% instead of blind 2x turbo blast
+ *  - ramping 1.45x above hispeed at busy >= 90% (reaches max within 2-3 windows under sustained load)
+ *  - dropping idle domains quickly to min OPP (384 / 768 MHz) via quiet >= 3 (busy < 15%) and down_windows >= 2
+ *  - gating frame_pct floor on boosting or active domain busy >= 8% so static 10.5fps DPU swaps don't lock Prime at 1.6 GHz.
+ */
+struct nz27_cpu_gov_cfg {
+    uint32_t hispeed_khz;     /* OEM hispeed target (d0: 1324800, d1: 2438400) */
+    uint32_t floor_level;     /* active low floor level (d0: 537600 kHz, d1: 768000 kHz) */
+    uint32_t boost_level;     /* touch boost floor level */
+    uint32_t frame_pct;       /* frame floor % of top when active */
+    uint32_t quiet_windows;   /* consecutive busy < 150 windows before dropping to level 0 (default 3) */
+    uint32_t down_hyst;       /* consecutive lower-want windows before stepping down (default 2) */
+};
+
+struct nz27_cpu_gov_state {
+    uint32_t quiet;
+    uint32_t down_windows;
+    uint32_t want_max_down;
+};
+
+static inline uint32_t nz27_cpu_gov_step(
+    const uint32_t *khz, uint32_t levels, uint32_t cur, uint32_t top,
+    uint32_t busy, bool boosting, bool framing,
+    const struct nz27_cpu_gov_cfg *cfg, struct nz27_cpu_gov_state *st)
+{
+    if (!khz || !levels) return 0u;
+    if (top >= levels) top = levels - 1u;
+    const uint32_t cur_idx = cur < levels ? cur : levels - 1u;
+    const uint32_t cur_khz = khz[cur_idx];
+
+    uint64_t need = (uint64_t)cur_khz * busy * 5ull / 4ull / 1000ull;
+    if (busy >= 850u) {
+        if (cur_khz < cfg->hispeed_khz && need < (uint64_t)cfg->hispeed_khz) {
+            need = (uint64_t)cfg->hispeed_khz;
+        } else if (busy >= 900u) {
+            const uint64_t ramp = (uint64_t)cur_khz * 145ull / 100ull;
+            if (need < ramp) need = ramp;
+        }
+    }
+
+    st->quiet = busy < 150u ? (st->quiet + 1u) : 0u;
+    const uint32_t q_lim = cfg->quiet_windows ? cfg->quiet_windows : 3u;
+    const uint32_t floor_lv = st->quiet >= q_lim ? 0u : (cfg->floor_level < top ? cfg->floor_level : top);
+
+    uint32_t want = floor_lv;
+    while (want < top && khz[want] < need) {
+        want++;
+    }
+    if (framing && (boosting || busy >= 80u)) {
+        while (want < top && (uint64_t)khz[want] * 100ull < (uint64_t)khz[top] * cfg->frame_pct) {
+            want++;
+        }
+    }
+    if (boosting && want < cfg->boost_level) {
+        want = cfg->boost_level < top ? cfg->boost_level : top;
+    }
+
+    const uint32_t down_lim = cfg->down_hyst ? cfg->down_hyst : 2u;
+    if (cur > top) {
+        st->down_windows = 0u;
+        return want;
+    }
+    if (want > cur) {
+        st->down_windows = 0u;
+        return want;
+    }
+    if (want < cur) {
+        st->want_max_down = st->down_windows ? (want > st->want_max_down ? want : st->want_max_down) : want;
+        if (++st->down_windows < down_lim) {
+            return cur;
+        }
+        want = st->want_max_down < top ? st->want_max_down : top;
+        st->down_windows = 0u;
+        return want;
+    }
+    st->down_windows = 0u;
+    return cur;
+}
