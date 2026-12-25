@@ -26,7 +26,7 @@ static size_t planBufferBytes(const NativeAdrenoGpuContextPlan &plan,unsigned in
 static unsigned planBufferPermissions(const NativeAdrenoGpuContextPlan &plan,unsigned index)
 {
     unsigned perms=index?3u:5u;
-    if(plan.gen8_preempt_layout && (index==3u || (index>=5u && index<=8u))) {
+    if(index==3u || (plan.gen8_preempt_layout && (index>=5u && index<=8u))) {
         perms|=ArmSmmu4KPrivileged;
     }
     return perms;

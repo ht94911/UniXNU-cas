@@ -1084,6 +1084,7 @@ static const struct { uint32_t hz, level; } gpu_opps[] = {
 static uint32_t hfi_seq;
 static uint32_t shared_boot_perf=1,shared_boot_bw=1;
 static bool shared_ifpc_hfi_ok,shared_pwrup_populated;
+static uint32_t shared_ifpc_mode;
 static volatile uint32_t shared_ifpc_armed;
 static volatile uint32_t shared_oob_refs;
 static volatile uint64_t shared_oob_acquires,shared_oob_failures;
@@ -1224,8 +1225,8 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 			const uint32_t err_val = (is_feat && size >= 4u) ? (resp[2] | resp[3]) : resp[2];
 			static uint32_t hfi_ok_logs = 0;
 			if (is_feat) {
-				printf("PANDORA GPU: HFI FEATURE_CTRL resp %08x for %08x data %u error %u (sz=%u)\n",
-				    resp[0], resp[1], resp[2], size >= 4u ? resp[3] : 0u, size);
+				printf("PANDORA GPU: HFI FEATURE_CTRL resp %08x for %08x w2=%#x w3=%#x w4=%#x (sz=%u)\n",
+				    resp[0], resp[1], resp[2], size >= 4u ? resp[3] : 0u, size >= 5u ? resp[4] : 0u, size);
 			} else if (err_val != 0 || hfi_ok_logs < 16u) {
 				if (err_val == 0) hfi_ok_logs++;
 				printf("PANDORA GPU: HFI response %08x for %08x error %u\n", resp[0], resp[1], resp[2]);
@@ -1399,14 +1400,15 @@ gpu_level7(void)
 	 * HFI_FEATURE_IFPC right before CORE_FW_START; never fatal if firmware rejects. */
 	uint32_t ifpc_arg = 1u;
 	(void)PE_parse_boot_argn("nezha-gpu-ifpc", &ifpc_arg, sizeof(ifpc_arg));
+	shared_ifpc_mode = ifpc_arg;
 	if (ifpc_arg != 0u) {
 		static uint32_t ifpc_msg[4];
 		ifpc_msg[1] = HFI_FEATURE_IFPC;
 		ifpc_msg[2] = 1u;
 		ifpc_msg[3] = A840_IFPC_HYSTERESIS;
 		shared_ifpc_hfi_ok = hfi_send(HFI_H2F_MSG_FEATURE_CTRL, ifpc_msg, 4);
-		printf("NEZHA A840: HFI FEATURE_CTRL IFPC (hyst=%#x) %s\n",
-		    A840_IFPC_HYSTERESIS, shared_ifpc_hfi_ok ? "ACKED" : "REJECTED (staying non-IFPC)");
+		printf("NEZHA A840: HFI FEATURE_CTRL IFPC (hyst=%#x mode=%u) %s\n",
+		    A840_IFPC_HYSTERESIS, ifpc_arg, shared_ifpc_hfi_ok ? "ACKED" : "REJECTED (staying non-IFPC)");
 	} else {
 		shared_ifpc_hfi_ok = false;
 		printf("NEZHA A840: IFPC disabled (nezha-gpu-ifpc=0)\n");
@@ -1481,8 +1483,10 @@ gpu_level8(void)
 		gpu_step("GPU: RBBM_STATUS");
 		printf("PANDORA GPU: RBBM_STATUS %08x\n", gpu_rd(gpu, 4 * RBBM_STATUS_A8XX));
 	}
+#if !NEZHA_GPU_SHARED_BACKEND
 	/* a6xx_gmu_clear_oob(GMU_OOB_GPU_SET) */
 	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 31);
+#endif
 	return voted && ok;
 }
 
@@ -3921,12 +3925,9 @@ nezha_gpu_platform_prepare(struct NezhaGpuPlatform *out)
         nezha_gpu_state = 4;
         return EIO;
     }
-    /* Keep OOB while the caller initializes and validates the single ring.
-     * No reset or power-collapse recovery is attempted on an uncertain DMA. */
-    gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
-    (void)gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
-    gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
-    if (ok) (void)gpu_poll(gpu_gmu, GMU_REG(GMU_PWR_CLK_STATUS), 3u, 0u, 100000, &ok);
+    /* gpu_level8() already acquired OOB_GPU_SET and confirmed GX ON; hold that single
+     * continuous boot OOB straight through CP/SMMU/render bringup without clearing it. */
+    (void)gpu_poll(gpu_gmu, GMU_REG(GMU_PWR_CLK_STATUS), 3u, 0u, 100000, &ok);
     if (!ok) return EIO;
     shared_oob_refs = 1u;
     gpu_regs = ml_io_map(GPU_PA, 0x40000);
@@ -4049,30 +4050,33 @@ nezha_gpu_platform_render_state(void)
 int
 nezha_gpu_platform_fill_pwrup_list(void *pwrup_va, size_t pwrup_bytes)
 {
-    if (!shared_cp_programmed || !pwrup_va || pwrup_bytes < 448u * 4u) return EINVAL;
-    /* Union of ios-hyper Gen8 + SM8850 msm_kgsl.ko gen8_2_0_ifpc_pwrup_reglist (19 + 64 = 83 regs). */
+    if (!shared_cp_programmed || !pwrup_va || pwrup_bytes < 440u * 4u) return EINVAL;
+    /* Exact SM8850 msm_kgsl.ko gen8_2_0_ifpc_pwrup_reglist (18 + 53 [0x850..0x884] + 1 [0x88f] = 72 regs). */
     static const uint32_t pwrup_ifpc[] = {
-        0x440u, 0x500u, 0x58fu, 0x5ecu, 0xae02u, 0xae03u, 0xae05u, 0xae08u,
-        0xae09u, 0xae0au, 0xae0fu, 0xae12u, 0xae13u, 0xae6cu, 0xae73u, 0xae74u,
-        0xae76u, 0x8b6u, 0x460u,
+        0x440u, 0x5ecu, 0xae02u, 0xae03u, 0xae05u, 0xae08u, 0xae09u, 0xae0au,
+        0xae0fu, 0x500u, 0x58fu, 0xae6cu, 0xae73u, 0xae74u, 0xae76u, 0xae12u,
+        0xae13u, 0x8b6u,
     };
+    /* Exact SM8850 msm_kgsl.ko gen8_2_0_pwrup_reglist (28 + 20 [0xb606..0xb619] = 48 regs). */
     static const uint32_t pwrup_preemption[] = {
-        0xe01u, 0xe10u, 0xe12u, 0xe04u, 0xf01u, 0xf02u, 0xf08u, 0xf09u,
-        0xf0au, 0xf0bu, 0xf06u, 0xf07u, 0xf04u, 0xf05u, 0xe16u, 0xe06u,
-        0xe07u, 0xe08u, 0xe09u, 0xe11u, 0xdf0u, 0x8f00u, 0xae6bu, 0xae10u,
-        0xae11u, 0xae6du, 0xb604u, 0xb600u, 0xb602u,
+        0xae6bu, 0xae6du, 0xe01u, 0xe10u, 0xe12u, 0xf01u, 0xf02u, 0xe04u,
+        0xf08u, 0xf09u, 0xf0au, 0xf0bu, 0xf06u, 0xf07u, 0xf04u, 0xf05u,
+        0xe16u, 0xe06u, 0xe07u, 0xe08u, 0xe09u, 0xe11u, 0x8f00u, 0xae10u,
+        0xae11u, 0xb604u, 0xb600u, 0xb602u,
     };
+    /* Exact SM8850 msm_kgsl.ko gen8_2_0_pwrup_extlist (31 entries -> 65 triplets). */
     static const struct { uint32_t reg, pipes; } pwrup_dynamic[] = {
-        { 0x8b4u, 0xfeu }, { 0x8b8u, 0xfeu }, { 0x84eu, 0x0eu }, { 0x8afu, 0x0eu },
         { 0x8600u, 0x06u }, { 0x8700u, 0x06u }, { 0x8702u, 0x06u },
-        { 0x8e07u, 0x02u }, { 0x8e06u, 0x02u }, { 0x8e08u, 0x02u },
-        { 0x8f00u, 0x02u }, { 0x8f01u, 0x02u }, { 0x8f02u, 0x02u },
-        { 0x8e09u, 0x02u }, { 0x8e50u, 0x02u },
-        { 0x9741u, 0x06u }, { 0x9e50u, 0x06u }, { 0x9f20u, 0x06u },
-        { 0x9e22u, 0x06u }, { 0x9e23u, 0x06u }, { 0x9e0au, 0x06u },
-        { 0x9e0du, 0x06u }, { 0x9e64u, 0x06u },
-        { 0xa639u, 0x06u }, { 0xa63au, 0x06u }, { 0xa63bu, 0x06u },
-        { 0xa63cu, 0x06u }, { 0xa600u, 0x06u },
+        { 0x9e0au, 0x06u }, { 0x9e50u, 0x06u }, { 0x9f20u, 0x06u },
+        { 0x9e22u, 0x06u }, { 0x9e23u, 0x06u }, { 0x9e64u, 0x06u },
+        { 0x9e0du, 0x06u }, { 0x8e07u, 0x02u }, { 0x8e06u, 0x02u },
+        { 0x8e08u, 0x02u }, { 0x8f00u, 0x02u }, { 0x8e01u, 0x06u },
+        { 0x8f01u, 0x02u }, { 0x8e04u, 0x06u }, { 0x8f02u, 0x02u },
+        { 0xa600u, 0x06u }, { 0xa639u, 0x06u }, { 0xa63au, 0x06u },
+        { 0xa63bu, 0x06u }, { 0xa63cu, 0x06u }, { 0x9741u, 0x06u },
+        { 0x8b4u, 0xfeu }, { 0x8b8u, 0xfeu }, { 0x84eu, 0x0eu },
+        { 0x8afu, 0x0eu }, { 0x8e09u, 0x02u }, { 0x8e0au, 0x02u },
+        { 0x8e50u, 0x02u },
     };
     /* Enable RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE (0x8e50) in PIPE_BR before capture. */
     gw(CP_APERTURE_CNTL_HOST, 1u << 12);
@@ -4082,15 +4086,17 @@ nezha_gpu_platform_fill_pwrup_list(void *pwrup_va, size_t pwrup_bytes)
     volatile uint32_t *lock = (volatile uint32_t *)pwrup_va;
     volatile uint32_t *dest = lock + 4;
     lock[0] = lock[1] = lock[2] = 0u;
-    const uint32_t n_ifpc = (uint32_t)(sizeof(pwrup_ifpc) / sizeof(pwrup_ifpc[0])) + 64u;
+    const uint32_t n_ifpc = (uint32_t)(sizeof(pwrup_ifpc) / sizeof(pwrup_ifpc[0])) + 54u;
     for (unsigned i = 0; i < sizeof(pwrup_ifpc) / sizeof(pwrup_ifpc[0]); ++i) {
         *dest++ = pwrup_ifpc[i];
         *dest++ = gr(pwrup_ifpc[i]);
     }
-    for (unsigned i = 0; i < 64u; ++i) {
+    for (unsigned i = 0; i < 53u; ++i) {
         *dest++ = 0x850u + i;
         *dest++ = gr(0x850u + i);
     }
+    *dest++ = 0x88fu;
+    *dest++ = gr(0x88fu);
     const uint32_t n_pre = (uint32_t)(sizeof(pwrup_preemption) / sizeof(pwrup_preemption[0])) + 20u;
     for (unsigned i = 0; i < sizeof(pwrup_preemption) / sizeof(pwrup_preemption[0]); ++i) {
         *dest++ = pwrup_preemption[i];
@@ -4272,6 +4278,10 @@ static void shared_perf_thread(void *arg,wait_result_t result)
     gmu_wr(0x1fc40u,(gmu_rd(0x1fc40u)&~0xffffu)|(0x20u)|(0x03u<<8));
     gmu_wr(0x1fc41u,(gmu_rd(0x1fc41u)&~0xffu)|0x05u);
     gmu_wr(0x1fc10u,1);
+    uint32_t ifpc_delay_ms=5000u;
+    (void)PE_parse_boot_argn("nezha-gpu-ifpc-delay-ms",&ifpc_delay_ms,sizeof ifpc_delay_ms);
+    const uint64_t ifpc_arm_at_us=last+(uint64_t)ifpc_delay_ms*1000ull;
+    bool burst_oob_held=true;
     uint64_t ifpc_off_prev=0,ifpc_cnt_prev=0,ifpc_log_us=last;
     (void)shared_xoclk_read(0x1fca2u,0x1fca3u,&ifpc_off_prev);
     (void)shared_xoclk_read(0x1fca8u,0x1fca9u,&ifpc_cnt_prev);
@@ -4279,7 +4289,13 @@ static void shared_perf_thread(void *arg,wait_result_t result)
     printf("NEZHA GPU PERF: shared DCVS on (highhz001); firmware levels1..%u highest%uMHz; touch floor646/bw6; GPU-temp cool<80C; thermal/HFI recovery retained; 19.2MHz counter\n",(unsigned)NGPU-1,gpu_opps[NGPU-2].hz/1000000);
     for(;;) {
         gpu_sleep(16);
-        if(__atomic_load_n(&system_inshutdown,__ATOMIC_ACQUIRE))break;
+        if(__atomic_load_n(&system_inshutdown,__ATOMIC_ACQUIRE)) {
+            if(__atomic_load_n(&shared_ifpc_armed,__ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&shared_ifpc_armed,0u,__ATOMIC_RELEASE);
+                if(!burst_oob_held && nezha_gpu_platform_oob_acquire()==0) burst_oob_held=true;
+            }
+            break;
+        }
         const uint64_t now=perf_now_us(),dt=now-last;uint64_t busy=0;
         if(&native_hid_input_events && native_hid_input_events[6]!=last_touches) {
             last_touches=native_hid_input_events[6];
@@ -4357,6 +4373,21 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         __atomic_add_fetch(&shared_perf_seq,1u,__ATOMIC_ACQ_REL);
         for(unsigned i=0;i<16;++i)__atomic_store_n(&shared_perf_words[i],words[i],__ATOMIC_RELAXED);
         __atomic_add_fetch(&shared_perf_seq,1u,__ATOMIC_RELEASE);
+        if (shared_ifpc_mode == 1u && shared_ifpc_hfi_ok && shared_pwrup_populated &&
+            !__atomic_load_n(&shared_ifpc_armed, __ATOMIC_RELAXED) && now >= ifpc_arm_at_us) {
+            __atomic_store_n(&shared_ifpc_armed, 1u, __ATOMIC_RELEASE);
+            printf("NEZHA A840: IFPC armed (burst-OOB 20ms active, pwr=%#x rpmh=%#x)\n",
+                   gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9u));
+        }
+        if (__atomic_load_n(&shared_ifpc_armed, __ATOMIC_RELAXED) != 0u) {
+            const bool want_burst = pending || (since_submit < 20000ull) || (now < touch_hold);
+            if (want_burst && !burst_oob_held) {
+                if (nezha_gpu_platform_oob_acquire() == 0) burst_oob_held = true;
+            } else if (!want_burst && burst_oob_held) {
+                burst_oob_held = false;
+                nezha_gpu_platform_oob_release();
+            }
+        }
         if (now >= ifpc_log_us + 30000000ull) {
             uint64_t off_now=ifpc_off_prev, cnt_now=ifpc_cnt_prev;
             (void)shared_xoclk_read(0x1fca2u,0x1fca3u,&off_now);
@@ -4420,14 +4451,11 @@ int nezha_gpu_platform_perf_start(void)
 {
     if(!shared_prepared || !shared_cp_programmed || shared_perf_started)return EBUSY;
     nezha_gpu_enable_hwcg();
-    if (shared_ifpc_hfi_ok && shared_pwrup_populated) {
-        __atomic_store_n(&shared_ifpc_armed, 1u, __ATOMIC_RELEASE);
-        nezha_gpu_platform_oob_release();
-        printf("NEZHA A840: IFPC armed (OOB released, pwr=%#x rpmh=%#x)\n",
-               gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9u));
+    if (shared_ifpc_mode == 1u && shared_ifpc_hfi_ok && shared_pwrup_populated) {
+        printf("NEZHA A840: IFPC staged (hfi=1 pwrup=1 mode=1, deferring arm until post-USB settle)\n");
     } else {
-        printf("NEZHA A840: IFPC held off (hfi=%u pwrup=%u, OOB stays held)\n",
-               shared_ifpc_hfi_ok ? 1u : 0u, shared_pwrup_populated ? 1u : 0u);
+        printf("NEZHA A840: IFPC held off (hfi=%u pwrup=%u mode=%u, OOB stays held)\n",
+               shared_ifpc_hfi_ok ? 1u : 0u, shared_pwrup_populated ? 1u : 0u, shared_ifpc_mode);
     }
     thread_t thread;
     if(kernel_thread_start(shared_perf_thread,NULL,&thread)!=KERN_SUCCESS)return EIO;

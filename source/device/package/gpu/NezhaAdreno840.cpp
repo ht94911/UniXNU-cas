@@ -113,14 +113,18 @@ uint64_t nowUs(void *)
 }
 int idle(void *) {IOSleep(1);return 0;}
 const NativeAdrenoRingClock clock{nullptr,nowUs,idle};
+static bool gpuKeepAlive(bool on);
 int read32(void *,uint32_t reg,uint32_t *value)
 {
     if(!value || !platform.gpu || reg>=platform.gpu_bytes/4)return -1;
     const bool need_oob=(nezha_gpu_platform_ifpc_armed()!=0u);
-    if(need_oob && nezha_gpu_platform_oob_acquire()!=0)return -1;
+    const bool irq_safe=need_oob && !ml_get_interrupts_enabled();
+    if(irq_safe) { if(!gpuKeepAlive(true))return -1; }
+    else if(need_oob && nezha_gpu_platform_oob_acquire()!=0)return -1;
     *value=reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg];
     __asm__ volatile("dmb oshld":::"memory");
-    if(need_oob)nezha_gpu_platform_oob_release();
+    if(irq_safe)(void)gpuKeepAlive(false);
+    else if(need_oob)nezha_gpu_platform_oob_release();
     return 0;
 }
 int timeRead32(void *,uint32_t reg,uint32_t *value)
@@ -146,11 +150,14 @@ int write32(void *,uint32_t reg,uint32_t value)
     const size_t fence_offset=0x23b13u*4u-0x37000u;
     if(fenced && (!platform.gmu || fence_offset+4>platform.gmu_bytes))return -1;
     if(!fenced && nezha_gpu_platform_ifpc_armed()!=0u) {
-        if(nezha_gpu_platform_oob_acquire()!=0)return -1;
+        const bool irq_safe=!ml_get_interrupts_enabled();
+        if(irq_safe) { if(!gpuKeepAlive(true))return -1; }
+        else if(nezha_gpu_platform_oob_acquire()!=0)return -1;
         __asm__ volatile("dmb oshst":::"memory");
         reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg]=value;
         __asm__ volatile("dsb sy":::"memory");
-        nezha_gpu_platform_oob_release();
+        if(irq_safe)(void)gpuKeepAlive(false);
+        else nezha_gpu_platform_oob_release();
         return 0;
     }
     for(unsigned attempt=0;attempt<=500;++attempt) {
