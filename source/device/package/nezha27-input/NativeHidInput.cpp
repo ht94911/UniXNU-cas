@@ -14,6 +14,9 @@ static_assert(sizeof(IOHIDDevice)==208,"selected27 IOHIDDevice base layout");
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSIterator.h>
 #include "NezhaAA27InputUsb.h"
 extern "C" void native_hid_input_observed(unsigned,int);
@@ -35,6 +38,15 @@ static const unsigned char descriptor[]={
     0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
     0x75,0x08,0x95,0x06,0x81,0x00,
     0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x04,0x81,0x02,
+    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
+};
+// Dedicated Consumer Control (0x0c / 0x01) descriptor for built-in physical buttons.
+// Attached directly to in-kernel IOHIDEventDriver so DriverKit digitizer parsing cannot drop Report ID 2.
+static const unsigned char buttonsDescriptor[]={
+    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,
+    0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
@@ -63,6 +75,12 @@ class NativeHidInput : public IOHIDDevice {
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
+    bool keysOnly=false;
+    bool buttonsDelegated=false;
+    bool hasPendingKey=false;
+    uint32_t pendingKeyMask=0;
+    IOService *kernelParser=nullptr;
+    IOService *kernelInterface=nullptr;
     bool eventDriverFound=false;
     struct nezha_hid_pacer touchState={};
     IOBufferMemoryDescriptor *touchBuffer=nullptr;
@@ -201,41 +219,121 @@ class NativeHidInput : public IOHIDDevice {
         }
         it->release();return found;
     }
+    bool attachKernelButtonsParser() {
+        if(kernelParser)return true;
+        OSIterator *children=getChildIterator(gIOServicePlane);if(!children)return false;
+        IOService *interface=nullptr;
+        while(OSObject *child=children->getNextObject()) {
+            IOService *entry=OSDynamicCast(IOService,child);
+            if(!entry || !entry->metaCast("IOHIDInterface"))continue;
+            if(interface){children->release();return false;}
+            interface=entry;
+        }
+        children->release();if(!interface)return false;
+        const OSSymbol *name=OSSymbol::withCStringNoCopy("IOHIDEventDriver");if(!name)return false;
+        const OSMetaClass *meta=OSMetaClass::getMetaClassWithName(name);name->release();if(!meta)return false;
+        OSObject *object=meta->alloc();IOService *parser=OSDynamicCast(IOService,object);
+        if(!parser || !parser->metaCast("IOHIDEventDriver") || !parser->init()) {
+            if(object)object->release();return false;
+        }
+        if(!parser->attach(interface)){parser->release();return false;}
+        if(!parser->start(interface)) {
+            interface->close(parser);parser->detach(interface);parser->release();return false;
+        }
+        OSNumber *mask=OSDynamicCast(OSNumber,parser->getProperty("SupportedHIDEventMask"));
+        uint64_t supported=mask?mask->unsigned64BitValue():0;
+        OSNumber *page=OSDynamicCast(OSNumber,parser->getProperty("PrimaryUsagePage"));
+        OSNumber *usage=OSDynamicCast(OSNumber,parser->getProperty("PrimaryUsage"));
+        if(!(supported&(UINT64_C(1)<<3)) || !parser->getProperty("Keyboard") ||
+           !page || !usage || page->unsigned64BitValue()!=0x0c || usage->unsigned64BitValue()!=0x01) {
+            printf("NEZHA KEYS HID: unexpected parser props mask=%llu page=%llu usage=%llu\n",
+                (unsigned long long)supported,
+                page?(unsigned long long)page->unsigned64BitValue():0ULL,
+                usage?(unsigned long long)usage->unsigned64BitValue():0ULL);
+            interface->close(parser);parser->stop(interface);parser->detach(interface);parser->release();return false;
+        }
+        interface->retain();
+        kernelInterface=interface;
+        kernelParser=parser;
+        printf("NEZHA KEYS HID: kernel-parser bytes=%u mask=%llu attached=1 started=1 page=%#x usage=%#x\n",
+            meta->getClassSize(),(unsigned long long)supported,0x0cu,0x01u);
+        return true;
+    }
+    void detachKernelButtonsParser() {
+        if(kernelParser) {
+            if(kernelInterface) {
+                kernelInterface->close(kernelParser);
+                kernelParser->stop(kernelInterface);
+                kernelParser->detach(kernelInterface);
+            }
+            OSSafeReleaseNULL(kernelParser);
+        }
+        OSSafeReleaseNULL(kernelInterface);
+    }
+    IOReturn sendKeyReport(uint32_t want) {
+        unsigned char report[]={2,static_cast<unsigned char>(want&0xf)};
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+        IOReturn result=buffer?handleReport(buffer,kIOHIDReportTypeInput,0):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        native_hid_input_observed(want?4:5,result);
+        if(keysOnly)printf("NEZHA KEYS HID: report mask=%#x rc=%#x\n",want&0xf,result);
+        if(result==kIOReturnSuccess)sent=want;
+        return result;
+    }
     // Keys (NezhaInput.c press/release masks) and the mailbox/auto Home press, as report 2, every 10 ms.
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         if(self->touchOnly){native_hid_live_checkpoint(self);source->setTimeoutMS(1000);return;}
+        if(self->keysOnly) {
+            if(!self->kernelParser){source->setTimeoutMS(500);return;}
+            // Drain queued physical key edges in FIFO order so rapid press+release is never swallowed.
+            for(unsigned step=0;step<8;++step) {
+                uint32_t keys=0;
+                if(!self->hasPendingKey) {
+                    if(!nezha_keys_next(&keys))break;
+                    self->pendingKeyMask=keys&0xf;
+                    self->hasPendingKey=true;
+                }
+                self->keyMask=self->pendingKeyMask;
+                uint32_t want=self->keyMask|(self->homeHold?NEZHA_KEY_HOME:0);
+                if(want!=self->sent && self->sendKeyReport(want)!=kIOReturnSuccess)break;
+                self->hasPendingKey=false;
+            }
+            if(self->homeHold)--self->homeHold;
+            else if(native_hid_input_requested())self->homeHold=10;
+            uint32_t want=self->keyMask|(self->homeHold?NEZHA_KEY_HOME:0);
+            if(want!=self->sent)(void)self->sendKeyReport(want);
+            native_hid_input_observed(3,1);
+            source->setTimeoutMS(10);return;
+        }
         if(!self->hasEventDriverCached()) {
             native_hid_input_observed(3,0);native_hid_live_checkpoint(self);
             source->setTimeoutMS(500);return;
         }
         static unsigned beat;if((++beat&127)==0)native_hid_live_checkpoint(self);
+        if(self->buttonsDelegated){source->setTimeoutMS(100);return;}
         uint32_t keys=0;
-        while(nezha_keys_next(&keys))self->keyMask=keys&0xf;     // physical keys: latest press/release mask
+        while(nezha_keys_next(&keys))self->keyMask=keys&0xf;     // fallback when dedicated buttons service absent
         if(self->homeHold)--self->homeHold;
         else if(native_hid_input_requested())self->homeHold=10;  // mailbox or offline-hid-auto-home: Home for 100 ms
         uint32_t want=self->keyMask|(self->homeHold?NEZHA_KEY_HOME:0);
-        if(want!=self->sent) {
-            unsigned char report[]={2,static_cast<unsigned char>(want&0xf)};
-            IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
-            IOReturn result=buffer?self->handleReport(buffer,kIOHIDReportTypeInput,0):kIOReturnNoMemory;
-            OSSafeReleaseNULL(buffer);
-            native_hid_input_observed(want?4:5,result);
-            if(result==kIOReturnSuccess)self->sent=want;
-        }
+        if(want!=self->sent)(void)self->sendKeyReport(want);
         native_hid_input_observed(3,1);
         source->setTimeoutMS(10);
     }
 public:
     void setTouchOnly() {touchOnly=true;}
+    void setKeysOnly() {keysOnly=true;}
+    void setButtonsDelegated(bool delegated) {buttonsDelegated=delegated;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString("SPI");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"nezha Synaptics TCM touchscreen":"nezha Synaptics TCM HID");}
+    OSString *newTransportString() const override {return OSString::withCString(keysOnly?"SPMI":"SPI");}
+    OSString *newProductString() const override {return OSString::withCString(keysOnly?"nezha Hardware Buttons":(touchOnly?"nezha Synaptics TCM touchscreen":"nezha Synaptics TCM HID"));}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
-        if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
+        if(keysOnly){size=sizeof(buttonsDescriptor);memcpy(combined,buttonsDescriptor,size);}
+        else if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else {
             // The selected original service derives its primary usage from
             // the first application collection when its deferred start runs.
@@ -252,6 +350,21 @@ public:
     }
     bool start(IOService *provider) override {
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;
+        if(keysOnly) {
+            if(!setProperty("Built-In",kOSBooleanTrue) ||
+               !setProperty("HIDDefaultBehavior",kOSBooleanTrue) ||
+               !setProperty("RegisterService",kOSBooleanFalse))return false;
+            if(!IOHIDDevice::start(provider))return false;
+            if(!IOHIDDevice::createInterface(0) || !attachKernelButtonsParser()) {
+                detachKernelButtonsParser();IOHIDDevice::stop(provider);return false;
+            }
+            timer=IOTimerEventSource::timerEventSource(this,tick);
+            if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
+                OSSafeReleaseNULL(timer);detachKernelButtonsParser();IOHIDDevice::stop(provider);return false;
+            }
+            setProperty("OfflineButtonsProbe",true);
+            timer->setTimeoutMS(50);return true;
+        }
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
@@ -278,10 +391,16 @@ public:
     void stop(IOService *provider) override {
         if(touchTimer){touchTimer->cancelTimeout();inputLoop->removeEventSource(touchTimer);OSSafeReleaseNULL(touchTimer);}
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+        detachKernelButtonsParser();
         OSSafeReleaseNULL(touchBuffer);IOHIDDevice::stop(provider);
     }
-    void free() override {OSSafeReleaseNULL(touchBuffer);OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
+    void free() override {detachKernelButtonsParser();OSSafeReleaseNULL(touchBuffer);OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
+extern "C" IOService *native_hid_buttons_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setKeysOnly();return device;}
+extern "C" void native_hid_set_buttons_delegated(IOService *service,bool delegated) {
+    NativeHidInput *device=OSDynamicCast(NativeHidInput,service);
+    if(device)device->setButtonsDelegated(delegated);
+}

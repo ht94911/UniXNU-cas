@@ -2067,11 +2067,12 @@ fk_thread(void *arg, wait_result_t result)
 {
 	static const char *names[3] = {"power", "volume-up", "volume-down"};
 	int state[3] = {0, 0, 0}, last[3] = {0, 0, 0};
-	unsigned errors = 0, volup_home = 1;
+	bool seen_up[3] = {false, false, false};
+	unsigned errors = 0, volup_home = 0;
 	(void)arg;
 	(void)result;
-	/* nezha-volup-home=1 (default): volume up is Home (the iPad7,1 Hello says "Press Home");
-	 * 0: volume up is Volume Increment;
+	/* nezha-volup-home=0 (default on iOS 27 full-screen iPhone): volume up is Volume Increment;
+	 * 1: volume up is Home (legacy iPad7,1 Hello screen);
 	 * 2 (N5): volume up / down are Volume Increment / Decrement, both together are Home (no volume sent then). */
 	(void)PE_parse_boot_argn("nezha-volup-home", &volup_home, sizeof(volup_home));
 	nezha_keys_stage = 1;
@@ -2096,15 +2097,24 @@ fk_thread(void *arg, wait_result_t result)
 		}
 		bool changed = false;
 		for (int k = 0; k < 3; ++k) {
+			if (!ok[k]) {
+				continue;
+			}
+			/* Wait until a key is seen released at least once after boot (prevents stuck boot keys). */
+			if (!seen_up[k]) {
+				if (now[k] == 0) {
+					seen_up[k] = true;
+					last[k] = 0;
+				}
+				continue;
+			}
 			/* Two equal samples 20 ms apart before a change counts. */
-			if (ok[k] && now[k] == last[k] && now[k] != state[k]) {
+			if (now[k] == last[k] && now[k] != state[k]) {
 				state[k] = now[k];
 				changed = true;
 				printf("NEZHA KEYS: %s %s (pon=%#x)\n", names[k], state[k] ? "down" : "up", pon);
 			}
-			if (ok[k]) {
-				last[k] = now[k];
-			}
+			last[k] = now[k];
 		}
 		if (changed) {
 			uint32_t mask = (state[0] ? NEZHA_KEY_POWER : 0) | (state[2] ? NEZHA_KEY_VOLDN : 0) |

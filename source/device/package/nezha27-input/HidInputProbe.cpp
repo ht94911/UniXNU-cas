@@ -19,6 +19,8 @@ extern "C" void nezha_input_chain_attach(IORegistryEntry *, IOService *);
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *native_hid_buttons_allocate(void);
+extern "C" void native_hid_set_buttons_delegated(IOService *,bool);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -284,6 +286,21 @@ void native_hid_input_probe(void) {
                         native_hid_input_observed(7,kIOReturnError);
                         if(attached)device->detach(resource);
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
+                    }
+                    if(started) {
+                        // Dedicated Consumer Control (0x0c/0x01) Built-In hardware buttons service backed by in-kernel IOHIDEventDriver.
+                        IOService *buttons=native_hid_buttons_allocate();
+                        bool buttonsValid=buttons && buttons->metaCast("IOHIDDevice") && buttons->init();
+                        bool buttonsAttached=buttonsValid && buttons->attach(resource);
+                        bool buttonsStarted=buttonsAttached && buttons->start(resource);
+                        if(buttonsStarted) {
+                            native_hid_set_buttons_delegated(device,true);
+                        } else {
+                            printf("NEZHA KEYS HID: dedicated buttons device failed valid=%d attached=%d started=%d\n",
+                                buttonsValid,buttonsAttached,buttonsStarted);
+                            if(buttonsAttached)buttons->detach(resource);
+                            OSSafeReleaseNULL(buttons);
+                        }
                     }
                     unsigned touchHid=0;
                     unsigned split=0;
