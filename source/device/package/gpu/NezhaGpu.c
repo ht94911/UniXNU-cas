@@ -995,8 +995,22 @@ gpu_level5(void)
 		return false;
 	}
 
-	/* a6xx_gmu_fw_start, a8xx path. */
+	/* SM8850 msm_kgsl.ko gen8_gmu_first_boot: enable CX AHB timeout detection (2.6 ms < NOC WDT)
+	 * and seed CX_MISC always-on timer from CNTVCT_EL0 before loading/starting GMU CM3. */
+	for (uint32_t i = 0; i < 5u; i++) {
+		gmu_wr(0x27810u + i, 0x1b12u);  /* gen8_enable_ahb_timeout_detection (0x1b00 | 0x12) */
+	}
+	{
+		uint64_t ticks = 0;
+		__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks));
+		gmu_wr(0x27880u, (uint32_t)ticks);
+		gmu_wr(0x27881u, (uint32_t)(ticks >> 32));
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+
+	/* a6xx_gmu_fw_start / gen8_gmu_register_config, a8xx path. */
 	gpu_step("GMU: FAL veto, firmware, HFI table, configuration");
+	gmu_wr(0x1f7e9u, 0xfu);         /* GMUCX_RPMH_POWER_STATE = SLUMBER (gen8_gmu_register_config) */
 	gmu_wr(GMU_CX_FALNEXT_INTF, 1);
 	gmu_wr(GMU_CX_FAL_INTF, 1);
 	bool loaded = gmu_fw_load(fw, fwlen);
@@ -1019,16 +1033,23 @@ gpu_level5(void)
 	}
 	gpu_wr(gbif, 0, 0x20023000);    /* a840_gbif GBIF_CX_CONFIG, written again for a8xx */
 	gpu_wr(gbif, 0, 0x20023000);
+	gpu_wr(gbif, 4 * (0x3c45u - GBIF_CX_CONFIG), 0x8u);  /* GBIF_HALT boot value (gen8_gmu_register_config) */
 	gmu_wr(GMU_MRC_GBIF_QOS_CTRL, 0x33);
 	gmu_wr(GMU_SYS_BUS_CONFIG, 1);  /* a6xx_gmu_power_config; a8xx returns after these three */
 	gmu_wr(GMU_ICACHE_CONFIG, 1);
 	gmu_wr(GMU_DCACHE_CONFIG, 1);
+	/* SM8850 gen8_gmu_irq_enable (clear & unmask GMU/AO interrupts before CM3 boot). */
+	gmu_wr(0x1f991u, ~0u);
+	gmu_wr(0x23b04u, ~0u);
+	gmu_wr(0x1f993u, 0xffff7ff9u);
+	gmu_wr(0x23b06u, 0xffffffd6u);
 	printf("PANDORA GPU: GMU config: boot %x qtbl %08x/%x fence %08x cm3_cfg %08x gen10 %08x gen8 %08x "
-	    "gbif cx %08x qsb0 %08x qos %x bus/i/d %x%x%x\n", gmu_rd(GMU_CM3_BOOT_CONFIG),
+	    "gbif cx %08x qsb0 %08x qos %x bus/i/d %x%x%x ahb_to %x cx_tmr %08x\n", gmu_rd(GMU_CM3_BOOT_CONFIG),
 	    gmu_rd(GMU_HFI_QTBL_ADDR), gmu_rd(GMU_HFI_QTBL_INFO), gmu_rd(GMU_AHB_FENCE_RANGE_0),
 	    gmu_rd(GMU_CM3_CFG), gmu_rd(GMU_GENERAL_10), gmu_rd(GMU_GENERAL_8), gpu_rd(gbif, 0),
 	    gpu_rd(gbif, 4 * (GBIF_QSB_SIDE0 - GBIF_CX_CONFIG)), gmu_rd(GMU_MRC_GBIF_QOS_CTRL),
-	    gmu_rd(GMU_SYS_BUS_CONFIG), gmu_rd(GMU_ICACHE_CONFIG), gmu_rd(GMU_DCACHE_CONFIG));
+	    gmu_rd(GMU_SYS_BUS_CONFIG), gmu_rd(GMU_ICACHE_CONFIG), gmu_rd(GMU_DCACHE_CONFIG),
+	    gmu_rd(0x27810u), gmu_rd(0x27880u));
 
 	/* a6xx_gmu_start. */
 	uint32_t ver = gmu_rd(GMU_CORE_FW_VERSION);
@@ -1274,7 +1295,8 @@ gpu_level6(void)
 				printf("PANDORA GPU: mx level %#x not in cmd-db\n", level);
 				return false;
 			}
-			dep = (0x3fffu << 14) | (j << 8) | 0xff;
+			/* Exact SM8850 msm_kgsl.ko setup_gx_arc_votes (unused slots = 0xff, not 0x0f). */
+			dep = 0xffffc000u | ((j & 0x3fu) << 8) | 0xffu;
 		}
 		g[3 * i] = gxv;
 		g[3 * i + 1] = dep;
@@ -1413,20 +1435,15 @@ gpu_level7(void)
 		shared_ifpc_hfi_ok = false;
 		printf("NEZHA A840: IFPC disabled (nezha-gpu-ifpc=0)\n");
 	}
-	static uint32_t fw_start[2], start[1];
+	static uint32_t fw_start[2];
 	fw_start[1] = 0;        /* handle */
 	ok = hfi_send(HFI_H2F_MSG_CORE_FW_START, fw_start, 2);
-	printf("PANDORA GPU: HFI CORE_FW_START %s\n", ok ? "ACKED" : "NOT ACKED");
-	if (!ok) {
-		return false;
-	}
-	ok = hfi_send(HFI_H2F_MSG_START, start, 1);
-	printf("PANDORA GPU: HFI START %s; gfx_pwr_clk_status %08x rpmh_power_state %08x ao_host_irq %08x\n",
+	printf("PANDORA GPU: HFI CORE_FW_START %s; gfx_pwr_clk_status %08x rpmh_power_state %08x ao_host_irq %08x\n",
 	    ok ? "ACKED" : "NOT ACKED", gmu_rd(0x1f7e8), gmu_rd(0x1f7e9), gmu_rd(GMU_AO_HOST_INTR_STATUS));
 	return ok;
 }
 
-/* ---- level 8: GX on ------------------------------------------------------------------ */
+/* ---- level 8: GX on (exact SM8850 gen8_hfi_start + gen8_gpu_boot order) ---------------- */
 
 #define HFI_H2F_MSG_GX_BW_PERF_VOTE 30u
 #define GMU_PWR_CLK_STATUS        0x1f7e8u     /* A8XX GMUCX_GFX_PWR_CLK_STATUS */
@@ -1441,15 +1458,10 @@ gpu_level8(void)
 		printf("PANDORA GPU: GPU window not mapped\n");
 		return false;
 	}
-	gpu_step("GMU: interrupts, GX vote (pandora_gpu_perf / pandora_gpu_bw, lowest by default), OOB GPU_SET");
-	/* a6xx_gmu_resume after a6xx_hfi_start: CM3 fault interrupt on, everything else masked */
-	gmu_wr(GMU_GMU2HOST_INTR_CLR, ~0u);
-	gmu_wr(GMU_GMU2HOST_INTR_MASK, ~(1u << 23));
-	/* a6xx_gmu_set_initial_freq -> a6xx_hfi_set_freq */
-	static uint32_t vote[4];
-	/* 0196: boot-args pandora_gpu_perf (perf index 1..18 into gpu_opps, default 1 = 160 MHz) and
-	 * pandora_gpu_bw (bw index 1..11 into gpu_ddr_kbps, default 1). bb22: frames of ~100 draws took
-	 * 10-15 ms at the lowest level; there is no DCVS yet, the vote holds for the whole boot. */
+	gpu_step("GMU: GX default vote, OOB GPU_SET, HFI START");
+	/* Exact SM8850 gen8_hfi_start -> kgsl_pwrctrl_setup_default_votes (initial GX/BW vote
+	 * before OOB_GPU_SET), followed by gen8_gpu_boot (OOB_GPU_SET -> HFI_H2F_MSG_START). */
+	static uint32_t vote[4], start_msg[1];
 	uint32_t perf = 1, bwi = 1;
 	(void)PE_parse_boot_argn("nezha_gpu_perf", &perf, sizeof(perf));
 	(void)PE_parse_boot_argn("nezha_gpu_bw", &bwi, sizeof(bwi));
@@ -1466,13 +1478,21 @@ gpu_level8(void)
 	if (!voted) {
 		return false;
 	}
-	/* a6xx_gmu_set_oob(GMU_OOB_GPU_SET), non-legacy bits, as a8xx hw_init starts */
+	/* gen8_gpu_boot: OOB_GPU_SET first (wakes GX rail & clocks). */
 	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << 30);
 	uint32_t info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1u << 31, 1u << 31, 100000, &ok);
 	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << 31);
 	printf("PANDORA GPU: OOB GPU_SET %s (intr info %08x, pwr_clk_status %08x)\n", ok ? "acked" : "NOT ACKED",
 	    info, gmu_rd(GMU_PWR_CLK_STATUS));
 	if (!ok) {
+		return false;
+	}
+	/* gen8_gpu_boot: HFI_H2F_MSG_START immediately after OOB_GPU_SET while GX is awake. */
+	start_msg[0] = 0;
+	bool started = hfi_send(HFI_H2F_MSG_START, start_msg, 1);
+	printf("PANDORA GPU: HFI START %s; gfx_pwr_clk_status %08x rpmh_power_state %08x ao_host_irq %08x\n",
+	    started ? "ACKED" : "NOT ACKED", gmu_rd(0x1f7e8), gmu_rd(0x1f7e9), gmu_rd(GMU_AO_HOST_INTR_STATUS));
+	if (!started) {
 		return false;
 	}
 	/* a8xx_gmu_gx_is_on */
@@ -3225,9 +3245,12 @@ gpu_level15(void)
 	gw_pipe(PIPE_BR, 0x84e, cntl);          /* CP_PROTECT_CNTL_PIPE */
 	gw_pipe(PIPE_BV, 0x84e, cntl);
 	gw(CP_APERTURE_CNTL_HOST, 0);
-	for (unsigned i = 0; i < n; i++) {
-		gw(0x850 + i, a840_protect[i]);     /* CP_PROTECT_GLOBAL(i) */
+	/* Exact SM8850 msm_kgsl.ko gen8_2_0_protected_regs: slots 0..52 -> 0x850..0x884,
+	 * final span (index 53 = 0x27c06) -> 0x88f (matches gen8_2_0_ifpc_pwrup_reglist). */
+	for (unsigned i = 0; i + 1 < n; i++) {
+		gw(0x850 + i, a840_protect[i]);     /* CP_PROTECT_GLOBAL(0..52) */
 	}
+	gw(0x88fu, a840_protect[n - 1]);        /* CP_PROTECT_GLOBAL(63) = 0x88f */
 	gw_pipe(PIPE_BR, 0x8af, a840_protect[n - 1]);  /* CP_PROTECT_PIPE(15) */
 	gw_pipe(PIPE_BV, 0x8af, a840_protect[n - 1]);
 
@@ -3252,8 +3275,8 @@ gpu_level15(void)
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	printf("PANDORA GPU: hw_init rest: gmem min %08x%08x trap %08x%08x ubwc gras %x ccu %x cmp %x sp %x tpl1 %x\n",
 	    gr(0xf09), gr(0xf08), gr(0xe09), gr(0xe08), br_gras, br_ccu, br_cmp, gr(0xae02), gr(0xb604));
-	printf("PANDORA GPU: hw_init rest: protect cntl br %08x bv %08x global[0] %08x [%u] %08x gmem_protect %08x "
-	    "int masks %08x %08x uche_mode %08x gbif_cx %08x\n", br_prot, bv_prot, gr(0x850), n - 1, gr(0x850 + n - 1),
+	printf("PANDORA GPU: hw_init rest: protect cntl br %08x bv %08x global[0] %08x [0x88f] %08x gmem_protect %08x "
+	    "int masks %08x %08x uche_mode %08x gbif_cx %08x\n", br_prot, bv_prot, gr(0x850), gr(0x88fu),
 	    br_gmemp, gr(0x62), gr(0x8b6), gr(0xe01), gr(0x3c00));
 }
 
@@ -4274,14 +4297,16 @@ static void shared_perf_thread(void *arg,wait_result_t result)
     const bool bw_boost=(bw_boost_arg!=0u);
     nezha_gpu_dcvs_mhz=gpu_opps[cur-1].hz/1000000;
     gmu_wr(0x23b0eu,0xff000000u);
-    /* XOCLK_0[7:0]=0x20 (GPU busy), XOCLK_1[15:8]=0x03 (IFPC off ticks), XOCLK_4[7:0]=0x05 (IFPC collapses). */
+    /* Exact SM8850 msm_kgsl.ko gen8_start (4e938/4ef1c):
+     * XOCLK_0[7:0]=0x20 (GPU busy), XOCLK_1[15:8]=0x03 (IFPC off ticks), XOCLK_4[7:0]=0x04 (IFPC collapses). */
     gmu_wr(0x1fc40u,(gmu_rd(0x1fc40u)&~0xffffu)|(0x20u)|(0x03u<<8));
-    gmu_wr(0x1fc41u,(gmu_rd(0x1fc41u)&~0xffu)|0x05u);
+    gmu_wr(0x1fc41u,(gmu_rd(0x1fc41u)&~0xffu)|0x04u);
     gmu_wr(0x1fc10u,1);
     uint32_t ifpc_delay_ms=5000u;
     (void)PE_parse_boot_argn("nezha-gpu-ifpc-delay-ms",&ifpc_delay_ms,sizeof ifpc_delay_ms);
     const uint64_t ifpc_arm_at_us=last+(uint64_t)ifpc_delay_ms*1000ull;
-    bool burst_oob_held=true;
+    bool burst_oob_held=true, first_oob_rel_logged=false;
+    uint32_t dcvs_diag_logs=0u;
     uint64_t ifpc_off_prev=0,ifpc_cnt_prev=0,ifpc_log_us=last;
     (void)shared_xoclk_read(0x1fca2u,0x1fca3u,&ifpc_off_prev);
     (void)shared_xoclk_read(0x1fca8u,0x1fca9u,&ifpc_cnt_prev);
@@ -4305,7 +4330,7 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const uint64_t delta=busy-prev;
         const bool valid=sampled && prev_valid && dt && dt<=1000000 && delta<=(dt*192/10)+64;
         const uint64_t busy_us=valid?delta*10/192:0;
-        const uint32_t permille=valid?(uint32_t)MIN(1000ull,busy_us*1000/dt):0;
+        const uint32_t raw_permille=valid?(uint32_t)MIN(1000ull,busy_us*1000/dt):0;
         const uint64_t submitted=__atomic_load_n(&native_adreno_perf_jobs[0],__ATOMIC_RELAXED);
         const uint64_t retired=__atomic_load_n(&native_adreno_perf_jobs[1],__ATOMIC_RELAXED);
         const uint64_t last_submit=__atomic_load_n(&native_adreno_perf_jobs[2],__ATOMIC_RELAXED);
@@ -4314,6 +4339,12 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const uint64_t progress=last_retire?last_retire:last_submit;
         const bool stalled=pending && last_submit && now>=progress && now-progress>1000000;
         const uint64_t since_submit=last_submit?(now>=last_submit?now-last_submit:0):UINT64_MAX;
+        const uint32_t longest_us=&native_adreno_dcvs_longest_us?__atomic_exchange_n(&native_adreno_dcvs_longest_us,0u,__ATOMIC_RELAXED):0u;
+        /* Phase 4A v3 IFPC idle guard: during GX IFPC collapse transitions, XOCLK_0 (0x20) can
+         * assert busy across the power-down window even with 0 queued GPU jobs, causing a spurious
+         * GX_BW_PERF_VOTE jump to level 18 (1200 MHz). Clamp permille=0 when truly idle. */
+        const bool idle_collapsed=!pending && since_submit>=80000ull && now>=touch_hold && longest_us==0u;
+        const uint32_t permille=idle_collapsed?0u:raw_permille;
         uint32_t mode=__atomic_load_n(&shared_perf_mode,__ATOMIC_ACQUIRE);
         const uint64_t until=__atomic_load_n(&shared_perf_until,__ATOMIC_RELAXED);
         if(mode && now>=until)mode=0;
@@ -4326,7 +4357,6 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const bool probe=sampled_cpu && !recovery.latched &&
             nezha_gpu_perf_probe_allowed(mode,now,temperature_us,cpu,valid,pending,stalled,thermal);
         uint64_t needed_hz=(uint64_t)gpu_opps[cur-1].hz*permille*2/1000;
-        const uint32_t longest_us=&native_adreno_dcvs_longest_us?__atomic_exchange_n(&native_adreno_dcvs_longest_us,0u,__ATOMIC_RELAXED):0u;
         bool frame_boost=false;
         if(frame_target_us!=0u && longest_us>frame_target_us && !stalled) {
             const uint64_t fhz=(uint64_t)gpu_opps[cur-1].hz*longest_us/frame_target_us;
@@ -4351,6 +4381,13 @@ static void shared_perf_thread(void *arg,wait_result_t result)
         const uint32_t wanted_bw=nezha_gpu_perf_bandwidth_v2(wanted,base_bw,mode,
             cool,now<bandwidth_hold && since_submit<80000,thermal,bw_boost?1:0,bat_stage);
         if((wanted!=cur || wanted_bw!=bw) && !recovery.latched) {
+            if(dcvs_diag_logs<5u) {
+                ++dcvs_diag_logs;
+                printf("NEZHA A840 DCVS: vote %u->%u bw %u->%u pm=%u(raw=%u) pend=%u sub=%llu pwr=%#x rpmh=%#x ao=%#x\n",
+                       cur, wanted, bw, wanted_bw, permille, raw_permille, pending ? 1u : 0u,
+                       (unsigned long long)submitted, gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9u),
+                       gmu_rd(GMU_AO_HOST_INTR_STATUS));
+            }
             uint32_t vote[4]={0,1,wanted,wanted_bw};
             if(hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE,vote,4)) {
                 nezha_gpu_perf_dynamic_accepted(&dynamic,cur,wanted);
@@ -4386,6 +4423,17 @@ static void shared_perf_thread(void *arg,wait_result_t result)
             } else if (!want_burst && burst_oob_held) {
                 burst_oob_held = false;
                 nezha_gpu_platform_oob_release();
+                if (!first_oob_rel_logged) {
+                    first_oob_rel_logged = true;
+                    delay(2000); /* 2 ms CX-only settle snapshot after first OOB_GPU_CLEAR */
+                    uint64_t off_s = 0, cnt_s = 0, b_s = 0;
+                    (void)shared_xoclk_read(0x1fca2u, 0x1fca3u, &off_s);
+                    (void)shared_xoclk_read(0x1fca8u, 0x1fca9u, &cnt_s);
+                    (void)shared_busy_read(&b_s);
+                    printf("NEZHA A840 IFPC: first-clear+2ms pwr=%#x rpmh=%#x ao=%#x cnt=%llu off=%llu x0=%llu\n",
+                           gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9u), gmu_rd(GMU_AO_HOST_INTR_STATUS),
+                           (unsigned long long)cnt_s, (unsigned long long)off_s, (unsigned long long)b_s);
+                }
             }
         }
         if (now >= ifpc_log_us + 30000000ull) {
@@ -4424,7 +4472,7 @@ static void nezha_gpu_enable_hwcg(void)
         return;
     }
     gw(CP_APERTURE_CNTL_HOST, 0u);
-    gmu_wr(0x23b09u, 0x00020202u); /* GPU_GMU_AO_GMU_CGC_MODE_CNTL */
+    gmu_wr(0x23b09u, 0x02220000u); /* GPU_GMU_AO_GMU_CGC_MODE_CNTL (exact SM8850 gen8_2_0_ao_hwcg_regs) */
     gmu_wr(0x23b0au, 0x00110111u); /* GPU_GMU_AO_GMU_CGC_DELAY_CNTL */
     gmu_wr(0x23b0bu, 0x00055555u); /* GPU_GMU_AO_GMU_CGC_HYST_CNTL */
     gw(0x0009au, 1u);              /* RBBM_CLOCK_CNTL_GLOBAL */
