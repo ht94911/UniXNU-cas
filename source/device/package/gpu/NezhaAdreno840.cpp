@@ -22,7 +22,6 @@ extern "C" void nezha_cpu_start(void);
 #include <kern/cpu_data.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "NezhaGpuPerfUsb.h"
@@ -56,7 +55,6 @@ extern "C" {
 volatile uint32_t native_adreno840_stage,native_adreno840_status,native_adreno840_pixels;
 volatile uint32_t native_adreno840_fence,native_adreno840_completed,native_adreno840_metal;
 volatile uint32_t native_adreno840_board_error,native_adreno840_wptr_retries;
-volatile uint32_t nezha_gpu_ifpc_irq_timeouts;
 volatile uint32_t native_gpu_coherence[8];
 volatile uint32_t native_adreno840_coherence_attempts,native_adreno840_coherence_retained;
 char native_gpu_coherence_row[120];
@@ -113,35 +111,11 @@ uint64_t nowUs(void *)
 }
 int idle(void *) {IOSleep(1);return 0;}
 const NativeAdrenoRingClock clock{nullptr,nowUs,idle};
-static bool gpuKeepAlive(bool on);
 int read32(void *,uint32_t reg,uint32_t *value)
 {
     if(!value || !platform.gpu || reg>=platform.gpu_bytes/4)return -1;
-    const bool need_oob=(nezha_gpu_platform_ifpc_armed()!=0u);
-    const bool irq_safe=need_oob && !ml_get_interrupts_enabled();
-    if(irq_safe) { if(!gpuKeepAlive(true))return -1; }
-    else if(need_oob && nezha_gpu_platform_oob_acquire()!=0)return -1;
     *value=reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg];
-    __asm__ volatile("dmb oshld":::"memory");
-    if(irq_safe)(void)gpuKeepAlive(false);
-    else if(need_oob)nezha_gpu_platform_oob_release();
-    return 0;
-}
-int timeRead32(void *,uint32_t reg,uint32_t *value)
-{
-    if(!value)return -1;
-    if(platform.gmu && (reg==0x08e7u || reg==0x08e8u)) {
-        /* SM8850 msm_kgsl.ko gen8_read_alwayson: GMUCX_AO_COUNTER_LO/HI (0x1f840/0x1f841) in CX;
-         * reading 19.2 MHz clock from GMU CX never touches or wakes GX during IFPC. */
-        const uint32_t gmu_dw=(reg==0x08e7u)?0x1f840u:0x1f841u;
-        const size_t off=(size_t)gmu_dw*4u-0x37000u;
-        if(off+4u<=platform.gmu_bytes) {
-            *value=*reinterpret_cast<const volatile uint32_t *>(platform.gmu+off);
-            __asm__ volatile("dmb oshld":::"memory");
-            return 0;
-        }
-    }
-    return read32(nullptr,reg,value);
+    __asm__ volatile("dmb oshld":::"memory");return 0;
 }
 int write32(void *,uint32_t reg,uint32_t value)
 {
@@ -149,24 +123,13 @@ int write32(void *,uint32_t reg,uint32_t value)
     const bool fenced=(reg==0x807u) || (reg>=0x8c0u && reg<=0x8c8u);
     const size_t fence_offset=0x23b13u*4u-0x37000u;
     if(fenced && (!platform.gmu || fence_offset+4>platform.gmu_bytes))return -1;
-    if(!fenced && nezha_gpu_platform_ifpc_armed()!=0u) {
-        const bool irq_safe=!ml_get_interrupts_enabled();
-        if(irq_safe) { if(!gpuKeepAlive(true))return -1; }
-        else if(nezha_gpu_platform_oob_acquire()!=0)return -1;
-        __asm__ volatile("dmb oshst":::"memory");
-        reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg]=value;
-        __asm__ volatile("dsb sy":::"memory");
-        if(irq_safe)(void)gpuKeepAlive(false);
-        else nezha_gpu_platform_oob_release();
-        return 0;
-    }
-    for(unsigned attempt=0;attempt<=500;++attempt) {
+    for(unsigned attempt=0;attempt<=200;++attempt) {
         __asm__ volatile("dmb oshst":::"memory");
         reinterpret_cast<volatile uint32_t *>(platform.gpu)[reg]=value;
         __asm__ volatile("dsb sy":::"memory");
         if(!fenced || !(*reinterpret_cast<volatile uint32_t *>(platform.gmu+fence_offset)&3u))return 0;
-        // f5b0fdd/mainline fenced write: GMU wakes GX from IFPC and replays WPTR/preempt write (msm_kgsl.ko gen8_fenced_write).
-        __atomic_fetch_add(&native_adreno840_wptr_retries,1u,__ATOMIC_RELAXED);
+        // f5b0fdd/mainline fenced write: wait and retry WPTR and Gen8 preemption registers (msm_kgsl.ko gen8_fenced_write).
+        native_adreno840_wptr_retries=native_adreno840_wptr_retries+1;
         IODelay(10);
     }
     return -1; // Ring poisons and retains all outstanding resources.
@@ -183,67 +146,20 @@ int gmuWrite32(void *,uint32_t dword_offset,uint32_t value)
     return 0;
 }
 int barrier(void *) {__asm__ volatile("dsb sy":::"memory");return 0;}
-/* IRQ-safe IFPC keepalive (SM8850 msm_kgsl.ko gen8_gpu_keepalive + unixnu-elden A830Irq::keepAlive):
- * holds GMUCX_PWR_COL_KEEPALIVE (0x1f7e4)=1 and polls GMUAO_AHB_FENCE_CTRL (0x23b10)==0 (ALLOW). */
-static volatile uint32_t gKeepAliveLock=0u;
-static uint32_t gKeepAliveRefs=0u;
-static bool gpuKeepAlive(bool on)
-{
-    const size_t ka_off=0x1f7e4u*4u-0x37000u;
-    const size_t fc_off=0x23b10u*4u-0x37000u;
-    if(!platform.gmu || fc_off+4u>platform.gmu_bytes)return true;
-    volatile uint32_t *ka=reinterpret_cast<volatile uint32_t *>(platform.gmu+ka_off);
-    const volatile uint32_t *fc=reinterpret_cast<const volatile uint32_t *>(platform.gmu+fc_off);
-    if(!on) {
-        const boolean_t ist=ml_set_interrupts_enabled(FALSE);
-        while(__atomic_exchange_n(&gKeepAliveLock,1u,__ATOMIC_ACQUIRE)!=0u){__asm__ volatile("yield");}
-        if(gKeepAliveRefs && --gKeepAliveRefs==0u) {
-            *ka=0u; __asm__ volatile("dsb sy":::"memory");
-        }
-        __atomic_store_n(&gKeepAliveLock,0u,__ATOMIC_RELEASE);
-        (void)ml_set_interrupts_enabled(ist);
-        return true;
-    }
-    {
-        const boolean_t ist=ml_set_interrupts_enabled(FALSE);
-        while(__atomic_exchange_n(&gKeepAliveLock,1u,__ATOMIC_ACQUIRE)!=0u){__asm__ volatile("yield");}
-        if(gKeepAliveRefs++==0u) {
-            *ka=1u; __asm__ volatile("dsb sy":::"memory");
-        }
-        __atomic_store_n(&gKeepAliveLock,0u,__ATOMIC_RELEASE);
-        (void)ml_set_interrupts_enabled(ist);
-    }
-    for(unsigned poll=0u;poll<=200u;++poll) {
-        if(*fc==0u)return true;
-        if(poll==200u) {
-            (void)gpuKeepAlive(false);
-            return false;
-        }
-        IODelay(1);
-    }
-    return false;
-}
 uint32_t gpuIrqEmptyRun=0;
 void gpuIrqHandler(void *)
 {
     if(!platform.gpu || platform.gpu_bytes<(0x6au+1u)*4u)return;
-    const bool ifpc=(nezha_gpu_platform_ifpc_armed()!=0u);
-    if(ifpc && !gpuKeepAlive(true)) {
-        __atomic_fetch_add(&nezha_gpu_ifpc_irq_timeouts,1u,__ATOMIC_RELAXED);
-        return;
-    }
     volatile uint32_t *regs=reinterpret_cast<volatile uint32_t *>(platform.gpu);
     const uint32_t st=regs[0x6au]; /* A8XX RBBM_INT_0_STATUS */
     __asm__ volatile("dmb oshld":::"memory");
     if(st==0u) {
-        if(ifpc)(void)gpuKeepAlive(false);
         if(++gpuIrqEmptyRun>=64u)(void)armcpu_spi_mask(332u,true);
         return;
     }
     gpuIrqEmptyRun=0u;
     regs[0x61u]=st; /* A8XX RBBM_INT_CLEAR_CMD */
     __asm__ volatile("dsb sy":::"memory");
-    if(ifpc)(void)gpuKeepAlive(false);
     native_adreno_gpu_interrupt(st);
 }
 int publish(void *,const volatile uint32_t *words,size_t bytes)
@@ -287,11 +203,9 @@ static IOReturn nezhaAdreno840Restart(void *,NativeAdrenoRing *r,uint32_t comple
         return kIOReturnIOError;
     }
     ++gNezhaRecoverCount;
-    const bool hold_oob=(nezha_gpu_platform_ifpc_armed()!=0u);
-    if(hold_oob && nezha_gpu_platform_oob_acquire()!=0)return kIOReturnIOError;
-    if(nezha_gpu_platform_recover(GpuSqeIova,GpuMemptrsIova)){if(hold_oob)nezha_gpu_platform_oob_release();return kIOReturnIOError;}
+    if(nezha_gpu_platform_recover(GpuSqeIova,GpuMemptrsIova))return kIOReturnIOError;
     IOReturn st=r->restart(completed);
-    if(st){if(hold_oob)nezha_gpu_platform_oob_release();return st;}
+    if(st)return st;
     /* Re-run CP_THREAD_CONTROL + CP_ME_INIT + CP_SET_SECURE_MODE(0) unfenced, then idle. */
     uint32_t initWords[12]={};
     if(AdrenoPM4Type7(0x17u,1u,&initWords[0])!=AdrenoPM4Success ||
@@ -307,18 +221,17 @@ static IOReturn nezhaAdreno840Restart(void *,NativeAdrenoRing *r,uint32_t comple
     initWords[9]=1u<<31;
     initWords[11]=0u;
     st=r->submitUnfenced(initWords,12u);
-    if(st){if(hold_oob)nezha_gpu_platform_oob_release();return st;}
+    if(st)return st;
     st=r->idle(&clock,1000000u);
-    if(st){if(hold_oob)nezha_gpu_platform_oob_release();return st;}
-    if(nezha_gpu_platform_render_state()){if(hold_oob)nezha_gpu_platform_oob_release();return kIOReturnIOError;}
-    if(context->bufferCount()>3u) {
+    if(st)return st;
+    if(nezha_gpu_platform_render_state())return kIOReturnIOError;
+    if(gNezhaPreemptActive && context->bufferCount()>3u) {
         auto &pw=const_cast<NativeAdrenoMemory &>(context->buffer(3));
         if(pw.mapping()) {
             (void)nezha_gpu_platform_fill_pwrup_list(pw.mapping(),pw.bytes());
             (void)pw.publishForDevice(0,pw.bytes(),true,true);
         }
     }
-    if(hold_oob)nezha_gpu_platform_oob_release();
     return kIOReturnSuccess;
 }
 int publishPreemptSlice(void *,const void *ptr,size_t bytes)
@@ -507,13 +420,6 @@ IOReturn bringUp()
     if(ring.wait(fence,&clock,1000000,&observed)!=NativeAdrenoRingFenceComplete)
         return checkpoint(9,kIOReturnTimeout,"secure-mode exit real fence pending");
     if((status=checkpoint(10,ioResult(nezha_gpu_platform_render_state()),"A840 rendering registers")))return status;
-    if(context->bufferCount()>3u) {
-        auto &pw=const_cast<NativeAdrenoMemory &>(context->buffer(3));
-        if(pw.mapping()) {
-            (void)nezha_gpu_platform_fill_pwrup_list(pw.mapping(),pw.bytes());
-            (void)pw.publishForDevice(0,pw.bytes(),true,true);
-        }
-    }
     NativeAdrenoVm *vm=context->vm();
     if((status=submit.attach(vm,&ring)))return checkpoint(11,status,"dispatcher attach");
     if((status=checkpoint(12,knownPixels(vm,context->inputBits(),report.output_bits),"CP pixel/readback/retirement")))return status;
@@ -525,7 +431,7 @@ IOReturn bringUp()
         IOLog("NEZHA A840: owned-coherent=%u (io_coherent=%u arg=%u)\n",
               native_adreno_owned_coherent,native_adreno_io_coherent,owned_coh);
     }
-    NativeAdrenoTimeIo time{nullptr,timeRead32};
+    NativeAdrenoTimeIo time{nullptr,read32};
     if((status=timer.useChip(&NativeAdrenoChipA8xx)) || (status=timer.attach(&time,NativeAdrenoTimeCp)))return status;
     info.chip_id=platform.chip_id;info.gmem_bytes=18u<<20;info.gmem_base=64u<<20;
     info.uche_trap_base=0x1fffffffff000ull;info.va_start=GpuClientVaStart;
