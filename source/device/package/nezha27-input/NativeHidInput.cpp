@@ -41,10 +41,11 @@ static const unsigned char descriptor[]={
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
-// Dedicated Consumer Control (0x0c / 0x01) descriptor for built-in physical buttons.
-// Attached directly to in-kernel IOHIDEventDriver so DriverKit digitizer parsing cannot drop Report ID 2.
+// Dedicated Consumer Control (0x0c / 0x01) descriptor for built-in physical buttons (no Report ID -> reportID=0).
+// Attached directly to in-kernel IOHIDEventDriver; NativeNezhaButtons::matchPropertyTable() returns false so
+// DriverKit AppleUserHIDEventDriver never matches its IOHIDInterface or clears _interruptTarget on Close().
 static const unsigned char buttonsDescriptor[]={
-    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x05,0x0c,0x09,0x01,0xa1,0x01,
     0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,
     0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
@@ -271,8 +272,11 @@ class NativeHidInput : public IOHIDDevice {
         OSSafeReleaseNULL(kernelInterface);
     }
     IOReturn sendKeyReport(uint32_t want) {
-        unsigned char report[]={2,static_cast<unsigned char>(want&0xf)};
-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+        unsigned char report2[]={2,static_cast<unsigned char>(want&0xf)};
+        unsigned char report0[]={static_cast<unsigned char>(want&0xf)};
+        const void *bytes=keysOnly?static_cast<const void *>(report0):static_cast<const void *>(report2);
+        size_t length=keysOnly?sizeof(report0):sizeof(report2);
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(bytes,length,kIODirectionNone);
         IOReturn result=buffer?handleReport(buffer,kIOHIDReportTypeInput,0):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(want?4:5,result);
@@ -352,7 +356,6 @@ public:
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;
         if(keysOnly) {
             if(!setProperty("Built-In",kOSBooleanTrue) ||
-               !setProperty("HIDDefaultBehavior",kOSBooleanTrue) ||
                !setProperty("RegisterService",kOSBooleanFalse))return false;
             if(!IOHIDDevice::start(provider))return false;
             if(!IOHIDDevice::createInterface(0) || !attachKernelButtonsParser()) {
@@ -397,9 +400,18 @@ public:
     void free() override {detachKernelButtonsParser();OSSafeReleaseNULL(touchBuffer);OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
+class NativeNezhaButtons : public NativeHidInput {
+    OSDeclareDefaultStructors(NativeNezhaButtons)
+public:
+    bool matchPropertyTable(OSDictionary *table,SInt32 *score) override {
+        (void)table;(void)score;
+        return false;
+    }
+};
+OSDefineMetaClassAndStructors(NativeNezhaButtons,NativeHidInput)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
-extern "C" IOService *native_hid_buttons_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setKeysOnly();return device;}
+extern "C" IOService *native_hid_buttons_allocate(void) {NativeNezhaButtons *device=new NativeNezhaButtons;if(device)device->setKeysOnly();return device;}
 extern "C" void native_hid_set_buttons_delegated(IOService *service,bool delegated) {
     NativeHidInput *device=OSDynamicCast(NativeHidInput,service);
     if(device)device->setButtonsDelegated(delegated);

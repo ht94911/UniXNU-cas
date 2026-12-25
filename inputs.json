@@ -1339,7 +1339,7 @@
     "source/device/package/nezha27-input/InputChainProbe.cpp": "d79bbcbea9904af953426e9b3b3b1ccd9d938754d92e227d9df2b7df0d33b746",
     "source/device/package/nezha27-input/InputChainTrace.h": "ce313c0f7e31e65a0d6a5ac633c94f8403b7bd501c1508e59a507b89f1c809a9",
     "source/device/package/nezha27-input/InputEventBridge.cpp": "52ed3de36616fa7d260d529abdd1003320b8cc1dc3212f0b0fdf956a70ed53b2",
-    "source/device/package/nezha27-input/NativeHidInput.cpp": "d8ca88cd8652f4f9cac717a1567ecf2a7782c6d82aa982817dfc5cf3955a5f4d",
+    "source/device/package/nezha27-input/NativeHidInput.cpp": "7d467a6b628766e4bc0ae975c710521ff1d816526b4fe46aca44bb7311bbf8be",
     "source/device/package/nezha27-input/NezhaAA27Input.h": "d112cd0663fc3fb84dc6be506fe4efac4ede748d541b48f2cc9c3a25852829a2",
     "source/device/package/nezha27-input/NezhaAA27InputUsb.h": "518bef1aed0bff912d8c97ca036b6c9357a1c49164b074ce8d35fa1861542aa7",
     "source/device/package/nezha27-input/NezhaHidPacing.h": "2be615567252073a62587b41fa7f646f6d9bda4dbae2523cceef14caa300a5a9",
