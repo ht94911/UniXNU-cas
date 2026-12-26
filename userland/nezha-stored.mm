@@ -4719,11 +4719,32 @@ nezha_lan_enroll_thread(void *arg)
 	return NULL;
 }
 
+static void
+nezha_raise_jetsam_memlimit_mb(int32_t limit_mb)
+{
+	typedef int (*ms_ctrl_fn_t)(uint32_t, int32_t, uint32_t, void *, size_t);
+	struct ms_memlimit_props {
+		int32_t memlimit_active;
+		uint32_t memlimit_active_attr;
+		int32_t memlimit_inactive;
+		uint32_t memlimit_inactive_attr;
+	};
+	ms_ctrl_fn_t fn = (ms_ctrl_fn_t)dlsym(RTLD_DEFAULT, "memorystatus_control");
+	if (fn == NULL) return;
+	struct ms_memlimit_props props = { limit_mb, 0u, limit_mb, 0u };
+	int rc = fn(7u, (int32_t)getpid(), 0u, &props, sizeof(props));
+	if (rc != 0) {
+		rc = fn(5u, (int32_t)getpid(), (uint32_t)limit_mb, NULL, 0u);
+	}
+	fprintf(stderr, "[nezha-stored] jetsam memlimit=%dMB rc=%d\n", (int)limit_mb, rc);
+}
+
 int
 main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
+	nezha_raise_jetsam_memlimit_mb(128);
 	signal(SIGPIPE, SIG_IGN);
 	/* Use sigaction without SA_RESTART so SIGTERM/SIGINT immediately wakes infinite poll(-1) */
 	struct sigaction sa_term;

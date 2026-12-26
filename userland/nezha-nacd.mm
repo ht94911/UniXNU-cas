@@ -64,6 +64,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <functional>
 #include <map>
@@ -476,6 +477,40 @@ bool ensure_nac_signer_conf(uint16_t port, std::string& out_nonce) {
 }
 
 // Fast 1-instruction ARM64 JIT selftest: verifies Unicorn + Apple AMFI W^X/MAP_JIT at boot.
+void raise_jetsam_memlimit_mb(int32_t limit_mb) {
+  typedef int (*ms_ctrl_fn_t)(uint32_t, int32_t, uint32_t, void*, size_t);
+  struct ms_memlimit_props {
+    int32_t memlimit_active;
+    uint32_t memlimit_active_attr;
+    int32_t memlimit_inactive;
+    uint32_t memlimit_inactive_attr;
+  };
+  constexpr uint32_t kCmdSetMemlimitProps = 7u;
+  constexpr uint32_t kCmdGetMemlimitProps = 8u;
+  constexpr uint32_t kCmdSetHighWaterMark = 5u;
+
+  auto fn = reinterpret_cast<ms_ctrl_fn_t>(dlsym(RTLD_DEFAULT, "memorystatus_control"));
+  if (!fn) {
+    logf("JETSAM memorystatus_control symbol absent");
+    return;
+  }
+  ms_memlimit_props props{limit_mb, 0u, limit_mb, 0u};
+  errno = 0;
+  int rc = fn(kCmdSetMemlimitProps, static_cast<int32_t>(getpid()), 0u, &props, sizeof(props));
+  int saved_errno = errno;
+  if (rc != 0) {
+    errno = 0;
+    rc = fn(kCmdSetHighWaterMark, static_cast<int32_t>(getpid()), static_cast<uint32_t>(limit_mb), nullptr, 0u);
+    saved_errno = errno;
+  }
+  ms_memlimit_props cur{-1, 0u, -1, 0u};
+  (void)fn(kCmdGetMemlimitProps, static_cast<int32_t>(getpid()), 0u, &cur, sizeof(cur));
+  logf("JETSAM set=%dMB rc=%d errno=%d active=%dMB(attr=0x%x) inactive=%dMB(attr=0x%x)",
+       static_cast<int>(limit_mb), rc, saved_errno,
+       static_cast<int>(cur.memlimit_active), cur.memlimit_active_attr,
+       static_cast<int>(cur.memlimit_inactive), cur.memlimit_inactive_attr);
+}
+
 bool run_unicorn_jit_selftest() {
   try {
     sap::GuestMachine machine;
@@ -2363,6 +2398,7 @@ int main(int argc, char** argv) {
     if (!apns_status) {
       logf("START  redwood_nacd v%s pid=%d state=%s port=%u (Unicorn ARM64 W^X)",
            RW_NACD_VERSION, getpid(), state_dir.c_str(), static_cast<unsigned>(port));
+      raise_jetsam_memlimit_mb(256);
     }
 
     http::set_client(std::make_shared<IosUrlSessionHttpClient>());
@@ -2445,9 +2481,9 @@ int main(int argc, char** argv) {
     pthread_t pf_th;
     if (pthread_create(&pf_th, nullptr, [](void*) -> void* {
           @autoreleasepool {
-            sleep(8);
+            sleep(3);
             if (!g_stop.load() && g_daemon) {
-              static const unsigned kImgBackoffSec[] = {5, 10, 15, 30, 60, 120};
+              static const unsigned kImgBackoffSec[] = {3, 5, 10, 15, 30, 60};
               for (unsigned attempt = 0; attempt < 6 && !g_stop.load(); ++attempt) {
                 if (g_daemon->ensure_image_cached()) break;
                 unsigned delay = kImgBackoffSec[attempt];
