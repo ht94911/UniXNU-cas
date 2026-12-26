@@ -1,7 +1,7 @@
-name: nezha iPhone27 Store27 widgets27-001 WeatherKit Mescal + App Store Updates Mac CI
+name: nezha iPhone27 Account Zero-VM (FairPlay auto_enroll + nezha-nacd NAC/APNs) Mac CI
 on:
   push:
-    branches: [codex/ios27-widgets27-001-store27-20261223]
+    branches: [codex/ios27-account-zerovm-001-20261227]
   workflow_dispatch:
 permissions:
   contents: read
@@ -87,6 +87,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 task/ci/build_account_lookup.py --output "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/account-lookup-build.log"
+      - name: Build and verify zero-VM nezha-stored + nezha-nacd (Unicorn AMFI W^X/MAP_JIT + APNs) and run ASan+UBSan tests
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          export PATH="/usr/local/opt/openssl@3/bin:/opt/homebrew/opt/openssl@3/bin:$PATH"
+          python3 task/ci/build_zerovm_daemons.py --work "$RUNNER_TEMP/ios27/work/zerovm-build" --output "$RUNNER_TEMP/ios27/work/appsync-runtime" 2>&1 | tee "$RUNNER_TEMP/ios27/work/logs/zerovm-daemons-build.log"
       - name: Seal outputs and diagnostics using the existing owner envelope
         if: always()
         run: |

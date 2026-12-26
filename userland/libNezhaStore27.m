@@ -2059,6 +2059,44 @@ rw_dd_sinf_file_fresh(int64_t file_mtime, int64_t now_sec, int64_t max_age_sec)
 	int64_t delta = (now_sec >= file_mtime) ? (now_sec - file_mtime) : (file_mtime - now_sec);
 	return delta <= max_age_sec;
 }
+static inline __attribute__((unused)) bool
+rw_anisette_should_retry_connect(bool is_loopback, long status, int attempt)
+{
+	return is_loopback && status == 0L && attempt >= 0 && attempt < 2;
+}
+
+#define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode -> ADIGenerateOTPCode */
+
+static inline __attribute__((unused)) bool
+rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
+{
+	return anisette_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
+}
+
+static inline __attribute__((unused)) bool
+rw_fp_should_auto_enroll(
+    bool is_appstored,
+    bool loopback,
+    bool armed_marker_exists,
+    uint64_t dsid,
+    bool has_xtoken,
+    uint64_t latched_done_dsid,
+    uint64_t last_attempt_dsid,
+    int64_t now_ms,
+    int64_t last_attempt_ms)
+{
+	if (!is_appstored || !loopback || armed_marker_exists || dsid == 0ULL || !has_xtoken) {
+		return false;
+	}
+	if (latched_done_dsid == dsid) {
+		return false;
+	}
+	if (last_attempt_dsid == dsid && last_attempt_ms > 0LL &&
+	    now_ms >= last_attempt_ms && (now_ms - last_attempt_ms) < 120000LL) {
+		return false;
+	}
+	return true;
+}
 /* END RW_V54_AUTH_LOGIC */
 
 #define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
@@ -5656,7 +5694,16 @@ rw_fetch_anisette_headers(void)
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
 	long status = 0;
-	NSData *respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+	bool is_loopback = rw_anisette_is_loopback_url(urlStr.UTF8String);
+	NSData *respData = nil;
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
@@ -6527,7 +6574,16 @@ rw_fetch_store_amd_headers(void)
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
 	long status = 0;
-	NSData *respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+	bool is_loopback = rw_anisette_is_loopback_url(baseStr.UTF8String);
+	NSData *respData = nil;
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
@@ -8549,7 +8605,36 @@ hook_ak_public_aps_token(id self, SEL _cmd)
 	return nil;
 }
 
-/* Source: GIT-LINCC/nx789j-hakios-ios26 0ced619, NAC callback and framing. */
+/*
+ * akd: -[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:].
+ * Suppress ONLY command == 100 (AKPushMessageCommandShowLoginCode) on non-SEP hardware
+ * so ADIGenerateOTPCode (-45017 -> AKAnisetteError -8004) popup is eliminated while
+ * FollowUp/device-list/PCS/circle pushes pass through untouched.
+ */
+static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
+static uint32_t g_ak_push_suppress_log_cnt = 0;
+
+static BOOL
+hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
+{
+	if (g_is_akd && message != nil) {
+		SEL cmd_sel = sel_registerName("command");
+		if ([message respondsToSelector:cmd_sel]) {
+			uint64_t cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
+			if (rw_ak_push_should_suppress_cmd(rw_anisette_configured_url() != nil, cmd)) {
+				if (__atomic_fetch_add(&g_ak_push_suppress_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("nezha_store27[akd]: suppress 2FA login-code push cmd=%llu (non-SEP adid unavailable)\n",
+					    (unsigned long long)cmd);
+				}
+				return NO;
+			}
+		}
+	}
+	BOOL (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ak_should_process_push, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, message, account) : NO;
+}
+
+/* Source: GIT-LINCC/nx789j-hakios-ios26 0ced619/404d307, NAC callback and framing. */
 #define RW_NAC_SIGNER_CONF_PATH       "/private/var/nezha_store/nac_signer.conf"
 #define RW_NAC_SIGNER_CONF_MAX_BYTES  512LL
 #define RW_NAC_SIGNER_CONF_CACHE_MS   5000LL
@@ -8571,7 +8656,9 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 		return false;
 	}
 	return strcmp(proc, "Preferences") == 0 ||
-	       strcmp(proc, "appleaccountd") == 0;
+	       strcmp(proc, "appleaccountd") == 0 ||
+	       strcmp(proc, "accountsd") == 0 ||
+	       strcmp(proc, "ind") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -9002,8 +9089,8 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 		close(fd);
 		return nil;
 	}
-	struct timeval snd_tv = { 4, 0 };
-	struct timeval rcv_tv = { 8, 0 };
+	struct timeval snd_tv = { 5, 0 };
+	struct timeval rcv_tv = { 45, 0 };
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
@@ -10987,11 +11074,19 @@ install_anisette_hooks(void)
 
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
+		int pcnt = 0;
 		if (rw_hook_method("AKAppleIDPushHelperService", "_publicAPSToken",
 		        false, (IMP)hook_ak_public_aps_token, (IMP *)&orig_ak_public_aps_token)) {
-			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			pcnt++;
+		}
+		if (rw_hook_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:",
+		        false, (IMP)hook_ak_should_process_push, (IMP *)&orig_ak_should_process_push)) {
+			pcnt++;
+		}
+		if (pcnt > 0) {
+			rw_record_boot_hooks(RW_GRP_AK_APS, pcnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[akd]: AKAppleIDPushHelperService _publicAPSToken fast-nil guard armed\n");
+				rw_log("nezha_store27[akd]: AKAppleIDPushHelperService hooks armed (%d)\n", pcnt);
 			}
 		}
 	}
@@ -11909,6 +12004,7 @@ rw_dd_collect_safe_key_csv(NSArray *keys, bool (*filter_fn)(const char *))
 }
 
 static void rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus);
+static void rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHost, NSString *storefront);
 
 static void
 rw_dd_capture_request_headers(id req)
@@ -12094,7 +12190,88 @@ rw_dd_capture_request_headers(id req)
 			rw_dd_set_header_ci(g_dd_win_buy_all_hdrs, k, [v copy]);
 		}
 	}
+	uint64_t snapEnrollDsid = g_dd_dsid;
+	NSString *snapEnrollTok = (g_dd_buy_xtoken.length > 0) ? [g_dd_buy_xtoken copy] : [g_dd_xtoken copy];
+	NSString *snapEnrollHost = isBuyHost ? [host copy] : [g_dd_buy_host copy];
+	NSString *snapEnrollSf = [g_dd_storefront copy];
 	pthread_mutex_unlock(&g_dd_cache_mu);
+	if (isBuyHost && snapEnrollDsid > 0ULL && snapEnrollTok.length > 0) {
+		rw_fp_maybe_trigger_auto_enroll(snapEnrollDsid, snapEnrollTok, snapEnrollHost, snapEnrollSf);
+	}
+}
+
+static pthread_mutex_t g_fp_enroll_trig_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_fp_enroll_done_dsid = 0ULL;
+static uint64_t g_fp_enroll_last_dsid = 0ULL;
+static int64_t  g_fp_enroll_last_ms = 0LL;
+
+static void
+rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHost, NSString *storefront)
+{
+	NSString *baseStr = rw_anisette_configured_url();
+	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
+	bool armed = (access("/private/var/containers/Bundle/Application/.rw_fpdec_armed", F_OK) == 0);
+	bool has_tok = (xToken != nil && xToken.length > 0 && xToken.length <= 4096);
+	int64_t now_ms = rw_monotonic_ms();
+
+	pthread_mutex_lock(&g_fp_enroll_trig_mu);
+	bool go = rw_fp_should_auto_enroll(
+	    g_is_appstored, loopback, armed, dsid, has_tok,
+	    g_fp_enroll_done_dsid, g_fp_enroll_last_dsid, now_ms, g_fp_enroll_last_ms);
+	if (go) {
+		g_fp_enroll_last_dsid = dsid;
+		g_fp_enroll_last_ms = now_ms;
+	}
+	pthread_mutex_unlock(&g_fp_enroll_trig_mu);
+	if (!go) {
+		return;
+	}
+
+	NSString *baseCopy = [baseStr copy];
+	NSString *tokCopy = [xToken copy];
+	NSString *sfCopy = (storefront != nil && storefront.length > 0) ? [storefront copy] : nil;
+	char podBuf[16] = "";
+	if (buyHost != nil && buyHost.UTF8String != NULL) {
+		rw_dd_extract_pod_tag(buyHost.UTF8String, podBuf, sizeof(podBuf));
+	}
+	NSString *podCopy = (podBuf[0] != '\0' && strcmp(podBuf, "none") != 0)
+	    ? [NSString stringWithUTF8String:podBuf] : nil;
+
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		@autoreleasepool {
+			NSString *trimmed = [baseCopy stringByTrimmingCharactersInSet:
+			    [NSCharacterSet characterSetWithCharactersInString:@"/"]];
+			NSURL *url = [NSURL URLWithString:[trimmed stringByAppendingString:@"/v1/fairplay/auto_enroll"]];
+			if (url == nil) return;
+
+			NSMutableDictionary *payload = [@{
+				@"dsid": @(dsid),
+				@"x_token": tokCopy,
+			} mutableCopy];
+			if (podCopy.length > 0) payload[@"pod"] = podCopy;
+			if (sfCopy.length > 0) payload[@"storefront"] = sfCopy;
+			NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+			if (body.length == 0) return;
+
+			NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+			req.HTTPMethod = @"POST";
+			req.HTTPBody = body;
+			[req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+			[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+			long status = 0;
+			NSData *resp = rw_sync_http_request(rw_sapd_session(), req, 28, 16384u, &status, NULL);
+			if (status == 200 || status == 409) {
+				pthread_mutex_lock(&g_fp_enroll_trig_mu);
+				g_fp_enroll_done_dsid = dsid;
+				pthread_mutex_unlock(&g_fp_enroll_trig_mu);
+			}
+			rw_log("nezha_store27[appstored]: zero-VM fp auto_enroll dsid=%llu pod=%.12s http=%ld bytes=%lu\n",
+			    (unsigned long long)dsid,
+			    podCopy != nil ? podCopy.UTF8String : "default",
+			    status, (unsigned long)resp.length);
+		}
+	});
 }
 
 static void
@@ -13050,6 +13227,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 
 	const char *xtokSrc = "none";
 	NSString *secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &xtokSrc);
+	if (secToken.length > 0 && dsid > 0ULL) {
+		rw_fp_maybe_trigger_auto_enroll(dsid, secToken, cachedBuyHost, storefront);
+	}
 
 	NSString *adsid = cachedAdsid;
 	if (adsid.length == 0 && acct != nil && [acct respondsToSelector:sel_registerName("ams_altDSID")]) {

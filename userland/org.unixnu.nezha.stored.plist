@@ -21,7 +21,7 @@
 	<key>ExitTimeOut</key>
 	<integer>3</integer>
 	<key>ThrottleInterval</key>
-	<integer>10</integer>
+	<integer>1</integer>
 	<key>JetsamProperties</key>
 	<dict>
 		<key>ActiveSoftMemoryLimit</key>
@@ -31,7 +31,7 @@
 		<key>JetsamMemoryLimit</key>
 		<integer>64</integer>
 		<key>JetsamPriority</key>
-		<integer>80</integer>
+		<integer>100</integer>
 	</dict>
 	<key>StandardOutPath</key>
 	<string>/private/var/nezha_store/stored.log</string>
