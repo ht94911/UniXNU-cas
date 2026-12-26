@@ -2447,7 +2447,14 @@ int main(int argc, char** argv) {
           @autoreleasepool {
             sleep(8);
             if (!g_stop.load() && g_daemon) {
-              (void)g_daemon->ensure_image_cached();
+              static const unsigned kImgBackoffSec[] = {5, 10, 15, 30, 60, 120};
+              for (unsigned attempt = 0; attempt < 6 && !g_stop.load(); ++attempt) {
+                if (g_daemon->ensure_image_cached()) break;
+                unsigned delay = kImgBackoffSec[attempt];
+                logf("FETCH  AppleAccount prefetch attempt %u failed, retrying in %us",
+                     attempt + 1, delay);
+                for (unsigned s = 0; s < delay && !g_stop.load(); ++s) sleep(1);
+              }
             }
             if (!g_stop.load() && g_daemon) {
               auto st = g_daemon->inspect_apns_status();

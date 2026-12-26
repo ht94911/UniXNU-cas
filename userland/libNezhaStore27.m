@@ -8662,6 +8662,27 @@ rw_proc_wants_nac_signer_hooks(const char *proc)
 }
 
 static inline __attribute__((unused)) bool
+rw_proc_wants_signout_hooks(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0;
+}
+
+static inline __attribute__((unused)) bool
+rw_acd_should_allow_remove_override(const char *acct_type, const char *err_domain, long err_code)
+{
+	if (acct_type == NULL || err_domain == NULL) {
+		return false;
+	}
+	return strcmp(acct_type, "com.apple.account.AppleAccount") == 0 &&
+	       strcmp(err_domain, "com.apple.accounts") == 0 &&
+	       err_code == 17L;
+}
+
+static inline __attribute__((unused)) bool
 rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool nac_bridge_active)
 {
 	if (nac_bridge_active) {
@@ -9190,7 +9211,7 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 				NSData *outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
 				if (outSig != nil) {
 					rw_cb_ok(&g_nac_cb_mu, &g_nac_cb);
-					if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 						rw_log("nezha_store27[%s]: AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
 						    g_proc, in_len, (unsigned long)outSig.length);
 					}
@@ -9198,7 +9219,7 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 					return;
 				}
 				rw_cb_fail(&g_nac_cb_mu, &g_nac_cb, 2000LL, 15000LL);
-				if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 					rw_log("nezha_store27[%s]: AAAbsintheSigner bridge unavailable/timeout -> fast-nil (no orig Absinthe deadlock, in_len=%zu)\n",
 					    g_proc, in_len);
 				}
@@ -9209,9 +9230,9 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	}
 
 	if (rw_anisette_configured_url() != nil && completion != nil) {
-		if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
-			rw_log("nezha_store27[%s]: AAAbsintheSigner bridge skipped/cb-open -> fast-nil (in_len=%zu)\n",
-			    g_proc, in_len);
+		if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("nezha_store27[%s]: AAAbsintheSigner bridge skipped/cb-open -> fast-nil (in_len=%zu enabled=%d)\n",
+			    g_proc, in_len, conf.bridge_enabled ? 1 : 0);
 		}
 		void (^cb)(NSData *, NSError *) = [completion copy];
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -9238,6 +9259,186 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 
 	if (orig_fn != NULL) {
 		orig_fn(self, _cmd, data, completion);
+	}
+}
+
+/*
+ * Phase B: Clean Settings Sign-Out & Fast Sign-In hooks (adapted from GIT-LINCC/nx789j-hakios-ios26
+ * & tiann/iauth src/auth_compat.mm). Non-SEP iOS 27 has no MobileActivation UCRT/FMIP activation lock
+ * or backupd; without AAUIDeviceLocatorService.isEnabled=NO, Settings Sign-Out fails immediately with
+ * AAUITheftAndLossErrorDomain -13001 / MobileActivation -6 / com.apple.appleaccount -2.
+ */
+static void (*orig_aa_so_start)(id, SEL, id, id);
+static void
+hook_aa_so_start(id self, SEL _cmd, id acct, id comp)
+{
+	rw_log("nezha_store27[%s]: SignOut signOutAppleAccount:start\n", g_proc);
+	void (^origCb)(BOOL, NSError *) = [comp copy];
+	void (^wrap)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+		const char *edom = (err != nil && err.domain != nil && err.domain.UTF8String != NULL)
+		    ? err.domain.UTF8String : "none";
+		rw_log("nezha_store27[%s]: SignOut signOutAppleAccount:done ok=%d err=%s:%ld\n",
+		    g_proc, ok ? 1 : 0, edom, err != nil ? (long)err.code : 0L);
+		if (origCb != nil) {
+			origCb(ok, err);
+		}
+	};
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_aa_so_start, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, acct, wrap);
+	}
+}
+
+static void (*orig_aaui_completed_restore)(id, SEL, id);
+static void
+hook_aaui_completed_restore(id self, SEL _cmd, id comp)
+{
+	(void)self;
+	(void)_cmd;
+	rw_log("nezha_store27[%s]: SignOut _completedRestoreFromiCloud -> YES (no backupd)\n", g_proc);
+	void (^cb)(BOOL) = comp;
+	if (cb != nil) {
+		cb(YES);
+	}
+}
+
+static void (*orig_aaui_conv_completed_restore)(id, SEL, id);
+static void
+hook_aaui_conv_completed_restore(id self, SEL _cmd, id comp)
+{
+	(void)self;
+	(void)_cmd;
+	rw_log("nezha_store27[%s]: SignOut conv._completedRestoreFromiCloud -> YES\n", g_proc);
+	void (^cb)(BOOL) = comp;
+	if (cb != nil) {
+		cb(YES);
+	}
+}
+
+static BOOL (*orig_aaui_dls_state_known)(id, SEL);
+static uint32_t g_dls_known_log_cnt = 0u;
+static BOOL
+hook_aaui_dls_state_known(id self, SEL _cmd)
+{
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aaui_dls_state_known, __ATOMIC_ACQUIRE);
+	BOOL orig = (orig_fn != NULL) ? orig_fn(self, _cmd) : NO;
+	if (!orig && __atomic_fetch_add(&g_dls_known_log_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		rw_log("nezha_store27[%s]: AAUIDeviceLocatorService.isStateKnown orig=0 -> YES\n", g_proc);
+	}
+	return YES;
+}
+
+static BOOL (*orig_aaui_dls_enabled)(id, SEL);
+static uint32_t g_dls_en_log_cnt = 0u;
+static BOOL
+hook_aaui_dls_enabled(id self, SEL _cmd)
+{
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aaui_dls_enabled, __ATOMIC_ACQUIRE);
+	BOOL en = (orig_fn != NULL) ? orig_fn(self, _cmd) : NO;
+	if (__atomic_fetch_add(&g_dls_en_log_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		rw_log("nezha_store27[%s]: AAUIDeviceLocatorService.isEnabled orig=%d -> NO\n",
+		    g_proc, en ? 1 : 0);
+	}
+	return NO;
+}
+
+static BOOL (*orig_aa_better_signout)(id, SEL);
+static BOOL
+hook_aa_better_signout(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static BOOL (*orig_aaui_signout_redesign)(id, SEL);
+static BOOL
+hook_aaui_signout_redesign(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static id (*orig_aaui_so_dataclass_opts)(id, SEL);
+static id
+hook_aaui_so_dataclass_opts(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return @{};
+}
+
+static BOOL (*orig_acd_can_remove)(id, SEL, id, id, NSError *__autoreleasing *);
+static BOOL
+hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autoreleasing *error)
+{
+	NSError *localErr = nil;
+	BOOL (*orig_fn)(id, SEL, id, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acd_can_remove, __ATOMIC_ACQUIRE);
+	BOOL ok = (orig_fn != NULL) ? orig_fn(self, _cmd, account, store, &localErr) : YES;
+	if (!ok && localErr != nil) {
+		const char *acctTypeC = NULL;
+		if (account != nil && [account respondsToSelector:sel_registerName("accountType")]) {
+			id at = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+			if (at != nil && [at respondsToSelector:sel_registerName("identifier")]) {
+				id ident = ((id (*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+				if ([ident isKindOfClass:[NSString class]]) {
+					acctTypeC = [(NSString *)ident UTF8String];
+				}
+			}
+		}
+		const char *domC = (localErr.domain != nil) ? localErr.domain.UTF8String : NULL;
+		long code = (long)localErr.code;
+		if (rw_acd_should_allow_remove_override(acctTypeC, domC, code)) {
+			rw_log("nezha_store27[%s]: ACDAccountNotifier.canRemoveAccount override AppleAccount ACErrorDeniedByPlugin(17) -> YES\n",
+			    g_proc);
+			if (error != NULL) {
+				*error = nil;
+			}
+			return YES;
+		}
+	}
+	if (error != NULL) {
+		*error = localErr;
+	}
+	return ok;
+}
+
+static double (*orig_ids_signin_timeout)(id, SEL);
+static double
+hook_ids_signin_timeout(id self, SEL _cmd)
+{
+	double (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_signin_timeout, __ATOMIC_ACQUIRE);
+	double orig = (orig_fn != NULL) ? orig_fn(self, _cmd) : 5.0;
+	return (orig > 5.0 || orig <= 0.0) ? 5.0 : orig;
+}
+
+static void (*orig_ids_signin_cred)(id, SEL, id, id, unsigned long long, BOOL, id);
+static void
+hook_ids_signin_cred(id self, SEL _cmd, id user, id cred, unsigned long long svc, BOOL waitReg, id comp)
+{
+	if (waitReg) {
+		rw_log("nezha_store27[%s]: IDSSignInController svc=%llu waitReg=1 -> NO\n", g_proc, svc);
+	}
+	void (*orig_fn)(id, SEL, id, id, unsigned long long, BOOL, id) =
+	    __atomic_load_n(&orig_ids_signin_cred, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, user, cred, svc, NO, comp);
+	}
+}
+
+static void (*orig_ids_signin_user)(id, SEL, id, unsigned long long, BOOL, id);
+static void
+hook_ids_signin_user(id self, SEL _cmd, id user, unsigned long long svc, BOOL waitReg, id comp)
+{
+	if (waitReg) {
+		rw_log("nezha_store27[%s]: IDSSignInController(noCred) svc=%llu waitReg=1 -> NO\n", g_proc, svc);
+	}
+	void (*orig_fn)(id, SEL, id, unsigned long long, BOOL, id) =
+	    __atomic_load_n(&orig_ids_signin_user, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, user, svc, NO, comp);
 	}
 }
 
@@ -11565,6 +11766,98 @@ install_anisette_hooks(void)
 		}
 	}
 
+	static bool done_aa_so_ctrl = false;
+	static bool done_aaui_so_del = false;
+	static bool done_aaui_conv_del = false;
+	static bool done_aaui_dls = false;
+	static bool done_aa_ff = false;
+	static bool done_aaui_ff = false;
+	static bool done_aaui_so_ui = false;
+	static bool done_ids_signin = false;
+	static bool done_acd_can_rm = false;
+
+	if (rw_proc_wants_signout_hooks(g_proc)) {
+		if (!done_aa_so_ctrl && objc_getClass("AASignOutFlowController") != Nil) {
+			done_aa_so_ctrl = true;
+			if (rw_hook_method("AASignOutFlowController", "signOutAppleAccount:completion:",
+			        false, (IMP)hook_aa_so_start, (IMP *)&orig_aa_so_start)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+				rw_log("nezha_store27[%s]: AASignOutFlowController hook armed\n", g_proc);
+			}
+		}
+		if (!done_aaui_so_del && objc_getClass("AAUISignOutFlowControllerDelegate") != Nil) {
+			done_aaui_so_del = true;
+			if (rw_hook_method("AAUISignOutFlowControllerDelegate", "_completedRestoreFromiCloud:",
+			        false, (IMP)hook_aaui_completed_restore, (IMP *)&orig_aaui_completed_restore)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_conv_del && objc_getClass("AAUIAccountConversionSignOutFlowControllerDelegate") != Nil) {
+			done_aaui_conv_del = true;
+			if (rw_hook_method("AAUIAccountConversionSignOutFlowControllerDelegate", "_completedRestoreFromiCloud:",
+			        false, (IMP)hook_aaui_conv_completed_restore, (IMP *)&orig_aaui_conv_completed_restore)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_dls && objc_getClass("AAUIDeviceLocatorService") != Nil) {
+			done_aaui_dls = true;
+			int dcnt = 0;
+			dcnt += rw_hook_method("AAUIDeviceLocatorService", "isStateKnown",
+			    false, (IMP)hook_aaui_dls_state_known, (IMP *)&orig_aaui_dls_state_known) ? 1 : 0;
+			dcnt += rw_hook_method("AAUIDeviceLocatorService", "isEnabled",
+			    false, (IMP)hook_aaui_dls_enabled, (IMP *)&orig_aaui_dls_enabled) ? 1 : 0;
+			if (dcnt > 0) {
+				rw_record_boot_hooks(RW_GRP_AA, dcnt);
+				rw_log("nezha_store27[%s]: AAUIDeviceLocatorService no-FMIP guard armed (%d)\n", g_proc, dcnt);
+			}
+		}
+		if (!done_aa_ff && objc_getClass("AAFeatureFlags") != Nil) {
+			done_aa_ff = true;
+			if (rw_hook_method("AAFeatureFlags", "isBetterSignOutEnabled",
+			        true, (IMP)hook_aa_better_signout, (IMP *)&orig_aa_better_signout)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_ff && objc_getClass("AAUIFeatureFlags") != Nil) {
+			done_aaui_ff = true;
+			if (rw_hook_method("AAUIFeatureFlags", "isSignOutRedesignEnabled",
+			        true, (IMP)hook_aaui_signout_redesign, (IMP *)&orig_aaui_signout_redesign)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_so_ui && objc_getClass("AAUISignOutController") != Nil) {
+			done_aaui_so_ui = true;
+			if (rw_hook_method("AAUISignOutController", "_dataclassOptions",
+			        false, (IMP)hook_aaui_so_dataclass_opts, (IMP *)&orig_aaui_so_dataclass_opts)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (g_is_preferences && !done_ids_signin && objc_getClass("IDSSignInController") != Nil) {
+			done_ids_signin = true;
+			int icnt = 0;
+			icnt += rw_hook_method("IDSSignInController", "signInTimeout",
+			    false, (IMP)hook_ids_signin_timeout, (IMP *)&orig_ids_signin_timeout) ? 1 : 0;
+			icnt += rw_hook_method("IDSSignInController",
+			    "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:",
+			    false, (IMP)hook_ids_signin_cred, (IMP *)&orig_ids_signin_cred) ? 1 : 0;
+			icnt += rw_hook_method("IDSSignInController",
+			    "signInUsername:onService:waitUntilRegistered:withCompletion:",
+			    false, (IMP)hook_ids_signin_user, (IMP *)&orig_ids_signin_user) ? 1 : 0;
+			if (icnt > 0) {
+				rw_record_boot_hooks(RW_GRP_AA, icnt);
+				rw_log("nezha_store27[%s]: IDSSignInController fast-signin guard armed (%d)\n", g_proc, icnt);
+			}
+		}
+	}
+	if (g_is_accountsd && !done_acd_can_rm && objc_getClass("ACDAccountNotifier") != Nil) {
+		done_acd_can_rm = true;
+		if (rw_hook_method("ACDAccountNotifier", "canRemoveAccount:inStore:error:",
+		        false, (IMP)hook_acd_can_remove, (IMP *)&orig_acd_can_remove)) {
+			rw_record_boot_hooks(RW_GRP_AA, 1);
+			rw_log("nezha_store27[%s]: ACDAccountNotifier canRemoveAccount override armed\n", g_proc);
+		}
+	}
+
 	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
 		done_nat = true;
 		int cnt = 0;
@@ -11710,7 +12003,7 @@ install_anisette_hooks(void)
 			}
 		}
 	}
-	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_ac_monitored && done_swift_deadline && done_aaui_signin && done_cdp_laui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
+	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_pair && done_ak_session_pair && done_nsurlsession_pair && done_about_ui && done_ac_monitored && done_swift_deadline && done_aaui_signin && done_aaui_dls && done_aaui_so_del && done_aaui_so_ui && done_ids_signin && done_cdp_laui && done_aida_mgr && done_mb_mgr && done_apc && done_req_ani && done_req_gsa_hdrs) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_akd_srp_parameters && done_akd_srp_error_metadata && done_akd_aias && done_baa_headers && done_nat && done_svc && done_apc && done_req_ani && done_req_gsa_hdrs) {
@@ -15042,7 +15335,13 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && g_is_preferences && base != NULL &&
-	    (strcmp(base, "CoreCDPUI") == 0 || strcmp(base, "CoreCDP") == 0)) {
+	    (strcmp(base, "CoreCDPUI") == 0 || strcmp(base, "CoreCDP") == 0 ||
+	     strcmp(base, "AppleAccountUI") == 0 || strcmp(base, "AppleAccount") == 0 ||
+	     strcmp(base, "IDS") == 0 || strcmp(base, "CommunicationsSetupUI") == 0)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (!complete && g_is_accountsd && base != NULL &&
+	    (strcmp(base, "AppleAccount") == 0 || strcmp(base, "AccountsDaemon") == 0)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if (!complete && g_is_incallservice && base != NULL && strcmp(base, "IDS") == 0) {

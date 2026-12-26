@@ -29,7 +29,9 @@ def test_store27_helpers(work: Path, cc: str) -> int:
     m_push = re.search(r'#define RW_AK_PUSH_CMD_LOGIN_CODE\b.*?rw_ak_push_should_suppress_cmd\b.*?\n\}', store_src, re.S)
     m_fp = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_fp_should_auto_enroll\b.*?\n\}', store_src, re.S)
     m_nac = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_proc_wants_nac_signer_hooks\b.*?\n\}', store_src, re.S)
-    assert m_retry and m_push and m_fp and m_nac, 'Failed to locate required pure-C helpers in libNezhaStore27.m'
+    m_so = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_proc_wants_signout_hooks\b.*?\n\}', store_src, re.S)
+    m_rm = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_acd_should_allow_remove_override\b.*?\n\}', store_src, re.S)
+    assert m_retry and m_push and m_fp and m_nac and m_so and m_rm, 'Failed to locate required pure-C helpers in libNezhaStore27.m'
 
     harness = f"""
 #include <assert.h>
@@ -47,6 +49,8 @@ static inline int rw_ani_ascii_tolower(int c) {{
 {m_push.group(0)}
 {m_fp.group(0)}
 {m_nac.group(0)}
+{m_so.group(0)}
+{m_rm.group(0)}
 
 int main(void) {{
     int passed = 0;
@@ -92,7 +96,20 @@ int main(void) {{
     assert(!rw_proc_wants_nac_signer_hooks(NULL));
     passed++;
 
-    // 5. nezha-stored FairPlay auto-enroll pure-C validators & 5-computer limit gate
+    // 5. Phase B Sign-Out process scope & ACDAccountNotifier override guard
+    assert(rw_proc_wants_signout_hooks("Preferences"));
+    assert(rw_proc_wants_signout_hooks("appleaccountd"));
+    assert(!rw_proc_wants_signout_hooks("accountsd"));
+    assert(!rw_proc_wants_signout_hooks("appstored"));
+    assert(!rw_proc_wants_signout_hooks(""));
+    assert(!rw_proc_wants_signout_hooks(NULL));
+    assert(rw_acd_should_allow_remove_override("com.apple.account.AppleAccount", "com.apple.accounts", 17L));
+    assert(!rw_acd_should_allow_remove_override("com.apple.account.AppleAccount", "com.apple.accounts", 9L));
+    assert(!rw_acd_should_allow_remove_override("com.apple.account.iTunesStore", "com.apple.accounts", 17L));
+    assert(!rw_acd_should_allow_remove_override(NULL, "com.apple.accounts", 17L));
+    passed++;
+
+    // 6. nezha-stored FairPlay auto-enroll pure-C validators & 5-computer limit gate
     assert(rw_fp_enroll_is_limit_failure("2015", NULL));
     assert(rw_fp_enroll_is_limit_failure("3005", NULL));
     assert(rw_fp_enroll_is_limit_failure("5002", NULL));
