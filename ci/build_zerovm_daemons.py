@@ -86,6 +86,10 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     size_t size = tcg_ctx->code_gen_buffer_size;
     void *buf = MAP_FAILED;
 #if defined(NEZHA_IOS_WX_JIT)
+    if (size > (32u * 1024u * 1024u)) {
+        size = 32u * 1024u * 1024u;
+        tcg_ctx->code_gen_buffer_size = size;
+    }
     const char *mode_name = "none";
     /* Tier 1: strict W^X anonymous mmap (RW <-> RX via mprotect) */
     buf = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -167,11 +171,15 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
     }
     if (uc->current_executable != executable) {
         TCGContext *tcg_ctx = uc->tcg_ctx;
-        if (tcg_ctx && tcg_ctx->code_gen_buffer && tcg_ctx->code_gen_buffer_size) {
+        void *base = tcg_ctx ? (tcg_ctx->initial_buffer ? tcg_ctx->initial_buffer : tcg_ctx->code_gen_buffer) : NULL;
+        size_t total_len = tcg_ctx ? (tcg_ctx->initial_buffer_size ? tcg_ctx->initial_buffer_size : tcg_ctx->code_gen_buffer_size) : 0;
+        size_t page_sz = uc->qemu_real_host_page_size ? (size_t)uc->qemu_real_host_page_size : 4096u;
+        if (base && total_len) {
+            size_t len = (total_len > page_sz) ? (total_len - page_sz) : total_len;
             int prot = executable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
-            if (mprotect(tcg_ctx->code_gen_buffer, tcg_ctx->code_gen_buffer_size, prot) != 0) {
-                fprintf(stderr, "[nezha-unicorn] mprotect(exec=%d) failed errno=%d\\n",
-                        executable ? 1 : 0, errno);
+            if (mprotect(base, len, prot) != 0) {
+                fprintf(stderr, "[nezha-unicorn] mprotect(base=%p len=%zu exec=%d) failed errno=%d\\n",
+                        base, len, executable ? 1 : 0, errno);
             }
         }
         uc->current_executable = executable;
