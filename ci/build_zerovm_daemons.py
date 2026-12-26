@@ -179,14 +179,28 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
 }
 #elif defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && defined(HAVE_SPRR) && (defined(__arm__) || defined(__aarch64__))"""
 
+    old_unlock = """#ifdef HAVE_PTHREAD_JIT_PROTECT
+    tb_exec_unlock(cpu->uc);
+#endif"""
+    new_unlock = """#if defined(HAVE_PTHREAD_JIT_PROTECT) || defined(NEZHA_IOS_WX_JIT)
+    tb_exec_unlock(cpu->uc);
+#endif"""
+    assert old_unlock in txt, 'Unexpected Unicorn translate-all.c tb_gen_code unlock guard'
+    txt = txt.replace(old_unlock, new_unlock, 1)
+
     assert old_tb in txt, 'Unexpected Unicorn translate-all.c tb_exec_change layout'
     txt = txt.replace(old_tb, new_tb, 1)
     tb_gen.write_text(txt, encoding='utf-8')
 
-    # Cross-compiling Unicorn on Intel macOS for iOS arm64: pass --cpu=aarch64 and
-    # -target arm64-apple-ios27.0 to qemu/configure, and drop macOS-only -framework IOKit.
+    # Cross-compiling Unicorn on Intel macOS for iOS arm64: pass -target arm64-apple-ios27.0
+    # to the CMake compiler macro probe (so UNICORN_TARGET_ARCH=aarch64 and no -m64/-mcx16),
+    # pass --cpu=aarch64 and -target to qemu/configure, and drop macOS-only -framework IOKit.
     cm = uc_src / 'CMakeLists.txt'
     cm_txt = cm.read_text(encoding='utf-8')
+    old_probe = 'execute_process(COMMAND ${CMAKE_C_COMPILER} -dM -E -'
+    new_probe = 'execute_process(COMMAND ${CMAKE_C_COMPILER} -target arm64-apple-ios27.0 -dM -E -'
+    assert old_probe in cm_txt, 'Unexpected Unicorn CMakeLists.txt compiler macro probe'
+    cm_txt = cm_txt.replace(old_probe, new_probe, 1)
     old_sysroot = 'set (EXTRA_CFLAGS "${EXTRA_CFLAGS} -isysroot ${CMAKE_OSX_SYSROOT} ")'
     new_sysroot = 'set (EXTRA_CFLAGS "${EXTRA_CFLAGS} -target arm64-apple-ios27.0 -isysroot ${CMAKE_OSX_SYSROOT} ")'
     assert old_sysroot in cm_txt, 'Unexpected Unicorn CMakeLists.txt CMAKE_OSX_SYSROOT line'
