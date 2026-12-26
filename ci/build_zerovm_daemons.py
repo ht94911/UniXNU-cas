@@ -182,7 +182,29 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
     assert old_tb in txt, 'Unexpected Unicorn translate-all.c tb_exec_change layout'
     txt = txt.replace(old_tb, new_tb, 1)
     tb_gen.write_text(txt, encoding='utf-8')
-    print('Patched Unicorn translate-all.c with NEZHA_IOS_WX_JIT 3-tier AMFI-safe W^X/MAP_JIT', flush=True)
+
+    # Cross-compiling Unicorn on Intel macOS for iOS arm64: pass --cpu=aarch64 to
+    # qemu/configure and drop macOS-only -framework IOKit from configure's link probe.
+    cm = uc_src / 'CMakeLists.txt'
+    cm_txt = cm.read_text(encoding='utf-8')
+    old_cfg = 'execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure\n        --cc=${CMAKE_C_COMPILER}'
+    new_cfg = 'execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure\n        --cc=${CMAKE_C_COMPILER}\n        --cpu=aarch64'
+    assert old_cfg in cm_txt, 'Unexpected Unicorn CMakeLists.txt configure call'
+    cm_txt = cm_txt.replace(old_cfg, new_cfg, 1)
+    cm.write_text(cm_txt, encoding='utf-8')
+
+    qcfg = uc_src / 'qemu/configure'
+    q_txt = qcfg.read_text(encoding='utf-8')
+    q_txt = q_txt.replace(
+        'QEMU_LDFLAGS="-framework CoreFoundation -framework IOKit $QEMU_LDFLAGS"',
+        'QEMU_LDFLAGS="-framework CoreFoundation $QEMU_LDFLAGS"',
+    )
+    q_txt = q_txt.replace(
+        'libs_softmmu="-F/System/Library/Frameworks -framework -framework IOKit $libs_softmmu"',
+        'libs_softmmu="-framework CoreFoundation $libs_softmmu"',
+    )
+    qcfg.write_text(q_txt, encoding='utf-8')
+    print('Patched Unicorn translate-all.c (NEZHA_IOS_WX_JIT) + CMakeLists/qemu/configure (iOS arm64 cross)', flush=True)
 
 
 def main() -> int:
