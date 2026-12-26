@@ -346,7 +346,7 @@ def main() -> int:
         if cfg_log.is_file():
             print('=== unicorn config.log ===\n' + cfg_log.read_text(errors='replace'), flush=True)
         raise RuntimeError('Unicorn qemu/configure failed to generate config-host.mak')
-    run(['cmake', '--build', str(uc_build), '--target', 'unicorn_archive', f'-j{ncpu}'])
+    run(['cmake', '--build', str(uc_build), '--target', 'bundling_target', f'-j{ncpu}'])
     libunicorn = uc_build / 'libunicorn.a'
     assert libunicorn.is_file()
     lipo_uc = subprocess.check_output(['lipo', '-info', str(libunicorn)], text=True)
@@ -390,7 +390,7 @@ def main() -> int:
         str(ROOT / 'userland/nezha-nacd.mm'),
         str(libipa_nac),
         str(libunicorn),
-        '-framework', 'Foundation', '-framework', 'Security', '-lz', '-lpthread',
+        '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'Security', '-lz', '-lpthread',
         '-o', str(nacd_bin),
     ])
     run([
