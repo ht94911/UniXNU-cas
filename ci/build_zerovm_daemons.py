@@ -183,10 +183,14 @@ static void tb_exec_change(struct uc_struct *uc, bool executable)
     txt = txt.replace(old_tb, new_tb, 1)
     tb_gen.write_text(txt, encoding='utf-8')
 
-    # Cross-compiling Unicorn on Intel macOS for iOS arm64: pass --cpu=aarch64 to
-    # qemu/configure and drop macOS-only -framework IOKit from configure's link probe.
+    # Cross-compiling Unicorn on Intel macOS for iOS arm64: pass --cpu=aarch64 and
+    # -target arm64-apple-ios27.0 to qemu/configure, and drop macOS-only -framework IOKit.
     cm = uc_src / 'CMakeLists.txt'
     cm_txt = cm.read_text(encoding='utf-8')
+    old_sysroot = 'set (EXTRA_CFLAGS "${EXTRA_CFLAGS} -isysroot ${CMAKE_OSX_SYSROOT} ")'
+    new_sysroot = 'set (EXTRA_CFLAGS "${EXTRA_CFLAGS} -target arm64-apple-ios27.0 -isysroot ${CMAKE_OSX_SYSROOT} ")'
+    assert old_sysroot in cm_txt, 'Unexpected Unicorn CMakeLists.txt CMAKE_OSX_SYSROOT line'
+    cm_txt = cm_txt.replace(old_sysroot, new_sysroot, 1)
     old_cfg = 'execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure\n        --cc=${CMAKE_C_COMPILER}'
     new_cfg = 'execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure\n        --cc=${CMAKE_C_COMPILER}\n        --cpu=aarch64'
     assert old_cfg in cm_txt, 'Unexpected Unicorn CMakeLists.txt configure call'
@@ -337,7 +341,12 @@ def main() -> int:
         '-DUNICORN_BUILD_TESTS=OFF',
         '-DUNICORN_INSTALL=OFF',
     ])
-    run(['cmake', '--build', str(uc_build), '--target', 'unicorn-static', f'-j{ncpu}'])
+    if not (uc_build / 'config-host.mak').is_file():
+        cfg_log = uc_build / 'config.log'
+        if cfg_log.is_file():
+            print('=== unicorn config.log ===\n' + cfg_log.read_text(errors='replace'), flush=True)
+        raise RuntimeError('Unicorn qemu/configure failed to generate config-host.mak')
+    run(['cmake', '--build', str(uc_build), '--target', 'unicorn_archive', f'-j{ncpu}'])
     libunicorn = uc_build / 'libunicorn.a'
     assert libunicorn.is_file()
     lipo_uc = subprocess.check_output(['lipo', '-info', str(libunicorn)], text=True)
