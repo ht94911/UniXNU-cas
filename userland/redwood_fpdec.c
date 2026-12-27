@@ -4143,6 +4143,33 @@ parse_manifest_plist_targets(const char *root_real, target_list_t *tl)
 	return RW_FPDEC_OK;
 }
 
+/* BEGIN RW_FPDEC_DIR_PRUNE */
+static inline bool
+rw_fpdec_should_descend_dir(const char *name)
+{
+	if (name == NULL || name[0] == '\0' || name[0] == '.') return false;
+	if (strcmp(name, "SC_Info") == 0 ||
+	    strcmp(name, "Frameworks") == 0 ||
+	    strcmp(name, "PlugIns") == 0 ||
+	    strcmp(name, "Extensions") == 0 ||
+	    strcmp(name, "Watch") == 0 ||
+	    strcmp(name, "AppClips") == 0 ||
+	    strcmp(name, "XPCServices") == 0 ||
+	    strcmp(name, "PrivateFrameworks") == 0 ||
+	    strcmp(name, "SharedFrameworks") == 0) {
+		return true;
+	}
+	size_t nlen = strlen(name);
+	if ((nlen > 10u && strcmp(name + nlen - 10u, ".framework") == 0) ||
+	    (nlen > 6u  && strcmp(name + nlen - 6u,  ".appex") == 0) ||
+	    (nlen > 4u  && strcmp(name + nlen - 4u,  ".app") == 0) ||
+	    (nlen > 4u  && strcmp(name + nlen - 4u,  ".xpc") == 0)) {
+		return true;
+	}
+	return false;
+}
+/* END RW_FPDEC_DIR_PRUNE */
+
 static rw_fpdec_err_t
 walk_bundle_dir_recursive(const char *root_real, const char *cur_dir, unsigned depth, target_list_t *tl)
 {
@@ -4160,7 +4187,10 @@ walk_bundle_dir_recursive(const char *root_real, const char *cur_dir, unsigned d
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL) {
 		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-		if (strcmp(de->d_name, "__MACOSX") == 0) continue;
+#ifdef DT_DIR
+		if (de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
+#endif
+		if (!rw_fpdec_should_descend_dir(de->d_name)) continue;
 		char child[PATH_MAX];
 		int n = snprintf(child, sizeof(child), "%s/%s", cur_real, de->d_name);
 		if (n <= 0 || (size_t)n >= sizeof(child)) continue;

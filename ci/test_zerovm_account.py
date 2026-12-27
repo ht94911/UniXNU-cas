@@ -25,6 +25,8 @@ def test_store27_helpers(work: Path, cc: str) -> int:
 
     # Extract pure-C helper snippets directly from production sources
     v59_block = extract_block(stored_src, '/* BEGIN RW_V59_FP_ENROLL_LOGIC */', '/* END RW_V59_FP_ENROLL_LOGIC */')
+    fpdec_src = (ROOT / 'userland/redwood_fpdec.c').read_text(encoding='utf-8')
+    dir_prune_block = extract_block(fpdec_src, '/* BEGIN RW_FPDEC_DIR_PRUNE */', '/* END RW_FPDEC_DIR_PRUNE */')
     html_cors_block = extract_block(store_src, '/* BEGIN RW_HTML5_CORS_SANITIZE */', '/* END RW_HTML5_CORS_SANITIZE */')
     m_retry = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_anisette_should_retry_connect\b.*?\n\}', store_src, re.S)
     m_push = re.search(r'#define RW_AK_PUSH_CMD_LOGIN_CODE\b.*?rw_ak_push_should_suppress_cmd\b.*?\n\}', store_src, re.S)
@@ -113,6 +115,7 @@ static inline int rw_ani_ascii_tolower(int c) {{
 
 {v59_block}
 {html_cors_block}
+{dir_prune_block}
 {m_retry.group(0)}
 {m_push.group(0)}
 {m_fp.group(0)}
@@ -210,6 +213,31 @@ int main(void) {{
     passed++;
 
 {cors_tests}
+    // 8. redwood_fpdec directory pruning (skip huge non-code asset trees at boot)
+    {{
+        assert(rw_fpdec_should_descend_dir("SC_Info"));
+        assert(rw_fpdec_should_descend_dir("Frameworks"));
+        assert(rw_fpdec_should_descend_dir("PlugIns"));
+        assert(rw_fpdec_should_descend_dir("Extensions"));
+        assert(rw_fpdec_should_descend_dir("Watch"));
+        assert(rw_fpdec_should_descend_dir("AppClips"));
+        assert(rw_fpdec_should_descend_dir("XPCServices"));
+        assert(rw_fpdec_should_descend_dir("Foo.framework"));
+        assert(rw_fpdec_should_descend_dir("QQWidgetExtension.appex"));
+        assert(rw_fpdec_should_descend_dir("WatchApp.app"));
+        assert(rw_fpdec_should_descend_dir("Helper.xpc"));
+        assert(!rw_fpdec_should_descend_dir(NULL));
+        assert(!rw_fpdec_should_descend_dir(""));
+        assert(!rw_fpdec_should_descend_dir(".git"));
+        assert(!rw_fpdec_should_descend_dir("Data"));
+        assert(!rw_fpdec_should_descend_dir("StreamingAssets"));
+        assert(!rw_fpdec_should_descend_dir("Resources"));
+        assert(!rw_fpdec_should_descend_dir("zh-Hans.lproj"));
+        assert(!rw_fpdec_should_descend_dir("CCBResources.bundle"));
+        assert(!rw_fpdec_should_descend_dir("_CodeSignature"));
+        assert(!rw_fpdec_should_descend_dir("__MACOSX"));
+        passed++;
+    }}
     printf("TEST_ZEROVM_HELPERS_PASS groups=%d\\n", passed);
     return 0;
 }}
@@ -221,7 +249,7 @@ int main(void) {{
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     str(cfile), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-    return 7
+    return 8
 
 
 def find_openssl_flags():

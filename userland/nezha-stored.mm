@@ -2613,7 +2613,7 @@ struct FairPlayAutoDecrypt {
 
 		std::string cap_out;
 		cap_out.reserve(2048u);
-		int64_t deadline_ms = rw_ani_monotonic_ms() + 120000LL;
+		int64_t deadline_ms = rw_ani_monotonic_ms() + 300000LL;
 		bool timed_out = false;
 		char buf[1024];
 		for (;;) {
@@ -2696,10 +2696,11 @@ struct FairPlayAutoDecrypt {
 		last_summary = clean;
 		pthread_mutex_unlock(&mu);
 
-		char logln[256];
+		int term_sig = (waited && WIFSIGNALED(status)) ? WTERMSIG(status) : 0;
+		char logln[320];
 		int ln = snprintf(logln, sizeof(logln),
-		    "redwood_fpdec[auto]: trigger=%s rc=%d bundles=%llu decrypted_bundles=%llu binaries=%llu pages=%llu errors=%llu\n",
-		    trigger ? trigger : "auto", exit_rc,
+		    "redwood_fpdec[auto]: trigger=%s rc=%d timed_out=%d sig=%d bundles=%llu decrypted_bundles=%llu binaries=%llu pages=%llu errors=%llu\n",
+		    trigger ? trigger : "auto", exit_rc, timed_out ? 1 : 0, term_sig,
 		    (unsigned long long)b_scan, (unsigned long long)b_dec,
 		    (unsigned long long)bin_dec, (unsigned long long)pg_dec, (unsigned long long)errs);
 		if (ln > 0) {
@@ -2952,6 +2953,10 @@ struct FairPlayAutoDecrypt {
 			(void)process_pending_requests();
 			if (rw_fpdec_should_spawn_scan(ccnt, bok)) {
 				(void)run_scan_sync("boot");
+				if (last_scan_rc != 0 && !g_stop) {
+					sleep(5);
+					if (!g_stop) (void)run_scan_sync("boot_retry");
+				}
 				rw_fpdec_debounce_on_scan_done(&deb, rw_ani_monotonic_ms());
 			}
 		}
