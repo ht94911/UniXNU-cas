@@ -2840,7 +2840,7 @@ new file mode 100644
 +		if ((fflag & FWRITE) == 0) {
 +			return EPERM;
 +		}
-+		struct hakios_fp_reg_req *req = (struct hakios_fp_reg_req *)data;
++		struct hakios_fp_reg_req *req = (struct hakios_fp_reg_req *)(void *)data;
 +		int32_t vrc = hakios_fp_validate_reg_req(req);
 +		if (vrc != HAKIOS_FP_OK) {
 +			hakios_fp_secure_zero(req->work16, sizeof(req->work16));
@@ -2875,7 +2875,7 @@ new file mode 100644
 +		if ((fflag & FWRITE) == 0) {
 +			return EPERM;
 +		}
-+		const struct hakios_fp_unreg_req *req = (const struct hakios_fp_unreg_req *)data;
++		const struct hakios_fp_unreg_req *req = (const struct hakios_fp_unreg_req *)(void *)data;
 +		int32_t rc = hakios_fp_registry_unregister_req(&g_fp_reg, req, NULL);
 +		return hakios_fp_err_to_errno(rc);
 +	}
@@ -2888,7 +2888,7 @@ new file mode 100644
 +		return 0;
 +
 +	case HAKIOS_FP_IOC_GET_STATS:
-+		hakios_fp_export_uapi_stats(&g_fp_reg, (struct hakios_fp_stats *)data);
++		hakios_fp_export_uapi_stats(&g_fp_reg, (struct hakios_fp_stats *)(void *)data);
 +		return 0;
 +
 +	default:
@@ -3006,18 +3006,18 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/dev/monotonic.c         optional config_cpu_counters
  
-diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
---- a/bsd/kern/bsd_init.c
-+++ b/bsd/kern/bsd_init.c
-@@ -1002,6 +1002,8 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9250,6 +9250,8 @@
+ 		printf("NEZHA APNS27: framework=%d/%d\n", ap_stage, ap_status);
  
- 		bsd_init_kprintf("calling devfs_kernel_mount\n");
- 		devfs_kernel_mount(mounthere);
-+		extern void hakios_fairplay_init(void);
-+		hakios_fairplay_init();
  	}
- #endif /* DEVFS */
- 
++	extern void hakios_fairplay_init(void);
++	hakios_fairplay_init();
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
 diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
 --- a/osfmk/vm/vm_apple_protect.c
 +++ b/osfmk/vm/vm_apple_protect.c

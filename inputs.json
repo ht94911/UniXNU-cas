@@ -1991,7 +1991,7 @@
     "source/software-aes/README.md": "fb6af9b196316b4a39aa504e3ff92ebbaa7b6a0bb005c35f27bc360490dd52a4",
     "source/ufs.bundle": "075fac517be3df49bd6bb60a93d3979f44531220ec613f6daf27a1cded6e8422",
     "source/usb.bundle": "c11677e274e735ce3ca849dde0e1654404eafb23538cadb0b25d0e6d2c98a5f4",
-    "source/device/patches/xnu-12377/zzzzzzz-nezha-fairplay-pager.patch": "8c92d93d4cdf6adf0d3f4fad4b5d7b37654e53324bb2439fe5e470257242cda1"
+    "source/device/patches/xnu-12377/zzzzzzz-nezha-fairplay-pager.patch": "a47faad235f7991ee66c3e3216dce777b3e389753c0461f9a71ab3f0cf0cf305"
   },
   "framework": {
     "ci_gitlink_override": {
