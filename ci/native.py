@@ -241,6 +241,12 @@ def build(framework, work):
                 '--out', work / 'keystore-target-qualification.json'],
                log=logs / 'keystore-target-qualification.log')
     if code: return code
+    # fp-pager-symbol-gate: verify /dev/hakios_fp driver symbols are linked into kernel.macho
+    nm_fp = run([llvm / 'llvm-nm', '-n', kernel])
+    for req_sym in ('_hakios_fairplay_init', '_hakios_fp_page_decrypt', '_hakios_fp_text_crypter_create'):
+        if req_sym not in nm_fp:
+            raise ValueError('Missing FairPlay pager symbol in kernel.macho: ' + req_sym)
+    print('FP-PAGER SYMBOL GATE OK: _hakios_fairplay_init, _hakios_fp_page_decrypt, _hakios_fp_text_crypter_create', flush=True)
     return run([sys.executable, HERE / 'check-native-userlog.py',
                 '--tree', tree, '--component', work / 'usb', '--llvm', llvm,
                 '--kernel', kernel, '--out', work / 'userlog-target-qualification.json'],
