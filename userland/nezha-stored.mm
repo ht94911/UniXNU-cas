@@ -58,6 +58,7 @@ extern char **environ;
 #include <unordered_map>
 #include <vector>
 #include "store27_nac_config.h"
+#include "nezha_net_heal.h"
 
 #define RW_ANI_DEFAULT_PORT      6969u
 #define RW_ANI_DEFAULT_STATE_DIR "/private/var/nezha_store/adi"
@@ -4828,6 +4829,12 @@ main(int argc, char **argv)
 	    (unsigned)port, g_state.state_dir.c_str(), apple_auth::version());
 
 	g_fpdec.start();
+	{
+		pthread_t net_tid;
+		if (pthread_create(&net_tid, NULL, nezha_net_policy_heal_thread, NULL) == 0) {
+			pthread_detach(net_tid);
+		}
+	}
 	{
 		std::vector<std::string> init_sels;
 		size_t init_creds = g_fpdec.list_credentials(init_sels);

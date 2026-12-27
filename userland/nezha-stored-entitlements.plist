@@ -8,6 +8,19 @@
 	<true/>
 	<key>com.apple.private.security.storage.AppBundles</key>
 	<true/>
+	<key>com.apple.private.security.storage.MobileGestaltCache</key>
+	<true/>
+	<key>com.apple.security.system-groups</key>
+	<array>
+		<string>systemgroup.com.apple.mobilegestaltcache</string>
+	</array>
+	<key>com.apple.CommCenter.fine-grained</key>
+	<array>
+		<string>data-usage</string>
+		<string>data-allowed</string>
+		<string>data-allowed-write</string>
+		<string>spi</string>
+	</array>
 	<key>com.apple.security.network.client</key>
 	<true/>
 	<key>com.apple.security.network.server</key>

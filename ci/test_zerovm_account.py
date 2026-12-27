@@ -255,6 +255,25 @@ def test_apns_crypto(work: Path, cxx: str) -> bool:
     return True
 
 
+def test_net_heal_host(work: Path, cxx: str) -> bool:
+    if sys.platform != 'darwin':
+        return False
+    nh_work = work / 'net-heal-host'
+    nh_work.mkdir(parents=True, exist_ok=True)
+    exe = nh_work / 'test_net_heal_host'
+    subprocess.run([
+        cxx, '-std=c++20', '-ObjC++', '-fobjc-arc', '-O2', '-g',
+        '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+        '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+        f'-I{ROOT / "userland"}',
+        str(ROOT / 'ci/test_net_heal_host.mm'),
+        '-framework', 'Foundation', '-framework', 'CoreFoundation',
+        '-o', str(exe),
+    ], check=True)
+    subprocess.run([str(exe), str(nh_work)], check=True)
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--work', type=Path, required=True)
@@ -268,6 +287,7 @@ def main() -> int:
 
     helper_groups = test_store27_helpers(work, args.cc)
     apns_ok = test_apns_crypto(work, args.cxx)
+    net_heal_ok = test_net_heal_host(work, args.cxx)
 
     fp_enroll_ok = False
     if args.mbedtls_dir is not None:
@@ -282,6 +302,7 @@ def main() -> int:
         status='passed',
         helper_groups=helper_groups,
         apns_crypto_tests_passed=apns_ok,
+        net_heal_host_tests_passed=net_heal_ok,
         fp_enroll_golden_vectors_passed=fp_enroll_ok,
     )
     (work / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

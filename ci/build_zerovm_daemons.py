@@ -336,7 +336,9 @@ def main() -> int:
     ])
     run(['codesign', '--verify', '--strict', str(stored_bin)])
     stored_raw = stored_bin.read_bytes()
-    for tok in (b'/v1/fairplay/auto_enroll', b'/v1/fairplay/enroll_status', b'commerce/machine/authorize'):
+    for tok in (b'/v1/fairplay/auto_enroll', b'/v1/fairplay/enroll_status', b'commerce/machine/authorize',
+                b'com.apple.commcenter.xpc', b'kCUPolicySet', b'kCUPolicyKeyWiFiAllowed',
+                b'com.apple.commcenter.ne.cellularusage', b'YlEtTtHlNesRBMal1CqRaA'):
         assert tok in stored_raw, f'nezha-stored missing {tok!r}'
     stored_otool = subprocess.check_output(['xcrun', 'otool', '-L', str(stored_bin)], text=True)
     assert 'PrivateFrameworks' not in stored_otool and '/var/jb' not in stored_otool
