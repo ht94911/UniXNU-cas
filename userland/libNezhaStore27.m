@@ -10048,6 +10048,311 @@ hook_rui_sanitize_data(id self, SEL _cmd, id dataObj, NSError *__autoreleasing *
 	return res;
 }
 
+/* BEGIN RW_HTML5_CORS_SANITIZE */
+typedef struct {
+	uint32_t script_tags;
+	uint32_t link_tags;
+	uint32_t stripped_co;
+	uint32_t stripped_sri;
+	uint32_t mod_bust;
+} rw_html5_cors_stats_t;
+
+static inline bool
+rw_html5_is_space(uint8_t c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
+}
+
+static inline bool
+rw_html5_ieq_n(const uint8_t *a, size_t n, const char *lit)
+{
+	size_t k = 0u;
+	while (k < n && lit[k] != '\0') {
+		int ca = (a[k] >= 'A' && a[k] <= 'Z') ? (a[k] + ('a' - 'A')) : (int)a[k];
+		int cb = (lit[k] >= 'A' && lit[k] <= 'Z') ? (lit[k] + ('a' - 'A')) : (int)(unsigned char)lit[k];
+		if (ca != cb) return false;
+		k++;
+	}
+	return k == n && lit[k] == '\0';
+}
+
+static inline bool
+rw_html5_icontains(const uint8_t *hay, size_t hlen, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	if (nlen == 0u || hlen < nlen) return false;
+	for (size_t i = 0u; i + nlen <= hlen; i++) {
+		if (rw_html5_ieq_n(hay + i, nlen, needle)) return true;
+	}
+	return false;
+}
+
+typedef struct {
+	uint8_t *data;
+	size_t len;
+	size_t cap;
+	bool oom;
+} rw_html5_buf_t;
+
+static bool
+rw_html5_buf_append(rw_html5_buf_t *buf, const uint8_t *p, size_t n)
+{
+	if (buf->oom) return false;
+	if (n == 0u) return true;
+	if (buf->len + n < buf->len) {
+		buf->oom = true;
+		return false;
+	}
+	if (buf->len + n > buf->cap) {
+		size_t ncap = buf->cap ? buf->cap : 1024u;
+		while (ncap < buf->len + n) {
+			if (ncap > (SIZE_MAX >> 1)) {
+				ncap = buf->len + n;
+				break;
+			}
+			ncap <<= 1;
+		}
+		uint8_t *nd = (uint8_t *)realloc(buf->data, ncap);
+		if (nd == NULL) {
+			buf->oom = true;
+			return false;
+		}
+		buf->data = nd;
+		buf->cap = ncap;
+	}
+	memcpy(buf->data + buf->len, p, n);
+	buf->len += n;
+	return true;
+}
+
+/*
+ * Sanitize opening <script ...> and <link ...> tags in Apple HTML5 /manage* pages
+ * wrapped for Preferences RemoteUI (Origin: https://gsa.apple.com).
+ * China CDN edges for appleid.cdn-apple.com omit Vary: Origin and serve 30-day cached
+ * Access-Control-Allow-Origin: https://appleid.apple.com, causing WebKit to abort
+ * settingsGraphite-*.js with AccessControl (-999) and render a blank page.
+ * - Classic <script> / non-modulepreload <link>: strip crossorigin + integrity so WebKit
+ *   loads in no-cors mode (immune to CDN & local NetworkCache CORS poisoning).
+ * - ES module <script type="module"> / <link rel="modulepreload">: preserve CORS and
+ *   append ?_o=gsa (or &_o=gsa) to cdn-apple.com URLs to bypass poisoned edge cache.
+ * - Inline <script>...</script> bodies and HTML comments are copied byte-for-byte untouched.
+ */
+static uint8_t *
+rw_html5_sanitize_cors_for_rui(const uint8_t *in, size_t in_len,
+    size_t *out_len_p, rw_html5_cors_stats_t *stats_p)
+{
+	if (out_len_p != NULL) *out_len_p = 0u;
+	if (stats_p != NULL) memset(stats_p, 0, sizeof(*stats_p));
+	if (in == NULL || in_len == 0u || in_len > (16u * 1024u * 1024u)) {
+		return NULL;
+	}
+	rw_html5_buf_t out = { NULL, 0u, 0u, false };
+	out.data = (uint8_t *)malloc(in_len + 256u);
+	if (out.data == NULL) return NULL;
+	out.cap = in_len + 256u;
+
+	rw_html5_cors_stats_t st = { 0u, 0u, 0u, 0u, 0u };
+	size_t i = 0u;
+	while (i < in_len && !out.oom) {
+		if (in[i] != '<') {
+			size_t start = i;
+			while (i < in_len && in[i] != '<') i++;
+			rw_html5_buf_append(&out, in + start, i - start);
+			continue;
+		}
+		/* HTML comment <!-- ... --> copied verbatim */
+		if (i + 4u <= in_len && memcmp(in + i, "<!--", 4u) == 0) {
+			size_t start = i;
+			i += 4u;
+			while (i + 3u <= in_len && memcmp(in + i, "-->", 3u) != 0) i++;
+			if (i + 3u <= in_len) i += 3u; else i = in_len;
+			rw_html5_buf_append(&out, in + start, i - start);
+			continue;
+		}
+		bool is_script = false;
+		bool is_link = false;
+		size_t name_len = 0u;
+		if (i + 7u < in_len && rw_html5_ieq_n(in + i + 1u, 6u, "script") &&
+		    (rw_html5_is_space(in[i + 7u]) || in[i + 7u] == '>' || in[i + 7u] == '/')) {
+			is_script = true;
+			name_len = 6u;
+		} else if (i + 5u < in_len && rw_html5_ieq_n(in + i + 1u, 4u, "link") &&
+		    (rw_html5_is_space(in[i + 5u]) || in[i + 5u] == '>' || in[i + 5u] == '/')) {
+			is_link = true;
+			name_len = 4u;
+		}
+		if (!is_script && !is_link) {
+			rw_html5_buf_append(&out, in + i, 1u);
+			i++;
+			continue;
+		}
+		/* Locate end of opening tag, respecting quoted attribute values */
+		size_t attrs_start = i + 1u + name_len;
+		size_t pos = attrs_start;
+		uint8_t q = 0u;
+		while (pos < in_len) {
+			uint8_t c = in[pos];
+			if (q != 0u) {
+				if (c == q) q = 0u;
+			} else {
+				if (c == '"' || c == '\'') q = c;
+				else if (c == '>') break;
+			}
+			pos++;
+		}
+		if (pos >= in_len) {
+			rw_html5_buf_append(&out, in + i, in_len - i);
+			i = in_len;
+			break;
+		}
+		size_t tag_end = pos; /* points to '>' */
+		if (is_script) st.script_tags++; else st.link_tags++;
+
+		/* Determine if self-closing (/>) */
+		size_t trim_end = tag_end;
+		while (trim_end > attrs_start && rw_html5_is_space(in[trim_end - 1u])) trim_end--;
+		bool self_closing = (trim_end > attrs_start && in[trim_end - 1u] == '/');
+
+		/* Pass 1: detect ES module (<script type="module"> or <link rel="modulepreload">) */
+		bool is_module = false;
+		size_t p = attrs_start;
+		while (p < tag_end) {
+			while (p < tag_end && (rw_html5_is_space(in[p]) || in[p] == '/')) p++;
+			if (p >= tag_end) break;
+			size_t ns = p;
+			while (p < tag_end && !rw_html5_is_space(in[p]) && in[p] != '=' && in[p] != '/') p++;
+			size_t ne = p;
+			size_t p_after_name = p;
+			while (p < tag_end && rw_html5_is_space(in[p])) p++;
+			size_t vs = 0u, ve = 0u;
+			if (p < tag_end && in[p] == '=') {
+				p++;
+				while (p < tag_end && rw_html5_is_space(in[p])) p++;
+				if (p < tag_end && (in[p] == '"' || in[p] == '\'')) {
+					uint8_t aq = in[p++];
+					vs = p;
+					while (p < tag_end && in[p] != aq) p++;
+					ve = p;
+					if (p < tag_end && in[p] == aq) p++;
+				} else {
+					vs = p;
+					while (p < tag_end && !rw_html5_is_space(in[p])) p++;
+					ve = p;
+				}
+			} else {
+				p = p_after_name;
+			}
+			if (ne > ns && ve > vs) {
+				size_t tvs = vs, tve = ve;
+				while (tvs < tve && rw_html5_is_space(in[tvs])) tvs++;
+				while (tve > tvs && rw_html5_is_space(in[tve - 1u])) tve--;
+				if (is_script && rw_html5_ieq_n(in + ns, ne - ns, "type") &&
+				    rw_html5_ieq_n(in + tvs, tve - tvs, "module")) {
+					is_module = true;
+				} else if (is_link && rw_html5_ieq_n(in + ns, ne - ns, "rel") &&
+				    rw_html5_icontains(in + tvs, tve - tvs, "modulepreload")) {
+					is_module = true;
+				}
+			}
+		}
+
+		/* Pass 2: emit opening tag with CORS/SRI sanitized */
+		rw_html5_buf_append(&out, in + i, 1u + name_len);
+		p = attrs_start;
+		while (p < tag_end) {
+			size_t ws_start = p;
+			while (p < tag_end && rw_html5_is_space(in[p])) p++;
+			if (p >= tag_end) {
+				rw_html5_buf_append(&out, in + ws_start, p - ws_start);
+				break;
+			}
+			if (in[p] == '/') {
+				rw_html5_buf_append(&out, in + ws_start, (p + 1u) - ws_start);
+				p++;
+				continue;
+			}
+			size_t ns = p;
+			while (p < tag_end && !rw_html5_is_space(in[p]) && in[p] != '=' && in[p] != '/') p++;
+			size_t ne = p;
+			size_t p_after_name = p;
+			while (p < tag_end && rw_html5_is_space(in[p])) p++;
+			bool has_val = false;
+			size_t vs = 0u, ve = 0u;
+			uint8_t aq = 0u;
+			if (p < tag_end && in[p] == '=') {
+				has_val = true;
+				p++;
+				while (p < tag_end && rw_html5_is_space(in[p])) p++;
+				if (p < tag_end && (in[p] == '"' || in[p] == '\'')) {
+					aq = in[p++];
+					vs = p;
+					while (p < tag_end && in[p] != aq) p++;
+					ve = p;
+					if (p < tag_end && in[p] == aq) p++;
+				} else {
+					vs = p;
+					while (p < tag_end && !rw_html5_is_space(in[p])) p++;
+					ve = p;
+				}
+			} else {
+				p = p_after_name;
+			}
+			size_t attr_end = p;
+
+			if (!is_module && ne > ns && rw_html5_ieq_n(in + ns, ne - ns, "crossorigin")) {
+				st.stripped_co++;
+				continue;
+			}
+			if (!is_module && ne > ns && rw_html5_ieq_n(in + ns, ne - ns, "integrity")) {
+				st.stripped_sri++;
+				continue;
+			}
+			if (is_module && has_val && ve > vs && ne > ns &&
+			    ((is_script && rw_html5_ieq_n(in + ns, ne - ns, "src")) ||
+			     (is_link && rw_html5_ieq_n(in + ns, ne - ns, "href"))) &&
+			    rw_html5_icontains(in + vs, ve - vs, "cdn-apple.com/") &&
+			    !rw_html5_icontains(in + vs, ve - vs, "_o=gsa")) {
+				bool has_q = (memchr(in + vs, '?', ve - vs) != NULL);
+				const char *sfx = has_q ? "&_o=gsa" : "?_o=gsa";
+				rw_html5_buf_append(&out, in + ws_start, ve - ws_start);
+				rw_html5_buf_append(&out, (const uint8_t *)sfx, strlen(sfx));
+				if (aq != 0u && ve < attr_end) {
+					rw_html5_buf_append(&out, in + ve, attr_end - ve);
+				}
+				st.mod_bust++;
+				continue;
+			}
+			rw_html5_buf_append(&out, in + ws_start, attr_end - ws_start);
+		}
+		rw_html5_buf_append(&out, in + tag_end, 1u); /* '>' */
+		i = tag_end + 1u;
+
+		/* For non-self-closing <script>, copy raw script body verbatim up to </script> */
+		if (is_script && !self_closing) {
+			size_t body_start = i;
+			while (i < in_len) {
+				if (in[i] == '<' && i + 8u <= in_len && in[i + 1u] == '/' &&
+				    rw_html5_ieq_n(in + i + 2u, 6u, "script") &&
+				    (i + 8u == in_len || rw_html5_is_space(in[i + 8u]) ||
+				     in[i + 8u] == '>' || in[i + 8u] == '/')) {
+					break;
+				}
+				i++;
+			}
+			rw_html5_buf_append(&out, in + body_start, i - body_start);
+		}
+	}
+
+	if (out.oom) {
+		free(out.data);
+		return NULL;
+	}
+	if (out_len_p != NULL) *out_len_p = out.len;
+	if (stats_p != NULL) *stats_p = st;
+	return out.data;
+}
+/* END RW_HTML5_CORS_SANITIZE */
+
 __attribute__((ns_returns_retained))
 static id
 hook_nsxml_init_data(__attribute__((ns_consumed)) id self, SEL _cmd, id dataObj)
@@ -10113,31 +10418,40 @@ hook_nsxml_init_data(__attribute__((ns_consumed)) id self, SEL _cmd, id dataObj)
 			isHtml = YES;
 		}
 		if (isHtml) {
+			rw_html5_cors_stats_t cstats = { 0u, 0u, 0u, 0u, 0u };
+			size_t san_len = 0u;
+			uint8_t *san_buf = rw_html5_sanitize_cors_for_rui(b, dlen, &san_len, &cstats);
+			const uint8_t *src_b = (san_buf != NULL) ? san_buf : b;
+			size_t src_len = (san_buf != NULL) ? san_len : dlen;
 			static const char kPrefix[] =
 			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 			    "<xmlui action=\"push\"><page><navigationBar/><html><![CDATA[";
 			static const char kSuffix[] = "]]></html></page></xmlui>";
 			static const char kEscCdata[] = "]]]]><![CDATA[>";
-			NSMutableData *wrapped = [NSMutableData dataWithCapacity:dlen + sizeof(kPrefix) + sizeof(kSuffix) + 64u];
+			NSMutableData *wrapped = [NSMutableData dataWithCapacity:src_len + sizeof(kPrefix) + sizeof(kSuffix) + 64u];
 			[wrapped appendBytes:kPrefix length:sizeof(kPrefix) - 1u];
 			size_t seg = 0u;
-			for (size_t i = 0u; i + 2u < dlen; i++) {
-				if (b[i] == ']' && b[i + 1u] == ']' && b[i + 2u] == '>') {
+			for (size_t i = 0u; i + 2u < src_len; i++) {
+				if (src_b[i] == ']' && src_b[i + 1u] == ']' && src_b[i + 2u] == '>') {
 					if (i > seg) {
-						[wrapped appendBytes:(b + seg) length:(i - seg)];
+						[wrapped appendBytes:(src_b + seg) length:(i - seg)];
 					}
 					[wrapped appendBytes:kEscCdata length:sizeof(kEscCdata) - 1u];
 					i += 2u;
 					seg = i + 1u;
 				}
 			}
-			if (seg < dlen) {
-				[wrapped appendBytes:(b + seg) length:(dlen - seg)];
+			if (seg < src_len) {
+				[wrapped appendBytes:(src_b + seg) length:(src_len - seg)];
 			}
 			[wrapped appendBytes:kSuffix length:sizeof(kSuffix) - 1u];
+			if (san_buf != NULL) {
+				free(san_buf);
+			}
 			effectiveData = wrapped;
-			rw_log("nezha_store27[Preferences]: NSXMLParser wrapped HTML5 -> xmlui/RUIWebView orig_len=%lu wrapped_len=%lu\n",
-			    (unsigned long)dlen, (unsigned long)wrapped.length);
+			rw_log("nezha_store27[Preferences]: NSXMLParser wrapped HTML5 -> xmlui/RUIWebView orig_len=%lu san_len=%lu wrapped_len=%lu scripts=%u links=%u stripped_co=%u stripped_sri=%u mod_bust=%u\n",
+			    (unsigned long)dlen, (unsigned long)src_len, (unsigned long)wrapped.length,
+			    cstats.script_tags, cstats.link_tags, cstats.stripped_co, cstats.stripped_sri, cstats.mod_bust);
 		}
 	}
 	return orig_nsxml_init_data != NULL ? orig_nsxml_init_data(self, _cmd, effectiveData) : nil;

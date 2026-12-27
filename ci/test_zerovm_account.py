@@ -25,6 +25,7 @@ def test_store27_helpers(work: Path, cc: str) -> int:
 
     # Extract pure-C helper snippets directly from production sources
     v59_block = extract_block(stored_src, '/* BEGIN RW_V59_FP_ENROLL_LOGIC */', '/* END RW_V59_FP_ENROLL_LOGIC */')
+    html_cors_block = extract_block(store_src, '/* BEGIN RW_HTML5_CORS_SANITIZE */', '/* END RW_HTML5_CORS_SANITIZE */')
     m_retry = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_anisette_should_retry_connect\b.*?\n\}', store_src, re.S)
     m_push = re.search(r'#define RW_AK_PUSH_CMD_LOGIN_CODE\b.*?rw_ak_push_should_suppress_cmd\b.*?\n\}', store_src, re.S)
     m_fp = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_fp_should_auto_enroll\b.*?\n\}', store_src, re.S)
@@ -33,18 +34,85 @@ def test_store27_helpers(work: Path, cc: str) -> int:
     m_rm = re.search(r'static inline __attribute__\(\(unused\)\) bool\s+rw_acd_should_allow_remove_override\b.*?\n\}', store_src, re.S)
     assert m_retry and m_push and m_fp and m_nac and m_so and m_rm, 'Failed to locate required pure-C helpers in libNezhaStore27.m'
 
+    cors_tests = r'''
+    // 7. HTML5 CORS/SRI sanitizer for Preferences RemoteUI (/appleid/settings/account/manage*)
+    {
+        const char *sample =
+            "<!DOCTYPE html><html><head>"
+            "<base href=\"https://gsa.apple.com/\">"
+            "<link rel=\"stylesheet\" crossorigin=\"anonymous\" integrity=\"sha384-abc\" href=\"https://appleid.cdn-apple.com/static/module-assets/settingsGraphite-1f26cd16be1ae17f.css\">"
+            "<link rel=\"modulepreload\" crossorigin href=\"https://appleid.cdn-apple.com/static/module-assets/mod.js\">"
+            "<!-- <script crossorigin=\"anonymous\" src=\"commented.js\"></script> -->"
+            "</head><body>"
+            "<script id=\"boot_args\" type=\"application/json\">{\"html\":\"<script crossorigin=\\\"anonymous\\\" integrity=\\\"sha256-x\\\">x<\\/script>\"}</script>"
+            "<script crossorigin=\"anonymous\" src=\"https://appleid.cdn-apple.com/static/module-assets/initLocalizationStrings-1acf9f8a6b2be8ca.js\"></script>"
+            "<script CROSSORIGIN Integrity='sha384-xyz==' src=\"https://appleid.cdn-apple.com/static/module-assets/settingsGraphite-6c488e2efb15dc17.js\"></script>"
+            "<script type=\"module\" crossorigin src=\"https://appleid.cdn-apple.com/static/module-assets/esm.js\"></script>"
+            "<script type=\"module\" crossorigin src=\"https://appleid.cdn-apple.com/static/module-assets/esm2.js?v=1\"></script>"
+            "</body></html>";
+        rw_html5_cors_stats_t st;
+        size_t out_len = 0;
+        uint8_t *out = rw_html5_sanitize_cors_for_rui((const uint8_t *)sample, strlen(sample), &out_len, &st);
+        assert(out != NULL && out_len > 0);
+        char *s = (char *)malloc(out_len + 1);
+        assert(s != NULL);
+        memcpy(s, out, out_len);
+        s[out_len] = '\0';
+        free(out);
+
+        assert(st.script_tags == 5u);
+        assert(st.link_tags == 2u);
+        assert(st.stripped_co == 3u);   // 1 link stylesheet + 2 classic scripts
+        assert(st.stripped_sri == 2u);  // 1 link stylesheet + 1 classic script
+        assert(st.mod_bust == 3u);      // 1 link modulepreload + 2 module scripts
+
+        // Classic scripts & stylesheet must have crossorigin & integrity stripped
+        assert(strstr(s, "settingsGraphite-1f26cd16be1ae17f.css") != NULL);
+        assert(strstr(s, "settingsGraphite-6c488e2efb15dc17.js") != NULL);
+        assert(strstr(s, "sha384-abc") == NULL);
+        assert(strstr(s, "sha384-xyz==") == NULL);
+        // Comment and inline JSON script body must remain 100% verbatim
+        assert(strstr(s, "<!-- <script crossorigin=\"anonymous\" src=\"commented.js\"></script> -->") != NULL);
+        assert(strstr(s, "\"<script crossorigin=\\\"anonymous\\\" integrity=\\\"sha256-x\\\">") != NULL);
+        // ES module & modulepreload must preserve crossorigin and cache-bust cdn-apple.com
+        assert(strstr(s, "mod.js?_o=gsa\"") != NULL);
+        assert(strstr(s, "esm.js?_o=gsa\"") != NULL);
+        assert(strstr(s, "esm2.js?v=1&_o=gsa\"") != NULL);
+        assert(strstr(s, "<script type=\"module\" crossorigin src=\"https://appleid.cdn-apple.com/static/module-assets/esm.js?_o=gsa\">") != NULL);
+
+        // Idempotency check: second pass must strip 0 and bust 0
+        rw_html5_cors_stats_t st2;
+        size_t out_len2 = 0;
+        uint8_t *out2 = rw_html5_sanitize_cors_for_rui((const uint8_t *)s, out_len, &out_len2, &st2);
+        assert(out2 != NULL && out_len2 == out_len && memcmp(out2, s, out_len) == 0);
+        assert(st2.stripped_co == 0u && st2.stripped_sri == 0u && st2.mod_bust == 0u);
+        free(out2);
+        free(s);
+
+        // Boundary / malformed inputs: NULL, 0-length, unterminated tag/comment
+        assert(rw_html5_sanitize_cors_for_rui(NULL, 10u, &out_len, &st) == NULL);
+        assert(rw_html5_sanitize_cors_for_rui((const uint8_t *)"", 0u, &out_len, &st) == NULL);
+        const char *trunc = "<script crossorigin src=\"abc";
+        uint8_t *out3 = rw_html5_sanitize_cors_for_rui((const uint8_t *)trunc, strlen(trunc), &out_len, &st);
+        assert(out3 != NULL && out_len == strlen(trunc) && memcmp(out3, trunc, out_len) == 0);
+        free(out3);
+    }
+    passed++;
+'''
     harness = f"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static inline int rw_ani_ascii_tolower(int c) {{
     return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
 }}
 
 {v59_block}
+{html_cors_block}
 {m_retry.group(0)}
 {m_push.group(0)}
 {m_fp.group(0)}
@@ -141,6 +209,7 @@ int main(void) {{
     assert(rw_fp_enroll_decide_gate(0u, false, false, true) == RW_FP_ENROLL_SKIP_BACKOFF);
     passed++;
 
+{cors_tests}
     printf("TEST_ZEROVM_HELPERS_PASS groups=%d\\n", passed);
     return 0;
 }}
@@ -152,7 +221,7 @@ int main(void) {{
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     str(cfile), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-    return 5
+    return 7
 
 
 def find_openssl_flags():
