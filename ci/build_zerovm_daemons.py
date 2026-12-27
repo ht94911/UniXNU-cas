@@ -341,6 +341,27 @@ def main() -> int:
     stored_otool = subprocess.check_output(['xcrun', 'otool', '-L', str(stored_bin)], text=True)
     assert 'PrivateFrameworks' not in stored_otool and '/var/jb' not in stored_otool
 
+    # 2b. Build arm64e nezha-fpdec (Phase 3 /dev/hakios_fp zero-write registration + libunixnu-ldid offline fallback)
+    fpdec_bin = out / 'nezha-fpdec'
+    run([
+        cc, '-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-O2',
+        '-std=c11', f'-I{ROOT / "userland"}',
+        str(ROOT / 'userland/redwood_fpdec.c'),
+        '-o', str(fpdec_bin),
+    ])
+    run([
+        'codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
+        '--identifier', 'org.unixnu.nezha.fpdec',
+        '--entitlements', str(ROOT / 'userland/nezha-stored-entitlements.plist'),
+        str(fpdec_bin),
+    ])
+    run(['codesign', '--verify', '--strict', str(fpdec_bin)])
+    fpdec_raw = fpdec_bin.read_bytes()
+    for tok in (b'/dev/hakios_fp', b'unixnu_ldid_sign_bundle', b'/private/var/nezha_store/fairplay'):
+        assert tok in fpdec_raw, f'nezha-fpdec missing {tok!r}'
+    fpdec_otool = subprocess.check_output(['xcrun', 'otool', '-L', str(fpdec_bin)], text=True)
+    assert 'PrivateFrameworks' not in fpdec_otool and '/var/jb' not in fpdec_otool
+
     # 3. Clone pinned Unicorn 2.1.1 + WindySha/iOSStore and cross-compile pure-arm64 (non-PAC) nezha-nacd
     uc_src = clone_pinned('unicorn-2.1.1', 'https://github.com/unicorn-engine/unicorn.git', UNICORN_SHA, work)
     iosstore_src = clone_pinned('iOSStore', 'https://github.com/WindySha/iOSStore.git', IOSSTORE_SHA, work)
@@ -447,6 +468,8 @@ def main() -> int:
         status='passed',
         stored_sha256=sha256_file(stored_bin),
         stored_bytes=stored_bin.stat().st_size,
+        fpdec_sha256=sha256_file(fpdec_bin),
+        fpdec_bytes=fpdec_bin.stat().st_size,
         nacd_sha256=sha256_file(nacd_bin),
         nacd_bytes=nacd_bin.stat().st_size,
         nacd_file_info=nacd_file.strip(),

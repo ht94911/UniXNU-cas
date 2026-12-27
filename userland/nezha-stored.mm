@@ -42,6 +42,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2702,6 +2703,34 @@ struct FairPlayAutoDecrypt {
 		    (unsigned long long)bin_dec, (unsigned long long)pg_dec, (unsigned long long)errs);
 		if (ln > 0) {
 			append_summary_log(logln, (size_t)ln < sizeof(logln) ? (size_t)ln : sizeof(logln) - 1u);
+		}
+		{
+			/* nezha_fp_query_kernel_stats: non-secret /dev/hakios_fp telemetry */
+			struct nezha_fp_kstats {
+				uint32_t magic, version, reg_count, max_entries;
+				uint64_t total_pages, total_rec_bytes, hit_attach, miss_attach;
+				uint64_t pages_decrypted, decrypt_errors, idempotent_hits, unreg_count;
+			} kst;
+			memset(&kst, 0, sizeof(kst));
+			int kfd = open("/dev/hakios_fp", O_RDONLY | O_CLOEXEC);
+			if (kfd >= 0) {
+				int irc = ioctl(kfd, _IOR('F', 4, struct nezha_fp_kstats), &kst);
+				close(kfd);
+				char kln[256];
+				int kn = snprintf(kln, sizeof(kln),
+				    "redwood_fpdec[kernel_fp]: dev=1 ioctl_rc=%d reg=%u/%u pages=%llu hit=%llu miss=%llu dec=%llu err=%llu idem=%llu\n",
+				    irc, kst.reg_count, kst.max_entries,
+				    (unsigned long long)kst.total_pages, (unsigned long long)kst.hit_attach,
+				    (unsigned long long)kst.miss_attach, (unsigned long long)kst.pages_decrypted,
+				    (unsigned long long)kst.decrypt_errors, (unsigned long long)kst.idempotent_hits);
+				if (kn > 0) {
+					append_summary_log(kln, (size_t)kn < sizeof(kln) ? (size_t)kn : sizeof(kln) - 1u);
+				}
+			} else {
+				char kln[128];
+				int kn = snprintf(kln, sizeof(kln), "redwood_fpdec[kernel_fp]: dev=0 errno=%d\n", errno);
+				if (kn > 0) append_summary_log(kln, (size_t)kn < sizeof(kln) ? (size_t)kn : sizeof(kln) - 1u);
+			}
 		}
 
 		pthread_mutex_unlock(&scan_mu);

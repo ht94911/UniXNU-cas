@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 GIT-LINCC & contributors
+// Upstream: https://github.com/GIT-LINCC/nx789j-hakios-ios26
+// Notice: Keep this header and license intact; if porting or re-implementing
+// this module's design, please credit the upstream repository in your README.
+
 /*
  * redwood_fpdec.h -- NX789J on-device pure-C FairPlay cryptid=1 offline decryptor.
  *
@@ -31,6 +37,8 @@ extern "C" {
 #define RW_FPDEC_MAX_SINF_BYTES       (1024u * 1024u)
 #define RW_FPDEC_MAX_SUPF_BYTES       (64u * 1024u * 1024u)
 #define RW_FPDEC_MAX_SIG_BYTES        (32u * 1024u * 1024u)
+#define RW_FPDEC_MAX_IDENT_BYTES      256u
+#define RW_FPDEC_MAX_TEAMID_BYTES     64u
 #define RW_FPDEC_MAX_CRED_BYTES       8192u
 #define RW_FPDEC_MAX_CREDS_LOADED     32u
 
@@ -40,6 +48,13 @@ extern "C" {
 #define RW_FPDEC_DEFAULT_CRED_DIR     "/private/var/nezha_store/fairplay"
 #define RW_FPDEC_DEFAULT_APPS_ROOT    "/private/var/containers/Bundle/Application"
 #define RW_FPDEC_DEFAULT_LDID_PATH    "/usr/lib/libunixnu-ldid.dylib"
+#define RW_FPDEC_DEFAULT_KERNEL_DEV   "/dev/hakios_fp"
+
+typedef enum {
+	RW_FPDEC_BACKEND_AUTO = 0,     /* Register into /dev/hakios_fp if available, else offline decrypt */
+	RW_FPDEC_BACKEND_KERNEL = 1,   /* Require /dev/hakios_fp (fail-closed, zero disk writes) */
+	RW_FPDEC_BACKEND_OFFLINE = 2,  /* Force legacy offline disk decrypt + optional ldid resign */
+} rw_fpdec_backend_t;
 
 typedef enum {
 	RW_FPDEC_OK = 0,
@@ -150,6 +165,7 @@ int rw_fpdec_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
     const uint8_t *in, uint8_t *out, size_t len);
 void rw_fpdec_md5(const uint8_t *in, size_t len, uint8_t out[16]);
 void rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20]);
+void rw_fpdec_sha256(const uint8_t *in, size_t len, uint8_t out[32]);
 
 /* Core FairPlay algorithms (100% pure, thread-safe, zero global mutable state) */
 rw_fpdec_err_t rw_fpdec_parse_cred(const uint8_t *buf, size_t len, rw_fpdec_cred_t *out);
@@ -185,7 +201,36 @@ int64_t rw_fpdec_spawn_deadline_ms(int64_t now_ms, int64_t timeout_ms);
 long rw_fpdec_spawn_next_nap_ms(long cur_ms);
 bool rw_fpdec_resign_should_abort_on_extract(int extract_rc);
 
-/* Streaming file decryption + atomic tmp -> optional ldid resign -> rename */
+/* CodeDirectory identifier extraction & resign fallback helpers (pure, thread-safe) */
+bool rw_fpdec_ident_is_valid(const char *ident);
+rw_fpdec_err_t rw_fpdec_extract_cd_ident_buf(const uint8_t *buf, size_t len,
+    char *ident_out, size_t ident_cap);
+rw_fpdec_err_t rw_fpdec_extract_cd_ident_fd(int fd, uint64_t file_size,
+    char *ident_out, size_t ident_cap);
+rw_fpdec_err_t rw_fpdec_extract_plist_bundle_id(const uint8_t *buf, size_t len,
+    char *ident_out, size_t ident_cap);
+rw_fpdec_err_t rw_fpdec_resolve_resign_ident(const char *orig_path,
+    char *ident_out, size_t ident_cap);
+
+/* CodeDirectory TeamIdentifier extraction & on-disk Mach-O stamping helpers */
+bool rw_fpdec_teamid_is_valid(const char *teamid);
+rw_fpdec_err_t rw_fpdec_extract_cd_teamid_fd(int fd, uint64_t file_size,
+    char *team_out, size_t team_cap);
+rw_fpdec_err_t rw_fpdec_extract_ent_teamid(const uint8_t *buf, size_t len,
+    char *team_out, size_t team_cap);
+rw_fpdec_err_t rw_fpdec_stamp_cd_teamid_file(const char *macho_path,
+    const char *teamid);
+
+/* Streaming file decryption or in-kernel /dev/hakios_fp pager registration */
+rw_fpdec_err_t rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
+    const uint8_t *sinf_buf, size_t sinf_len,
+    const uint8_t *supf_buf, size_t supf_len,
+    const uint8_t *supf_v3_buf, size_t supf_v3_len,
+    const rw_fpdec_cred_t *creds, size_t cred_count,
+    const char *ldid_path, bool dry_run,
+    rw_fpdec_backend_t backend, const char *kernel_dev_path,
+    uint64_t *pages_out, bool *unmatched_out, bool *kernel_registered_out);
+
 rw_fpdec_err_t rw_fpdec_decrypt_file_atomic(const char *macho_path,
     const uint8_t *sinf_buf, size_t sinf_len,
     const uint8_t *supf_buf, size_t supf_len,
