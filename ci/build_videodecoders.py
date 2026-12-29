@@ -71,6 +71,27 @@ def main():
     syms2 = run(["xcrun", "nm", "-gU", str(hevc_out)])
     assert "_HEVCH8Register" in syms2, f"Missing _HEVCH8Register in {syms2}"
 
+    # 2b. H264H7.videoencoder (system-wide VCPHEVC software HEVC & tile encoder)
+    h264h7_out = OUT / "H264H7.videoencoder"
+    run(base_cc + [
+        "-dynamiclib",
+        "-install_name", "/System/Library/VideoEncoders/H264H7.videoencoder",
+        str(SRC / "H264H7.c"),
+        "-framework", "CoreFoundation",
+        "-o", str(h264h7_out),
+    ])
+    run(["codesign", "-f", "-s", "-", "--pagesize", "4096", "--digest-algorithm", "sha256",
+         "-i", "com.nezha.iris.h264h7", str(h264h7_out)])
+    run(["codesign", "--verify", "--strict", str(h264h7_out)])
+    syms_enc = run(["xcrun", "nm", "-gU", str(h264h7_out)])
+    assert "_H264H7EncoderRegister" in syms_enc, f"Missing _H264H7EncoderRegister in {syms_enc}"
+    # Host policy unit test on macOS CI
+    host_test = OUT / "test_h264h7_host"
+    run(["clang", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+         str(ROOT / "tests/test_h264h7.c"), "-o", str(host_test)])
+    run([str(host_test)])
+    host_test.unlink()
+
     # 3. nezha-iris-test CLI
     cli_out = OUT / "nezha-iris-test"
     run(base_cc + [
@@ -83,7 +104,7 @@ def main():
         "sdk": sdk,
         "outputs": {
             p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
-            for p in (avd_out, hevc_out, cli_out)
+            for p in (avd_out, hevc_out, h264h7_out, cli_out)
         },
     }
     (OUT / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

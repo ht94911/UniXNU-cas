@@ -21,6 +21,7 @@ jobs:
             --root out \
             --file AVD.videodecoder_ps \
             --file HEVCH8.videodecoder \
+            --file H264H7.videoencoder \
             --file nezha-iris-test \
             --file build-manifest.json
       - name: Upload sealed artifact
