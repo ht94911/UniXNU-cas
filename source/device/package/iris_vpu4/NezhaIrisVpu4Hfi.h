@@ -273,6 +273,9 @@ typedef struct NezhaIrisDrainEvalOut {
 /* Evaluate decoder drain/resume transitions without prematurely finishing an in-flight HFI drain. */
 void nezha_iris_eval_drain(const NezhaIrisDrainEvalIn *in, NezhaIrisDrainEvalOut *out);
 
+/* Return non-zero when an output PORT_RAW slot should be replenished (including during drain until FW_LAST). */
+int nezha_iris_should_replenish_out_slot(int closing, int failed, int output_started, int drain_last);
+
 /* Format a DBGQ packet into printable ASCII string (returns length, 0 if empty). */
 size_t nezha_iris_hfi_format_dbg(const void *dbg_buf, uint32_t dbg_bytes,
                                  uint32_t *out_level, char *out_str, size_t out_cap);

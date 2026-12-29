@@ -1279,6 +1279,11 @@ void nezha_iris_eval_drain(const NezhaIrisDrainEvalIn *in, NezhaIrisDrainEvalOut
     out->send_resume = (finish_drain && in->draining && !in->failed && !in->closing) ? 1 : 0;
 }
 
+int nezha_iris_should_replenish_out_slot(int closing, int failed, int output_started, int drain_last)
+{
+    return (!closing && !failed && output_started && !drain_last) ? 1 : 0;
+}
+
 size_t nezha_iris_hfi_format_dbg(const void *dbg_buf, uint32_t dbg_bytes,
                                  uint32_t *out_level, char *out_str, size_t out_cap)
 {

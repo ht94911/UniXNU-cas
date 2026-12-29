@@ -1872,10 +1872,12 @@ static void irisSessionWorker(void *param, wait_result_t)
         }
         const bool needOutReplenish =
             !toFree.desc && !doPsc && !doLatePsc && !doOpsc && readyIdx < 0 &&
-            !closing && !failed && !s->draining && !s->drainReqPending &&
-            !s->pscPending && !s->opscPending && s->outputStarted &&
+            nezha_iris_should_replenish_out_slot(closing ? 1 : 0, failed ? 1 : 0,
+                                                 s->outputStarted ? 1 : 0, s->drainLast ? 1 : 0) != 0 &&
+            !s->pscPending && !s->opscPending &&
             refillOutIdx >= 0 && now >= s->nextOutReplenishUs &&
-            (s->pendingBsHead != nullptr || s->framesSubmitted > s->framesEmitted);
+            (s->pendingBsHead != nullptr || s->framesSubmitted > s->framesEmitted ||
+             ((s->draining || s->drainReqPending) && activeOutCount < 2u));
         const bool starveOutReplenish = needOutReplenish && (activeOutCount == 0u);
 
         /* 2. Pop one pending overflow bitstream frame if an input DMA slot is free.
@@ -2153,13 +2155,15 @@ static void irisSessionWorker(void *param, wait_result_t)
                     s->cbs.drop_frame(s->cbCtx, frameId);
             }
 
-            /* Replenish slot with a fresh guest IOSurface while actively streaming. Re-read the state:
-             * a close may have begun while emit_frame waited on the guest. */
+            /* Keep PORT_RAW replenished during streaming AND in-flight drain until FW_LAST arrives:
+             * Iris VPU 4.0 requires queued PORT_RAW buffers to emit the final drained frames and
+             * IRIS_HFI_BUF_FW_LAST before entering DRAINED state for HFI_CMD_RESUME. */
             IOLockLock(s->lock);
-            const bool replenish = !s->closing && !s->failed && !s->draining && !s->drainReqPending &&
-                                   s->outputStarted;
+            const bool replenish = nezha_iris_should_replenish_out_slot(
+                s->closing ? 1 : 0, s->failed ? 1 : 0,
+                s->outputStarted ? 1 : 0, s->drainLast ? 1 : 0) != 0;
             IOLockUnlock(s->lock);
-            if (!isClosing && !isDraining && !isFailed && replenish) {
+            if (!isClosing && !isFailed && replenish) {
                 if (!replenishOneOutSlot(s, idx)) {
                     IOLockLock(s->lock);
                     s->nextOutReplenishUs = nowUs() + 20000ULL;
