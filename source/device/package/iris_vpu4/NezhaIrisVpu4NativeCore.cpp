@@ -2039,7 +2039,6 @@ static void irisSessionWorker(void *param, wait_result_t)
             os.active = false;
             os.surf = {};
             const bool isClosing = s->closing;
-            const bool isDraining = s->draining || s->drainReqPending;
             const bool isFailed = s->failed;
             const uint32_t dflags = s->lastDecodeFlags;
             IOLockUnlock(s->lock);
