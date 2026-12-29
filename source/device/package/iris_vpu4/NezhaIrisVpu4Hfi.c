@@ -1246,6 +1246,39 @@ uint32_t nezha_iris_nalu_to_annexb(uint32_t hfi_codec, uint8_t nal_len_size,
     return pos;
 }
 
+void nezha_iris_eval_drain(const NezhaIrisDrainEvalIn *in, NezhaIrisDrainEvalOut *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!in || !in->drain_req_pending) return;
+
+    const int all_emitted =
+        (in->ready_idx < 0 && !in->pop_bs && !in->has_pre_drain_bs &&
+         !in->do_psc && !in->draining && !in->psc_pending && !in->opsc_pending &&
+         in->drain_target_submitted > 0u &&
+         in->frames_emitted >= in->drain_target_submitted) ? 1 : 0;
+
+    const int start_drain =
+        (!in->do_psc && in->ready_idx < 0 && !in->pop_bs && !in->has_pre_drain_bs &&
+         !all_emitted && !in->draining && !in->closing && !in->failed &&
+         ((in->output_started && in->now_us >= in->drain_grace_deadline_us) ||
+          in->now_us >= in->drain_deadline_us)) ? 1 : 0;
+
+    /* Once HFI_CMD_DRAIN has been sent (draining == 1), wait for firmware's
+     * HFI_BUF_FW_LAST (drain_last == 1) or the safety deadline before sending
+     * HFI_CMD_RESUME; finishing early on frames_emitted >= target races ahead
+     * of firmware's drained state and stalls subsequent looped frames (NO_OUTPUT). */
+    const int finish_drain =
+        (in->ready_idx < 0 &&
+         (in->closing || in->failed || all_emitted ||
+          (in->draining && (in->drain_last || in->now_us >= in->drain_deadline_us)))) ? 1 : 0;
+
+    out->all_emitted = all_emitted;
+    out->start_drain = start_drain;
+    out->finish_drain = finish_drain;
+    out->send_resume = (finish_drain && in->draining && !in->failed && !in->closing) ? 1 : 0;
+}
+
 size_t nezha_iris_hfi_format_dbg(const void *dbg_buf, uint32_t dbg_bytes,
                                  uint32_t *out_level, char *out_str, size_t out_cap)
 {

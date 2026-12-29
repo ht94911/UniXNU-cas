@@ -34,6 +34,7 @@ extern "C" {
 void proc_selfname(char *buf, int size);
 OSObject *native_legacy_surface_lookup(OSObject *root, uint32_t surfaceID, task_t task);
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surf);
+uint32_t native_legacy_surface_format(OSObject *surf);
 uint32_t native_legacy_surface_planes(OSObject *surf);
 uint64_t native_legacy_surface_plane_offset(OSObject *surf, uint32_t plane);
 uint64_t native_legacy_surface_plane_stride(OSObject *surf, uint32_t plane);
@@ -3533,7 +3534,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
 
         int32_t err = kVTVideoEncoderMalfunctionErr;
         uint32_t infoFlags = 0u;
-        uint32_t subN = 0u, planes = 0u;
+        uint32_t subN = 0u, planes = 0u, pixFmt = 0u;
         uint64_t p0Str = 0u, p1Str = 0u, totB = 0u;
         if (es && ensureEncIrisOpen(es) && surf0 != 0u && mOwner) {
             OSObject *root = mOwner->getSurfaceRoot();
@@ -3551,6 +3552,7 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
                 item.fin.surfaceId = surf0;
                 item.fin.surface = surf; /* ownership transferred on enqueue */
                 item.fin.memDesc = mem;
+                pixFmt = native_legacy_surface_format(surf);
                 item.fin.planes = native_legacy_surface_planes(surf);
                 item.fin.p0Offset = native_legacy_surface_plane_offset(surf, 0u);
                 item.fin.p0Stride = native_legacy_surface_plane_stride(surf, 0u);
@@ -3590,8 +3592,10 @@ void AppleVideoToolboxParavirtualizationUserClient::dispatchPhase2(
             if (surf) surf->release();
         }
         if (err != 0 || subN == 1u) {
-            IOLog("NEZHA-VTPV: 'efrm' proc=%s f=%u surf=%u pl=%u str=%llu/%llu tot=%llu err=%d\n",
-                  mProcName, subN, surf0, planes,
+            char fstr[5];
+            formatFourCC(pixFmt, fstr);
+            IOLog("NEZHA-VTPV: 'efrm' proc=%s f=%u surf=%u fmt='%s' pl=%u str=%llu/%llu tot=%llu err=%d\n",
+                  mProcName, subN, surf0, fstr, planes,
                   (unsigned long long)p0Str, (unsigned long long)p1Str,
                   (unsigned long long)totB, err);
         }

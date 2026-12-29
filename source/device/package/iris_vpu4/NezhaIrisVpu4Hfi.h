@@ -242,6 +242,37 @@ uint32_t nezha_iris_nalu_to_annexb(uint32_t hfi_codec, uint8_t nal_len_size,
                                    int force_extradata, int prepend_on_idr,
                                    uint8_t *dst, uint32_t dst_cap, int *out_is_idr);
 
+/* Pure drain state-machine decision inputs/outputs (host-testable). */
+typedef struct NezhaIrisDrainEvalIn {
+    int ready_idx;
+    int do_psc;
+    int psc_pending;
+    int opsc_pending;
+    int closing;
+    int failed;
+    int output_started;
+    int drain_req_pending;
+    int draining;
+    int drain_last;
+    int has_pre_drain_bs;
+    int pop_bs;
+    uint64_t now_us;
+    uint64_t drain_grace_deadline_us;
+    uint64_t drain_deadline_us;
+    uint64_t frames_emitted;
+    uint64_t drain_target_submitted;
+} NezhaIrisDrainEvalIn;
+
+typedef struct NezhaIrisDrainEvalOut {
+    int all_emitted;
+    int start_drain;
+    int finish_drain;
+    int send_resume;
+} NezhaIrisDrainEvalOut;
+
+/* Evaluate decoder drain/resume transitions without prematurely finishing an in-flight HFI drain. */
+void nezha_iris_eval_drain(const NezhaIrisDrainEvalIn *in, NezhaIrisDrainEvalOut *out);
+
 /* Format a DBGQ packet into printable ASCII string (returns length, 0 if empty). */
 size_t nezha_iris_hfi_format_dbg(const void *dbg_buf, uint32_t dbg_bytes,
                                  uint32_t *out_level, char *out_str, size_t out_cap);

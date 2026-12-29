@@ -829,6 +829,7 @@ struct PendingBsNode {
     uint64_t frameId = 0u;
     uint32_t annexLen = 0u;
     uint32_t allocBytes = 0u;
+    uint32_t drainGen = 0u;
     uint8_t  data[1];
 };
 
@@ -923,6 +924,9 @@ struct NezhaIrisDecSession {
     uint32_t drainReplyCount = 0u;
     uint64_t drainGraceDeadline = 0u;
     uint64_t drainDeadline = 0u;
+    uint32_t drainGen = 0u;
+    uint64_t drainTargetSubmitted = 0u;
+    uint64_t nextOutReplenishUs = 0u;
     bool pscPending = false;
     bool opscPending = false;
     bool pscLast = false;
@@ -1807,6 +1811,26 @@ static int submitAnnexToInSlot(NezhaIrisDecSession *s, uint32_t slotIdx, uint64_
     return irisSendBuffer(s->ctx, s->sessionId, IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_HOST_INTR_REQ, &hb);
 }
 
+static bool replenishOneOutSlot(NezhaIrisDecSession *s, uint32_t idx)
+{
+    NezhaIrisOutputSurface nextSf = {};
+    if (s->cbs.alloc_output(s->cbCtx, 0u, &nextSf) != 0)
+        return false;
+    if (s->zeroCopyMode) {
+        uint32_t tStr = 0u, tPixStr = 0u, tScan = 0u, tSz = 0u;
+        if (!surfaceMatchesZeroCopy(nextSf, s->codedW, s->codedH, s->is10Bit, &tStr, &tPixStr, &tScan, &tSz) ||
+            tStr != s->nv12Stride || tScan != s->nv12ScanY) {
+            s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+            return false;
+        }
+    }
+    if (prepareAndQueueOutSlot(s, idx, nextSf) != 0) {
+        s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+        return false;
+    }
+    return true;
+}
+
 static void irisSessionWorker(void *param, wait_result_t)
 {
     auto *s = static_cast<NezhaIrisDecSession *>(param);
@@ -1838,10 +1862,31 @@ static void irisSessionWorker(void *param, wait_result_t)
         if (doLatePsc) s->pscPending = false;
         bool doOpsc = s->opscPending && !closing && !failed;
         if (doOpsc) s->opscPending = false;
-        /* 2. Pop one pending overflow bitstream frame if an input DMA slot is free. */
+        const uint64_t now = nowUs();
+        /* Count active output slots so post-drain or transient Dbuf failure never starves PORT_RAW. */
+        uint32_t activeOutCount = 0u;
+        int refillOutIdx = -1;
+        for (uint32_t i = 0; i < s->numOutSlots; ++i) {
+            if (s->outSlots[i].active) activeOutCount++;
+            else if (refillOutIdx < 0) refillOutIdx = (int)i;
+        }
+        const bool needOutReplenish =
+            !toFree.desc && !doPsc && !doLatePsc && !doOpsc && readyIdx < 0 &&
+            !closing && !failed && !s->draining && !s->drainReqPending &&
+            !s->pscPending && !s->opscPending && s->outputStarted &&
+            refillOutIdx >= 0 && now >= s->nextOutReplenishUs &&
+            (s->pendingBsHead != nullptr || s->framesSubmitted > s->framesEmitted);
+        const bool starveOutReplenish = needOutReplenish && (activeOutCount == 0u);
+
+        /* 2. Pop one pending overflow bitstream frame if an input DMA slot is free.
+         * While drainReqPending is active, only pop pre-drain frames (drainGen < s->drainGen);
+         * post-drain frames (e.g. Loop #2) stay parked cleanly until finishDrain completes. */
+        const bool hasPreDrainBs =
+            s->pendingBsHead != nullptr &&
+            (!s->drainReqPending || s->pendingBsHead->drainGen < s->drainGen);
         PendingBsNode *popBs = nullptr;
         int bsSlotIdx = -1;
-        if (!doPsc && !closing && !failed && !s->draining && s->pendingBsHead) {
+        if (!doPsc && !closing && !failed && !s->draining && !starveOutReplenish && hasPreDrainBs) {
             for (uint32_t i = 0; i < kNumInSlots; ++i) {
                 if (!s->inSlots[i].inUse) {
                     s->inSlots[i].inUse = true;
@@ -1854,18 +1899,32 @@ static void irisSessionWorker(void *param, wait_result_t)
                 }
             }
         }
-        const uint64_t now = nowUs();
-        const bool allEmitted = readyIdx < 0 && !popBs && !s->pendingBsHead &&
-                                !doPsc && !s->draining && !s->pscPending && !s->opscPending &&
-                                s->framesSubmitted > 0u && s->framesEmitted >= s->framesSubmitted;
-        bool startDrain = !doPsc && readyIdx < 0 && !popBs && !s->pendingBsHead && !allEmitted &&
-                          s->drainReqPending && !s->draining &&
-                          !closing && !failed &&
-                          ((s->outputStarted && now >= s->drainGraceDeadline) || now >= s->drainDeadline);
-        bool finishDrain = readyIdx < 0 && s->drainReqPending &&
-                           (closing || failed || allEmitted ||
-                            (s->draining && (s->drainLast || now >= s->drainDeadline ||
-                                             (!s->pendingBsHead && s->framesEmitted >= s->framesSubmitted))));
+        const bool hasPreDrainBsAfterPop =
+            s->pendingBsHead != nullptr &&
+            (!s->drainReqPending || s->pendingBsHead->drainGen < s->drainGen);
+        NezhaIrisDrainEvalIn drainIn = {};
+        drainIn.ready_idx = readyIdx;
+        drainIn.do_psc = doPsc ? 1 : 0;
+        drainIn.psc_pending = s->pscPending ? 1 : 0;
+        drainIn.opsc_pending = s->opscPending ? 1 : 0;
+        drainIn.closing = closing ? 1 : 0;
+        drainIn.failed = failed ? 1 : 0;
+        drainIn.output_started = s->outputStarted ? 1 : 0;
+        drainIn.drain_req_pending = s->drainReqPending ? 1 : 0;
+        drainIn.draining = s->draining ? 1 : 0;
+        drainIn.drain_last = s->drainLast ? 1 : 0;
+        drainIn.has_pre_drain_bs = hasPreDrainBsAfterPop ? 1 : 0;
+        drainIn.pop_bs = popBs ? 1 : 0;
+        drainIn.now_us = now;
+        drainIn.drain_grace_deadline_us = s->drainGraceDeadline;
+        drainIn.drain_deadline_us = s->drainDeadline;
+        drainIn.frames_emitted = s->framesEmitted;
+        drainIn.drain_target_submitted = s->drainTargetSubmitted;
+        NezhaIrisDrainEvalOut drainOut = {};
+        nezha_iris_eval_drain(&drainIn, &drainOut);
+        const bool startDrain = drainOut.start_drain != 0;
+        const bool finishDrain = drainOut.finish_drain != 0;
+        const bool finishDrainLast = s->drainLast;
         uint64_t finishDrainReplies[NezhaIrisDecSession::kMaxDrainReplies] = {};
         uint32_t finishDrainReplyCount = 0u;
         bool finishDrainResume = false;
@@ -1876,15 +1935,21 @@ static void irisSessionWorker(void *param, wait_result_t)
             for (uint32_t r = 0u; r < finishDrainReplyCount; ++r)
                 finishDrainReplies[r] = s->drainReplyIds[r];
             s->drainReplyCount = 0u;
-            finishDrainResume = s->draining && !failed && !closing;
-            s->draining = false;
-            s->drainReqPending = false;
+            finishDrainResume = drainOut.send_resume != 0;
+            /* If HFI_CMD_RESUME must be sent, keep draining/drainReqPending asserted until
+             * irisSendSessCmd(RESUME) completes so concurrent decode submissions stay queued
+             * in pendingBs and can never overtake RESUME on PORT_BITSTREAM. */
+            if (!finishDrainResume) {
+                s->draining = false;
+                s->drainReqPending = false;
+                s->drainLast = false;
+            }
         }
         if (startDrain) {
             s->draining = true;
             s->drainAck = false;
             s->drainLast = false;
-            s->drainDeadline = now + 300000ULL;
+            s->drainDeadline = now + 500000ULL;
         }
         if (closing && readyIdx < 0 && !finishDrain && !toFree.desc) {
             s->workerExited = true;
@@ -1892,7 +1957,7 @@ static void irisSessionWorker(void *param, wait_result_t)
             IOLockUnlock(s->lock);
             return;
         }
-        if (!toFree.desc && !doPsc && !doLatePsc && !doOpsc && readyIdx < 0 && !popBs && !startDrain && !finishDrain) {
+        if (!toFree.desc && !doPsc && !doLatePsc && !doOpsc && readyIdx < 0 && !popBs && !startDrain && !finishDrain && !needOutReplenish) {
             assert_wait_timeout((event_t)&s->workerEv, THREAD_UNINT, 20u, 1000u * NSEC_PER_USEC);
             IOLockUnlock(s->lock);
             thread_block(THREAD_CONTINUE_NULL);
@@ -1935,6 +2000,15 @@ static void irisSessionWorker(void *param, wait_result_t)
             continue;
         }
 
+        if (starveOutReplenish && refillOutIdx >= 0) {
+            if (!replenishOneOutSlot(s, (uint32_t)refillOutIdx)) {
+                IOLockLock(s->lock);
+                s->nextOutReplenishUs = nowUs() + 20000ULL;
+                IOLockUnlock(s->lock);
+            }
+            continue;
+        }
+
         if (popBs && bsSlotIdx >= 0) {
             int qrc = submitAnnexToInSlot(s, (uint32_t)bsSlotIdx, popBs->frameId, popBs->data, popBs->annexLen);
             IOFreeData(popBs, popBs->allocBytes);
@@ -1955,6 +2029,7 @@ static void irisSessionWorker(void *param, wait_result_t)
             const uint32_t cbPages = os.cbPages;
             const uint64_t doneIova = os.iova;
             const uint32_t dSize = os.doneDataSize;
+            const uint32_t dBufFlags = os.doneFlags;
             const uint64_t frameId = os.doneTimestamp;
             const uint64_t nextEm = s->framesEmitted + 1u;
             NezhaIrisOutputSurface sf = os.surf;
@@ -2074,7 +2149,7 @@ static void irisSessionWorker(void *param, wait_result_t)
                 }
             } else {
                 s->cbs.discard_outputs(s->cbCtx, sf.uuid, 1u, &sf.surface);
-                if (!isClosing && frameId != 0u && s->cbs.drop_frame)
+                if (!isClosing && frameId != 0u && !(dBufFlags & IRIS_HFI_BUF_FW_LAST) && s->cbs.drop_frame)
                     s->cbs.drop_frame(s->cbCtx, frameId);
             }
 
@@ -2085,18 +2160,10 @@ static void irisSessionWorker(void *param, wait_result_t)
                                    s->outputStarted;
             IOLockUnlock(s->lock);
             if (!isClosing && !isDraining && !isFailed && replenish) {
-                NezhaIrisOutputSurface nextSf = {};
-                if (s->cbs.alloc_output(s->cbCtx, 0u, &nextSf) == 0) {
-                    if (s->zeroCopyMode) {
-                        uint32_t tStr = 0u, tPixStr = 0u, tScan = 0u, tSz = 0u;
-                        if (!surfaceMatchesZeroCopy(nextSf, s->codedW, s->codedH, s->is10Bit, &tStr, &tPixStr, &tScan, &tSz) ||
-                            tStr != s->nv12Stride || tScan != s->nv12ScanY) {
-                            s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
-                            continue;
-                        }
-                    }
-                    if (prepareAndQueueOutSlot(s, idx, nextSf) != 0)
-                        s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+                if (!replenishOneOutSlot(s, idx)) {
+                    IOLockLock(s->lock);
+                    s->nextOutReplenishUs = nowUs() + 20000ULL;
+                    IOLockUnlock(s->lock);
                 }
             }
             continue;
@@ -2121,6 +2188,12 @@ static void irisSessionWorker(void *param, wait_result_t)
                                       IRIS_HFI_HOST_INTR_REQ | IRIS_HFI_HOST_RESP_REQ,
                                       IRIS_HFI_PORT_BITSTREAM, IRIS_HFI_PAYLOAD_U32,
                                       &resumePay, sizeof(resumePay));
+                IOLockLock(s->lock);
+                s->draining = false;
+                s->drainReqPending = false;
+                s->drainLast = false;
+                s->needExtradata = true;
+                IOLockUnlock(s->lock);
             }
             /* Reply to all waiting 'dfin' callers BEFORE replenishing output slots so the guest
              * decoder queue is unblocked immediately and cannot deadlock against 'Dbuf'. */
@@ -2129,20 +2202,41 @@ static void irisSessionWorker(void *param, wait_result_t)
                     s->cbs.drain_done(s->cbCtx, finishDrainReplies[r], 0);
             }
             /* Replenish any output slots that were left inactive during drain! */
+            uint32_t filledAfterDrain = 0u;
             if (!closing && !failed && s->outputStarted) {
                 for (uint32_t idx = 0; idx < s->numOutSlots; ++idx) {
                     IOLockLock(s->lock);
                     bool needFill = !s->outSlots[idx].active && !s->closing && !s->failed;
                     IOLockUnlock(s->lock);
-                    if (!needFill) continue;
-                    NezhaIrisOutputSurface nextSf = {};
-                    if (s->cbs.alloc_output(s->cbCtx, 0u, &nextSf) == 0) {
-                        if (prepareAndQueueOutSlot(s, idx, nextSf) != 0)
-                            s->cbs.discard_outputs(s->cbCtx, nextSf.uuid, 1u, &nextSf.surface);
+                    if (!needFill) {
+                        filledAfterDrain++;
+                        continue;
+                    }
+                    if (replenishOneOutSlot(s, idx)) {
+                        filledAfterDrain++;
                     } else {
+                        IOLockLock(s->lock);
+                        s->nextOutReplenishUs = nowUs() + 20000ULL;
+                        IOLockUnlock(s->lock);
                         break;
                     }
                 }
+            }
+            if (finishDrainResume) {
+                printf("NEZHA IRIS VPU4: sid=%u drain RESUME done last=%u em=%llu/%llu outAct=%u/%u\n",
+                       s->sessionId, finishDrainLast ? 1u : 0u,
+                       (unsigned long long)s->framesEmitted,
+                       (unsigned long long)s->framesSubmitted,
+                       filledAfterDrain, s->numOutSlots);
+            }
+            continue;
+        }
+
+        if (needOutReplenish && refillOutIdx >= 0) {
+            if (!replenishOneOutSlot(s, (uint32_t)refillOutIdx)) {
+                IOLockLock(s->lock);
+                s->nextOutReplenishUs = nowUs() + 20000ULL;
+                IOLockUnlock(s->lock);
             }
         }
     }
@@ -2758,8 +2852,10 @@ extern "C" int nezha_iris_dec_decode(NezhaIrisDecSession *s, uint64_t frame_id, 
     IOLockLock(s->lock);
     s->lastDecodeFlags = decode_flags;
     const bool fail = s->failed || s->closing;
-    const bool forceExtra = s->needExtradata;
-    if (!fail && !s->pendingBsHead && !s->draining) {
+    const bool drainActive = s->draining || s->drainReqPending;
+    const uint32_t snapDrainGen = s->drainGen;
+    const bool forceExtra = s->needExtradata || drainActive;
+    if (!fail && !s->pendingBsHead && !drainActive) {
         for (uint32_t i = 0; i < kNumInSlots; ++i) {
             if (!s->inSlots[i].inUse) {
                 s->inSlots[i].inUse = true;
@@ -2770,7 +2866,7 @@ extern "C" int nezha_iris_dec_decode(NezhaIrisDecSession *s, uint64_t frame_id, 
     }
     const uint32_t curPending = s->pendingBsCount;
     const uint32_t extraLenSnap = s->extradataLen;
-    if (!fail && forceExtra) s->needExtradata = false;
+    if (!fail && s->needExtradata && !drainActive) s->needExtradata = false;
     IOLockUnlock(s->lock);
     if (fail) return -5;
 
@@ -2825,6 +2921,7 @@ extern "C" int nezha_iris_dec_decode(NezhaIrisDecSession *s, uint64_t frame_id, 
         node->next = nullptr;
         node->frameId = frame_id;
         node->allocBytes = nodeBytes;
+        node->drainGen = snapDrainGen;
         annexLen = nezha_iris_nalu_to_annexb(
             s->hfiCodec, s->nalLenSize, avcc_data, avcc_len,
             s->extradata, s->extradataLen, forceExtra ? 1 : 0, 1,
@@ -2896,6 +2993,8 @@ extern "C" int nezha_iris_dec_drain(NezhaIrisDecSession *s, uint64_t reply_id)
     if (!s->drainReqPending) {
         const uint64_t now = nowUs();
         s->drainReqPending = true;
+        s->drainGen++;
+        s->drainTargetSubmitted = s->framesSubmitted;
         s->drainGraceDeadline = now + 80000ULL;
         s->drainDeadline = now + 500000ULL;
     }
@@ -3536,13 +3635,62 @@ extern "C" int nezha_iris_encode_frame(NezhaIrisEncSession *sess,
             zcSurf = static_cast<OSObject *>(in->surface);
             if (zcSurf) (void)native_legacy_surface_lock(zcSurf, kIrisRawInputSurfaceLockOptions);
             if (zcMem->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+                /* Iris VPU4 SMMU DMA is non-coherent with CPU caches. CPU/Metal shadow
+                 * writeback (e.g. AutoLoop NV12 conversion) leaves dirty Y/UV lines in
+                 * CPU cache; clean & invalidate to PoC unconditionally before VPU4 DMA. */
+                flushMemDescDcache(zcMem, sf.total_bytes);
+                if (es->pixLogCount < 2u && zcSurf) {
+                    const uint32_t pixIdx = ++es->pixLogCount;
+                    IOMemoryMap *smap = zcMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+                    if (smap) {
+                        const auto *base = reinterpret_cast<const uint8_t *>(smap->getVirtualAddress());
+                        const uint32_t w = es->cfg.width ? es->cfg.width : 16u;
+                        const uint32_t h = es->cfg.height ? es->cfg.height : 16u;
+                        const uint32_t ptsX[5] = { w / 2u, w / 4u, (3u * w) / 4u, w / 4u, (3u * w) / 4u };
+                        const uint32_t ptsY[5] = { h / 2u, h / 4u, h / 4u, (3u * h) / 4u, (3u * h) / 4u };
+                        uint8_t yPts[5] = {};
+                        uint8_t mnY = 0xffu, mxY = 0u, uC = 0u, vC = 0u;
+                        uint32_t nzY = 0u, nzUV = 0u;
+                        if (base && in->p0Offset < sf.total_bytes) {
+                            for (int p = 0; p < 5; ++p) {
+                                const uint64_t off = in->p0Offset + (uint64_t)ptsY[p] * in->p0Stride + ptsX[p];
+                                if (off < sf.total_bytes) yPts[p] = base[off];
+                            }
+                            const uint64_t midRow = in->p0Offset + (uint64_t)(h / 2u) * in->p0Stride;
+                            const uint32_t scanW = (w < 256u) ? w : 256u;
+                            for (uint32_t x = 0u; x < scanW && midRow + x < sf.total_bytes; ++x) {
+                                const uint8_t v = base[midRow + x];
+                                if (v < mnY) mnY = v;
+                                if (v > mxY) mxY = v;
+                                if (v != 0u) nzY++;
+                            }
+                            const uint64_t uvRow = in->p1Offset + (uint64_t)(h / 4u) * in->p1Stride;
+                            const uint32_t uvMidX = (w / 2u) & ~1u;
+                            if (uvRow + uvMidX + 1u < sf.total_bytes) {
+                                uC = base[uvRow + uvMidX];
+                                vC = base[uvRow + uvMidX + 1u];
+                            }
+                            const uint32_t scanUv = (w < 256u) ? (w & ~1u) : 256u;
+                            for (uint32_t x = 0u; x + 1u < scanUv && uvRow + x + 1u < sf.total_bytes; x += 2u) {
+                                if (base[uvRow + x] != 0u || base[uvRow + x + 1u] != 0u) nzUV++;
+                            }
+                        }
+                        smap->release();
+                        printf("NEZHA IRIS VPU4: enc_in sid=%u PIX#%u zc=1 p0=%llu/%llu p1=%llu/%llu tot=%llu "
+                               "Y=[%02x,%02x,%02x,%02x,%02x] mm=%02x..%02x nzY=%u UV=(%02x,%02x) nzUV=%u\n",
+                               s->sessionId, pixIdx,
+                               (unsigned long long)in->p0Offset, (unsigned long long)in->p0Stride,
+                               (unsigned long long)in->p1Offset, (unsigned long long)in->p1Stride,
+                               (unsigned long long)sf.total_bytes,
+                               yPts[0], yPts[1], yPts[2], yPts[3], yPts[4],
+                               mnY, mxY, nzY, uC, vC, nzUV);
+                    }
+                }
                 if (!es->rawPtes)
                     es->rawPtes = IONewData(uint64_t, kIrisRawPageCapacity);
                 bool ready = true;
                 if (es->rawPtes)
                     ready = nezha_iris_smmu_prepare_ptes(zcMem, sf.total_bytes, es->rawPtes);
-                else
-                    flushMemDescDcache(zcMem, sf.total_bytes);
                 if (ready && irisMapOutSlot(c, zcMem, sf.total_bytes, &cbSlot, &rawIova,
                                            &cbPages, es->rawPtes) == 0) {
                     rawIova += in->p0Offset;
