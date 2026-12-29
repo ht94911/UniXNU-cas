@@ -1251,7 +1251,7 @@ static void nm_v2_ios27_stream_err_if_enabled(const char *msg);
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
-    if (seq >= 96u || !fmt) return;
+    if (seq >= 256u || !fmt) return;
     char msg[512];
     va_list ap;
     va_start(ap, fmt);
@@ -9870,7 +9870,7 @@ static void nm_v2_register_spi_protocols(void);
     static std::atomic<uint32_t> sYcbcrGpuLogs{0u};
     const uint32_t gi = sYcbcrGpuLogs.fetch_add(1u, std::memory_order_relaxed);
     if (gi < 8u) {
-        nm_v2_oslog_err("YCBCR_GPU#%u %ux%u fmt=%u mat=%u fr=%u yoff=%u uvoff=%u ybpr=%u uvbpr=%u sbpr=%u",
+        os_log(nm_v2_os_log(), "nmv2-ycbcr: YCBCR_GPU#%u %ux%u fmt=%u mat=%u fr=%u yoff=%u uvoff=%u ybpr=%u uvbpr=%u sbpr=%u",
                         gi, r->_rotLogicalW, r->_rotLogicalH, (unsigned)r->_ycbcrFmt,
                         (unsigned)r->_ycbcrMatrix, (unsigned)r->_ycbcrFullRange,
                         yOff, uvOff, yBpr, uvBpr, (unsigned)r->_shadowBpr);
@@ -34397,7 +34397,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 525u));
+        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid ||
+         (rawMtlFmt >= 500u && rawMtlFmt <= 525u) ||
+         (rawMtlFmt >= 540u && rawMtlFmt <= 549u));
     // QuartzCore's MetalContext::get_surface(dst='420f', is_dest=true) wraps two-plane YCbCr capture
     // targets with pixelFormat=500 (YCBCR8_420_2P), framebufferOnly=YES, usage=ShaderRead|RenderTarget,
     // and rotation=3 in Landscape (width/height swapped relative to the physical IOSurface planes) only
@@ -34407,7 +34409,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const NSUInteger reqRotation = nm_v2_read_texture_descriptor_rotation(desc);
     const BOOL isYCbCrDestWrapper =
         bindBiPlanarYCbCr &&
-        rawMtlFmt == 500u &&
+        (rawMtlFmt == 500u || rawMtlFmt == 540u) &&
         plane == 0u &&
         nm_v2_read_texture_descriptor_framebuffer_only(desc) &&
         ((desc.usage & MTLTextureUsageRenderTarget) != 0);
@@ -34708,7 +34710,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             static std::atomic<uint32_t> sYcbcrDiag{0};
             const uint32_t yi = sYcbcrDiag.fetch_add(1u, std::memory_order_relaxed);
             if (yi < 8u) {
-                nm_v2_oslog_err("YCBCR_OK#%u sid=%#x 4cc=%#x bp=%d pl=%lu mtl=%lu fmt=%u %lux%lu bpr=%zu/%zu",
+                os_log(nm_v2_os_log(), "nmv2-ycbcr: YCBCR_OK#%u sid=%#x 4cc=%#x bp=%d pl=%lu mtl=%lu fmt=%u %lux%lu bpr=%zu/%zu",
                                 yi, surfId, (unsigned)surfFourCC, bindBiPlanarYCbCr ? 1 : 0,
                                 (unsigned long)plane, (unsigned long)rawMtlFmt, (unsigned)fmt,
                                 (unsigned long)desc.width, (unsigned long)desc.height, bpr, plane1Bpr);
@@ -34732,7 +34734,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             static std::atomic<uint32_t> sDestWrapDiag{0u};
             const uint32_t di = sDestWrapDiag.fetch_add(1u, std::memory_order_relaxed);
             if (di < 8u) {
-                nm_v2_oslog_err("YCBCR_DEST_WRAP#%u direct sid=%#x req=%lux%lu eff=%lux%lu rot=%lu bpr=%zu/%zu",
+                os_log(nm_v2_os_log(), "nmv2-ycbcr: YCBCR_DEST_WRAP#%u direct sid=%#x req=%lux%lu eff=%lux%lu rot=%lu bpr=%zu/%zu",
                                 di, surfId, (unsigned long)desc.width, (unsigned long)desc.height,
                                 (unsigned long)effWidth, (unsigned long)effHeight,
                                 (unsigned long)reqRotation, bpr, plane1Bpr);
@@ -34883,7 +34885,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         static std::atomic<uint32_t> sYcbcrRgbaLog{0u};
         const uint32_t yi = sYcbcrRgbaLog.fetch_add(1u, std::memory_order_relaxed);
         if (yi < 8u) {
-            nm_v2_oslog_err("YCBCR_RGBA8#%u sid=%#x 4cc=%#x mtl=%lu fmt=%u mat=%u fr=%u %lux%lu sbpr=%u",
+            os_log(nm_v2_os_log(), "nmv2-ycbcr: YCBCR_RGBA8#%u sid=%#x 4cc=%#x mtl=%lu fmt=%u mat=%u fr=%u %lux%lu sbpr=%u",
                             yi, surfId, (unsigned)surfFourCC, (unsigned long)rawMtlFmt,
                             (unsigned)fmt, (unsigned)ycbcrMatrix, (unsigned)ycbcrFullRange,
                             (unsigned long)desc.width, (unsigned long)desc.height,
@@ -36959,6 +36961,69 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 #endif
 
 #if NM_V2_HAS_AIR_COMPILER
+- (id)_nmV2AppleFunctionForStitchedFunction:(NMV2Function *)cf
+                             localAppleLibs:(NSMutableDictionary<NSValue *, id> *)localAppleLibs
+                                      error:(NSError **)error {
+    if (!cf || !cf->_metallibData || cf->_metallibData.length == 0 || !cf->_name || cf->_name.length == 0) {
+        return nil;
+    }
+    id appleLib = nil;
+    NMV2Library *parentLib = cf->_parentLibrary;
+    if (parentLib) {
+        NMV2_LOCK_RAW(parentLib->_appleLibLock) {
+            appleLib = parentLib->_appleLibrary;
+        }
+    }
+    NSValue *mtlbKey = [NSValue valueWithPointer:(__bridge const void *)cf->_metallibData];
+    if (!appleLib && localAppleLibs) {
+        appleLib = localAppleLibs[mtlbKey];
+    }
+    if (!appleLib) {
+        Class superCls = nm_v2_device_superclass();
+        SEL selNewData = @selector(newLibraryWithData:error:);
+        if (superCls && class_respondsToSelector(superCls, selNewData)) {
+            NSData *retainedMtlb = cf->_metallibData;
+            dispatch_data_t dd = dispatch_data_create(
+                retainedMtlb.bytes, retainedMtlb.length,
+                dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                ^{ (void)retainedMtlb; });
+            NSError *libErr = nil;
+            struct objc_super sup = { self, superCls };
+            appleLib = CFBridgingRelease(
+                ((void *(*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
+                    &sup, selNewData, dd, &libErr));
+            if (appleLib) {
+                if (parentLib) {
+                    NMV2_LOCK_RAW(parentLib->_appleLibLock) {
+                        if (!parentLib->_appleLibrary) parentLib->_appleLibrary = appleLib;
+                        else appleLib = parentLib->_appleLibrary;
+                    }
+                }
+                if (localAppleLibs) localAppleLibs[mtlbKey] = appleLib;
+            } else if (error && libErr) {
+                *error = libErr;
+            }
+        }
+    }
+    if (!appleLib) return nil;
+    MTLFunctionDescriptor *fdesc = [MTLFunctionDescriptor functionDescriptor];
+    fdesc.name = cf->_name;
+    if (cf->_constantValuesSnapshot) {
+        fdesc.constantValues = cf->_constantValuesSnapshot;
+    }
+    if (cf->_specializedName && cf->_specializedName.length > 0) {
+        fdesc.specializedName = cf->_specializedName;
+    }
+    fdesc.options = cf->_options;
+    NSError *specErr = nil;
+    id appleFn = [appleLib newFunctionWithDescriptor:fdesc error:&specErr];
+    if (!appleFn && !cf->_constantValuesSnapshot && (!cf->_specializedName || cf->_specializedName.length == 0)) {
+        appleFn = [appleLib newFunctionWithName:cf->_name];
+    }
+    if (!appleFn && error && specErr) *error = specErr;
+    return appleFn;
+}
+
 - (NSData *)_nmV2BitcodeForStitchedFunction:(NMV2Function *)cf
                              localAppleLibs:(NSMutableDictionary<NSValue *, id> *)localAppleLibs
                                       error:(NSError **)error {
@@ -37155,6 +37220,66 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
         nm_v2_diag_logf("MTLCompiler stitch (req 14) failed fns=%lu err=%s",
                         (unsigned long)functions.count,
                         failure.UTF8String ?: "unknown");
+#if !TARGET_OS_OSX
+        // On iOS 27 sandboxed apps (e.g. Photos/CoreImage AutoLoop), in-process MTLCompiler req 14
+        // may be unavailable or reject iOS-specific DAG payloads. Fall back to _MTLDevice's XPC
+        // newLibraryWithDAG:functions:error: using real Apple _MTLFunction handles, then wrap MTLB.
+        Class superCls = nm_v2_device_superclass();
+        SEL selDagSuper = NSSelectorFromString(@"newLibraryWithDAG:functions:error:");
+        if (superCls && class_respondsToSelector(superCls, selDagSuper)) {
+            NSMutableArray *appleFuncs = [[NSMutableArray alloc] initWithCapacity:functions.count];
+            BOOL allMapped = YES;
+            for (NMV2Function *cf in functions) {
+                id af = [self _nmV2AppleFunctionForStitchedFunction:cf
+                                                     localAppleLibs:localAppleLibs
+                                                              error:nil];
+                if (!af) {
+                    allMapped = NO;
+                    break;
+                }
+                [appleFuncs addObject:af];
+            }
+            if (allMapped) {
+                NSError *superErr = nil;
+                struct objc_super sup = { self, superCls };
+                id appleStitched = CFBridgingRelease(
+                    ((void *(*)(struct objc_super *, SEL, NSString *, NSArray *, NSError **))objc_msgSendSuper)(
+                        &sup, selDagSuper, dag, appleFuncs, &superErr));
+                if (appleStitched) {
+                    NSError *wrapErr = nil;
+                    id<MTLLibrary> wrapped = [self _nmV2WrapAppleLibrary:appleStitched
+                                                              sourceName:"newLibraryWithDAG(super XPC):"
+                                                                   error:&wrapErr];
+                    if (wrapped) {
+                        if (stitchSt && stitchCacheKey) {
+                            __attribute__((objc_precise_lifetime)) NSArray *dropStitched = nil;
+                            NMV2_LOCK(stitchSt) {
+                                if (!stitchSt->_stitchedLibCache) {
+                                    stitchSt->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+                                }
+                                dropStitched = nm_v2_trim_dict_fraction(
+                                    stitchSt->_stitchedLibCache, nm_v2_stitched_lib_cache_max_entries(), 4u);
+                                stitchSt->_stitchedLibCache[stitchCacheKey] = wrapped;
+                            }
+                            dropStitched = nil;
+                        }
+                        nm_v2_oslog_err("MTLCompiler stitch super-XPC fallback OK fns=%lu",
+                                        (unsigned long)functions.count);
+                        return wrapped;
+                    }
+                    nm_v2_oslog_err("MTLCompiler stitch super-XPC wrap failed err=%s",
+                                    wrapErr.localizedDescription.UTF8String ?: "unknown");
+                } else {
+                    nm_v2_oslog_err("MTLCompiler stitch super-XPC failed fns=%lu err=%s",
+                                    (unsigned long)functions.count,
+                                    superErr.localizedDescription.UTF8String ?: "nil");
+                }
+            } else {
+                nm_v2_oslog_err("MTLCompiler stitch super-XPC skipped: appleFunc map failed fns=%lu",
+                                (unsigned long)functions.count);
+            }
+        }
+#endif
         if (error) {
             *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
                                            failure ?: @"MTLCompiler stitch failed");
@@ -37245,6 +37370,54 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
                             compilerErr.localizedDescription.UTF8String ?: "unknown");
         }
     }
+#if !TARGET_OS_OSX
+    // If req 14 + super DAG fallback did not succeed, try _MTLDevice's XPC
+    // newLibraryWithStitchedDescriptor:error: directly with mapped Apple _MTLFunction objects
+    // before falling back to the limited in-process flatten path (which lacks CoreImage builtin/buffer nodes).
+    if (allHaveMetallib) {
+        Class superCls = nm_v2_device_superclass();
+        SEL selSuperStitch = @selector(newLibraryWithStitchedDescriptor:error:);
+        if (superCls && class_respondsToSelector(superCls, selSuperStitch)) {
+            NSMutableDictionary<NSValue *, id> *localAppleLibs = [[NSMutableDictionary alloc] init];
+            NSMutableArray *appleFuncs = [[NSMutableArray alloc] initWithCapacity:resolvedFuncs.count];
+            BOOL allMapped = YES;
+            for (NMV2Function *cf in resolvedFuncs) {
+                id af = [self _nmV2AppleFunctionForStitchedFunction:cf
+                                                     localAppleLibs:localAppleLibs
+                                                              error:nil];
+                if (!af) {
+                    allMapped = NO;
+                    break;
+                }
+                [appleFuncs addObject:af];
+            }
+            if (allMapped) {
+                MTLStitchedLibraryDescriptor *appleDesc = [descriptor copy];
+                if (appleDesc) {
+                    appleDesc.functions = appleFuncs;
+                    NSError *superErr = nil;
+                    struct objc_super sup = { self, superCls };
+                    id appleStitched = CFBridgingRelease(
+                        ((void *(*)(struct objc_super *, SEL, MTLStitchedLibraryDescriptor *, NSError **))objc_msgSendSuper)(
+                            &sup, selSuperStitch, appleDesc, &superErr));
+                    if (appleStitched) {
+                        id<MTLLibrary> wrapped = [self _nmV2WrapAppleLibrary:appleStitched
+                                                                  sourceName:"newLibraryWithStitchedDescriptor(super XPC):"
+                                                                       error:error];
+                        if (wrapped) {
+                            nm_v2_oslog_err("newLibraryWithStitchedDescriptor super-XPC fallback OK fns=%lu",
+                                            (unsigned long)resolvedFuncs.count);
+                            return wrapped;
+                        }
+                    } else if (superErr) {
+                        nm_v2_oslog_err("newLibraryWithStitchedDescriptor super-XPC failed err=%s",
+                                        superErr.localizedDescription.UTF8String ?: "nil");
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     NMV2Library *lib = [[NMV2Library alloc] init];
     lib->_device = (id<MTLDevice>)self;
