@@ -431,14 +431,15 @@ typedef struct NmAirCompiledShader {
 } NmAirCompiledShader;
 
 typedef struct NmAirFunctionDesc {
-    char     name[256];
-    uint32_t stage;         /* NmAirShaderStage */
-    uint32_t air_major;
-    uint32_t air_minor;
-    uint32_t lang_major;
-    uint32_t lang_minor;
-    uint64_t bitcode_size;
-    uint8_t  sha256[32];
+    char        name[256];     /* Truncated NUL-terminated prefix for legacy callers */
+    uint32_t    stage;         /* NmAirShaderStage */
+    uint32_t    air_major;
+    uint32_t    air_minor;
+    uint32_t    lang_major;
+    uint32_t    lang_minor;
+    uint64_t    bitcode_size;
+    uint8_t     sha256[32];
+    const char *full_name;     /* Full untruncated NUL-terminated name (owned by funcs array) */
 } NmAirFunctionDesc;
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);

@@ -19876,7 +19876,20 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
     if (!functionName) return nil;
     NMV2Function *proto = _functions[functionName];
-    if (!proto) return nil;
+    if (!proto) {
+        if (functionName.length > 200u || _functions.count <= 4u) {
+            static std::atomic<uint32_t> sFnMissLogs{0u};
+            if (sFnMissLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                NSString *firstKey = _functions.allKeys.firstObject;
+                nm_v2_oslog_err("newFunctionWithName MISS len=%lu cnt=%lu req=%.96s first=%.96s",
+                                (unsigned long)functionName.length,
+                                (unsigned long)_functions.count,
+                                functionName.UTF8String ?: "",
+                                firstKey.UTF8String ?: "");
+            }
+        }
+        return nil;
+    }
     if (proto->_ir3Bytecode.length > 0) return proto;
 #if NM_V2_HAS_AIR_COMPILER
     NMV2Function *fn = [[NMV2Function alloc] init];
@@ -35594,7 +35607,8 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     lib->_externFunctionNames = [[NSMutableArray alloc] init];
     for (uint32_t i = 0; i < count; ++i) {
-        NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+        const char *rawFnName = (funcs[i].full_name && funcs[i].full_name[0]) ? funcs[i].full_name : funcs[i].name;
+        NSString *fnName = [NSString stringWithUTF8String:rawFnName];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];
         fn->_device = (id<MTLDevice>)self;

@@ -398,13 +398,34 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 
     if (arc.functions.empty()) return NM_AIR_OK;
 
-    auto *arr = static_cast<NmAirFunctionDesc *>(
-        std::calloc(arc.functions.size(), sizeof(NmAirFunctionDesc)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
+    const size_t n_funcs = arc.functions.size();
+    if (n_funcs > (SIZE_MAX / sizeof(NmAirFunctionDesc))) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    const size_t table_bytes = n_funcs * sizeof(NmAirFunctionDesc);
+    size_t str_pool_bytes = 0;
+    for (const auto &f : arc.functions) {
+        const size_t need = f.name.size() + 1u;
+        if (need > SIZE_MAX - str_pool_bytes) return NM_AIR_ERR_OUT_OF_MEMORY;
+        str_pool_bytes += need;
+    }
+    if (str_pool_bytes > SIZE_MAX - table_bytes) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
 
-    for (size_t i = 0; i < arc.functions.size(); ++i) {
+    auto *raw = static_cast<uint8_t *>(std::calloc(1u, table_bytes + str_pool_bytes));
+    if (!raw) return NM_AIR_ERR_OUT_OF_MEMORY;
+    auto *arr = reinterpret_cast<NmAirFunctionDesc *>(raw);
+    char *str_cur = reinterpret_cast<char *>(raw + table_bytes);
+
+    for (size_t i = 0; i < n_funcs; ++i) {
         const auto &f = arc.functions[i];
         std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", f.name.c_str());
+        const size_t slen = f.name.size();
+        if (slen > 0) std::memcpy(str_cur, f.name.data(), slen);
+        str_cur[slen] = '\0';
+        arr[i].full_name = str_cur;
+        str_cur += slen + 1u;
         arr[i].stage = f.type;
         arr[i].air_major = f.air_major;
         arr[i].air_minor = f.air_minor;
