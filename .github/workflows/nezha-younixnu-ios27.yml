@@ -1,7 +1,7 @@
 name: nezha YouNiXNU iOS27 L4 kernel
 on:
   push:
-    branches: [codex/younixnu-nezha-ios27-001]
+    branches: [codex/younixnu-nezha-ios27-004]
   workflow_dispatch:
 permissions:
   contents: read
