@@ -1,0 +1,23 @@
+{
+  "profiles_os_rev": "42d25ba2e922b9a30e5522bc86fecef42ac534e7",
+  "hardware_qcom_sm8850_rev": "c1a3e2b4c7e53a5597d1122a382b65731e43cf19",
+  "device_xiaomi_nezha_rev": "1d0e6801f4bd96b8d26b0e3af8d9ba94053e9742",
+  "usb_rev": "b80705648032ee04df08e492b3127ee6c20b1bd6",
+  "usb_tree": "2e1661856cfefd8b8e0d1900d6c171c25852afdd",
+  "ufs_rev": "d6267ccd8c463d44c3f97f3d5f0390c18f2648a8",
+  "ufs_tree": "8d499b39f5b56dfdbfb39a78fa6266d43f253e49",
+  "ramblock_rev": "ec1687eb3f9e06b618499fd664a5fadbf22b3618",
+  "ramblock_tree": "fa621ab52230f91d2f031497c295cd52e63f42e5",
+  "gop_rev": "589f861bd845c30f0c19944c6138ada3ea57061b",
+  "gop_tree": "a5c0e48e51dba5d85c5b4f61780ebb7163e21f09",
+  "build_rev": "fe23ba0a48a0d6959f9556fd0856dec7be093f79",
+  "kernel_common_rev": "7e8e5f32ac5f8d8ffbf493637c4a5f5790109df2",
+  "unixnu_rev": "042e974199c8ca7f9af467aee1d818d1f9a3bbd5",
+  "keystore_source_files": {
+    "AGENTS.md": "31cf5883eab836cd09fdcc5dfbbdd0668b0ea21ee9512191f78583b9e960c47d",
+    "LICENSE": "0a99193bda702c77e5b6a1b10029b68b6d4691cc2a4bf1010efb7dd8e5043e1b",
+    "NativeKeyStoreEvents.cpp": "dc1c3f8a25b2e993b133e198eaf696084ccb5f911e55c074cdf5be4ffe571ba1",
+    "README.md": "10a7d0feb1b61bfc4dc22589ac5a550490c01afa236509bbd6236162e1cd2712",
+    "test_closed_boundary.py": "78324d08626482ee8e6d3f6d31d20c7e831aae685a83b1cf70068f99a6ab75b5"
+  }
+}

@@ -1,0 +1,117 @@
+name: nezha YouNiXNU iOS27 L4 kernel
+on:
+  push:
+    branches: [codex/younixnu-nezha-ios27-001]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nezha-younixnu-ios27-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_INSTALL_UPGRADE: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 345
+    steps:
+      - name: Check out source-only CI inputs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: task
+          persist-credentials: false
+      - name: Check out YouNiXNU manifest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: YouNiXNU/manifest
+          ref: main
+          path: ws/.repo/manifests
+          persist-credentials: false
+      - name: Check out YouNiXNU build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: YouNiXNU/build
+          ref: fe23ba0a48a0d6959f9556fd0856dec7be093f79
+          path: ws/build
+          persist-credentials: false
+      - name: Check out YouNiXNU kernel_common (uck-12377)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: YouNiXNU/kernel_common
+          ref: 7e8e5f32ac5f8d8ffbf493637c4a5f5790109df2
+          path: ws/kernel/common
+          persist-credentials: false
+      - name: Check out pinned UniXNU framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 042e974199c8ca7f9af467aee1d818d1f9a3bbd5
+          path: ws/external/unixnu
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Install host build tools
+        run: |
+          set -exuo pipefail
+          mkdir -p "$RUNNER_TEMP/younixnu/setup-logs"
+          for task_tool in cmake ninja unifdef dtc; do
+            if ! command -v "$task_tool" >/dev/null 2>&1; then
+              brew install --force-bottle "$task_tool" 2>&1 | tee -a "$RUNNER_TEMP/younixnu/setup-logs/brew.log"
+            fi
+            command -v "$task_tool"
+          done
+          task_real_brew="$(command -v brew)"
+          task_llvm_root="$(brew --prefix llvm@20)"
+          task_llvm_bin="$task_llvm_root/bin"
+          if ! test -x "$task_llvm_bin/llvm-objdump" || ! test -x "$task_llvm_bin/llvm-objcopy" || ! test -x "$task_llvm_bin/llvm-nm" || ! test -x "$task_llvm_bin/llvm-ar"; then
+            brew install --force-bottle llvm@20 2>&1 | tee -a "$RUNNER_TEMP/younixnu/setup-logs/brew.log"
+          fi
+          mkdir -p "$RUNNER_TEMP/younixnu/host-tools"
+          for task_llvm_tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
+            ln -s "$task_llvm_bin/$task_llvm_tool" "$RUNNER_TEMP/younixnu/host-tools/$task_llvm_tool"
+          done
+          cat > "$RUNNER_TEMP/younixnu/host-tools/brew" <<EOF
+          #!/bin/bash
+          if [[ "\$#" -eq 2 && "\$1" == "--prefix" && "\$2" == "llvm" ]]; then
+            printf '%s\n' "$task_llvm_root"
+          else
+            exec "$task_real_brew" "\$@"
+          fi
+          EOF
+          chmod 755 "$RUNNER_TEMP/younixnu/host-tools/brew"
+          printf '%s\n' "$RUNNER_TEMP/younixnu/host-tools" >> "$GITHUB_PATH"
+          printf 'UNIXNU_LLVM_OBJDUMP=%s/llvm-objdump\n' "$task_llvm_bin" >> "$GITHUB_ENV"
+          if ! test -x "$(brew --prefix openssl@3)/bin/openssl"; then
+            brew install --force-bottle openssl@3 2>&1 | tee -a "$RUNNER_TEMP/younixnu/setup-logs/brew.log"
+          fi
+          "$(brew --prefix openssl@3)/bin/openssl" version
+      - name: Prepare YouNiXNU nezha workspace
+        run: python3 task/ci/younixnu_ci.py prepare --ws "$GITHUB_WORKSPACE/ws"
+      - name: Build YouNiXNU L1-L4 (nothing, dtb, kernel-prep, kernel --usb-debug)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 task/ci/younixnu_ci.py build --ws "$GITHUB_WORKSPACE/ws" --logs "$RUNNER_TEMP/younixnu/ci-logs"
+      - name: Seal encrypted build artifact
+        if: always()
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          python3 task/ci/younixnu_ci.py collect --ws "$GITHUB_WORKSPACE/ws" --logs "$RUNNER_TEMP/younixnu/ci-logs" --sealed "$RUNNER_TEMP/younixnu/sealed"
+      - name: Upload only the encrypted artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nezha-younixnu-ios27-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/younixnu/sealed/bundle.cms
+            ${{ runner.temp }}/younixnu/sealed/envelope.json
+          if-no-files-found: error
+          retention-days: 90
