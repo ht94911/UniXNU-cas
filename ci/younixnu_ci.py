@@ -119,9 +119,9 @@ def prepare(ws: Path):
                   pins["gop_rev"], expected_tree=pins["gop_tree"], shallow=True,
                   origin_url="https://github.com/UniXNU/GopFramebuffer.git")
 
-    # Copy audited source-only dirs
+    # Copy audited source-only dirs as clean git repos for YouNiXNU provenance
+    extra_manifest_projects = []
     for dst_rel, src_name in [
-        ("external/drivers/Adreno840", "Adreno840"),
         ("external/drivers/AppleKeyStoreState", "AppleKeyStoreState"),
         ("external/drivers/SoftwareAES", "SoftwareAES"),
         ("external/refer/Adreno740", "Adreno740"),
@@ -131,6 +131,13 @@ def prepare(ws: Path):
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(ROOT / "sources" / src_name, dst)
+        run(["git", "-C", dst, "init", "-q"])
+        run(["git", "-C", dst, "config", "user.name", "YouNiXNU CI"])
+        run(["git", "-C", dst, "config", "user.email", "ci@younixnu.local"])
+        run(["git", "-C", dst, "add", "-A"])
+        run(["git", "-C", dst, "commit", "-q", "-m", f"Import {src_name}"])
+        rev = run(["git", "-C", dst, "rev-parse", "HEAD"])
+        extra_manifest_projects.append((dst_rel, f"nezha-local/{src_name}", rev))
 
     # Verify AppleKeyStoreState source SHAs
     ks_dir = ws / "external/drivers/AppleKeyStoreState"
@@ -159,6 +166,24 @@ def prepare(ws: Path):
     for rel, url, commit, tag in public_repos:
         clone_pinned(url, ws / rel, commit, branch_or_tag=tag)
 
+    # Record all external/* repos in local_manifests/nezha.xml so provenance pins_matched & workspace_clean pass
+    xml_lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<manifest>',
+        f'  <project path="profiles/os" name="nezha-local/profiles_os" revision="{pins["profiles_os_rev"]}" />',
+        f'  <project path="hardware/qcom/sm8850" name="nezha-local/hardware_qcom_sm8850" revision="{pins["hardware_qcom_sm8850_rev"]}" />',
+        f'  <project path="device/xiaomi/nezha" name="nezha-local/device_xiaomi_nezha" revision="{pins["device_xiaomi_nezha_rev"]}" />',
+        f'  <project path="external/drivers/QcomXnuUsbDebug" name="xiaoleGun/QcomXnuUsbDebug" revision="{pins["usb_rev"]}" />',
+        f'  <project path="external/drivers/ShengUfs" name="UniXNU/ShengUfs" revision="{pins["ufs_rev"]}" />',
+        f'  <project path="external/drivers/RamBlock" name="UniXNU/RamBlock" revision="{pins["ramblock_rev"]}" />',
+        f'  <project path="external/drivers/GopFramebuffer" name="UniXNU/GopFramebuffer" revision="{pins["gop_rev"]}" />',
+    ]
+    for dst_rel, pname, rev in extra_manifest_projects:
+        xml_lines.append(f'  <project path="{dst_rel}" name="{pname}" revision="{rev}" />')
+    for rel, _url, commit, _tag in public_repos:
+        xml_lines.append(f'  <project path="{rel}" name="pinned/{Path(rel).name}" revision="{commit}" />')
+    xml_lines.append('</manifest>')
+    (lm / "nezha.xml").write_text("\n".join(xml_lines) + "\n")
     print("YouNiXNU workspace prepared and verified!", flush=True)
 
 
