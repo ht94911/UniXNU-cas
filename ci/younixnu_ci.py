@@ -148,11 +148,11 @@ def prepare(ws: Path):
 
     # Clone pinned public UniXNU drivers/kits and Apple OSS refer repos
     public_repos = [
-        ("external/drivers/ArmCpu", "https://github.com/UniXNU/ArmCpu.git", "9066b53bbc82e92a98ec44a11dd50fd13eaf1a1b", None),
+        ("external/drivers/ArmCpu", "https://github.com/UniXNU/ArmCpu.git", "4bd3230f48121e47a0badb4ea2d1674715ba2197", None),
         ("external/drivers/ArmDTPlatform", "https://github.com/UniXNU/ArmDTPlatform.git", "417ff95d6a6e8607ddea9309ec45c3bfd4a67c60", None),
-        ("external/drivers/VirtioMmioBlock", "https://github.com/UniXNU/VirtioMmioBlock.git", "8ee3a5ab5a3726b0641990228346aec338246eaf", None),
-        ("external/kits/VerifiedRoot", "https://github.com/UniXNU/VerifiedRoot.git", "def026642c6c6e71be0dea267d989df1d29ddc64", None),
-        ("external/kits/ArmSmmu4K", "https://github.com/UniXNU/ArmSmmu4K.git", "8bb168ad058c28d5c04f179ba407875eacba7ef3", None),
+        ("external/drivers/VirtioMmioBlock", "https://github.com/UniXNU/VirtioMmioBlock.git", "f4dfce679d429aef5487d8c88880ecd2f6573fd4", None),
+        ("external/kits/VerifiedRoot", "https://github.com/UniXNU/VerifiedRoot.git", "ed368a8d4451f8670228f9025f1b45479509c789", None),
+        ("external/kits/ArmSmmu4K", "https://github.com/UniXNU/ArmSmmu4K.git", "1811b6d1a398ce0cab4e6143b610610f6ea59067", None),
         ("external/kits/AdrenoPM4", "https://github.com/UniXNU/AdrenoPM4.git", "282606b528b2595bc4274ea7490b62b323f35a5f", None),
         ("external/kits/AdrenoFirmware", "https://github.com/UniXNU/AdrenoFirmware.git", "20ad3d7aca14bd46aecab6335c780f5413fa054b", None),
         ("external/kits/XnuPrelink", "https://github.com/UniXNU/XnuPrelink.git", "2b39ff73dc4d49ad64e349c711ca4aa8d1dd64ea", None),
