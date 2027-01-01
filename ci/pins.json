@@ -1,7 +1,7 @@
 {
   "profiles_os_rev": "42d25ba2e922b9a30e5522bc86fecef42ac534e7",
   "hardware_qcom_sm8850_rev": "c1a3e2b4c7e53a5597d1122a382b65731e43cf19",
-  "device_xiaomi_nezha_rev": "aefebd0801e849f50479b1ec593385c6a46ac542",
+  "device_xiaomi_nezha_rev": "ed9f9cdded2824a796f3ee5443621aaa9d2ab940",
   "usb_rev": "b80705648032ee04df08e492b3127ee6c20b1bd6",
   "usb_tree": "2e1661856cfefd8b8e0d1900d6c171c25852afdd",
   "ufs_rev": "d6267ccd8c463d44c3f97f3d5f0390c18f2648a8",
@@ -19,5 +19,14 @@
     "NativeKeyStoreEvents.cpp": "dc1c3f8a25b2e993b133e198eaf696084ccb5f911e55c074cdf5be4ffe571ba1",
     "README.md": "10a7d0feb1b61bfc4dc22589ac5a550490c01afa236509bbd6236162e1cd2712",
     "test_closed_boundary.py": "78324d08626482ee8e6d3f6d31d20c7e831aae685a83b1cf70068f99a6ab75b5"
+  },
+  "userlog_source_files": {
+    "include/QcomUserLogWire.h": "965d7aeaa4043bcceb151cd6331ce50faefe21f57ce7c91cf781a52b4917397b",
+    "kernel/QcomUsbBuffer.h": "a1a2c75faf01a0dc2e0ba1904b110059802c526c9dcec5f7d8bcc1e281435554",
+    "kernel/QcomUsbDiagnostic.c": "6f63b6f9c0c934f0ac77d7c568b831b17f081b47990cc726cbd3e3b28f0dfd89",
+    "kernel/QcomUsbUserLog.c": "42a725cc991d1ae2ab10b3156826f1b84b0b0a1b3071f24041948744e9ebb8a5",
+    "kernel/QcomXnuUsbDebug.c": "6853c8936d69e654527cde07ddfceec5ce8b121da91faba9012c59f8aeb3f72b",
+    "scripts/build.py": "27c23d0b9b10c9a1fdd3784dbe8e238975e95314673cd66eca0d467086e8994d",
+    "userland/QcomUserLogTransport.h": "6981a8a4863c80f0109de4e821c4ef2d72f75f143eb39f4a65a2abb2a4df4531"
   }
 }

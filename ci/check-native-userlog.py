@@ -29,7 +29,7 @@ def sha(path):
 
 
 def check_source(component):
-    expected = json.loads((ROOT / 'inputs.json').read_text())['userlog_target']['source_files']
+    expected = json.loads((ROOT / 'ci/pins.json').read_text())['userlog_source_files']
     actual = {name: sha(Path(component) / name) for name in expected}
     require(actual == expected, 'Actual UserLog overlay source or unchanged wire differs')
     return actual
