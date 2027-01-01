@@ -150,6 +150,7 @@ def prepare(ws: Path):
     public_repos = [
         ("external/drivers/ArmCpu", "https://github.com/UniXNU/ArmCpu.git", "9066b53bbc82e92a98ec44a11dd50fd13eaf1a1b", None),
         ("external/drivers/ArmDTPlatform", "https://github.com/UniXNU/ArmDTPlatform.git", "417ff95d6a6e8607ddea9309ec45c3bfd4a67c60", None),
+        ("external/drivers/VirtioMmioBlock", "https://github.com/UniXNU/VirtioMmioBlock.git", "8ee3a5ab5a3726b0641990228346aec338246eaf", None),
         ("external/kits/VerifiedRoot", "https://github.com/UniXNU/VerifiedRoot.git", "def026642c6c6e71be0dea267d989df1d29ddc64", None),
         ("external/kits/ArmSmmu4K", "https://github.com/UniXNU/ArmSmmu4K.git", "8bb168ad058c28d5c04f179ba407875eacba7ef3", None),
         ("external/kits/AdrenoPM4", "https://github.com/UniXNU/AdrenoPM4.git", "282606b528b2595bc4274ea7490b62b323f35a5f", None),
