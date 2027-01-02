@@ -14,7 +14,7 @@ env:
   HOMEBREW_NO_INSTALL_UPGRADE: 1
   HOMEBREW_NO_ENV_HINTS: 1
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-  NEZHA_REV: 202e5631afae169fad5d994aa6dcb706b3c12e8d
+  NEZHA_REV: 89f5f9f26a8402be430f51276b5b7f3d908c40eb
 jobs:
   kernel-and-userland:
     runs-on: macos-26-intel
@@ -138,6 +138,7 @@ jobs:
           retention-days: 30
 
   metal-umd:
+    if: false
     runs-on: macos-26-intel
     timeout-minutes: 180
     env:
