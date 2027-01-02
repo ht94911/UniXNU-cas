@@ -1,0 +1,207 @@
+name: nezha Zero-B+ Fresh-User Clean-Room E2E
+on:
+  push:
+    branches: [codex/zero-bplus-cleanroom-20270102]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_INSTALL_UPGRADE: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  NEZHA_REV: 202e5631afae169fad5d994aa6dcb706b3c12e8d
+jobs:
+  kernel-and-userland:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    steps:
+      - name: Checkout clean-room CI driver (cert + public owner key only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ci-driver
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Install host build tools
+        run: |
+          set -exuo pipefail
+          for t in cmake ninja unifdef dtc repo openssl@3; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              brew install --force-bottle "$t" || true
+            fi
+          done
+          task_real_brew="$(command -v brew)"
+          task_llvm_root="$(brew --prefix llvm@20)"
+          task_llvm_bin="$task_llvm_root/bin"
+          if ! test -x "$task_llvm_bin/llvm-objdump"; then
+            brew install --force-bottle llvm@20
+          fi
+          mkdir -p "$RUNNER_TEMP/host-tools"
+          for tool in llvm-objdump llvm-objcopy llvm-nm llvm-ar; do
+            ln -sf "$task_llvm_bin/$tool" "$RUNNER_TEMP/host-tools/$tool"
+          done
+          cat > "$RUNNER_TEMP/host-tools/brew" <<EOF
+          #!/bin/bash
+          if [[ "\$#" -eq 2 && "\$1" == "--prefix" && "\$2" == "llvm" ]]; then
+            printf '%s\n' "$task_llvm_root"
+          else
+            exec "$task_real_brew" "\$@"
+          fi
+          EOF
+          chmod 755 "$RUNNER_TEMP/host-tools/brew"
+          printf '%s\n' "$RUNNER_TEMP/host-tools" >> "$GITHUB_PATH"
+          printf 'UNIXNU_LLVM_OBJDUMP=%s/llvm-objdump\n' "$task_llvm_bin" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$(brew --prefix openssl@3)" >> "$GITHUB_PATH"
+      - name: Fresh-user repo init & sync from public ht94911/UniXNU-nezha
+        run: |
+          set -euo pipefail
+          git config --global user.name "Fresh User"
+          git config --global user.email "fresh@example.com"
+          git config --global color.ui false
+          mkdir -p "$GITHUB_WORKSPACE/ws/.repo/local_manifests"
+          cd "$GITHUB_WORKSPACE/ws"
+          repo init -u https://github.com/YouNiXNU/manifest -b main --depth=1
+          curl -fsSL "https://raw.githubusercontent.com/ht94911/UniXNU-nezha/${NEZHA_REV}/local_manifests/nezha-kernel.xml"             -o .repo/local_manifests/nezha-kernel.xml
+          repo sync -c -j8 --no-tags
+          git -C device/xiaomi/nezha rev-parse HEAD
+          test "$(git -C device/xiaomi/nezha rev-parse HEAD)" = "${NEZHA_REV}"
+          mkdir -p device/xiaomi/nezha/local
+          cp "$GITHUB_WORKSPACE/ci-driver/ci/owner-fresh-pub.pem" device/xiaomi/nezha/local/ios27-root-owner-public.pem
+      - name: Build L1-L4 kernel (m nothing && m dtb && m kernel-prep && m kernel --usb-debug)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ws"
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | head -n1)"
+          fi
+          set +u
+          source build/envsetup.sh
+          lunch uni_nezha-ios27-reference
+          m nothing
+          m dtb
+          m kernel-prep
+          m kernel --usb-debug
+          set -u
+      - name: Build all non-Metal open-source arm64e userland from public repo
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/ws"
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | head -n1)"
+          fi
+          WPA="$(find out/uni_nezha-ios27 -name 'unixnu-wpa_supplicant' -type f | head -n1)"
+          echo "Found m-kernel unixnu-wpa_supplicant: $WPA"
+          python3 device/xiaomi/nezha/tools/package/build_userland_macos.py             --out "$RUNNER_TEMP/out/userland"             --work "$RUNNER_TEMP/userland-work"             --skip metal             ${WPA:+--wpa-supplicant "$WPA"}             --jobs 4
+      - name: Collect kernel, dtb, userland, and seal encrypted artifact
+        if: always()
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/stage"
+          mkdir -p "$STAGE/logs"
+          WS="$GITHUB_WORKSPACE/ws"
+          for k in "$WS/out/uni_nezha-ios27/global__reference/kernel/kernel.macho"                    "$(find "$WS/out" -name 'mach.development.bcm2837.unstripped.noctf' -type f 2>/dev/null | head -n1)"; do
+            if [ -n "$k" ] && [ -f "$k" ]; then
+              cp -v "$k" "$STAGE/raw-kernel.macho"
+              break
+            fi
+          done
+          ADT="$(find "$WS/out" -name 'device-tree.normalized.adt' -type f 2>/dev/null | head -n1)"
+          if [ -n "$ADT" ] && [ -f "$ADT" ]; then
+            cp -v "$ADT" "$STAGE/device-tree.normalized.adt"
+          fi
+          if [ -d "$RUNNER_TEMP/out/userland" ]; then
+            cp -a "$RUNNER_TEMP/out/userland" "$STAGE/userland"
+          fi
+          find "$WS/out" -name '*.log' -maxdepth 6 2>/dev/null | head -n 30 | while read -r lf; do
+            cp "$lf" "$STAGE/logs/$(basename "$lf")" 2>/dev/null || true
+          done
+          python3 "$GITHUB_WORKSPACE/ci-driver/ci/seal.py"             --src "$STAGE"             --cert "$GITHUB_WORKSPACE/ci-driver/ci/artifact-recipient.pem"             --out-dir "$RUNNER_TEMP/sealed"
+      - name: Upload encrypted kernel+userland artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: zero-bplus-kernel-userland-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/sealed/bundle.cms
+            ${{ runner.temp }}/sealed/envelope.json
+          retention-days: 30
+
+  metal-umd:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - name: Checkout clean-room CI driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ci-driver
+          persist-credentials: false
+      - name: Checkout public ht94911/UniXNU-nezha directly from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ht94911/UniXNU-nezha
+          ref: ${{ env.NEZHA_REV }}
+          path: nezha
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Install host tools for NativeAdrenoMetal
+        run: |
+          set -euo pipefail
+          brew install --force-bottle llvm@22 ninja bison flex openssl@3
+          echo "$(brew --prefix llvm@22)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/meson-venv"
+          "$RUNNER_TEMP/meson-venv/bin/pip" install --quiet meson mako pyyaml packaging
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          RUSTUP_BIN="$(command -v rustup || echo "$HOME/.cargo/bin/rustup")"
+          "$RUSTUP_BIN" toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src
+      - name: Restore Mesa ir3 cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mesa-cache
+          key: nm-a840-mesa-v1-${{ env.MESA_COMMIT }}-${{ hashFiles('nezha/drivers/NativeMetalA840/mesa/patches/*') }}
+          restore-keys: |
+            nm-a840-mesa-v1-${{ env.MESA_COMMIT }}-
+      - name: Build NativeAdrenoMetal.bundle via tools/package/build_userland_macos.py --only metal
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mesa-cache"
+          export PATH="$RUNNER_TEMP/meson-venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix llvm@22)/bin:$HOME/.cargo/bin:$PATH"
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | head -n1)"
+          fi
+          python3 -B nezha/tools/package/build_userland_macos.py             --only metal             --out "$RUNNER_TEMP/metal-out"             --work "$RUNNER_TEMP/metal-work"             --meson "$RUNNER_TEMP/meson-venv/bin/meson"             --mesa-cache "$RUNNER_TEMP/mesa-cache"             --jobs 3
+      - name: Seal encrypted NativeAdrenoMetal artifact
+        if: always()
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          mkdir -p "$RUNNER_TEMP/metal-out"
+          python3 "$GITHUB_WORKSPACE/ci-driver/ci/seal.py"             --src "$RUNNER_TEMP/metal-out"             --cert "$GITHUB_WORKSPACE/ci-driver/ci/artifact-recipient.pem"             --out-dir "$RUNNER_TEMP/sealed-metal"
+      - name: Upload encrypted NativeAdrenoMetal artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: zero-bplus-metal-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/sealed-metal/bundle.cms
+            ${{ runner.temp }}/sealed-metal/envelope.json
+          retention-days: 30
